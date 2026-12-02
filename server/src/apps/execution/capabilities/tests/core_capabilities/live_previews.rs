@@ -2,60 +2,17 @@
 use super::*;
 use chrono::{Duration, Utc};
 
-async fn working_area(c: &CoreFixture, run: Uuid) -> (Uuid, String) {
-	let (status, created) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&path_for_patch(run),
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"index.html":null},"patch":"*** Begin Patch\n*** Add File: index.html\n+<html>live</html>\n*** End Patch"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let (status, area) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{run}/working-area"),
-		Value::Null,
-	)
-	.await;
-	assert_eq!(status, 200, "{area}");
-	let id = serde_json::from_value(area["id"].clone()).unwrap();
-	let digest: String = serde_json::from_value(
-		area["manifest"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.find(|file| file["path"] == "index.html")
-			.unwrap()["digest"]
-			.clone(),
-	)
-	.unwrap();
-	(id, digest)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn insert_running(
-	c: &CoreFixture,
-	id: Uuid,
-	run: Uuid,
-	area: Uuid,
-	revision: i64,
-	state: &str,
-) {
+async fn insert_running(c: &CoreFixture, id: Uuid, run: Uuid, state: &str) {
 	let now = Utc::now();
 	sqlx::query(
 		"INSERT INTO core_live_previews
-		 (id, tenant, run_id, area_id, revision, port, state, idle_seconds,
+		 (id, tenant, run_id, port, state, idle_seconds,
 		  absolute_seconds, started_at, last_request_at, expires_at, pod_host,
 		  termination_confirmed)
-		 VALUES ($1, 'acme', $2, $3, $4, 3000, $5, 900, 7200, $6, $6, $7, '10.0.0.7', false)",
+		 VALUES ($1, 'acme', $2, 3000, $3, 900, 7200, $4, $4, $5, '10.0.0.7', false)",
 	)
 	.bind(id)
 	.bind(run)
-	.bind(area)
-	.bind(revision)
 	.bind(state)
 	.bind(now)
 	.bind(now + Duration::seconds(7200))
@@ -160,9 +117,8 @@ async fn live_preview_stop_authority_belongs_to_the_viewer(
 ) {
 	let mut c = capability_fixture.await;
 	let run = admit(&c).await;
-	let (area, _) = working_area(&c, run.id).await;
 	let preview = Uuid::new_v4();
-	insert_running(&c, preview, run.id, area, 1, "running").await;
+	insert_running(&c, preview, run.id, "running").await;
 	let credential = common::issued_credential(&c.f.store, "acme", "bob").await;
 	let bob = credential["token"].as_str().unwrap();
 	c.policy["policies"].as_array_mut().unwrap().push(json!({
@@ -206,9 +162,8 @@ async fn a_deployment_without_a_preview_domain_issues_no_live_ticket(
 	.await;
 	assert_eq!(status, 404, "{body}");
 	let run = admit(&c).await;
-	let (area, _) = working_area(&c, run.id).await;
 	let preview = Uuid::new_v4();
-	insert_running(&c, preview, run.id, area, 1, "running").await;
+	insert_running(&c, preview, run.id, "running").await;
 	let (status, body) = request(
 		&c.app,
 		&c.token,
@@ -316,9 +271,8 @@ async fn a_tenant_lowers_its_limits_within_the_deployment_ceilings(
 async fn cancelling_the_run_stops_its_live_preview(#[future] capability_fixture: CoreFixture) {
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let (area, _digest) = working_area(&c, run.id).await;
 	let preview = Uuid::new_v4();
-	insert_running(&c, preview, run.id, area, 1, "running").await;
+	insert_running(&c, preview, run.id, "running").await;
 	let (status, body) = request(
 		&c.app,
 		&c.token,
@@ -336,24 +290,13 @@ async fn cancelling_the_run_stops_its_live_preview(#[future] capability_fixture:
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_newer_revision_marks_a_running_preview_stale(#[future] capability_fixture: CoreFixture) {
+async fn a_live_preview_status_needs_no_working_area_revision(
+	#[future] capability_fixture: CoreFixture,
+) {
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let (area, digest) = working_area(&c, run.id).await;
 	let preview = Uuid::new_v4();
-	insert_running(&c, preview, run.id, area, 1, "running").await;
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&path_for_patch(run.id),
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":2,"preconditions":{"index.html":digest},"patch":"*** Begin Patch\n*** Update File: index.html\n@@\n-<html>live</html>\n+<html>newer</html>\n*** End Patch"}),
-	)
-	.await;
-	assert_eq!(
-		status, 200,
-		"a later publication advances the revision: {body}"
-	);
+	insert_running(&c, preview, run.id, "running").await;
 	let (status, body) = request(
 		&c.app,
 		&c.token,
@@ -363,10 +306,10 @@ async fn a_newer_revision_marks_a_running_preview_stale(#[future] capability_fix
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	assert_eq!(body["live_preview"]["state"], "stale");
-	assert_eq!(body["live_preview"]["revision"], 1);
+	assert_eq!(body["live_preview"]["state"], "running");
+	assert!(body["live_preview"].get("revision").is_none());
+	assert!(body["live_preview"].get("area_id").is_none());
 	assert_eq!(body["live_preview"]["stop_reason"], Value::Null);
-	// The stored state keeps running: stale is a visible state, not a stop.
 	let (state, reason, _) = live_row(&c, preview).await;
 	assert_eq!(state, "running");
 	assert_eq!(reason, None);
@@ -396,7 +339,6 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 		|what: &str, value: &dyn std::fmt::Debug| eprintln!("#781 {case} | {what} | {value:?}");
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let (_area, _) = working_area(&c, run.id).await;
 	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	// The stub Runner.
 	let released = Arc::new(AtomicBool::new(false));
@@ -528,28 +470,6 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 			!fail_cancel
 		)
 	);
-	if failed_start {
-		use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
-		let hold: bool = sqlx::query_scalar(
-			&Query::select()
-				.expr(Expr::exists(
-					Query::select()
-						.expr(Expr::value(1))
-						.from(Alias::new("core_retention_holds"))
-						.and_where(Expr::col("holder_kind").eq("live_preview"))
-						.and_where(Expr::col("holder_id").eq(row.0.to_string()))
-						.to_owned(),
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		assert!(
-			hold,
-			"the revision stays retained until the Runner confirms the stop"
-		);
-	}
 	note(
 		"live_preview_start result",
 		&started
@@ -613,6 +533,92 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 	c.close().await;
 }
 
+async fn insert_handover(c: &CoreFixture, run: &aidash_server::domain::Run, age: Duration) -> Uuid {
+	let id = Uuid::new_v4();
+	let prompt = json!({
+		"reason": "X にログインしてください",
+		"run_id": run.id,
+		"scratch_space_id": Uuid::new_v4(),
+		"screen_token": "0123456789abcdefghij-_ABCDEF",
+	})
+	.to_string();
+	sqlx::query(
+		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key, created_at)
+		 VALUES ($1, 'acme', $2, $3, 'BROWSER_HANDOVER', $4, $1::text, now() - $5 * interval '1 second')",
+	)
+	.bind(id)
+	.bind(run.thread_id)
+	.bind(run.id)
+	.bind(prompt)
+	.bind(age.num_seconds() as f64)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	id
+}
+
+/// A Browser Handover screen opens only for the person at the root of the
+/// Run's chain, only while the request is open (ADR 0163). The fixture has no
+/// Runner, so the last check that passes is the Pod lookup: 409 RUNTIME_UNAVAILABLE.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_handover_screen_opens_only_for_the_root_person_while_the_request_is_open(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let run = admit(&c).await;
+	let path = |id: Uuid| format!("/api/human-requests/{id}/handover");
+
+	let open = insert_handover(&c, &run, Duration::seconds(5)).await;
+	let bob = common::BrowserMapping::new(&c.f, "acme", "bob").await;
+	let (status, body) = bob.send("POST", &path(open), Value::Null).await;
+	assert_eq!(status, 403, "another member is refused: {body}");
+	let (status, body) = request(&c.app, &c.token, "POST", &path(open), Value::Null).await;
+	assert_eq!(status, 409, "{body}");
+	// The fixture runs no Runner, so the Pod address cannot be found.
+	assert_eq!(body["error"]["code"], "RUNTIME_UNAVAILABLE");
+
+	let (status, body) =
+		request(&c.app, &c.token, "POST", &path(Uuid::new_v4()), Value::Null).await;
+	assert_eq!(status, 404, "{body}");
+
+	let expired = insert_handover(&c, &run, Duration::seconds(30 * 60 + 5)).await;
+	let (status, body) = request(&c.app, &c.token, "POST", &path(expired), Value::Null).await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(body["error"]["code"], "BROWSER_HANDOVER_EXPIRED");
+
+	let answered = insert_handover(&c, &run, Duration::seconds(5)).await;
+	sqlx::query("UPDATE human_requests SET response = '{\"done\":true}'::jsonb, answered_by = 'alice' WHERE id = $1")
+		.bind(answered)
+		.execute(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (status, body) = request(&c.app, &c.token, "POST", &path(answered), Value::Null).await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(body["error"]["code"], "BROWSER_HANDOVER_ANSWERED");
+}
+
+/// Only the root person answers a Browser Handover, and only with `{"done": bool}`.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_handover_is_answered_by_its_root_person_with_done_only(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let run = admit(&c).await;
+	let id = insert_handover(&c, &run, Duration::seconds(5)).await;
+	let path = format!("/api/human-requests/{id}/answer");
+	let bob = common::BrowserMapping::new(&c.f, "acme", "bob").await;
+	let (status, body) = bob.send("POST", &path, json!({"done": true})).await;
+	assert_eq!(status, 403, "{body}");
+	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": "yes"})).await;
+	assert!(matches!(status, 400 | 422), "{status} {body}");
+	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": true})).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": false})).await;
+	assert_eq!(status, 409, "{body}");
+}
+
 use super::preview_tests::{
 	DASHBOARD, PreviewGateway, assert_confined, issue_ticket, offer_previews, ticket_parts,
 };
@@ -636,6 +642,7 @@ async fn pod_web_server() -> MockServiceWorker {
 				.with_header("set-cookie", "app=1; Path=/"),
 		),
 	);
+	app.handle(rest::get("/slot").respond(MockResponse::text("").with_status(204)));
 	app.handle(rest::post("/api/echo").respond_with(|request| {
 		MockResponse::text(request.body.clone().unwrap_or_default()).with_status(201)
 	}));
@@ -693,17 +700,6 @@ async fn start_live(
 		.await
 }
 
-async fn live_holds(c: &CoreFixture, id: Uuid) -> i64 {
-	sqlx::query_scalar(
-		"SELECT count(*) FROM core_retention_holds
-		 WHERE holder_kind = 'live_preview' AND holder_id = $1",
-	)
-	.bind(id.to_string())
-	.fetch_one(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap()
-}
-
 fn stops_of(runner: &MockServiceWorker, id: Uuid) -> usize {
 	runner
 		.calls_to("/v2/previews/stop")
@@ -711,6 +707,84 @@ fn stops_of(runner: &MockServiceWorker, id: Uuid) -> usize {
 		.iter()
 		.filter(|call| call.body_json::<Value>().unwrap()["operation_id"] == json!(id.to_string()))
 		.count()
+}
+
+/// A ticket exchange must bind a host-only viewing session and consume
+/// the ticket exactly once, while a request from a sibling consumes nothing.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_live_preview_ticket_opens_one_host_only_session(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let run = admit(&c).await;
+	let id = Uuid::new_v4();
+	insert_running(&c, id, run.id, "running").await;
+	offer_previews(&c);
+	let gateway = PreviewGateway::start(&c, None).await;
+	let issue = async || {
+		let (status, ticket) = issue_ticket(
+			&c,
+			"/api/previews/live-tickets",
+			json!({"live_preview_id":id}),
+		)
+		.await;
+		assert_eq!(status, 200, "{ticket}");
+		ticket_parts(&ticket)
+	};
+	let (host, ticket) = issue().await;
+	let path = format!("/__aidash/ticket?t={ticket}");
+	let refused = gateway
+		.request(reqwest::Method::GET, &host, &path, None)
+		.header("sec-fetch-site", "same-site")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(refused.status(), 403);
+	assert_confined(&refused, None);
+	let response = gateway.get(&host, &path, None).await;
+	assert_eq!(response.status(), 303);
+	assert_eq!(response.headers()["location"], "/");
+	assert_confined(&response, None);
+	let cookie = response.headers()["set-cookie"].to_str().unwrap();
+	assert!(cookie.starts_with("__Host-aidash-preview="));
+	for attribute in [
+		"Secure",
+		"Path=/",
+		"HttpOnly",
+		"SameSite=None",
+		"Max-Age=3600",
+	] {
+		assert!(
+			cookie.split("; ").any(|value| value == attribute),
+			"missing {attribute}"
+		);
+	}
+	assert!(!cookie.to_ascii_lowercase().contains("domain="));
+	assert_eq!(gateway.get(&host, &path, None).await.status(), 403);
+	let (same_host, expired) = issue().await;
+	assert_eq!(same_host, host);
+	sqlx::query(
+		"UPDATE core_preview_tickets SET expires_at = now() - interval '1 second' WHERE used_at IS NULL",
+	)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		gateway
+			.get(&host, &format!("/__aidash/ticket?t={expired}"), None)
+			.await
+			.status(),
+		403
+	);
+	let sessions: Vec<(String, String, i64)> =
+		sqlx::query_as("SELECT subject, origin, served_bytes FROM core_preview_sessions")
+			.fetch_all(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(sessions, vec![("alice".into(), DASHBOARD.into(), 0)]);
+	gateway.stop().await;
+	c.close().await;
 }
 
 /// Ticket, exchange and cookie for the Live preview `id`.
@@ -770,7 +844,6 @@ async fn a_live_preview_reaches_its_pod_only_through_the_gateway_and_stops_when_
 ) {
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	working_area(&c, run.id).await;
 	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	let app = pod_web_server().await;
 	let port = port_of(&app);
@@ -786,7 +859,6 @@ async fn a_live_preview_reaches_its_pod_only_through_the_gateway_and_stops_when_
 		"a start never hands out an address for viewing: {started}"
 	);
 	let id: Uuid = serde_json::from_value(started["status"]["id"].clone()).unwrap();
-	assert_eq!(live_holds(&c, id).await, 1, "the pinned revision is held");
 	let start = runner.calls_to("/v2/previews/start").first().unwrap();
 	let start: Value = start.body_json().unwrap();
 	assert_eq!(start["port"], port);
@@ -883,7 +955,7 @@ async fn a_live_preview_reaches_its_pod_only_through_the_gateway_and_stops_when_
 	assert_eq!(unreachable.status(), 502);
 	assert_eq!(live_row(&c, id).await.0, "running");
 
-	// Past the idle limit the next request stops it; the hold waits for proof.
+	// Past the idle limit the next request stops it. The Runner must confirm termination.
 	sqlx::query(
 		"UPDATE core_live_previews SET last_request_at = now() - interval '901 seconds' WHERE id = $1",
 	)
@@ -898,7 +970,6 @@ async fn a_live_preview_reaches_its_pod_only_through_the_gateway_and_stops_when_
 		live_row(&c, id).await,
 		("stopped".into(), Some("idle".into()), false)
 	);
-	assert_eq!(live_holds(&c, id).await, 1, "held until the Pod is gone");
 	assert_eq!(
 		gateway.get(&host, "/", Some(&cookie)).await.status(),
 		403,
@@ -913,7 +984,6 @@ async fn a_live_preview_reaches_its_pod_only_through_the_gateway_and_stops_when_
 		live_row(&c, id).await,
 		("stopped".into(), Some("idle".into()), true)
 	);
-	assert_eq!(live_holds(&c, id).await, 0, "the proof releases the hold");
 	let (status, body) = issue_ticket(
 		&c,
 		"/api/previews/live-tickets",
@@ -932,7 +1002,6 @@ async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_sett
 ) {
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	working_area(&c, run.id).await;
 	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	let app = pod_web_server().await;
 	let port = port_of(&app);
@@ -962,8 +1031,6 @@ async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_sett
 		("stopped".into(), Some("replaced".into()), true)
 	);
 	assert_eq!(stops_of(&runner, first), 1);
-	assert_eq!(live_holds(&c, first).await, 0);
-	assert_eq!(live_holds(&c, second).await, 1);
 	let running: i64 = sqlx::query_scalar(
 		"SELECT count(*) FROM core_live_previews WHERE run_id = $1 AND state = 'running'",
 	)
@@ -990,7 +1057,7 @@ async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_sett
 		("stopped".into(), Some("absolute".into()), false)
 	);
 
-	// Without the Runner's proof the hold stays; the next sweep retries.
+	// The next sweep retries until the Runner confirms termination.
 	runner.reset_handlers();
 	runner.handle(
 		rest::post("/v2/previews/stop")
@@ -1003,7 +1070,6 @@ async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_sett
 		live_row(&c, second).await,
 		("stopped".into(), Some("absolute".into()), false)
 	);
-	assert_eq!(live_holds(&c, second).await, 1, "no proof, no release");
 	runner.reset_handlers();
 	runner.handle(rest::post("/v2/previews/stop").respond_with(|request| {
 		let body: Value = request.body_json().unwrap();
@@ -1017,7 +1083,6 @@ async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_sett
 		live_row(&c, second).await,
 		("stopped".into(), Some("absolute".into()), true)
 	);
-	assert_eq!(live_holds(&c, second).await, 0);
 	gateway.stop().await;
 	c.close().await;
 }
@@ -1029,7 +1094,6 @@ async fn a_viewer_who_loses_read_stops_the_live_preview_at_the_next_request(
 ) {
 	let mut c = capability_fixture.await;
 	let run = admit(&c).await;
-	working_area(&c, run.id).await;
 	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	let app = pod_web_server().await;
 	let port = port_of(&app);
@@ -1043,33 +1107,31 @@ async fn a_viewer_who_loses_read_stops_the_live_preview_at_the_next_request(
 	assert_eq!(gateway.get(&host, "/", Some(&cookie)).await.status(), 200);
 	let calls = app.all_calls().len();
 
-	// A Working Area read that fails is an outage, not a refusal: the request
-	// is refused and the preview keeps running (ADR 0070).
+	// Simulate an outage during the Run read in this disposable database.
 	let owner = sqlx::PgPool::connect(&c.owner_url).await.unwrap();
-	let rename = |from: &str, to: &str| format!("ALTER TABLE {from} RENAME TO {to}");
-	sqlx::query(&rename("core_areas", "core_areas_away"))
+	sqlx::query("ALTER TABLE task_executions RENAME TO unavailable_runs")
 		.execute(&owner)
 		.await
 		.unwrap();
 	let outage = gateway.get(&host, "/", Some(&cookie)).await;
-	sqlx::query(&rename("core_areas_away", "core_areas"))
+	sqlx::query("ALTER TABLE unavailable_runs RENAME TO task_executions")
 		.execute(&owner)
 		.await
 		.unwrap();
 	owner.close().await;
 	assert_eq!(outage.status(), 500);
-	assert_eq!(app.all_calls().len(), calls, "nothing reached the Pod");
+	assert_eq!(app.all_calls().len(), calls);
 	assert_eq!(live_row(&c, id).await, ("running".into(), None, false));
 	assert_eq!(gateway.get(&host, "/", Some(&cookie)).await.status(), 200);
 	let calls = app.all_calls().len();
 
 	c.policy["policies"].as_array_mut().unwrap().push(json!({
-		"id":"no-file-read","effect":"deny","subjects":{"ids":["alice"]},
-		"actions":["file.read"],"resources":{"kinds":["working_area"]}
+		"id":"no-thread-read","effect":"deny","subjects":{"ids":["alice"]},
+		"actions":["thread.read"],"resources":{"kinds":["thread"]}
 	}));
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
 	let refused = gateway.get(&host, "/", Some(&cookie)).await;
-	assert_eq!(refused.status(), 404, "file.read masks the Working Area");
+	assert_eq!(refused.status(), 403);
 	assert_eq!(app.all_calls().len(), calls, "nothing reached the Pod");
 	assert_eq!(
 		live_row(&c, id).await,
@@ -1144,7 +1206,6 @@ async fn a_hot_reload_socket_is_tunnelled_and_keeps_its_preview_slot_until_it_cl
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	working_area(&c, run.id).await;
 	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	let (port, heads) = hot_reload_server().await;
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
@@ -1235,3 +1296,154 @@ async fn a_hot_reload_socket_is_tunnelled_and_keeps_its_preview_slot_until_it_cl
 	gateway.stop().await;
 	c.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn connection_slots_bound_unsigned_clients_and_each_preview(
+	#[future] capability_fixture: CoreFixture,
+) {
+	use super::preview_tests::on_connection;
+	use aidash_domain::preview::PreviewLabel;
+	let c = capability_fixture.await;
+	let pod = pod_web_server().await;
+	let port = port_of(&pod);
+	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
+	let store = runner_store(&c, &runner);
+	let start = async |run| {
+		let started = start_live(&c, &store, &run, port).await.unwrap();
+		serde_json::from_value::<Uuid>(started["status"]["id"].clone()).unwrap()
+	};
+	let run = admit(&c).await;
+	let (status, new_task) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/threads/{}/tasks", run.thread_id),
+		json!({"title": "Second preview", "description": "Serve another page"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{new_task}");
+	let mut second_fixture = c.clone();
+	second_fixture.task = serde_json::from_value(new_task["id"].clone()).unwrap();
+	let first_preview = start(run).await;
+	let second_preview = start(admit(&second_fixture).await).await;
+	offer_previews(&c);
+	// Two connections before sign-in, three admitted, two for each preview.
+	let gateway = PreviewGateway::start(&c, Some((2, 3, 2))).await;
+	let (host, cookie) = open_live(&c, &gateway, first_preview).await;
+	let connect = || tokio::net::TcpStream::connect(gateway.address);
+	// The exchange's own connection gives its slot back once it closes.
+	tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+	// Each preview has its own few slots; the next connection is told to retry.
+	let mut first = connect().await.unwrap();
+	let mut second = connect().await.unwrap();
+	assert_eq!(
+		on_connection(&mut first, &host, "/slot", Some(&cookie))
+			.await
+			.0,
+		204
+	);
+	assert_eq!(
+		on_connection(&mut second, &host, "/slot", Some(&cookie))
+			.await
+			.0,
+		204
+	);
+	let mut third = connect().await.unwrap();
+	let (status, headers, body) = on_connection(&mut third, &host, "/slot", Some(&cookie)).await;
+	assert_eq!(status, 503, "{body}");
+	assert_eq!(body, "preview_connection_limit");
+	assert_eq!(headers["retry-after"], "5");
+	assert_eq!(headers["connection"], "close");
+	assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+	// A kept-alive connection serves its preview again without a new slot.
+	assert_eq!(
+		on_connection(&mut first, &host, "/slot", Some(&cookie))
+			.await
+			.0,
+		204
+	);
+	drop(first);
+	let mut fourth = connect().await.unwrap();
+	let freed = async {
+		loop {
+			let (status, _, _) = on_connection(&mut fourth, &host, "/slot", Some(&cookie)).await;
+			if status == 204 {
+				return;
+			}
+			fourth = connect().await.unwrap();
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	};
+	tokio::time::timeout(std::time::Duration::from_secs(10), freed)
+		.await
+		.expect("a closed connection gives its slot back");
+
+	// A second preview can serve while the first is full, up to the total ceiling.
+	let (page_host, page_cookie) = open_live(&c, &gateway, second_preview).await;
+	assert_ne!(page_host, host, "each Live preview has its own subdomain");
+	let mut fresh = connect().await.unwrap();
+	assert_eq!(
+		on_connection(&mut fresh, &page_host, "/slot", Some(&page_cookie))
+			.await
+			.0,
+		204,
+		"a connection of its own serves it"
+	);
+	let mut over_total_limit = connect().await.unwrap();
+	let (status, headers, body) = on_connection(
+		&mut over_total_limit,
+		&page_host,
+		"/slot",
+		Some(&page_cookie),
+	)
+	.await;
+	assert_eq!((status, body.as_str()), (503, "preview_gateway_busy"));
+	assert_eq!(headers["retry-after"], "5");
+
+	// A connection held for one preview may not carry another's requests.
+	let (status, headers, body) =
+		on_connection(&mut second, &page_host, "/slot", Some(&page_cookie)).await;
+	assert_eq!(status, 421, "{body}");
+	assert_eq!(body, "preview_misdirected");
+	assert_eq!(headers["connection"], "close");
+	let unknown = format!("{}.localhost", PreviewLabel::generate().unwrap().as_str());
+	let (status, _, body) = on_connection(&mut fourth, &unknown, "/slot", Some(&cookie)).await;
+	assert_eq!(
+		(status, body.as_str()),
+		(403, "preview forbidden"),
+		"an unknown preview is refused before any slot"
+	);
+	drop((second, third, fourth, fresh));
+
+	// Before sign-in only a few connections are held; others are answered at once.
+	tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+	let idle = [connect().await.unwrap(), connect().await.unwrap()];
+	tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+	// The refusal answers the request head, so the client sends one.
+	let mut turned_away = connect().await.unwrap();
+	let (status, headers, body) = on_connection(&mut turned_away, &host, "/slot", None).await;
+	assert_eq!(status, 503);
+	assert_eq!(body, "preview_gateway_busy");
+	assert_eq!(headers["retry-after"], "5");
+	drop(idle);
+	let served = async {
+		loop {
+			let mut stream = connect().await.unwrap();
+			let (status, _, _) = on_connection(&mut stream, &host, "/slot", Some(&cookie)).await;
+			if status == 204 {
+				return;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	};
+	tokio::time::timeout(std::time::Duration::from_secs(10), served)
+		.await
+		.expect("the slots come back when the idle connections close");
+	gateway.stop().await;
+	c.close().await;
+}
+
+#[path = "live_previews/meter.rs"]
+mod meter_tests;

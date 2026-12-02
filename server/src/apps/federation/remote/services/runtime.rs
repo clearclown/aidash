@@ -18,34 +18,98 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-fn decode_thread_attachment(
+/// One part of a remote attachment: its bytes and where the next one starts.
+struct AttachmentPart {
+	filename: String,
+	media_type: String,
+	size: u64,
+	sha256: String,
+	bytes: Vec<u8>,
+	next_offset: Option<u64>,
+}
+
+fn decode_attachment_part(
 	response: Value,
 	message_id: Uuid,
-	expected_digest: &str,
-) -> Result<(String, String, Vec<u8>)> {
+	offset: u64,
+) -> Result<AttachmentPart> {
 	use base64::Engine as _;
-	let filename = response["filename"]
-		.as_str()
-		.ok_or_else(|| Error::External("invalid attachment response".into()))?;
-	let media_type = response["media_type"]
-		.as_str()
-		.ok_or_else(|| Error::External("invalid attachment response".into()))?;
-	let encoded = response["content_base64"]
-		.as_str()
-		.ok_or_else(|| Error::External("invalid attachment response".into()))?;
+	let invalid = || Error::External("invalid attachment response".into());
+	let text = |key: &str| {
+		response[key]
+			.as_str()
+			.map(str::to_owned)
+			.ok_or_else(invalid)
+	};
 	let bytes = base64::engine::general_purpose::STANDARD
-		.decode(encoded)
-		.map_err(|_| Error::External("invalid attachment response".into()))?;
-	let digest = crate::apps::execution::repositories::capability_objects::digest(&bytes);
+		.decode(response["content_base64"].as_str().ok_or_else(invalid)?)
+		.map_err(|_| invalid())?;
+	let size = response["size_bytes"].as_u64().ok_or_else(invalid)?;
+	let next_offset = match &response["next_offset"] {
+		Value::Null => None,
+		value => Some(value.as_u64().ok_or_else(invalid)?),
+	};
+	let end = offset + bytes.len() as u64;
 	if response["message_id"] != json!(message_id)
-		|| bytes.len() > 8 * 1024 * 1024
-		|| response["size_bytes"].as_u64() != Some(bytes.len() as u64)
-		|| response["sha256"] != digest
-		|| digest != expected_digest
+		|| response["offset"].as_u64() != Some(offset)
+		|| end > size
+		|| next_offset
+			.is_some_and(|next| next != end || next >= size || bytes.len() < MIN_ATTACHMENT_PART)
+		|| (next_offset.is_none() && end != size)
 	{
 		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 	}
-	Ok((filename.to_owned(), media_type.to_owned(), bytes))
+	Ok(AttachmentPart {
+		filename: text("filename")?,
+		media_type: text("media_type")?,
+		size,
+		sha256: text("sha256")?,
+		bytes,
+		next_offset,
+	})
+}
+
+/// The least a part other than the last carries, so a whole of `size` bytes
+/// takes at most `size / MIN_ATTACHMENT_PART + 1` requests. The Home sends
+/// 4 MiB parts.
+const MIN_ATTACHMENT_PART: usize = 1024 * 1024;
+
+fn same_whole(first: &AttachmentPart, part: &AttachmentPart) -> bool {
+	part.filename == first.filename
+		&& part.media_type == first.media_type
+		&& part.size == first.size
+		&& part.sha256 == first.sha256
+}
+
+/// Joins the parts of one attachment, refusing parts that disagree about the
+/// whole or a whole whose digest is not the expected one.
+fn join_attachment_parts(
+	parts: Vec<AttachmentPart>,
+	expected_digest: &str,
+) -> Result<(String, String, Vec<u8>)> {
+	let first = parts
+		.first()
+		.ok_or_else(|| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+	let (filename, media_type, size, sha256) = (
+		first.filename.clone(),
+		first.media_type.clone(),
+		first.size,
+		first.sha256.clone(),
+	);
+	let mut bytes = Vec::new();
+	for part in &parts {
+		if !same_whole(first, part) {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+	}
+	for part in parts {
+		bytes.extend_from_slice(&part.bytes);
+	}
+	let digest = crate::apps::execution::repositories::capability_objects::digest(&bytes);
+	if bytes.len() as u64 != size || digest != sha256 || digest != expected_digest {
+		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+	}
+	Ok((filename, media_type, bytes))
 }
 
 #[derive(Clone)]
@@ -87,6 +151,13 @@ impl InProcess {
 }
 
 impl Federation {
+	/// Keep protocol work on the pool available to callers holding Work connections.
+	pub(crate) fn using_control_pool(&self) -> Self {
+		let mut runtime = self.clone();
+		runtime.store.pool = runtime.store.control_pool.clone();
+		runtime
+	}
+
 	/// Let every clone of this Federation's `Store` reach the other Nodes of
 	/// its Deployment. The first binding wins; a second is ignored.
 	pub fn bind_in_process(self) -> Self {
@@ -152,6 +223,20 @@ impl Federation {
 		.map_err(Into::into)
 	}
 
+	/// Size the initiating input before the new execution's admission commits.
+	pub(crate) async fn new_run_message_limit(
+		&self,
+		run: &Run,
+		tenant: &aidash_domain::tenancy::TenantName,
+	) -> Result<usize> {
+		aidash_application::execution::headroom::message_limit(
+			&super::super::repositories::headroom::Context(self, Some((run, tenant))),
+			&run.metadata(),
+		)
+		.await
+		.map_err(Into::into)
+	}
+
 	pub(crate) async fn run_media_input_routes(
 		&self,
 		run: &RunMetadata,
@@ -210,9 +295,7 @@ impl Federation {
 		.map_err(Into::into)
 	}
 
-	/// Workers need reserved database capacity to finish an effect while API
-	/// revocations wait for its authority lease. Embedded runners must use this
-	/// separate pool too; otherwise waiting API requests can exhaust the pool.
+	/// Reuse process pools when moving work to an embedded worker.
 	pub async fn for_workers(&self) -> Result<Self> {
 		let store = self.store.isolated_pool().await?;
 		Ok(Self {
@@ -270,7 +353,7 @@ impl Federation {
 			return Ok(None);
 		}
 		self.store
-			.pool
+			.control_pool
 			.atomic(&TenancyScope::NoTenant, async |tx| {
 				crate::apps::identity::repositories::node_registrations::name_tenant(
 					tx,
@@ -299,13 +382,16 @@ impl Federation {
 	) -> Result<Route> {
 		let target =
 			aidash_domain::nodes::NodeAddress::parse(node).map_err(|_| routes::unregistered())?;
-		self.store
-			.pool
-			.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
-				routes::route_delivery(tx, &self.config.deployment, sender, &target, request).await
-			})
-			.await?
-			.ok_or_else(routes::unregistered)
+		let pool = if super::inbound::is_transaction_protocol(request) {
+			&self.store.control_pool
+		} else {
+			&self.store.pool
+		};
+		pool.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
+			routes::route_delivery(tx, &self.config.deployment, sender, &target, request).await
+		})
+		.await?
+		.ok_or_else(routes::unregistered)
 	}
 	/// Every Node the sender addresses.
 	pub async fn routes(&self, sender: &Sender) -> Result<Vec<Route>> {
@@ -597,20 +683,37 @@ impl Home {
 					.ok_or(Error::Forbidden)?,
 			),
 		};
-		let response: Value = match crate::authorization::peer::authority_request(
-			&self.federation,
-			&sender,
-			&self.run.home_node,
-			"/thread-attachment/1/fetch",
-			&json!({"grant_id":grant,"admission_id":self.run.id,"attachment_id":id}),
-		)
-		.await
-		{
-			Ok(value) => value,
-			Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => return Ok(None),
-			Err(error) => return Err(error),
-		};
-		decode_thread_attachment(response, message_id, expected_digest).map(Some)
+		// An attachment of any size arrives in parts (#1168 decision 13). Each
+		// part must agree with the first about the whole and continue where the
+		// last ended, so a Home cannot grow the transfer as it goes.
+		let mut parts: Vec<AttachmentPart> = Vec::new();
+		let mut offset = Some(0_u64);
+		while let Some(at) = offset {
+			let response: Value = match crate::authorization::peer::authority_request(
+				&self.federation,
+				&sender,
+				&self.run.home_node,
+				"/thread-attachment/1/fetch",
+				&json!({"grant_id":grant,"admission_id":self.run.id,"attachment_id":id,"offset":at}),
+			)
+			.await
+			{
+				Ok(value) => value,
+				Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
+					return Ok(None);
+				}
+				Err(error) => return Err(error),
+			};
+			let part = decode_attachment_part(response, message_id, at)?;
+			if let Some(first) = parts.first()
+				&& !same_whole(first, &part)
+			{
+				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+			}
+			offset = part.next_offset;
+			parts.push(part);
+		}
+		join_attachment_parts(parts, expected_digest).map(Some)
 	}
 	pub(crate) async fn command<T: DeserializeOwned>(&self, op: &str, data: Value) -> Result<T> {
 		let preflight = async {
@@ -673,18 +776,16 @@ impl Home {
 				.await
 		} else {
 			let mut snapshot = ThreadSnapshot {
+				next_event_cursor: None,
+				partial: false,
 				thread: self.command("snapshot_thread", json!({})).await?,
 				tasks: self.snapshot_collection("tasks").await?,
-				artifacts: self.snapshot_collection("artifacts").await?,
 				events: self.snapshot_collection("events").await?,
 				messages: self.snapshot_collection("messages").await?,
 				unconfirmed: vec![],
 			};
 			snapshot
 				.tasks
-				.sort_by_key(|item| (item.created_at, item.id));
-			snapshot
-				.artifacts
 				.sort_by_key(|item| (item.created_at, item.id));
 			snapshot.events.sort_by_key(|item| item.sequence);
 			snapshot
@@ -751,7 +852,7 @@ impl Home {
 			let observation = self.observation(offset, limit).await?;
 			for candidate in (1..=limit).rev() {
 				let mut output = observation.clone();
-				for name in ["tasks", "artifacts", "events", "messages"] {
+				for name in ["tasks", "events", "messages"] {
 					output[name]
 						.as_array_mut()
 						.ok_or_else(|| Error::External("invalid remote observation".into()))?
@@ -1000,12 +1101,35 @@ impl Home {
 		// split fence-consumption operation to race on that peer.
 		self.transition(next).await
 	}
+	pub(crate) async fn record_goal_verdict(
+		&self,
+		verdict: &aidash_domain::goal::VerdictRecord,
+	) -> Result<aidash_domain::goal::VerdictRecord> {
+		if self.local() {
+			let scope = self.tenancy().await?;
+			let mut tx = self.federation.store.pool.begin(&scope).await?;
+			let recorded = crate::apps::workspaces::repositories::goals::record(
+				&mut *tx,
+				self.run.task_id,
+				verdict,
+			)
+			.await?;
+			tx.commit().await?;
+			Ok(recorded)
+		} else {
+			self.command("goal_verdict", json!({
+				"run_id": self.run.id,
+				"key": format!("{}:goal-verdict:{}:{}", self.run.id, verdict.response_epoch, crate::registry::digest(&json!(verdict.goal))),
+				"verdict": verdict
+			})).await
+		}
+	}
 	pub async fn complete(
 		&self,
 		key: &str,
-		artifact: &ArtifactInput,
+		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
-	) -> Result<Task> {
+	) -> Result<aidash_domain::deliverable::Completion> {
 		let scope = self.tenancy().await?;
 		if self.local() {
 			self.federation
@@ -1015,15 +1139,16 @@ impl Home {
 					self.run.task_id,
 					&self.owner(),
 					key,
-					artifact,
+					completion,
 					crate::store::Publication::by(self.run.id, self.authority.is_some()),
 					None,
 					abandon,
 				)
 				.await
+				.map(|(_, message)| message)
 		} else {
 			let through_seq = self.included_input_seq;
-			let mut data = json!({"run_id":self.run.id,"through_seq":through_seq,"key":key,"artifact":artifact});
+			let mut data = json!({"run_id":self.run.id,"through_seq":through_seq,"key":key,"completion":completion,"settlement_version":2});
 			// Absent when empty, so an ordinary completion keeps its shape.
 			if !abandon.is_empty() {
 				data["abandon"] = json!(abandon);
@@ -1053,25 +1178,6 @@ impl Home {
 				.command::<Value>("run_abandon_unassigned", json!({"key":key,"abandon":ids}))
 				.await?;
 			Ok(serde_json::from_value(result["abandoned"].clone())?)
-		}
-	}
-	pub async fn artifact(&self, key: &str, artifact: &ArtifactInput) -> Result<Artifact> {
-		let scope = self.tenancy().await?;
-		if self.local() {
-			self.federation
-				.store
-				.publish_artifact_from_run(
-					&scope,
-					self.run.task_id,
-					&self.owner(),
-					key,
-					artifact,
-					crate::store::Publication::by(self.run.id, self.authority.is_some()),
-				)
-				.await
-		} else {
-			self.command("artifact", json!({"key":key,"artifact":artifact}))
-				.await
 		}
 	}
 	pub async fn assign(
@@ -1132,6 +1238,33 @@ impl Home {
 				.await
 		}
 	}
+	pub(crate) async fn set_child_goal(&self, key: &str, child: Uuid, goal: &str) -> Result<()> {
+		if !self.local() {
+			self.command::<Value>("child_goal", json!({"key":key,"child":child,"goal":goal}))
+				.await?;
+			return Ok(());
+		}
+		use crate::apps::workspaces::repositories::goals;
+		let scope = self.tenancy().await?;
+		let mut tx = self.federation.store.pool.begin(&scope).await?;
+		let task = goals::locked_task(&mut *tx, child).await?;
+		if task.parent_id != Some(self.run.task_id) || task.thread_id != self.run.thread_id {
+			return Err(Error::Forbidden);
+		}
+		goals::change(
+			&mut *tx,
+			&task,
+			&self.owner(),
+			goals::Change {
+				goal: Some(goal.to_owned()),
+				expected_revision: task.revision,
+				resume: false,
+			},
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(())
+	}
 	pub async fn delegate(
 		&self,
 		task_id: Uuid,
@@ -1151,17 +1284,29 @@ impl Home {
 		node: &str,
 		agent: &EntityRef,
 	) -> Result<Delegation> {
+		self.delegate_selected(key, task_id, node, agent, None)
+			.await
+	}
+	pub async fn delegate_selected(
+		&self,
+		key: &str,
+		task_id: Uuid,
+		node: &str,
+		agent: &EntityRef,
+		selection: Option<&aidash_domain::TaskModel>,
+	) -> Result<Delegation> {
 		// A Run started by a Remote Grant has no local authority: its Home owns
 		// the Task and hands it on, to its own Node or to any other (#654).
 		let _scope = self.tenancy().await?;
 		if let Some(authority) = &self.authority {
 			return authority
-				.delegate(
+				.delegate_selected(
 					&self.federation,
 					self.execution_run()?,
 					task_id,
 					node,
 					agent,
+					selection,
 				)
 				.await
 				.map_err(|error| match error {
@@ -1195,11 +1340,22 @@ impl Home {
 		if self.local() {
 			return Err(Error::Forbidden);
 		}
-		self.command(
-			"delegate",
-			json!({"key":key,"task_id":task_id,"node_id":node,"agent":agent}),
-		)
-		.await
+		let mut command = json!({"key":key,"task_id":task_id,"node_id":node,"agent":agent});
+		// The Home applies the inherited model only to a child without its own,
+		// so an explicit selection and the inherited fallback travel apart.
+		if let Some(model) = selection {
+			command["task_model"] = json!(model);
+		} else if let Some(model) = self
+			.execution_run()?
+			.context
+			.binding_snapshot
+			.as_deref()
+			.map(|s| s.inherited_model())
+			.transpose()?
+		{
+			command["inherited_task_model"] = json!(model);
+		}
+		self.command("delegate", command).await
 	}
 	pub async fn message(&self, key: &str, content: &str) -> Result<()> {
 		let scope = self.tenancy().await?;
@@ -1347,7 +1503,11 @@ mod review_tests;
 impl Injectable for Federation {
 	async fn inject(ctx: &InjectionContext) -> DiResult<Self> {
 		ctx.get_singleton::<Self>()
-			.map(|value| (*value).clone())
+			.map(|value| {
+				let mut runtime = (*value).clone();
+				runtime.store.http_services = std::sync::Arc::downgrade(ctx.singleton_scope());
+				runtime
+			})
 			.ok_or_else(|| DiError::NotFound("Aidash runtime".into()))
 	}
 }

@@ -53,7 +53,7 @@ impl ProviderCatalog for Providers {
 }
 #[async_trait]
 impl ProviderSet for Providers {
-	async fn bind(&self, _: &Run, binding: &ResolvedBinding) -> Result<Arc<dyn ExecutionTool>> {
+	async fn bind(&self, run: &Run, binding: &ResolvedBinding) -> Result<Arc<dyn ExecutionTool>> {
 		let descriptor: ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?;
 		self.implementation(&descriptor)?;
 		let contract = self.contract(&descriptor, &binding.identity)?;
@@ -74,6 +74,7 @@ impl ProviderSet for Providers {
 			contract,
 			operation,
 			connection_scopes,
+			read_bytes: super::files::run_read_bytes(Some(run)),
 			store: self.federation.store.clone(),
 			home: self.home.clone(),
 			scope: self.scope.clone(),
@@ -102,7 +103,12 @@ impl Providers {
 						.is_some_and(|provider| provider.starts_with("core."))
 			})
 		});
-		self.intrinsic(name, None, pinned.cloned())
+		self.intrinsic(
+			name,
+			None,
+			pinned.cloned(),
+			super::files::run_read_bytes(Some(run)),
+		)
 	}
 
 	pub(crate) fn intrinsic_tool(
@@ -110,7 +116,13 @@ impl Providers {
 		name: &str,
 		description_note: Option<String>,
 	) -> Result<Arc<dyn ExecutionTool>> {
-		self.intrinsic(name, description_note, None)
+		// Without a Run there is no window: reads get the floor.
+		self.intrinsic(
+			name,
+			description_note,
+			None,
+			super::files::run_read_bytes(None),
+		)
 	}
 
 	fn intrinsic(
@@ -118,6 +130,7 @@ impl Providers {
 		name: &str,
 		description_note: Option<String>,
 		pinned: Option<ResolvedBinding>,
+		read_bytes: usize,
 	) -> Result<Arc<dyn ExecutionTool>> {
 		let tool = implementations()
 			.remove(name)
@@ -132,6 +145,7 @@ impl Providers {
 			contract,
 			operation: Some(name.into()),
 			connection_scopes: Vec::new(),
+			read_bytes,
 			store: self.federation.store.clone(),
 			home: self.home.clone(),
 			scope: self.scope.clone(),
@@ -196,6 +210,9 @@ struct ProviderTool {
 	/// The core provider operation; integrations carry a transport instead.
 	operation: Option<String>,
 	connection_scopes: Vec<String>,
+	/// What one file call of the Run returns (#1168 decision 9), so batching
+	/// plans with the same size the call will have.
+	read_bytes: usize,
 	store: Store,
 	home: Home,
 	scope: aidash_application::tenancy::TenancyScope,
@@ -247,13 +264,12 @@ impl ExecutionTool for ProviderTool {
 		if !batchable(&self.contract.behavior) {
 			return None;
 		}
-		let limits = &self.store.capabilities.0.limits;
 		core_call(
 			self.operation.as_deref()?,
 			input,
 			ReadCeilings {
-				read_bytes: limits.read_bytes,
-				search_bytes: limits.search_bytes,
+				read_bytes: self.read_bytes,
+				search_bytes: self.read_bytes,
 			},
 		)
 	}

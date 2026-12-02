@@ -65,7 +65,7 @@ pub trait GenerationTerminalSession: Send {
 
 #[async_trait]
 pub trait GenerationProvisionRead: Send {
-	/// Keep the node-wide visibility lease alive throughout this bounded scan.
+	/// Keep the Visibility Epoch active throughout this bounded scan.
 	async fn jobs(&mut self) -> Result<Vec<Request>>;
 	fn notify(&self);
 }

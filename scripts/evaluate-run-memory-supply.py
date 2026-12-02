@@ -183,7 +183,7 @@ class Campaign:
         bindings = [] if provider is None else \
             [{"kind": "memory", "target": self.experiment.ref(provider["id"]), "narrow": {}}]
         agent = self.experiment.register("agent", identifier, {
-            "schema_version": 1, "model": self.model, "instructions": self.corpus["instructions"],
+            "model": self.model, "instructions": self.corpus["instructions"],
             "bindings": bindings,
             # Every Agent is offered the memory builtins by default; the control must not see them (a call
             # without a memory binding is an authority pause), and no arm writes memory. `memory_reflect`

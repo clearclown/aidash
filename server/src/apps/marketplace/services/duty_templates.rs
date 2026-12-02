@@ -193,6 +193,7 @@ pub(crate) async fn install(
 					input.thread_id,
 					&template,
 					input.agent,
+					input.task_model,
 					Source::of(&version, Some(input.idempotency_key)),
 				)
 				.await?

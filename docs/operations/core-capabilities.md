@@ -89,6 +89,15 @@ reports `SESSION_RESET`; a subsequent call starts with a fresh kernel. The
 kernel also ends when the Run ends or its idle session expires. Each completed
 Journal read records its range for the offload loop guard.
 
+If the Runner does not settle a cell within the server's wait limit,
+`journal_query` returns `JOURNAL_OPERATION_PENDING` and the Run continues.
+If the Runner reports a cell as failed, cancelled or uncertain without output
+and does not confirm that its kernel stopped, `journal_query` returns
+`JOURNAL_TERMINATION_UNCONFIRMED` and the Run continues.
+While the kernel is stopping, new Journal Query calls return
+`JOURNAL_TERMINATION_UNCONFIRMED`. Once the stop is confirmed, the next call
+reports `SESSION_RESET` and a subsequent call can run in a fresh kernel.
+
 Before returning a cell's output, the server checks access to the exported
 Journal again. If access was withdrawn or the Journal generation changed, the server
 records the discard and invalidates the kernel before acknowledging the
@@ -119,8 +128,9 @@ before returning it. If the result is missing, the server reports
 `PATCH_RECEIPT_UNAVAILABLE` and leaves the file contents as found.
 
 The Pod base copies the image filesystem into the PVC
-on first start, then runs commands as root in that persisted root. `/scratch`
-contains user files; the copied system tree lives separately on the same PVC.
+on first start, then runs commands as root in that persisted root. The Pod
+mounts the Scratch Space at `/work` and retains the `/scratch` mount for
+existing commands. The copied system tree lives separately on the same PVC.
 Installed packages survive Pod restarts. The Runner receipt reports `image_changed`
 when the requested image differs from the image used to initialize the tree;
 unknown legacy image identity also reports a change. Reset replaces the system
@@ -130,9 +140,18 @@ with one command is attributed to its Run; overlapping commands produce an
 `ambiguous` record listing the Runs. The index does not capture every possible
 metadata-only change, and a sudden Pod loss can lose the latest interval.
 
-The Runner queues foreground commands beyond eight simultaneous commands per
-Pod; Background processes have a separate pool of 16. The foreground
-`maximum_seconds` profile ceiling may be set as high as 86400. The Runner's
+Foreground commands queue beyond the Scratch Space's configured command slots
+(32 by default for a Node default space and eight for a named space). Python
+sessions each start on their own Runner thread.
+A Background start waits up to 25 seconds for the detached Pod supervisor to
+report startup. One Runner thread per Pod polls Background results and saved logs
+every five seconds. Each poll reads up to 256 KiB per process per stream and
+4 MiB in total, then continues from the saved offsets. After three consecutive
+failed polls, the watcher probes operations individually. Background shell,
+Live preview and stdio MCP starts that hit `v2_processes` return
+`pod_process_limit` with the effective limit. A watcher that cannot start records `watcher_start_failed`.
+
+The foreground `maximum_seconds` profile ceiling may be set as high as 86400. The Runner's
 command transport allows a further 180 seconds to collect the outcome.
 
 To start a Background process, pass `background: true` and `timeout_seconds`
@@ -144,8 +163,8 @@ setting. The server returns `BACKGROUND_TIME_LIMIT_EXCEEDED` and the effective
 `maximum_seconds` when an Agent exceeds the ceiling.
 
 The supervisor ends a command at its limit even during a Runner outage. The
-Runner checks the Space journal and backs up the stop after 60 seconds. A
-time-limited Background process keeps the Pod running until it ends or its
+Pod watcher sends a backup stop 60 seconds after the deadline. A time-limited
+Background process keeps the Pod running until it ends or its
 time limit elapses. A foreground command's `.left` process does not keep
 the Pod running past 30 idle minutes. Run cancellation and Read Recheck
 revocation stop the Run's processes. Normal completion leaves its Background
@@ -157,8 +176,11 @@ The process list retains terminal entries for seven days and includes
 `pod_reset`, `pod_lost` and `space_purged`. Set `notify_on_exit: true`
 to deliver the exit status, exit code, stop reason and last 4 KiB of output
 as a Task input. A closed Task retains the operation record.
-Unsettled stops are kept while the Runner needs to confirm them. Each Space
-is limited to 4096 command records.
+Unsettled stops are kept while the Runner needs to confirm them. The Runner
+retains terminal foreground command records for 24 hours and 15 minutes. When
+its state volume has less than 1 GiB free, the Runner refuses new commands with
+`runner_disk_full` and reports the free space and the floor. Set
+`AIDASH_RUNNER_MIN_FREE_BYTES` on the Runner to change the floor (ADR 0153).
 
 Python interpreters are per Run. Pass the last result's `session_id` as
 `expected_session_id` when a cell depends on that interpreter's state. If that
@@ -401,65 +423,106 @@ accounted separately. Identical bytes in different Tenants remain physically
 separate. Tenant purge removes committed and orphaned blob keys, temporary
 keys, and local upload intents.
 
+The Execution Pod receives the command as an argument. Its 64 KiB input
+ceiling (`COMMAND_BYTES`) is half of Linux's `MAX_ARG_STRLEN` of 128 KiB on
+4 KiB pages, so the command still fits one argv string when it travels
+base64-encoded. It follows the kernel and is not a setting.
+
+## Activity polling
+
+Every successful `GET /api/events` response returns a `cursor`. Use it as
+the next `after` value even when the page is empty or `partial` is false.
+When `partial` is true, another page is available immediately.
+
 ## Initial ceilings
 
 | Resource                               | Default                                                        |
 | -------------------------------------- | -------------------------------------------------------------- |
 | CPU / memory / processes               | 2 CPUs / 2 GiB / 128                                           |
 | Working files / temporary scratch      | 1 GiB / 256 MiB per area                                       |
-| Retained objects                       | 10 GiB per Tenant, counted once per distinct blob              |
+| Retained objects (Tenant storage)      | Unset (no limit); see [Capacity limits](#capacity-limits)      |
 | Ordinary / maximum execution           | 120 / 600 seconds                                              |
 | Package installation                   | 300 seconds                                                    |
 | Idle interpreter                       | 30 minutes                                                     |
-| Inline read / search page              | 16 KiB / 50 matches                                            |
-| Command / patch input                  | 64 KiB / 256 KiB                                               |
-| Search response / duration             | 32 KiB / 5 seconds                                             |
-| Direct Skill package                   | 64 files / 256,000 bytes (existing import ceiling)             |
+| Inline read / search page              | The model's window / 8, 16 KiB to 1 MiB                        |
+| Command input                          | 64 KiB, half of Linux `MAX_ARG_STRLEN`                         |
+| Search slice                           | 5 seconds, then a cursor (`file_search_seconds`)               |
 | Captured operation / broker output     | 8 MiB, with bounded continuation                               |
 | Run permission grant                   | At most 1 hour and no later than Run termination               |
 | Pending approval / uncommitted staging | 24 hours                                                       |
 | Cleanup recovery                       | 7 days                                                         |
-| Reference set                          | 256 files, 10 MiB each, 200 PDF pages, 32 MiB of text in total |
-| Extracted text of one PDF or Excel     | 1 MiB                                                          |
-| Shared snapshot                        | 64 files, 100 MiB each, 256 MiB total; 4 MiB transfer chunks   |
+| Reference set                          | No cap on files, size, pages or text; Tenant storage bounds it |
+| Extraction of one PDF page             | 30 s; a page over it is skipped and listed in `skipped_pages`  |
+| Shared snapshot                        | No count or size; Tenant storage; 4 MiB transfer chunks        |
 
 Working storage cannot exceed the 1-GiB runner export ceiling.
 The profile can lower applicable ceilings. Agent input cannot raise them. Disk
 and process enforcement is probed rather than inferred from manifest settings.
-Content budgets live in the same profile's `limits` object. Omitted keys retain
-their defaults; unknown keys, zero values and values above the supported wire
-ceilings are rejected. For example, this fragment lowers content budgets while
-keeping the deployment's existing runner, storage and resource settings:
 
-```json
-{
-  "limits": {
-    "command_bytes": 32768,
-    "patch_bytes": 131072,
-    "search_matches": 25,
-    "search_bytes": 16384,
-    "search_seconds": 3,
-    "read_bytes": 8192,
-    "skill_files": 32,
-    "skill_bytes": 128000,
-    "reference_files": 4,
-    "reference_bytes": 5242880,
-    "reference_pages": 100,
-    "reference_text_bytes": 32768,
-    "reference_file_text_bytes": 16384,
-    "share_files": 32,
-    "share_file_bytes": 52428800,
-    "share_bytes": 134217728
-  }
-}
-```
+The profile's `limits` object (`ContentLimits`) and `retained_bytes` were
+removed by #1168 (ADR 0146 amendment). A profile that still names them starts,
+and startup warns once that they are ignored. Their limits now follow a
+resource or are Deployment settings:
 
-Reference uploads require sequential 4-MiB chunks, except for the final
-remainder; retries at the same offset remain idempotent. This bounds the number
-of staging objects. The 4-MiB chunk frame and bounded management pagination are
-protocol framing limits. Transfer negotiation advertises the Node's lowered file/count/total
-budgets. Configuration and Run admission both enforce reference-set limits;
-lowering a limit never rewrites a published Agent version or deletes originals.
+- `read_bytes` and `search_bytes`: one `file_read` call or one search page
+  returns at most the model's window / 8 in tokens, converted with the
+  harness's token estimator, between 16 KiB and 1 MiB. That is also the
+  default. Results keep `next_offset` and `truncated`; a search page keeps
+  `next_cursor`. A call outside a Run gets 16 KiB.
+- `search_matches`: removed. A page holds what fits its bytes; the Runner
+  answers at most 500 matches per page and the cursor continues, in line and
+  path mode alike.
+- `search_seconds`: a search runs for one slice of `[deployment]
+file_search_seconds` (default 5, at most 20, inside the Runner's 30 s file
+  call) and then returns what it found with a cursor. It no longer refuses.
+- `command_bytes`: 64 KiB, half of Linux `MAX_ARG_STRLEN`, so a command that
+  travels base64-encoded in one argv string still fits.
+- `patch_bytes` and the 4,096-precondition cap: removed. The model's output
+  limit bounds a patch.
+- `share_files`, `share_file_bytes` and `share_bytes`: removed. The sender's and
+  receiver's Tenant storage bound a transfer, which moves in 4 MiB chunks; the
+  receiver refuses with `STORAGE_QUOTA` when it reserves the transfer. Its
+  `prepare` and `commit` replies advertise `free_bytes`, what its Tenant
+  storage has left (absent without a limit), and `thread_message` shows it to
+  the sending Agent as `home_free_bytes`.
+- `reference_*`: removed (#1168 decision 5). Tenant storage bounds a Reference
+  set, and extraction gives each page 30 s.
+
+## Capacity limits
+
+A limit on a cost or capacity the Deployment pays for is a Deployment setting
+with a per-Tenant override, and only Deployment Administrators set it. Unset
+means no limit (ADR 0146 amendment).
+
+| Limit                     | Where it is set                                                 | Refusal                                   |
+| ------------------------- | --------------------------------------------------------------- | ----------------------------------------- |
+| Tenant storage            | `PUT /api/capacity-limits/deployment` or `.../tenants/{tenant}` | `STORAGE_QUOTA`, naming usage and limit   |
+| Scratch Space ceiling     | The same API, then `[deployment] scratch_capacity_bytes`        | Settings over it are refused when changed |
+| Local object store volume | `[deployment] object_storage_full_percent` (default 90)         | `object_storage_full`, naming the volume  |
+
+`GET /api/capacity-limits` lists the Deployment's row and each Tenant override.
+A Tenant's value comes first, then the Deployment's row, then the
+`[deployment]` file; a change names the `expected_revision` it was made against.
+`DELETE /api/capacity-limits/tenants/{tenant}` returns a Tenant to the
+Deployment's limits. A lowered Scratch Space ceiling never shrinks an existing
+volume. A volume the cluster cannot provision is refused with the cluster's
+own reason (`volume_unprovisionable`); the Runner's `max_capacity_bytes`
+(Helm `execution.pods.maxCapacityBytes`) is unset by default.
+
+The object store volume is measured with `statvfs` on the store's own
+directory, so put Local object storage on its own volume: on a shared host
+disk, other work fills the percentage.
+
+Files arrive through resumable uploads (tus 1.0, [ADR 0168](../adr/0168-uploads-use-tus-1-0.md)):
+`POST /api/uploads` with `Upload-Length` and `Upload-Metadata` (`filename`,
+`filetype`, `sha256`), then `PATCH` bodies of at most 16 MiB at the offset
+`HEAD` reports. The 16 MiB protects API memory: 128 concurrent requests × 16 MiB
+is the 2 GiB API memory limit (#1117). When the last byte arrives the server
+assembles the parts and checks the `sha256`; a mismatch removes the upload with 422. An unfinished upload is removed `[deployment] upload_expiry_seconds` (24 h by
+default) after its last part, and until then counts against Tenant storage.
+`POST /api/references` with the upload's id makes it a Reference file.
+Bounded management pagination is a protocol framing limit. A Reference set has no count, size, page or text cap (#1168): the
+Tenant's storage bounds its files.
 
 The working-file byte ceiling includes received files. These read-only mounts
 reserve capacity from the writable `/work` volume and from every export,
@@ -506,23 +569,60 @@ reading a revoked file too: `file_read` and the copy refuse it, `file_search`
 skips it, and the set's other files stay readable. `file_share` refuses a
 Reference file, so no other Agent can keep a copy past its revocation.
 
-`POST /api/references/batch` adds several documents in one request of up to
-16 MiB and reports a result per file. The same person adding the same content
-gets the existing Reference, unless it is revoked or expired, and two paths with
-the same content in one request become one entry. Its `references` field can be
-pasted into a `reference_attachments` Source. The request creates no Source,
-because a Source needs approval. A larger file uses the chunked upload.
+`POST /api/references` takes a finished upload, with an optional `path` for its
+place in a Reference set, and answers with the Reference and an `attachment`
+entry that can be pasted into a `reference_attachments` Source. The same person
+adding the same content gets the existing Reference (`reused`), unless it is
+revoked or expired. Taking the same upload again answers with the same
+Reference. The request creates no Source, because a Source needs approval.
 
 The server decides how a file is read from its content, not its declared type.
 UTF-8 text without NUL is ready at once, with no Pod, and Agents read the
 original. A file starting with `%PDF-` or `PK` goes to the sandboxed parser.
 Anything else keeps its original and is marked `unsupported`.
 
+The parser extracts a PDF page by page with pypdf and writes the text to one
+`.extracted.txt`, a form feed (`\f`) between pages, so page N is always the
+Nth segment. The server fetches that file from the Runner in 4-MiB parts and
+stores it; neither side holds a whole book's text. Each page has 30 s. A page
+over it is skipped, its slot says so, and its number is listed in
+`skipped_pages`. A short first operation counts the document's pages, slides or
+sheets (a sheet or Word document also counts one per started MiB of its XML);
+the extraction then gets 30 s for each plus a fixed 120 s to open the document
+and read its outline, so a 630-page book needs no setting. The Runner
+accepts that computed time beyond its own `maximum_seconds` for a document
+operation that declares its page count. A PDF's top-level bookmarks (title and
+page) are kept with the extraction for a Reference Document's table of
+contents; an outline over 1 MiB is left out of the record, which says so. Word (`.docx`) and PowerPoint (`.pptx`) files are extracted as well
+as Excel, for Drive indexing. The same extractor serves Reference files, Drive
+indexing and Reference Documents.
+
+The original is staged on the Runner's state volume and mounted from a
+disk-backed volume in the sandbox, never from memory, so a document's size is
+bounded by disk. A stage that would pass 90 % of the Runner's state volume is
+refused as `runner_disk_full`, naming the volume and its usage; the Reference
+shows it in `extraction_reason` and retries. One-shot operations (counting,
+Drive and Reference Document extraction, page images) are removed from the
+Runner once their result is collected and their sandbox is gone.
+
 A PDF page with fewer than 16 non-whitespace characters is marked in the
 extracted text, such as `[Page 3: no text]`, and listed in the reference's
 `pages_without_text` and on screen. A PDF where every page lacks text is
 `non_extractable`. Adding it is not refused, because a page may hold only a
-figure. OCR is not performed (#742).
+figure. OCR is not performed (#742); instead `file_read` with
+`representation=page_image` and `page` draws one page of a Reference or Drive
+PDF with poppler's `pdftoppm` at 150 dpi on the Runner and sends it to the
+model as an image in the next inference. The image is a capability object the
+reading Tenant owns, counted against its storage and cached by the document's
+digest, page and resolution; the object reclamation removes it once it has
+gone unused for the Deployment's `recovery_seconds`.
+
+Drive indexing streams a document's extracted text, and a text file, in parts:
+once to estimate the embedding cost and once to embed, holding one part and one
+passage at a time. Each Drive file shows its index state (`indexed`,
+`waiting`, `not_indexed`) and the reason, such as waiting for a Runner to
+extract it. An image over 32 MiB is not indexed, because it is sent to the
+embedding model whole, and its file says so.
 
 ## Files, references, Skills and packages
 
@@ -538,23 +638,23 @@ the area revision; patches require exact preimages and publish one complete
 revision. Unchanged execution exports reuse their immutable objects; publication
 marks superseded working objects for durable reclamation after commit. Outputs
 and independent recovery copies retain their own lifetimes. Binary original references stay private and read-only. Python edits a
-separate working copy. PDF encryption, unsupported formats, malformed content,
-page/text limits and non-extractable content are explicit extraction states.
+separate working copy. PDF encryption, unsupported formats, malformed content
+and non-extractable content are explicit extraction states.
 Searching a specific non-UTF-8 file returns `REPRESENTATION_UNAVAILABLE`.
 Scope searches report such files in a bounded `unavailable` list while searching
 the remaining text representations. Individual matches exceeding the configured
 page budget return an explicit error instead of a non-advancing cursor.
-The original remains downloadable by its authorized owner when the upload was
-accepted; committing it ends the upload staging expiry. OCR, formula recalculation and universal format preservation are not
+The original remains downloadable by its authorized owner once the upload
+became a Reference file. OCR, formula recalculation and universal format preservation are not
 provided.
 The desktop browser download flow accepts files up to 128 MiB and verifies their
 digest incrementally. Inline image preview is limited to 16 MiB; these browser
 limits do not remove an authorized original from storage.
 Extraction requires the current deployment resource profile to match its
 admission probe. A mismatch reports `runtime_unavailable` and waits for repair
-without dispatch. Extracted text is additionally bounded by the configured
-operation output budget, including JSON escaping; truncated or malformed terminal
-results are recorded and acknowledged without leaking the runner payload.
+without dispatch. The parser's standard output carries only a small summary;
+a truncated or malformed summary is recorded as `extraction_failed` and
+acknowledged without leaking the runner payload.
 Disabling admission also cancels pending or live reference extraction; it never
 starts a queued parser. The original remains available with `admission_disabled`.
 Acknowledging completed, failed or cancelled extraction releases the runner's
@@ -613,6 +713,9 @@ If retained storage fills after an operation executes, its poll result exposes
 retained. Restore capacity to reconcile that same operation ID; submitting the
 operation again does not reinstall packages or repeat code.
 
+Line searches show `truncated: true` on a match when the line exceeds the 2,000-character
+snippet limit.
+
 ### Working Area export restrictions
 
 After each shell command or Python cell, the runner exports `/work` as the next
@@ -621,8 +724,6 @@ refuses to export:
 
 - a symbolic link, such as the `node_modules/.bin` links npm writes;
 - a hard-link alias, such as the files pnpm links from its store;
-- more than 4096 files in the Working Area manifest, not counting Reference
-  files;
 - more bytes than the configured Working Area quota leaves writable;
 - a directory or file whose name is not a printable relative path, or a special
   file.

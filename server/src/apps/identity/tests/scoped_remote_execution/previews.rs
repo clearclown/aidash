@@ -1,13 +1,11 @@
-//! Federation File preview retention (ADR 0095): a Home message that cites a
-//! File version of a Run another Node executes asks that hosting Node to hold
-//! it for its configured number of days, and deleting the Home's Thread asks it
-//! to let go.
+//! Federated Live preview inspection, ticket exchange and serving on the hosting Node.
 use super::*;
+use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 
-/// Give the hosting Node a preview domain and its File Retention Rule, and pin
+/// Give the hosting Node a preview domain and pin
 /// the Home's dashboard origin in its Node Registration, as `[preview]` and a
 /// registration that names its dashboard would.
-async fn host_previews(p: &Pair, hold_days: i64) -> Federation {
+async fn host_previews(p: &Pair) -> Federation {
 	let mut b = p.b.clone();
 	b.config.preview = Some(
 		aidash_server::apps::execution::serializers::preview::PreviewConfig {
@@ -16,7 +14,8 @@ async fn host_previews(p: &Pair, hold_days: i64) -> Federation {
 			in_process: false,
 			public_port: None,
 			pod_port: 3000,
-			federation_hold_days: hold_days,
+			handover_port: 6080,
+			federation_hold_days: 30,
 		},
 	);
 	b.store.preview_domain = Some("localhost".into());
@@ -32,178 +31,43 @@ async fn host_previews(p: &Pair, hold_days: i64) -> Federation {
 	b
 }
 
-/// Publish one HTML File version in the hosting Node's receiving Working Area,
-/// as the Run's own patch would leave it.
-async fn publish_on_host(p: &Pair, area: Uuid, file: Uuid) {
-	let pool = p.b.store.pool.fixture_driver();
-	let revision: i64 = sqlx::query_scalar("SELECT revision FROM core_areas WHERE id = $1")
-		.bind(area)
-		.fetch_one(pool)
-		.await
-		.unwrap();
-	let digest = seed_fixture_blob(&p.b, file).await;
-	let mut tx = pool.begin().await.unwrap();
-	sqlx::query(
-		"INSERT INTO core_objects (id, tenant, area_id, kind, digest, size)
-		 VALUES ($1, 'acme', $2, 'working', $3, 4)",
-	)
-	.bind(file)
-	.bind(area)
-	.bind(&digest)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	let manifest = json!([{
-		"file_id": file, "path": "report.html",
-		"digest": digest, "size": 4, "media_type": "text/html", "scope": "working",
-		"provenance": {"kind": "working", "area_id": area},
-	}]);
-	sqlx::query(
-		"INSERT INTO core_manifest_revisions (tenant, area_id, revision, manifest)
-		 VALUES ('acme', $1, $2, $3)",
-	)
-	.bind(area)
-	.bind(revision + 1)
-	.bind(&manifest)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	sqlx::query("UPDATE core_areas SET revision = $2 WHERE id = $1")
-		.bind(area)
-		.bind(revision + 1)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	tx.commit().await.unwrap();
-}
-
-async fn host_holds(
-	p: &Pair,
-	area: Uuid,
-) -> Vec<(
-	String,
-	String,
-	Option<String>,
-	chrono::DateTime<chrono::Utc>,
-)> {
-	sqlx::query_as(
-		"SELECT holder_kind, holder_id, peer, expires_at FROM core_retention_holds
-		 WHERE area_id = $1 ORDER BY created_at",
-	)
-	.bind(area)
-	.fetch_all(p.b.store.pool.fixture_driver())
-	.await
-	.unwrap()
-}
-
 #[rstest::rstest]
 #[tokio::test]
-async fn a_cited_remote_file_version_is_held_on_its_node_until_the_home_thread_is_deleted(
-	#[with(false, false, false, false, (false, false, 32), false, false, false, true, true)]
-	#[future(awt)]
-	scoped_pair: Pair,
-) {
+async fn the_home_opens_a_live_preview_on_its_hosting_node(#[future(awt)] scoped_pair: Pair) {
 	let p = scoped_pair;
 	p.step().await;
 	p.step().await;
-	let host = host_previews(&p, 30).await;
+	let host_node = host_previews(&p).await;
+	let pod = MockServiceWorker::new();
+	pod.handle(rest::get("/").respond(MockResponse::text("remote preview")));
+	pod.start().await;
+	let port = reqwest::Url::parse(&pod.url()).unwrap().port().unwrap();
+	let live = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO core_live_previews (id, tenant, run_id, port, state, idle_seconds,
+		 absolute_seconds, started_at, last_request_at, expires_at, pod_host)
+		 VALUES ($1, 'acme', $2, $3, 'running', 900, 7200, now(), now(), now() + interval '2 hours', '127.0.0.1')",
+	)
+	.bind(live).bind(p.admission).bind(i32::from(port))
+	.execute(p.b.store.pool.fixture_driver()).await.unwrap();
 	let (status, inspection) = request(
 		&p.aa,
 		&p.token,
 		"GET",
 		&format!("/api/executions/{}/remote-preview", p.admission),
-		json!(null),
+		Value::Null,
 	)
 	.await;
 	assert_eq!(status, 200, "{inspection}");
-	assert_eq!(inspection["preview_available"], true, "{inspection}");
-	let area: Uuid = serde_json::from_value(inspection["area_id"].clone()).unwrap();
-	let file = Uuid::new_v4();
-	publish_on_host(&p, area, file).await;
-	let thread =
-		p.a.store
-			.task(&TEST_FIXTURE, p.task)
-			.await
-			.unwrap()
-			.thread_id;
-	let cite = async |area: Uuid, file: Uuid| {
-		request(
-			&p.aa,
-			&p.token,
-			"POST",
-			&format!("/api/threads/{thread}/channel-messages"),
-			json!({
-				"content": "See the report",
-				"idempotency_key": Uuid::new_v4(),
-				"file_versions": [{"area_id": area, "file_id": file, "run_id": p.admission}],
-			}),
-		)
-		.await
-	};
-
-	// A citation naming another Working Area than the Run's is refused there.
-	let (status, body) = cite(Uuid::new_v4(), file).await;
-	assert_eq!(status, 403, "{body}");
-	assert!(host_holds(&p, area).await.is_empty());
-	// A version the Working Area never had is unavailable, and nothing is held.
-	let (status, body) = cite(area, Uuid::new_v4()).await;
-	assert_eq!(status, 404, "{body}");
-	assert_eq!(body["error"], "remote preview resource unavailable");
-	assert!(host_holds(&p, area).await.is_empty());
-
-	// The cited version is held on H for its File Retention Rule.
-	let before = chrono::Utc::now();
-	let (status, message) = cite(area, file).await;
-	assert_eq!(status, 200, "{message}");
-	let holds = host_holds(&p, area).await;
-	assert_eq!(holds.len(), 1, "{holds:?}");
-	let (kind, reference, peer, expires_at) = &holds[0];
-	assert_eq!(kind, "federation");
-	assert_eq!(peer.as_deref(), Some(node_of(&p.a).as_str()));
-	assert!(
-		reference.ends_with(&format!(":{file}")) && reference.starts_with(&node_of(&p.a)),
-		"{reference}"
+	assert_eq!(
+		inspection,
+		json!({"preview_available":true,"live_preview":{"id":live,"state":"running"}})
 	);
-	let hours = (*expires_at - before).num_hours();
-	assert!(
-		(30 * 24 - 1..=30 * 24 + 1).contains(&hours),
-		"held for 30 days: {expires_at}"
-	);
-
-	// Publish a new revision at the same path. The Home's citation must
-	// still resolve the held manifest and return the bytes of its old version.
-	// The fixture blobs contain the first four UUID bytes.
-	let mut replacement = *file.as_bytes();
-	replacement[0] ^= 1;
-	publish_on_host(&p, area, Uuid::from_bytes(replacement)).await;
-	open_on_host(&p, host, area, file).await;
-
-	// Deleting the Home's Thread notifies H, which releases the hold.
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/threads/{thread}/delete"),
-		json!({"idempotency_key": Uuid::new_v4(), "files": []}),
-	)
-	.await;
-	assert_eq!(status, 200, "{body}");
-	assert!(
-		host_holds(&p, area).await.is_empty(),
-		"the release notification removes H's hold"
-	);
-	p.close().await;
-}
-
-/// V asks H for a File preview ticket and the viewer spends it at H's Preview
-/// gateway (ADR 0068, ADR 0095): H pins V's registered dashboard as the only
-/// origin that may frame it, and records the viewing session as the peer's.
-async fn open_on_host(p: &Pair, host_node: Federation, area: Uuid, file: Uuid) {
 	let tickets = format!("/api/executions/{}/preview-tickets", p.admission);
-	let target = |area: Uuid| json!({"kind": "file", "area_id": area, "file_id": file});
+	let target = |id: Uuid| json!({"kind":"live","live_preview_id":id});
 	let (status, body) = request(&p.aa, &p.token, "POST", &tickets, target(Uuid::new_v4())).await;
-	assert_eq!(status, 403, "only the Run's own Working Area: {body}");
-	let (status, ticket) = request(&p.aa, &p.token, "POST", &tickets, target(area)).await;
+	assert_eq!(status, 403, "only the Run's current preview: {body}");
+	let (status, ticket) = request(&p.aa, &p.token, "POST", &tickets, target(live)).await;
 	assert_eq!(status, 200, "{ticket}");
 	assert_eq!(ticket["preview_domain"], "localhost");
 	let url = reqwest::Url::parse(ticket["url"].as_str().unwrap()).unwrap();
@@ -251,7 +115,7 @@ async fn open_on_host(p: &Pair, host_node: Federation, area: Uuid, file: Uuid) {
 		.to_owned();
 	let page = get("/".into(), Some(cookie)).await.unwrap();
 	assert_eq!(page.status(), 200);
-	assert_eq!(page.headers()["content-type"], "text/html; charset=utf-8");
+
 	let policy = page.headers()["content-security-policy"]
 		.to_str()
 		.unwrap()
@@ -261,7 +125,8 @@ async fn open_on_host(p: &Pair, host_node: Federation, area: Uuid, file: Uuid) {
 		policy.contains(&format!("frame-ancestors {home};")),
 		"only the Home's dashboard frames it: {policy}"
 	);
-	assert_eq!(&page.bytes().await.unwrap()[..], &file.as_bytes()[..4]);
+	assert_eq!(page.text().await.unwrap(), "remote preview");
+	assert_eq!(pod.calls_to("/").count(), 1);
 	let sessions: Vec<(String, Option<String>, Option<Uuid>)> =
 		sqlx::query_as("SELECT origin, peer_sender, peer_run_id FROM core_preview_sessions")
 			.fetch_all(p.b.store.pool.fixture_driver())
@@ -276,4 +141,5 @@ async fn open_on_host(p: &Pair, host_node: Federation, area: Uuid, file: Uuid) {
 	assert_eq!(sessions[0].2, Some(p.admission));
 	stop.send_replace(true);
 	gateway.await.unwrap().unwrap();
+	p.close().await;
 }

@@ -4,32 +4,6 @@ use aidash_domain::preview::{PreviewLabel, PreviewSecret, SESSION_SECONDS};
 use aidash_server::capabilities::preview_gateway_for_test;
 use chrono::{Duration, Utc};
 
-#[rstest::rstest]
-#[tokio::test]
-async fn deployment_startup_refuses_preview_and_dashboard_domains_on_the_same_site(
-	#[future(awt)]
-	#[from(common::runtime)]
-	runtime: common::RuntimeFixture,
-) {
-	let (f, url, schema) = runtime.parts();
-	let mut settings = common::settings_for(&url);
-	settings.deployment.endpoint = "https://dashboard.example.com".into();
-	settings.preview.domain = Some("example.com".into());
-	let context = reinhardt::test::fixtures::injection_context::default();
-
-	let result =
-		aidash_server::bootstrap::initialize(&context, &settings, f.store.pool.connection()).await;
-	let Err(error) = result else {
-		panic!("startup must refuse the shared site");
-	};
-	assert_eq!(
-		error.to_string(),
-		"preview domain and dashboard origin share a registrable domain",
-		"{error:?}"
-	);
-	common::cleanup(f, &url, &schema).await;
-}
-
 /// The fixture token's Tenant, subject and credential. The identity type is
 /// private to the server crate, so read the credential id from its store.
 async fn identity(c: &CoreFixture) -> (String, String, Uuid) {
@@ -43,60 +17,28 @@ async fn identity(c: &CoreFixture) -> (String, String, Uuid) {
 	("acme".into(), "alice".into(), credential)
 }
 
-async fn area_and_file(c: &CoreFixture) -> (Uuid, Uuid) {
+async fn insert_preview(c: &CoreFixture, preview: Uuid, tenant: &str, label: &str, subject: &str) {
 	let run = admit(c).await;
-	let (status, created) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&path_for_patch(run.id),
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"index.html":null,"assets/app.js":null},"patch":"*** Begin Patch\n*** Add File: index.html\n+<html>preview</html>\n*** Add File: assets/app.js\n+app()\n*** End Patch"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let (status, area) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}/working-area", run.id),
-		Value::Null,
-	)
-	.await;
-	assert_eq!(status, 200, "{area}");
-	let area_id: Uuid = serde_json::from_value(area["id"].clone()).unwrap();
-	let file: Uuid = serde_json::from_value(
-		area["manifest"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.find(|file| file["path"] == "index.html")
-			.unwrap()["file_id"]
-			.clone(),
-	)
-	.unwrap();
-	(area_id, file)
-}
-
-async fn insert_preview(
-	c: &CoreFixture,
-	preview: Uuid,
-	tenant: &str,
-	area: Uuid,
-	file: Uuid,
-	label: &str,
-	subject: &str,
-) {
+	let live = Uuid::new_v4();
+	let now = Utc::now();
+	let db = c.f.store.pool.fixture_driver();
 	sqlx::query(
-		"INSERT INTO core_previews (id, tenant, kind, area_id, file_id, label, created_by)
-		 VALUES ($1, $2, 'file', $3, $4, $5, $6)",
+		"INSERT INTO core_live_previews
+		 (id, tenant, run_id, port, state, idle_seconds, absolute_seconds, started_at, last_request_at, expires_at)
+		 VALUES ($1, $2, $3, 3000, 'running', 900, 7200, $4, $4, $5)",
+	)
+	.bind(live).bind(tenant).bind(run.id).bind(now).bind(now + Duration::hours(2))
+	.execute(db).await.unwrap();
+	sqlx::query(
+		"INSERT INTO core_previews (id, tenant, kind, live_preview_id, label, created_by)
+		 VALUES ($1, $2, 'live', $3, $4, $5)",
 	)
 	.bind(preview)
 	.bind(tenant)
-	.bind(area)
-	.bind(file)
+	.bind(live)
 	.bind(label)
 	.bind(subject)
-	.execute(c.f.store.pool.fixture_driver())
+	.execute(db)
 	.await
 	.unwrap();
 }
@@ -166,67 +108,12 @@ fn gateway(c: &CoreFixture) -> std::sync::Arc<dyn aidash_application::preview::A
 
 #[rstest::rstest]
 #[tokio::test]
-async fn an_expired_session_is_refused_while_a_live_one_is_served(
-	#[future] capability_fixture: CoreFixture,
-) {
-	let c = capability_fixture.await;
-	let (area, file) = area_and_file(&c).await;
-	let (tenant, subject, credential) = identity(&c).await;
-	let preview = Uuid::new_v4();
-	let label = PreviewLabel::generate().unwrap();
-	insert_preview(&c, preview, &tenant, area, file, label.as_str(), &subject).await;
-	let expired = "e".repeat(43);
-	insert_session(
-		&c,
-		preview,
-		&tenant,
-		&subject,
-		credential,
-		&expired,
-		Utc::now() - Duration::seconds(1),
-	)
-	.await;
-	let error = gateway(&c)
-		.view(
-			&format!("{}.LOCALHOST", label.as_str().to_ascii_uppercase()),
-			&expired,
-			"/",
-		)
-		.await
-		.unwrap_err();
-	assert!(
-		matches!(error, aidash_application::Error::Forbidden),
-		"an expired cookie is refused: {error}"
-	);
-
-	let live = "l".repeat(43);
-	insert_session(
-		&c,
-		preview,
-		&tenant,
-		&subject,
-		credential,
-		&live,
-		Utc::now() + Duration::seconds(SESSION_SECONDS),
-	)
-	.await;
-	let page = gateway(&c)
-		.view(&format!("{}.LOCALHOST", label.as_str()), &live, "/")
-		.await
-		.unwrap();
-	assert!(String::from_utf8(page.bytes).unwrap().contains("preview"));
-	c.close().await;
-}
-
-#[rstest::rstest]
-#[tokio::test]
 async fn a_preview_ticket_is_single_use_and_expires(#[future] capability_fixture: CoreFixture) {
 	let c = capability_fixture.await;
-	let (area, file) = area_and_file(&c).await;
 	let (tenant, subject, credential) = identity(&c).await;
 	let preview = Uuid::new_v4();
 	let label = PreviewLabel::generate().unwrap();
-	insert_preview(&c, preview, &tenant, area, file, label.as_str(), &subject).await;
+	insert_preview(&c, preview, &tenant, label.as_str(), &subject).await;
 	let ticket = "t".repeat(43);
 	insert_ticket(
 		&c,
@@ -274,11 +161,10 @@ async fn the_reclamation_sweep_removes_expired_tickets_and_sessions(
 	#[future] capability_fixture: CoreFixture,
 ) {
 	let c = capability_fixture.await;
-	let (area, file) = area_and_file(&c).await;
 	let (tenant, subject, credential) = identity(&c).await;
 	let preview = Uuid::new_v4();
 	let label = PreviewLabel::generate().unwrap();
-	insert_preview(&c, preview, &tenant, area, file, label.as_str(), &subject).await;
+	insert_preview(&c, preview, &tenant, label.as_str(), &subject).await;
 	let expired = Utc::now() - Duration::seconds(1);
 	insert_ticket(
 		&c,
@@ -331,6 +217,32 @@ async fn the_reclamation_sweep_removes_expired_tickets_and_sessions(
 	let _ = stop.send(true);
 	worker.await.unwrap().unwrap();
 	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn deployment_startup_refuses_preview_and_dashboard_domains_on_the_same_site(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: common::RuntimeFixture,
+) {
+	let (f, url, schema) = runtime.parts();
+	let mut settings = common::settings_for(&url);
+	settings.deployment.endpoint = "https://dashboard.example.com".into();
+	settings.preview.domain = Some("example.com".into());
+	let context = reinhardt::test::fixtures::injection_context::default();
+
+	let result =
+		aidash_server::bootstrap::initialize(&context, &settings, f.store.pool.connection()).await;
+	let Err(error) = result else {
+		panic!("startup must refuse the shared site");
+	};
+	assert_eq!(
+		error.to_string(),
+		"preview domain and dashboard origin share a registrable domain",
+		"{error:?}"
+	);
+	common::cleanup(f, &url, &schema).await;
 }
 
 /// The dashboard origin a ticket is requested from; it becomes the only
@@ -437,6 +349,7 @@ pub(super) fn offer_previews(c: &CoreFixture) -> Federation {
 			in_process: false,
 			public_port: None,
 			pod_port: 3000,
+			handover_port: 6080,
 			federation_hold_days: 30,
 		},
 	);
@@ -449,16 +362,16 @@ pub(super) fn offer_previews(c: &CoreFixture) -> Federation {
 pub(super) async fn issue_ticket(c: &CoreFixture, path: &str, body: Value) -> (u16, Value) {
 	let response = c
 		.app
-		.raw_http
-		.post(c.app.url(path))
-		.bearer_auth(&c.token)
+		.api_http
+		.request(http::Method::POST, path)
+		.header("authorization", format!("Bearer {}", c.token))
 		.header("origin", DASHBOARD)
 		.json(&body)
 		.send()
 		.await
 		.unwrap();
-	let status = response.status().as_u16();
-	(status, response.json().await.unwrap())
+	let status = response.status_code();
+	(status, serde_json::from_slice(response.body()).unwrap())
 }
 
 /// The preview's host and the ticket secret from an issued ticket URL.
@@ -493,311 +406,6 @@ pub(super) fn assert_confined(response: &reqwest::Response, frame_ancestor: Opti
 			"only the requesting dashboard frames it: {policy}"
 		);
 	}
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn a_file_preview_opens_once_per_ticket_through_the_gateway(
-	#[future] capability_fixture: CoreFixture,
-) {
-	let c = capability_fixture.await;
-	let (area, file) = area_and_file(&c).await;
-	offer_previews(&c);
-	let gateway = PreviewGateway::start(&c, None).await;
-	let ticket = json!({"area_id": area, "file_id": file});
-
-	let (status, issued) = issue_ticket(&c, "/api/previews/tickets", ticket.clone()).await;
-	assert_eq!(status, 200, "{issued}");
-	let (host, secret) = ticket_parts(&issued);
-	assert!(host.ends_with(".localhost"), "{host}");
-	let stored: String =
-		sqlx::query_scalar("SELECT digest FROM core_preview_tickets WHERE used_at IS NULL")
-			.fetch_one(c.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
-	assert_ne!(stored, secret, "only the ticket's digest is stored");
-
-	// A valid ticket becomes a host-only cookie and a redirect to the root.
-	let response = gateway
-		.get(&host, &format!("/__aidash/ticket?t={secret}"), None)
-		.await;
-	assert_eq!(response.status(), 303);
-	assert_eq!(response.headers()["location"], "/");
-	assert_confined(&response, None);
-	let set_cookie = response.headers()["set-cookie"]
-		.to_str()
-		.unwrap()
-		.to_owned();
-	assert!(
-		set_cookie.starts_with("__Host-aidash-preview="),
-		"{set_cookie}"
-	);
-	for attribute in [
-		"Path=/",
-		"Secure",
-		"HttpOnly",
-		"SameSite=None",
-		"Max-Age=3600",
-	] {
-		assert!(set_cookie.contains(attribute), "{set_cookie}");
-	}
-	assert!(!set_cookie.contains("Domain="), "host-only: {set_cookie}");
-	let cookie = set_cookie
-		.split(';')
-		.next()
-		.unwrap()
-		.split_once('=')
-		.unwrap()
-		.1
-		.to_owned();
-
-	// The same ticket again is refused, as is a request without the cookie.
-	let replayed = gateway
-		.get(&host, &format!("/__aidash/ticket?t={secret}"), None)
-		.await;
-	assert_eq!(replayed.status(), 403, "a ticket is single-use");
-	assert!(replayed.headers().get("set-cookie").is_none());
-	assert_eq!(gateway.get(&host, "/", None).await.status(), 403);
-	let missing = gateway.get(&host, "/__aidash/ticket", None).await;
-	assert_eq!(missing.status(), 403, "a ticket path without a ticket");
-	let posted = gateway
-		.request(reqwest::Method::POST, &host, "/__aidash/ticket?t=x", None)
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(posted.status(), 405);
-
-	// An expired ticket, and a ticket for another preview's host.
-	let (status, second) = issue_ticket(&c, "/api/previews/tickets", ticket.clone()).await;
-	assert_eq!(status, 200, "{second}");
-	let (same_host, expired) = ticket_parts(&second);
-	assert_eq!(same_host, host, "one subdomain per File version");
-	sqlx::query(
-		"UPDATE core_preview_tickets SET expires_at = now() - interval '1 second' WHERE used_at IS NULL",
-	)
-	.execute(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	let response = gateway
-		.get(&host, &format!("/__aidash/ticket?t={expired}"), None)
-		.await;
-	assert_eq!(response.status(), 403, "an expired ticket is refused");
-	let (status, third) = issue_ticket(&c, "/api/previews/tickets", ticket).await;
-	assert_eq!(status, 200, "{third}");
-	let (_, fresh) = ticket_parts(&third);
-	let other = format!("{}.localhost", PreviewLabel::generate().unwrap().as_str());
-	let response = gateway
-		.get(&other, &format!("/__aidash/ticket?t={fresh}"), None)
-		.await;
-	assert_eq!(
-		response.status(),
-		403,
-		"a ticket opens only its own preview"
-	);
-	let response = gateway
-		.get(
-			"dashboard.example",
-			&format!("/__aidash/ticket?t={fresh}"),
-			None,
-		)
-		.await;
-	assert_eq!(response.status(), 403, "only the preview domain is served");
-
-	// The page, its manifest neighbours, and nothing else.
-	let page = gateway.get(&host, "/", Some(&cookie)).await;
-	assert_eq!(page.status(), 200);
-	assert_confined(&page, Some(DASHBOARD));
-	assert_eq!(page.headers()["content-type"], "text/html; charset=utf-8");
-	let page = page.text().await.unwrap();
-	assert!(page.contains("<html>preview</html>"), "{page}");
-	let asset = gateway.get(&host, "/assets/app.js", Some(&cookie)).await;
-	assert_eq!(asset.status(), 200);
-	assert_confined(&asset, Some(DASHBOARD));
-	let asset = asset.text().await.unwrap();
-	assert_eq!(asset.trim(), "app()");
-	let head = gateway
-		.request(reqwest::Method::HEAD, &host, "/", Some(&cookie))
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(head.status(), 200);
-	assert_eq!(
-		head.headers()["content-length"],
-		page.len().to_string().as_str()
-	);
-	// A client normalises `..` away, so only empty segments test the escape here.
-	for path in ["/missing.html", "/assets//app.js", "/assets/app.js/"] {
-		let response = gateway.get(&host, path, Some(&cookie)).await;
-		assert_eq!(response.status(), 404, "{path}");
-	}
-	let posted = gateway
-		.request(reqwest::Method::POST, &host, "/", Some(&cookie))
-		.body("x")
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(posted.status(), 405, "a File preview only reads");
-	assert_eq!(
-		gateway
-			.get(&host, "/", Some(&"z".repeat(43)))
-			.await
-			.status(),
-		403,
-		"an unknown session"
-	);
-
-	// One viewing session, holding who viewed and the bytes actually sent.
-	let sessions: Vec<(String, String, i64)> =
-		sqlx::query_as("SELECT subject, origin, served_bytes FROM core_preview_sessions")
-			.fetch_all(c.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
-	assert_eq!(
-		sessions,
-		vec![(
-			"alice".to_owned(),
-			DASHBOARD.to_owned(),
-			(page.len() + asset.len()) as i64
-		)],
-		"a session is recorded once, with the bytes of both GETs and none of the HEAD"
-	);
-	gateway.stop().await;
-	c.close().await;
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn another_preview_is_refused_and_a_revoked_viewer_stops_at_the_next_request(
-	#[future] capability_fixture: CoreFixture,
-) {
-	let mut c = capability_fixture.await;
-	let (area, file) = area_and_file(&c).await;
-	offer_previews(&c);
-	let gateway = PreviewGateway::start(&c, None).await;
-	let (status, issued) = issue_ticket(
-		&c,
-		"/api/previews/tickets",
-		json!({"area_id": area, "file_id": file}),
-	)
-	.await;
-	assert_eq!(status, 200, "{issued}");
-	let (host, ticket) = ticket_parts(&issued);
-
-	// The dashboard's navigation is cross-site; another preview is same-site.
-	let refused = gateway
-		.request(
-			reqwest::Method::GET,
-			&host,
-			&format!("/__aidash/ticket?t={ticket}"),
-			None,
-		)
-		.header("sec-fetch-site", "same-site")
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(
-		refused.status(),
-		403,
-		"a sibling preview cannot spend a ticket"
-	);
-	assert_confined(&refused, None);
-	let exchanged = gateway
-		.request(
-			reqwest::Method::GET,
-			&host,
-			&format!("/__aidash/ticket?t={ticket}"),
-			None,
-		)
-		.header("sec-fetch-site", "cross-site")
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(exchanged.status(), 303, "the refusal did not consume it");
-	let cookie = exchanged.headers()["set-cookie"]
-		.to_str()
-		.unwrap()
-		.split(';')
-		.next()
-		.unwrap()
-		.split_once('=')
-		.unwrap()
-		.1
-		.to_owned();
-	let own = gateway
-		.request(reqwest::Method::GET, &host, "/assets/app.js", Some(&cookie))
-		.header("sec-fetch-site", "same-origin")
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(own.status(), 200, "the page's own requests are same-origin");
-	let sibling = gateway
-		.request(reqwest::Method::GET, &host, "/", Some(&cookie))
-		.header("sec-fetch-site", "SAME-SITE")
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(sibling.status(), 403, "even with the viewer's cookie");
-
-	// The cookie is not authority: the next request re-runs the download decision.
-	c.policy["policies"].as_array_mut().unwrap().push(json!({
-		"id":"no-file-read","effect":"deny","subjects":{"ids":["alice"]},
-		"actions":["file.read"],"resources":{"kinds":["working_area"]}
-	}));
-	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
-	let revoked = gateway.get(&host, "/", Some(&cookie)).await;
-	assert_eq!(revoked.status(), 404, "file.read masks the Working Area");
-	assert_confined(&revoked, None);
-	let (status, body) = issue_ticket(
-		&c,
-		"/api/previews/tickets",
-		json!({"area_id": area, "file_id": file}),
-	)
-	.await;
-	assert!(
-		matches!(status, 403 | 404),
-		"no new ticket either: {status} {body}"
-	);
-	gateway.stop().await;
-	c.close().await;
-}
-
-/// A Working Area with two HTML pages, each its own File preview, and an asset.
-async fn area_with_pages(c: &CoreFixture) -> (Uuid, [Uuid; 2]) {
-	let run = admit(c).await;
-	let (status, created) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&path_for_patch(run.id),
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"index.html":null,"second.html":null,"assets/app.js":null},"patch":"*** Begin Patch\n*** Add File: index.html\n+<html>preview</html>\n*** Add File: second.html\n+<html>second</html>\n*** Add File: assets/app.js\n+app()\n*** End Patch"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let (status, area) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}/working-area", run.id),
-		Value::Null,
-	)
-	.await;
-	assert_eq!(status, 200, "{area}");
-	let file = |path: &str| -> Uuid {
-		serde_json::from_value(
-			area["manifest"]
-				.as_array()
-				.unwrap()
-				.iter()
-				.find(|file| file["path"] == path)
-				.unwrap()["file_id"]
-				.clone(),
-		)
-		.unwrap()
-	};
-	(
-		serde_json::from_value(area["id"].clone()).unwrap(),
-		[file("index.html"), file("second.html")],
-	)
 }
 
 /// One HTTP/1.1 exchange on a connection the test keeps, so it knows which
@@ -860,140 +468,48 @@ pub(super) async fn read_response(
 		.expect("the gateway answers")
 }
 
-/// Ticket, exchange and cookie for the File version `file`.
-async fn open_file(
-	c: &CoreFixture,
-	gateway: &PreviewGateway,
-	area: Uuid,
-	file: Uuid,
-) -> (String, String) {
-	let (status, issued) = issue_ticket(
-		c,
-		"/api/previews/tickets",
-		json!({"area_id": area, "file_id": file}),
-	)
-	.await;
-	assert_eq!(status, 200, "{issued}");
-	let (host, ticket) = ticket_parts(&issued);
-	let cookie = gateway.exchange(&host, &ticket).await;
-	(host, cookie)
-}
-
+/// Drive File previews request the selected version by path, even when a
+/// later publication has replaced the file (ADR 0160).
 #[rstest::rstest]
 #[tokio::test]
-async fn connection_slots_bound_unsigned_clients_and_each_preview(
+async fn a_drive_file_preview_reads_the_selected_publication(
 	#[future] capability_fixture: CoreFixture,
 ) {
 	let c = capability_fixture.await;
-	let (area, files) = area_with_pages(&c).await;
-	let (file, page) = (files[0], files[1]);
-	offer_previews(&c);
-	// Two connections before sign-in, three admitted, two for each preview.
-	let gateway = PreviewGateway::start(&c, Some((2, 3, 2))).await;
-	let (host, cookie) = open_file(&c, &gateway, area, file).await;
-	let connect = || tokio::net::TcpStream::connect(gateway.address);
-	// The exchange's own connection gives its slot back once it closes.
-	tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
-	// Each preview has its own few slots; the next connection is told to retry.
-	let mut first = connect().await.unwrap();
-	let mut second = connect().await.unwrap();
-	assert_eq!(
-		on_connection(&mut first, &host, "/", Some(&cookie)).await.0,
-		200
-	);
-	assert_eq!(
-		on_connection(&mut second, &host, "/", Some(&cookie))
-			.await
-			.0,
-		200
-	);
-	let mut third = connect().await.unwrap();
-	let (status, headers, body) = on_connection(&mut third, &host, "/", Some(&cookie)).await;
-	assert_eq!(status, 503, "{body}");
-	assert_eq!(body, "preview_connection_limit");
-	assert_eq!(headers["retry-after"], "5");
-	assert_eq!(headers["connection"], "close");
-	assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
-	// A kept-alive connection serves its preview again without a new slot.
-	assert_eq!(
-		on_connection(&mut first, &host, "/assets/app.js", Some(&cookie))
-			.await
-			.0,
-		200
-	);
-	drop(first);
-	let mut fourth = connect().await.unwrap();
-	let freed = async {
-		loop {
-			let (status, _, _) = on_connection(&mut fourth, &host, "/", Some(&cookie)).await;
-			if status == 200 {
-				return;
-			}
-			fourth = connect().await.unwrap();
-			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-		}
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let drive = format!("/api/nodes/{node}/drive");
+	let filename = "report.md";
+	let publish = async |bytes: &[u8], base: Value| {
+		let upload = common::tus_upload(&c.app, &c.token, filename, "text/markdown", bytes).await;
+		let (status, receipt) = request(
+			&c.app,
+			&c.token,
+			"POST",
+			&format!("{drive}/uploads"),
+			json!({"upload_id": upload, "path": filename, "base_version": base, "index": false}),
+		)
+		.await;
+		assert_eq!(status, 200, "{receipt}");
+		assert_eq!(receipt["status"], "published", "{receipt}");
+		receipt["version"]["version"].as_i64().unwrap()
 	};
-	tokio::time::timeout(std::time::Duration::from_secs(10), freed)
-		.await
-		.expect("a closed connection gives its slot back");
-
-	// A second preview can serve while the first is full, up to the total ceiling.
-	let (page_host, page_cookie) = open_file(&c, &gateway, area, page).await;
-	assert_ne!(page_host, host, "each File version has its own subdomain");
-	let mut fresh = connect().await.unwrap();
-	assert_eq!(
-		on_connection(&mut fresh, &page_host, "/", Some(&page_cookie))
-			.await
-			.0,
-		200,
-		"a connection of its own serves it"
-	);
-	let mut over_total_limit = connect().await.unwrap();
-	let (status, headers, body) =
-		on_connection(&mut over_total_limit, &page_host, "/", Some(&page_cookie)).await;
-	assert_eq!((status, body.as_str()), (503, "preview_gateway_busy"));
-	assert_eq!(headers["retry-after"], "5");
-
-	// A connection held for one preview may not carry another's requests.
-	let (status, headers, body) =
-		on_connection(&mut second, &page_host, "/", Some(&page_cookie)).await;
-	assert_eq!(status, 421, "{body}");
-	assert_eq!(body, "preview_misdirected");
-	assert_eq!(headers["connection"], "close");
-	let unknown = format!("{}.localhost", PreviewLabel::generate().unwrap().as_str());
-	let (status, _, body) = on_connection(&mut fourth, &unknown, "/", Some(&cookie)).await;
-	assert_eq!(
-		(status, body.as_str()),
-		(403, "preview forbidden"),
-		"an unknown preview is refused before any slot"
-	);
-	drop((second, third, fourth, fresh));
-
-	// Before sign-in only a few connections are held; others are answered at once.
-	tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-	let idle = [connect().await.unwrap(), connect().await.unwrap()];
-	tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-	// The refusal answers the request head, so the client sends one.
-	let mut turned_away = connect().await.unwrap();
-	let (status, headers, body) = on_connection(&mut turned_away, &host, "/", None).await;
-	assert_eq!(status, 503);
-	assert_eq!(body, "preview_gateway_busy");
-	assert_eq!(headers["retry-after"], "5");
-	drop(idle);
-	let served = async {
-		loop {
-			let mut stream = connect().await.unwrap();
-			let (status, _, _) = on_connection(&mut stream, &host, "/", Some(&cookie)).await;
-			if status == 200 {
-				return;
-			}
-			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-		}
-	};
-	tokio::time::timeout(std::time::Duration::from_secs(10), served)
-		.await
-		.expect("the slots come back when the idle connections close");
-	gateway.stop().await;
+	let original = b"Original report";
+	let revised = b"Revised report";
+	let first = publish(original, json!("new")).await;
+	let second = publish(revised, json!(first)).await;
+	assert!(second > first);
+	let authorization = format!("Bearer {}", c.token);
+	for (version, expected) in [(first, original.as_slice()), (second, revised.as_slice())] {
+		let response = common::http_response(
+			&c.app,
+			"GET",
+			&format!("{drive}/file?path={filename}&version={version}"),
+			&[("Authorization", &authorization)],
+			b"",
+		)
+		.await;
+		assert_eq!(response.status_code(), 200);
+		assert_eq!(response.body(), expected);
+	}
 	c.close().await;
 }

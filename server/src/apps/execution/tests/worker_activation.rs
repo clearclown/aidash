@@ -1677,6 +1677,7 @@ async fn child_runtime(
 			preview: None,
 			dashboard_origin: "http://localhost:3000".into(),
 			transaction_seed_key: [7; 32],
+			upload_expiry_seconds: 86_400,
 		},
 		client: reinhardt_http_client,
 		notify: Arc::new(tokio::sync::Notify::new()),

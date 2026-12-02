@@ -15,13 +15,6 @@ use std::{collections::BTreeMap, sync::Arc};
 
 const NODE: &str = "aidash://local";
 
-fn develop_seed() -> Vec<Entry> {
-	serde_json::from_str(include_str!(
-		"../../../../../tests/fixtures/builtin_seed_develop_7abdf5.json"
-	))
-	.unwrap()
-}
-
 #[test]
 fn compare_develop_builtin_declarations() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
@@ -30,12 +23,22 @@ fn compare_develop_builtin_declarations() {
 		.unwrap()
 		.into_iter()
 		.chain(legacy_workspace_entries(&validation, NODE).unwrap())
+		.chain(legacy_goal_entries(&validation, NODE).unwrap())
 		.chain(legacy_file_entries(&validation, NODE).unwrap())
+		.chain(pre_scratch_entries(&validation, NODE).unwrap())
+		.chain(legacy_task_model_entries(&validation, NODE).unwrap())
 		.collect::<Vec<_>>();
 	let mut seen = std::collections::BTreeSet::new();
 	let mut changed = vec![];
-	for old in develop_seed().iter().filter(|entry| entry.kind == "tool") {
+	for old in crate::test_support::migrated_develop_seed()
+		.iter()
+		.filter(|entry| entry.kind == "tool")
+	{
 		if !seen.insert(old.id.clone()) {
+			continue;
+		}
+		if old.id == "aidash.artifact_publish" {
+			assert!(!current.iter().any(|entry| entry.id == old.id));
 			continue;
 		}
 		let now = current
@@ -77,8 +80,12 @@ fn compare_develop_builtin_declarations() {
 	assert_eq!(
 		changed,
 		[
+			"aidash.workspace_read",
+			"aidash.workspace_observe",
 			"aidash.workspace_search",
 			"aidash.workspace_wait",
+			"aidash.task_create",
+			"aidash.task_delegate",
 			"aidash.workspace_message",
 			"aidash.attachment_copy",
 			"aidash.memory_mutate",
@@ -127,10 +134,10 @@ fn workspace_attachment_tools_keep_original_declarations_immutable() {
 		let new = current.iter().find(|entry| entry.id == legacy.id).unwrap();
 		assert_eq!(
 			new.version,
-			if legacy.id == "aidash.workspace_observe" {
-				"1.0.1"
-			} else {
-				"1.1.0"
+			match legacy.id.as_str() {
+				"aidash.workspace_read" => "1.3.0",
+				"aidash.workspace_observe" => "1.1.0",
+				_ => "1.2.0",
 			}
 		);
 		assert_ne!(new.description, legacy.description);
@@ -157,6 +164,8 @@ impl CoreToolCatalog for Contracts {
 			"skill_read",
 			"file_search",
 			"file_read",
+			"drive_search",
+			"drive_copy",
 		]
 		.into_iter()
 		.chain(
@@ -191,9 +200,10 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 			+ JOURNAL_TOOLS.len()
 			+ NODE_TOOLS.len()
 			+ NOTIFY_TOOLS.len()
+			+ aidash_domain::tool::configurator::TOOLS.len()
 			// The Workspace tools the Thread tools replace stay declared (#1008).
 			+ aidash_domain::tool::thread_tools::WORKSPACE_TOOLS.len()
-			+ 2
+			+ 3
 	);
 	let specifications = validation.node_specifications();
 	for entry in &entries {
@@ -264,39 +274,48 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 }
 
 #[test]
-fn every_tenant_is_declared_the_builtins_and_the_approval_decider() {
+fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let builtins = entries(&validation, NODE).unwrap();
 
 	let declared = declarations(&validation, NODE).unwrap();
 
-	assert_eq!(declared.len(), builtins.len() + 5);
+	assert_eq!(declared.len(), builtins.len() + 7);
 	assert_eq!(declared[..builtins.len()], builtins);
-	assert_eq!(declared[builtins.len()], approval_decider().unwrap());
 	assert_eq!(
-		declared[builtins.len() + 1],
+		&declared[builtins.len()..builtins.len() + 2],
+		&configurator::definitions(NODE).unwrap()
+	);
+	assert_eq!(
+		declared[builtins.len() + 2],
+		tenant_default_embedding().unwrap()
+	);
+	assert_eq!(
+		declared[builtins.len() + 3],
 		aidash_domain::registry::bindings::source_defaults::workspace_observation().unwrap()
 	);
 	assert_eq!(
-		&declared[builtins.len() + 2..],
+		&declared[builtins.len() + 4..],
 		aidash_domain::registry::bindings::memory_defaults::definitions().unwrap()
 	);
 	assert!(
-		builtins.iter().all(|entry| entry.id != APPROVAL_DECIDER_ID),
-		"the approval Decider is separate from built-in tools"
+		declared.iter().all(|entry| entry.id != APPROVAL_DECIDER_ID),
+		"the built-in approval judge is not a Registry declaration"
 	);
 }
 
 #[test]
-fn the_approval_decider_is_a_valid_immutable_deployment_definition() {
+fn the_builtin_approval_judge_is_refused_as_a_registry_definition() {
 	let entry = approval_decider().unwrap();
 	assert_eq!(
 		(entry.id.as_str(), entry.version.as_str()),
 		("aidash.approval-decider", "1.0.0")
 	);
-	DefinitionValidation::new(Arc::new(Contracts))
-		.validate_in(&entry, false)
-		.unwrap();
+	assert!(
+		DefinitionValidation::new(Arc::new(Contracts))
+			.validate_in(&entry, false)
+			.is_err()
+	);
 	assert!(is_deployment_definition(&entry));
 	assert_eq!(attributes(&entry)["immutable"], true);
 	// No Tenant publishes or replaces an `aidash.` definition.
@@ -335,7 +354,7 @@ struct Writer {
 async fn seeding_a_develop_registry_preserves_every_existing_declaration() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let mut writer = Writer::default();
-	let original = develop_seed();
+	let original = crate::test_support::migrated_develop_seed();
 	for entry in &original {
 		writer.insert_definition(entry).await.unwrap();
 	}
@@ -345,7 +364,7 @@ async fn seeding_a_develop_registry_preserves_every_existing_declaration() {
 			writer.definition(&entry.id, &entry.version).await.unwrap(),
 			entry
 		);
-		if entry.kind == "tool" {
+		if entry.kind == "tool" && entry.id != "aidash.artifact_publish" {
 			let reference = EntityRef {
 				id: entry.id.clone(),
 				version: entry.version.clone(),
@@ -401,16 +420,25 @@ async fn seeding_an_existing_registry_preserves_old_workspace_declarations() {
 }
 
 #[tokio::test]
-async fn seeding_adds_the_approval_decider_to_every_registry_and_repeats_safely() {
+async fn seeding_adds_the_default_embedding_to_every_registry_and_repeats_safely() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let mut writer = Writer::default();
 	seed(&mut writer, &validation, NODE).await.unwrap();
 	let seeded = writer.entries.len();
-	let decider = writer
-		.definition(APPROVAL_DECIDER_ID, APPROVAL_DECIDER_VERSION)
-		.await
-		.unwrap();
-	assert_eq!(decider, approval_decider().unwrap());
+	let embedding = tenant_default_embedding().unwrap();
+	assert_eq!(
+		writer
+			.definition(&embedding.id, &embedding.version)
+			.await
+			.unwrap(),
+		embedding
+	);
+	assert!(matches!(
+		writer
+			.definition(APPROVAL_DECIDER_ID, APPROVAL_DECIDER_VERSION)
+			.await,
+		Err(crate::Error::NotFound(_))
+	));
 	let source =
 		aidash_domain::registry::bindings::source_defaults::workspace_observation().unwrap();
 	assert_eq!(
@@ -420,12 +448,11 @@ async fn seeding_adds_the_approval_decider_to_every_registry_and_repeats_safely(
 			.unwrap(),
 		source
 	);
-	// The tools stay as they were: the Decider is one definition beyond them.
 	assert!(seeded > entries(&validation, NODE).unwrap().len());
 	seed(&mut writer, &validation, NODE).await.unwrap();
 	assert_eq!(writer.entries.len(), seeded);
 	// Another document under the same identity is a conflict, not a replacement.
-	let mut changed = decider.clone();
+	let mut changed = embedding;
 	changed.description.insert("en".into(), "Other".into());
 	writer
 		.entries
@@ -458,13 +485,20 @@ async fn seeding_keeps_the_original_workspace_read_and_adds_a_new_version() {
 		writer.definition(&old.id, &old.version).await.unwrap(),
 		*old
 	);
-	let current = writer.definition(&old.id, "1.1.0").await.unwrap();
+	let previous = writer.definition(&old.id, "1.1.0").await.unwrap();
 	assert!(
-		current.schema["properties"]["kind"]["enum"]
+		previous.schema["properties"]["kind"]["enum"]
 			.as_array()
 			.unwrap()
 			.contains(&json!("file"))
 	);
+	let current = writer.definition(&old.id, "1.3.0").await.unwrap();
+	let kinds = current.schema["properties"]["kind"]["enum"]
+		.as_array()
+		.unwrap();
+	assert!(kinds.contains(&json!("attachment")));
+	assert!(!kinds.contains(&json!("file")));
+	assert!(current.schema["properties"].get("area_id").is_none());
 }
 
 struct ResearchContracts;
@@ -569,4 +603,147 @@ fn builtin_memory_definitions_pin_agent_roles_and_no_embedding() {
 	assert_eq!(provider.policy.bounds.max_units, 64);
 	assert!(provider.policy.learn_from_runs);
 	assert!(provider.policy.maintain_observations);
+}
+
+#[test]
+fn configurator_instructions_changes_require_both_the_administrator_and_its_agent() {
+	use aidash_domain::{
+		identity::{tenancy, tenant_administration as admin},
+		policy::{Evaluation, Resource},
+	};
+	let mut bundle = tenancy::initial_policy("tenant", true).unwrap();
+	let node = aidash_domain::nodes::NodeAddress::derived("aidash://local", "home");
+	let groups = [tenancy::MEMBERS.to_owned()].into();
+	admin::add_user_subject(&mut bundle, "member", &groups).unwrap();
+	let mut node_settings = bundle.policies[0].clone();
+	node_settings.id = "member-node-settings".into();
+	node_settings.subjects.groups = groups.clone();
+	node_settings.actions = [admin::NODE_UPDATE.to_owned()].into();
+	bundle.policies.push(node_settings);
+	assert!(admin::configurator_administrator(
+		&bundle,
+		tenancy::OWNER,
+		"aidash://local"
+	));
+	assert!(!admin::configurator_administrator(
+		&bundle,
+		"member",
+		"aidash://local"
+	));
+	let ordinary = aidash_domain::qualified_agent(&node, "ordinary", "1.0.0");
+	admin::add_agent_subject(&mut bundle, &ordinary, &node.node, &groups).unwrap();
+	assert!(super::configurator::install_subject(&mut bundle, &node));
+	let configurator = aidash_domain::qualified_agent(
+		&node,
+		super::configurator::ID,
+		super::configurator::VERSION,
+	);
+	for (person, executor, allowed) in [
+		(tenancy::OWNER, &configurator, true),
+		("member", &configurator, false),
+		(tenancy::OWNER, &ordinary, false),
+	] {
+		bundle.evaluation_chain = Some((person.to_owned(), executor.clone()));
+		let decision = bundle.evaluate(&Evaluation {
+			subject: person.into(),
+			action: admin::TENANT_INSTRUCTIONS_UPDATE.into(),
+			resource: Resource {
+				tenant: "tenant".into(),
+				id: admin::COLLECTION.into(),
+				kind: admin::resource_kind(admin::TENANT_INSTRUCTIONS_UPDATE).into(),
+				attributes: serde_json::json!({}),
+			},
+			environment: serde_json::json!({}),
+		});
+		assert_eq!(decision.allowed, allowed, "{person} / {executor}");
+	}
+}
+
+#[test]
+fn configurator_guide_can_be_loaded_as_a_run_skill() {
+	let [guide, agent] = super::configurator::definitions(NODE).unwrap();
+	let attachment = aidash_domain::capabilities::skills::imported(
+		guide.id.clone(),
+		guide.config["instructions"].as_str().unwrap().into(),
+		vec![],
+	)
+	.unwrap();
+	assert_eq!(
+		aidash_domain::capabilities::skills::validate(&attachment)
+			.unwrap()
+			.name,
+		"tenant-configuration-guide"
+	);
+	assert_eq!(agent.config["bindings"][0]["target"]["id"], guide.id);
+	let request = agent.config["bindings"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|binding| binding["alias"] == "setting_request")
+		.unwrap();
+	assert_eq!(request["target"]["id"], "aidash.setting_request");
+	assert_eq!(request["target"]["version"], "1.0.0");
+	assert_eq!(
+		aidash_domain::tool::providers::core_provider("setting_request"),
+		Some("core.human@1")
+	);
+	assert!(agent.config.get("model").is_none());
+	assert!(is_builtin(&agent));
+	assert!(is_builtin(&guide));
+}
+
+#[test]
+fn configurator_sandbox_metadata_is_limited_to_pinned_local_operations() {
+	use super::configurator::{ID, VERSION, sandbox_operation};
+	use aidash_domain::registry::bindings::QualifiedRef;
+	let [_, declaration] = super::configurator::definitions(NODE).unwrap();
+	let agent = QualifiedRef {
+		registry_deployment: NODE.into(),
+		id: ID.into(),
+		version: VERSION.into(),
+	};
+	for name in [
+		"shell",
+		"code_interpreter",
+		"file_save",
+		"file_copy",
+		"file_remove",
+		"file_share",
+		"outbound_get",
+		"apply_patch",
+		"process_list",
+		"process_log",
+		"process_stop",
+	] {
+		let target = QualifiedRef::builtin(NODE, name);
+		assert_eq!(sandbox_operation(&agent, &target), Some(name));
+		let bindings = declaration.config["bindings"].as_array().unwrap();
+		assert!(
+			bindings
+				.iter()
+				.any(|b| b["target"] == serde_json::json!(target))
+		);
+	}
+	for name in ["shell_poll", "shell_cancel", "python_poll", "python_cancel"] {
+		assert_eq!(
+			sandbox_operation(&agent, &QualifiedRef::builtin(NODE, name)),
+			Some(name)
+		);
+	}
+	let shell = QualifiedRef::builtin(NODE, "shell");
+	let ordinary = QualifiedRef {
+		id: "ordinary".into(),
+		..agent.clone()
+	};
+	assert!(sandbox_operation(&ordinary, &shell).is_none());
+	for target in [
+		QualifiedRef::builtin("aidash://elsewhere", "shell"),
+		QualifiedRef::builtin(NODE, "setting_request"),
+		QualifiedRef {
+			version: "2.0.0".into(),
+			..shell
+		},
+	] {
+		assert!(sandbox_operation(&agent, &target).is_none());
+	}
 }

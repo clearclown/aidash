@@ -287,10 +287,9 @@ pub async fn is_clear(pool: &Pool, tenant: &str) -> bool {
 			Alias::new("clear"),
 		)
 		.build(PostgresQueryBuilder);
-	match pool
-		.connection()
-		.fetch_one(&sql, convert_values(values))
-		.await
+	// The flag says nothing about Atomic Transactions, so a unit of work does
+	// not check its epoch for it (ADR 0153).
+	match super::visibility::exempt(pool.connection().fetch_one(&sql, convert_values(values))).await
 	{
 		Ok(row) => row.get::<bool>("clear").unwrap_or(true),
 		Err(error) => {
@@ -319,12 +318,12 @@ pub async fn enter(pool: &Pool, tenant: &str) {
 		.record(started.elapsed().as_secs_f64());
 }
 
-/// [`enter`] for work that holds a visibility lease, which it gives up while it
-/// waits so that a change's wait holds no database connection of its own.
+/// [`enter`] for work that pauses visibility checks while waiting and rechecks
+/// its Visibility Epoch afterward.
 pub(crate) async fn enter_releasing(
 	store: &crate::store::Store,
 	tenant: &str,
-	visibility: &mut crate::transactions::gate::ReadLease,
+	visibility: &mut crate::database::visibility::VisibilityEpoch,
 ) -> Result<()> {
 	if is_clear(&store.pool, tenant).await {
 		return Ok(());

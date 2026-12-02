@@ -271,6 +271,7 @@ mod destinations {
 		let base = format!("http://127.0.0.1:{port}");
 		let transport = tools(&[&base]);
 		let rate = ToolConfig::Http {
+			oauth_connection: None,
 			endpoint: format!("{base}/rate"),
 			replay: "unsafe".into(),
 			secret: None,
@@ -284,6 +285,7 @@ mod destinations {
 			matches!(error, Error::ToolNotDelivered { retry_after: Some(delay), .. } if delay == Duration::from_secs(32))
 		);
 		let timeout = ToolConfig::Http {
+			oauth_connection: None,
 			endpoint: format!("{base}/timeout"),
 			replay: "unsafe".into(),
 			secret: None,
@@ -294,6 +296,7 @@ mod destinations {
 			Err(Error::ToolNotDelivered { .. })
 		));
 		let idempotent = ToolConfig::Http {
+			oauth_connection: None,
 			endpoint: format!("{base}/unavailable"),
 			replay: "idempotent".into(),
 			secret: None,
@@ -345,6 +348,7 @@ mod destinations {
 		});
 		let endpoint = format!("http://127.0.0.1:{port}");
 		let config = ToolConfig::Http {
+			oauth_connection: None,
 			endpoint: endpoint.clone(),
 			replay: "unsafe".into(),
 			secret: None,
@@ -456,6 +460,7 @@ mod destinations {
 
 	fn http(endpoint: String) -> ToolConfig {
 		ToolConfig::Http {
+			oauth_connection: None,
 			endpoint,
 			replay: "read_only".into(),
 			secret: None,
@@ -579,7 +584,8 @@ mod destinations {
 		let sessions = crate::plugin_sessions::McpPluginSessions::new(
 			KeylessAccess::default(),
 			tools.clients.clone(),
-		);
+		)
+		.scoped("fixture");
 		let listed = sessions
 			.list(
 				uuid::Uuid::new_v4(),
@@ -719,6 +725,7 @@ async fn an_http_tool_sends_its_tenant_secret_as_the_bearer_credential_and_nothi
 	let (endpoint, server) = authorization_echo().await;
 	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
 	let config = ToolConfig::Http {
+		oauth_connection: None,
 		endpoint,
 		replay: "idempotent".into(),
 		secret: Some("search".into()),
@@ -749,6 +756,7 @@ async fn an_http_tool_names_aidash_as_its_user_agent() {
 	let (endpoint, server) = authorization_echo().await;
 	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
 	let config = ToolConfig::Http {
+		oauth_connection: None,
 		endpoint,
 		replay: "idempotent".into(),
 		secret: None,
@@ -895,11 +903,32 @@ async fn serve(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
+async fn an_early_mcp_hint_does_not_hide_an_oversized_later_page() {
+	let (endpoint, server) = serve(mcp_server(
+		std::iter::once(json!([{"name":"lookup","inputSchema":{},"annotations":{"readOnlyHint":true}}]))
+			.chain((0..6).map(|page| json!([{"name":format!("tool{page}"),"inputSchema":{},"description":"x".repeat(200_000)}])))
+			.collect(),
+		false,
+	)).await;
+	let error = mcp_read_only_hint(
+		&clients(),
+		&permitting([endpoint.as_str()]),
+		&endpoint,
+		"lookup",
+	)
+	.await
+	.unwrap_err();
+	server.abort();
+	assert!(matches!(error, Error::Port(source)
+		if source.downcast_ref::<aidash_application::ports::tools::ListFailure>() == Some(&aidash_application::ports::tools::ListFailure::ListingTooLarge)));
+}
+
+#[tokio::test]
 async fn an_mcp_servers_read_only_hint_is_read_from_its_tool_list() {
 	let (endpoint, server) = serve(mcp_server(
 		vec![
 			json!([
-				{"name":"lookup","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},
+				{"name":"lookup","inputSchema":{"type":"object"},"description":"x".repeat(320_000),"annotations":{"readOnlyHint":true}},
 				{"name":"write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}
 			]),
 			json!([
@@ -937,27 +966,6 @@ async fn an_mcp_servers_read_only_hint_is_read_from_its_tool_list() {
 	assert!(matches!(
 		mcp_read_only_hint(&clients, &permitting([unreachable]), unreachable, "lookup").await,
 		Err(Error::External(_))
-	));
-	server.abort();
-	let _ = server.await;
-}
-
-#[tokio::test]
-async fn a_server_that_never_ends_its_tool_list_is_read_a_bounded_number_of_pages() {
-	let (endpoint, server) = serve(mcp_server(
-		vec![json!([{"name":"other","inputSchema":{"type":"object"}}])],
-		true,
-	))
-	.await;
-	assert!(matches!(
-		mcp_read_only_hint(
-			&clients(),
-			&permitting([endpoint.as_str()]),
-			&endpoint,
-			"lookup"
-		)
-		.await,
-		Err(Error::Invalid(_))
 	));
 	server.abort();
 	let _ = server.await;
@@ -1163,6 +1171,7 @@ mod brokered {
 		let endpoint = "http://127.0.0.1:9/api/v1/echo".to_owned();
 		let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
 		let config = ToolConfig::Http {
+			oauth_connection: None,
 			endpoint: endpoint.clone(),
 			replay: "idempotent".into(),
 			secret: Some("search".into()),
@@ -1205,6 +1214,7 @@ mod brokered {
 			let tools =
 				HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
 			let config = ToolConfig::Http {
+				oauth_connection: None,
 				endpoint,
 				replay: "idempotent".into(),
 				secret: None,
@@ -1243,6 +1253,7 @@ mod brokered {
 			let tools =
 				HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
 			let config = ToolConfig::Http {
+				oauth_connection: None,
 				endpoint,
 				replay: "idempotent".into(),
 				secret: Some("search".into()),
@@ -1296,6 +1307,7 @@ mod brokered {
 		let endpoint = "http://127.0.0.1:9/api/echo".to_owned();
 		let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
 		let config = ToolConfig::Http {
+			oauth_connection: None,
 			endpoint,
 			replay: "idempotent".into(),
 			secret: Some("search".into()),

@@ -18,10 +18,7 @@ fn upload() -> Upload {
 #[case::control("control")]
 #[case::uppercase_digest("digest")]
 #[case::unsupported_media("media")]
-fn invalid_originals_are_rejected_with_the_existing_upload_code(
-	mut upload: Upload,
-	#[case] changed: &str,
-) {
+fn invalid_originals_are_rejected_as_invalid_uploads(mut upload: Upload, #[case] changed: &str) {
 	match changed {
 		"size" => upload.size = 0,
 		"path" => upload.name = "../reference.txt".into(),
@@ -31,36 +28,21 @@ fn invalid_originals_are_rejected_with_the_existing_upload_code(
 		_ => panic!("unknown fixture"),
 	}
 	assert!(
-		matches!(validate_upload(&upload,16),Err(Error::Invalid(message)) if message=="REFERENCE_UPLOAD_LIMIT")
+		matches!(validate_upload(&upload),Err(Error::Invalid(message)) if message=="INVALID_REFERENCE_UPLOAD")
 	);
 }
 
 #[rstest]
-fn upload_size_and_name_boundaries_do_not_change(upload: Upload) {
-	assert!(validate_upload(&upload, 7).is_ok());
-	assert!(validate_upload(&upload, 6).is_err());
+fn a_reference_file_has_no_size_cap_but_keeps_its_name_boundary(upload: Upload) {
+	// A 2 GiB book is accepted: the Tenant's storage bounds it (#1168 decision 5).
 	let mut input = upload;
+	input.size = 2 << 30;
+	input.media_type = "application/pdf".into();
+	assert!(validate_upload(&input).is_ok());
 	input.name = "a".repeat(255);
-	assert!(validate_upload(&input, 7).is_ok());
+	assert!(validate_upload(&input).is_ok());
 	input.name.push('a');
-	assert!(validate_upload(&input, 7).is_err());
-}
-
-#[rstest]
-#[case::single_final(0, 3, 3, true)]
-#[case::short_final(0, 3, 2, false)]
-#[case::final_after_full(4<<20,(4<<20)+3,3,true)]
-#[case::empty(0, 3, 0, false)]
-#[case::past_end(4, 3, 1, false)]
-#[case::full_chunk(0,(4<<20)+3,4<<20,true)]
-#[case::oversized(0,(4<<20)+3,(4<<20)+1,false)]
-fn chunk_admission_requires_exact_sequential_block_sizes(
-	#[case] offset: u64,
-	#[case] maximum: u64,
-	#[case] size: usize,
-	#[case] accepted: bool,
-) {
-	assert_eq!(valid_chunk(offset, maximum, &vec![0; size]), accepted);
+	assert!(validate_upload(&input).is_err());
 }
 
 #[fixture]
@@ -79,16 +61,16 @@ fn record(upload: Upload) -> Record {
 }
 
 #[rstest]
-fn parser_budget_is_immutable_after_the_dispatch_intent(mut record: Record) {
-	assert_eq!(text_budget(&record, 1000, 2648), 100);
-	assert_eq!(text_budget(&record, 1000, 2047), 0);
-	record.data["text_budget"] = json!(47);
-	assert_eq!(text_budget(&record, 1, 0), 47);
+fn skipped_pages_are_shown_with_the_reference(mut record: Record) {
+	record.data["skipped_pages"] = json!([4, 9]);
+	assert_eq!(view(&record).unwrap().skipped_pages, vec![4, 9]);
 }
 
 #[rstest]
 #[case::ready("ready", true)]
-#[case::text_limit("text_limit", true)]
+#[case::non_extractable("non_extractable", true)]
+#[case::removed_text_limit("text_limit", false)]
+#[case::removed_page_limit("page_limit", false)]
 #[case::encrypted("encrypted", true)]
 #[case::expanded_limit("expanded_size_limit", true)]
 #[case::running("running", false)]
@@ -148,6 +130,21 @@ fn content_decides_how_a_file_is_read_whatever_its_declared_type() {
 	);
 	assert_eq!(readability(b"text\0with nul"), Readability::Unsupported);
 	assert_eq!(sniffed_media_type(b"%PDF-1.7"), "application/pdf");
+	// A part that cuts a character in two still reads as text once the rest
+	// arrives, unless the file really ends there.
+	let text = "東京の資料".as_bytes();
+	let mut whole = ReadabilityCheck::default();
+	assert_eq!(whole.feed(&text[..4]), None);
+	assert_eq!(whole.feed(&text[4..]), None);
+	assert_eq!(whole.finish(), Readability::Text);
+	let mut cut = ReadabilityCheck::default();
+	assert_eq!(cut.feed(&text[..4]), None);
+	assert_eq!(cut.finish(), Readability::Unsupported);
+	let mut invalid = ReadabilityCheck::default();
+	assert_eq!(
+		invalid.feed(&[0x93, 0xfa, 0x96, 0x7b]),
+		Some(Readability::Unsupported)
+	);
 	assert_eq!(sniffed_media_type(b"# plan"), "text/plain");
 }
 
@@ -159,4 +156,25 @@ fn a_text_file_counts_its_original_and_a_parsed_file_its_extraction() {
 	assert_eq!(text_bytes(&text), 10);
 	assert_eq!(text_bytes(&parsed), 3);
 	assert_eq!(text_bytes(&unreadable), 0);
+}
+
+#[rstest]
+#[case::text(&[b"\xe6\x9d\xb1".as_slice(), b"\xe4\xba\xac\n".as_slice()], Readability::Text)]
+#[case::pdf(&[b"%PDF-1.7".as_slice(), b"\0binary".as_slice()], Readability::Parser)]
+#[case::workbook(&[b"PK\x03\x04".as_slice(), b"\0".as_slice()], Readability::Parser)]
+#[case::nul(&[b"text".as_slice(), b"\0".as_slice()], Readability::Unsupported)]
+#[case::invalid(&[b"\xff".as_slice()], Readability::Unsupported)]
+#[case::cut_at_end(&[b"ok\xe6\x9d".as_slice()], Readability::Unsupported)]
+fn readability_is_decided_from_parts_as_from_the_whole(
+	#[case] parts: &[&[u8]],
+	#[case] expected: Readability,
+) {
+	let mut check = ReadabilityCheck::default();
+	for part in parts {
+		if check.feed(part).is_some() {
+			break;
+		}
+	}
+	assert_eq!(check.finish(), expected);
+	assert_eq!(readability(&parts.concat()), expected);
 }

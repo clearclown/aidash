@@ -1,6 +1,6 @@
 //! Run-scoped Inference Progress stream.
 //!
-//! Delivery reuses the event stream's connection control: a visibility lease
+//! Delivery reuses the event stream's connection control: a Visibility Epoch
 //! per frame, the run-scoped event authority before every frame, backpressure,
 //! the authority monitor and the HTTP connection slot. Progress rows are read
 //! from their own table without the event journal's advisory lock.
@@ -136,13 +136,21 @@ impl Watch<Delivery> for RunContext {
 		}
 		// Run-read and source revocation close an idle stream, not only the next frame.
 		// A pending atomic transaction skips this tick; the next frame or tick
-		// rechecks under a fresh lease.
-		let _visibility = match ReadLease::begin(&self.base.f.store).await {
+		// rechecks under a fresh Visibility Epoch.
+		let mut visibility = match VisibilityEpoch::begin_for(&self.base.f.store, "sse").await {
 			Ok(visibility) => visibility,
 			Err(Error::TransactionPending) => return Ok(()),
 			Err(_) => return Err(Closed::Database),
 		};
-		match self.visible().await {
+		let visible = self.visible().await;
+		// A commit during the check skips this tick (ADR 0153).
+		if matches!(
+			visibility.resume(&self.base.f.store).await,
+			Err(Error::StaleInference)
+		) {
+			return Ok(());
+		}
+		match visible {
 			Ok(true) => Ok(()),
 			_ => Err(Closed::Authority),
 		}
@@ -154,20 +162,35 @@ impl Watch<Delivery> for RunContext {
 	) -> std::result::Result<Option<Frame>, Closed> {
 		loop {
 			self.base.service.gate_check();
-			match ReadLease::begin(&self.base.f.store).await {
-				Ok(visibility) => {
+			match VisibilityEpoch::begin_for(&self.base.f.store, "sse").await {
+				Ok(mut visibility) => {
 					control.waiting_for_gate(&self.base.service, false);
-					if !self
-						.base
-						.browser_authorized(aidash_application::ports::accounts::Recheck::WithinT)
-						.await
-					{
-						return Err(Closed::Browser);
+					let outcome = async {
+						if !self
+							.base
+							.browser_authorized(
+								aidash_application::ports::accounts::Recheck::WithinT,
+							)
+							.await
+						{
+							return Err(Closed::Browser);
+						}
+						if !self.visible().await.map_err(|_| Closed::Authority)? {
+							return Err(Closed::Authority);
+						}
+						Ok(())
 					}
-					if !self.visible().await.map_err(|_| Closed::Authority)? {
-						return Err(Closed::Authority);
+					.await;
+					// A commit during the frame may have refused one of its checks:
+					// decide again from fresh state instead of closing (ADR 0153).
+					if matches!(
+						visibility.resume(&self.base.f.store).await,
+						Err(Error::StaleInference)
+					) {
+						continue;
 					}
 					drop(visibility);
+					outcome?;
 					return Ok(Some(self.render(delivery)));
 				}
 				Err(Error::TransactionPending) => {
@@ -245,7 +268,7 @@ impl Service {
 		};
 		context.base.authority(true).await?;
 		let cursor = {
-			let _visibility = ReadLease::begin(&context.base.f.store).await?;
+			let _visibility = VisibilityEpoch::begin_for(&context.base.f.store, "sse").await?;
 			if !context.visible_on_open().await? {
 				return Err(Error::Forbidden);
 			}
@@ -290,8 +313,8 @@ async fn read_run(
 	loop {
 		observation.take_changes();
 		service.gate_check();
-		let visibility = match ReadLease::begin(&store).await {
-			Ok(lease) => lease,
+		let visibility = match VisibilityEpoch::begin_for(&store, "sse").await {
+			Ok(visibility) => visibility,
 			Err(Error::TransactionPending) => {
 				control.waiting_for_gate(&service, true);
 				tokio::time::sleep(AUTH_INTERVAL).await;
@@ -300,13 +323,22 @@ async fn read_run(
 			Err(error) => return Err(error),
 		};
 		control.waiting_for_gate(&service, false);
-		let rows = store
-			.inference_page(&context.tenancy, context.run.id, cursor, PAGE)
-			.await?;
-		let (_, pending) = store
-			.inference_bounds(&context.tenancy, context.run.id)
-			.await?;
+		let page = async {
+			let rows = store
+				.inference_page(&context.tenancy, context.run.id, cursor, PAGE)
+				.await?;
+			let (_, pending) = store
+				.inference_bounds(&context.tenancy, context.run.id)
+				.await?;
+			Ok::<_, Error>((rows, pending))
+		}
+		.await;
 		drop(visibility);
+		let (rows, pending) = match page {
+			// A commit during the page: read it again from the same cursor (ADR 0153).
+			Err(Error::StaleInference) => continue,
+			page => page?,
+		};
 		let more = rows.len() as u64 == PAGE;
 		let (items, scanned) = deliveries(cursor, rows);
 		if !items.is_empty() && !control.deliver(items, &sender).await {

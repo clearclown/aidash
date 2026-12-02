@@ -105,6 +105,16 @@ fn openapi_distinguishes_input_defaults_from_serialized_responses(document: Valu
 			["schema"],
 		json!({"$ref":"#/components/schemas/RunDetails"})
 	);
+	let details = &schemas["RunDetails"];
+	for next in ["next_stints_after", "next_model_calls_after"] {
+		assert!(details["properties"][next].is_object());
+		assert!(
+			!details["required"]
+				.as_array()
+				.unwrap()
+				.contains(&json!(next))
+		);
+	}
 	for field in [
 		"source_contributions",
 		"source_selections",
@@ -121,7 +131,7 @@ fn openapi_distinguishes_input_defaults_from_serialized_responses(document: Valu
 	assert!(schemas["GenerationRequest"]["properties"].is_object());
 	let output_required = schemas["Entry"]["required"].as_array().unwrap();
 	let input_required = schemas["Request_Entry"]["required"].as_array().unwrap();
-	for field in ["config", "capabilities", "languages", "skills"] {
+	for field in ["config", "capabilities", "languages"] {
 		assert!(
 			output_required.contains(&json!(field)),
 			"serialized field {field} is always present"
@@ -141,9 +151,16 @@ fn openapi_distinguishes_input_defaults_from_serialized_responses(document: Valu
 		"#/components/schemas/TransactionManifest"
 	);
 	assert!(schemas.get("PackageRecord").is_none());
+	// A Thread takes a finished upload by its id (ADR 0168); the bytes go to
+	// the tus endpoint as `application/offset+octet-stream` parts.
 	let upload = &document["paths"]["/api/threads/{id}/attachments"]["post"];
 	assert_eq!(
-		upload["requestBody"]["content"]["application/octet-stream"]["schema"]["format"],
+		upload["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+		"#/components/schemas/Request_ChannelAttachmentFromUpload"
+	);
+	let part = &document["paths"]["/api/uploads/{id}"]["patch"];
+	assert_eq!(
+		part["requestBody"]["content"]["application/offset+octet-stream"]["schema"]["format"],
 		"binary"
 	);
 	let parameters =
@@ -309,6 +326,11 @@ fn openapi_separates_the_subject_and_safety_stop_management_contracts(document: 
 	"get",
 	&[("after", false), ("limit", false)]
 )]
+#[case(
+	"/api/executions/{id}",
+	"get",
+	&[("offset", false), ("stints_after", false), ("model_calls_after", false)]
+)]
 fn openapi_declares_the_node_and_paging_queries(
 	document: Value,
 	#[case] path: &str,
@@ -359,7 +381,7 @@ fn openapi_retains_dashboard_component_names(document: Value) {
 		"PeerMappingInput",
 		"RemoteGenerationInput",
 		"RemoteGenerationPrepared",
-		"SemanticIndexSpec",
+		"SemanticThreadIndexOptions",
 		"SemanticSource",
 	] {
 		assert!(
@@ -378,7 +400,7 @@ fn openapi_retains_dashboard_component_names(document: Value) {
 		"GenerationAction",
 		"PeerMappingInput",
 		"RemoteGenerationInput",
-		"SemanticIndexSpec",
+		"SemanticThreadIndexOptions",
 		"SemanticSource",
 	] {
 		assert_eq!(
@@ -421,18 +443,38 @@ fn assert_references_resolve(value: &Value, document: &Value) {
 }
 
 #[rstest]
-fn reference_and_transfer_chunks_have_distinct_schemas(document: Value) {
+fn every_upload_consumer_takes_an_upload_id(document: Value) {
 	let schemas = &document["components"]["schemas"];
-	let reference = &schemas["Request_ReferenceChunk"]["properties"];
-	assert!(reference["offset"].is_object());
-	assert!(reference["data"].is_object());
-	assert!(reference["transfer_id"].is_null());
-	assert!(schemas["Request_Chunk"].is_null());
-	assert_eq!(
-		document["paths"]["/api/references/{id}/chunks"]["post"]["requestBody"]["content"]["application/json"]
-			["schema"]["$ref"],
-		"#/components/schemas/Request_ReferenceChunk"
-	);
+	for (path, schema) in [
+		("/api/references", "Request_ReferenceFromUpload"),
+		("/api/nodes/{node}/drive/uploads", "Request_DriveUploadSpec"),
+		(
+			"/api/threads/{id}/attachments",
+			"Request_ChannelAttachmentFromUpload",
+		),
+	] {
+		assert_eq!(
+			document["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]
+				["$ref"],
+			format!("#/components/schemas/{schema}"),
+			"{path}"
+		);
+		assert!(
+			schemas[schema]["properties"]["upload_id"].is_object(),
+			"{schema}"
+		);
+	}
+	for retired in [
+		"/api/references/uploads",
+		"/api/references/{id}/chunks",
+		"/api/references/{id}/commit",
+		"/api/references/batch",
+		"/api/nodes/{node}/drive/uploads/{id}/chunks",
+		"/api/nodes/{node}/drive/uploads/{id}/commit",
+	] {
+		assert!(document["paths"][retired].is_null(), "{retired}");
+	}
+	assert!(schemas["Request_ReferenceChunk"].is_null());
 }
 
 #[rstest]

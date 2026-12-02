@@ -4,16 +4,18 @@ FROM postgres:17-bookworm AS memory-build
 ARG PGVECTOR_VERSION=0.8.7
 ARG PGROONGA_VERSION=4.0.9
 ARG GROONGA_VERSION=16.1.2
+# GitHub release downloads sometimes fail with non-standard statuses (HTTP 618)
+# that curl does not retry by default, so retry every error with backoff.
 # Build against the base image's own server version (#921): headers from a newer
 # minor release can reference symbols the image's server does not export.
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends build-essential ca-certificates curl pkg-config "postgresql-server-dev-17=${PG_VERSION}" liblz4-dev libzstd-dev zlib1g-dev libmsgpack-dev meson ninja-build ruby; \
-    curl -fsSL --retry 5 "https://codeload.github.com/pgvector/pgvector/tar.gz/refs/tags/v${PGVECTOR_VERSION}" -o /tmp/pgvector.tar.gz; \
+    curl -fsSL --retry 6 --retry-all-errors "https://codeload.github.com/pgvector/pgvector/tar.gz/refs/tags/v${PGVECTOR_VERSION}" -o /tmp/pgvector.tar.gz; \
     echo "cac0b10c360f05b2d521200105ba3697e773d4cd3731f5a915a7e37ebe0bea85  /tmp/pgvector.tar.gz" | sha256sum -c -; \
-    curl -fsSL --retry 5 "https://github.com/groonga/groonga/releases/download/v${GROONGA_VERSION}/groonga-${GROONGA_VERSION}.tar.gz" -o /tmp/groonga.tar.gz; \
+    curl -fsSL --retry 6 --retry-all-errors "https://github.com/groonga/groonga/releases/download/v${GROONGA_VERSION}/groonga-${GROONGA_VERSION}.tar.gz" -o /tmp/groonga.tar.gz; \
     echo "33133af34e8770522c5e80096eb6d94ec88c530201aec81ad430ad7073f9320a  /tmp/groonga.tar.gz" | sha256sum -c -; \
-    curl -fsSL --retry 5 "https://github.com/pgroonga/pgroonga/releases/download/${PGROONGA_VERSION}/pgroonga-${PGROONGA_VERSION}.tar.gz" -o /tmp/pgroonga.tar.gz; \
+    curl -fsSL --retry 6 --retry-all-errors "https://github.com/pgroonga/pgroonga/releases/download/${PGROONGA_VERSION}/pgroonga-${PGROONGA_VERSION}.tar.gz" -o /tmp/pgroonga.tar.gz; \
     echo "7d9fd0d8380ef0e807683c30ea25934e0bf5cfdc9553ad17a5907b620e0cbf72  /tmp/pgroonga.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/groonga.tar.gz -C /tmp; \
     cd "/tmp/groonga-${GROONGA_VERSION}"; \
@@ -51,7 +53,7 @@ RUN set -eux; \
     esac; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates curl; \
-    curl --fail --location --silent --show-error --retry 5 --retry-delay 2 \
+    curl --fail --location --silent --show-error --retry 6 --retry-all-errors \
       "https://github.com/supabase/pg_jsonschema/releases/download/v${PG_JSONSCHEMA_VERSION}/${asset}" \
       --output /tmp/pg_jsonschema.deb; \
     echo "${checksum}  /tmp/pg_jsonschema.deb" | sha256sum --check --status; \

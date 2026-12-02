@@ -47,28 +47,11 @@ fn extraction_lifecycle_fixture(
 	async move {
 		let mut c = runtime_fixture.await;
 		let bytes = b"%PDF-original bytes stay available";
-		let (status, upload) = request(&c.app, &c.token, "POST", "/api/references/uploads", json!({"idempotency_key":Uuid::new_v4(),"name":"original.txt","media_type":"text/plain","size":bytes.len(),"digest":aidash_server::capabilities::objects::digest(bytes)})).await;
-		assert_eq!(status, 200, "{upload}");
-		let id: Uuid = serde_json::from_value(upload["reference_id"].clone()).unwrap();
+		let (status, added) =
+			tus_reference(&c.app, &c.token, "original.txt", "text/plain", bytes).await;
+		assert_eq!(status, 200, "{added}");
+		let id: Uuid = serde_json::from_value(added["reference"]["reference_id"].clone()).unwrap();
 		let path = format!("/api/references/{id}");
-		let (status, result) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("{path}/chunks"),
-			json!({"offset":0,"data":STANDARD.encode(bytes)}),
-		)
-		.await;
-		assert_eq!(status, 200, "{result}");
-		let (status, result) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("{path}/commit"),
-			Value::Null,
-		)
-		.await;
-		assert_eq!(status, 200, "{result}");
 		let mut data: Value = {
 			let query_bind_1 = id;
 			sqlx::query_scalar(
@@ -224,7 +207,7 @@ fn extraction_lifecycle_fixture(
 			operation,
 			original_file,
 			expected: if case == "truncated" {
-				"output_limit"
+				"extraction_failed"
 			} else if disabled {
 				"admission_disabled"
 			} else {

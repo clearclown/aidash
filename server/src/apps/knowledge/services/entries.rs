@@ -1,5 +1,6 @@
 use crate::Result;
 use crate::apps::knowledge::models::cleanup;
+use crate::apps::knowledge::serializers::contracts::ConfigureThreadIndex;
 use crate::apps::knowledge::services::core::service::Lease;
 use crate::apps::knowledge::*;
 use crate::{authorization::identity::Actor, federation::Federation};
@@ -21,10 +22,19 @@ impl SemanticEntries {
 		&self,
 		actor: Actor,
 		thread: Uuid,
-		input: ConfigureIndex,
+		input: ConfigureThreadIndex,
 	) -> Result<Index> {
 		let f = self.runtime.clone();
-		service::configure(&f.store, &actor, thread, input).await
+		aidash_application::semantic::mutations::configure_for_tenant(
+			&crate::bootstrap::semantic_configuration_repository(&f.store, &actor, thread),
+			thread,
+			input.expected_revision,
+			input.spec.into(),
+			input.acknowledge_memory_embeddings,
+		)
+		.await
+		.map(Into::into)
+		.map_err(Into::into)
 	}
 	pub async fn index(&self, actor: Actor, thread: Uuid) -> Result<Index> {
 		let f = self.runtime.clone();
@@ -61,19 +71,8 @@ impl SemanticEntries {
 		service::change(&f.store, &actor, thread, id, input.expected_revision, false).await
 	}
 	pub async fn search(&self, actor: Actor, thread: Uuid, input: Search) -> Result<SearchResult> {
-		let f = self.runtime.clone();
-		// Reserve effect/audit capacity independently from API revokers waiting on
-		// this search's credential and policy lease.
-		static SEARCH_CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-		let _permit = SEARCH_CAPACITY
-			.acquire()
-			.await
-			.expect("search capacity stays open");
-		let worker = f.for_workers().await?;
-		let result = service::search(&worker.store, &actor, thread, input).await;
-		worker.store.pool.close().await;
-		worker.store.control_pool.close().await;
-		result
+		// Retrieval issues reads serially under one Work admission.
+		service::search(&self.runtime.store, &actor, thread, input).await
 	}
 	pub async fn history(&self, actor: Actor, thread: Uuid) -> Result<Vec<History>> {
 		let f = self.runtime.clone();

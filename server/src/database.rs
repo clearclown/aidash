@@ -1,6 +1,8 @@
 //! Database-boundary compatibility for the pinned Reinhardt revision.
+pub mod admission;
 pub mod authority_change;
 pub mod classification;
+pub(crate) mod fair_share;
 pub mod limits;
 pub mod native;
 pub mod policy;
@@ -9,6 +11,7 @@ mod records;
 pub mod runtime;
 pub mod scope;
 pub mod setup_roles;
+pub mod visibility;
 pub use records::Record;
 mod projections;
 pub use projections::query_as;

@@ -38,7 +38,7 @@ fn agent(model: &str, tools: &[&str]) -> Entry {
 	entry(
 		json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},
 		"description":{"en":"Fixture"},
-		"config":{"schema_version":1,"model":{"id":model,"version":"1.0.0"},"instructions":"Help","bindings":bindings,"remove_default":[]}}),
+		"config":{"model":{"id":model,"version":"1.0.0"},"instructions":"Help","bindings":bindings,"remove_default":[]}}),
 	)
 }
 fn model() -> Entry {
@@ -326,9 +326,7 @@ async fn a_dependency_withdrawn_in_the_same_request_is_unapproved() {
 #[rstest]
 #[tokio::test]
 async fn context_recovery_needs_no_separate_model_approval() {
-	let mut agent = agent("model", &[]);
-	agent.config["context_policy"] = json!({"version":"context-recovery/1", "summary":{}});
-	let mut fixture = Fixture::new(vec![agent, model()]);
+	let mut fixture = Fixture::new(vec![agent("model", &[]), model()]);
 	fixture.approved.insert(("model".into(), "1.0.0".into()));
 	assert!(
 		approve(&mut fixture, &[approval("agent", true)])
@@ -519,4 +517,30 @@ async fn deployment_scope_is_rejected_without_atomic_node_orchestration() {
 		matches!(approve(&mut fixture, &[item]).await, Err(Error::Invalid(message)) if message == "CATALOG_DEPLOYMENT_SCOPE_UNAVAILABLE")
 	);
 	assert!(fixture.writes.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_reviewed_closure_can_exceed_the_direct_batch_limit() {
+	let definitions: Vec<_> = (0..129)
+		.map(|index| {
+			let mut entry = model();
+			entry.id = format!("review-model-{index}");
+			entry
+		})
+		.collect();
+	let decisions: Vec<_> = definitions
+		.iter()
+		.map(|entry| approval(&entry.id, true))
+		.collect();
+	let mut scope = Fixture::new(definitions);
+	assert!(
+		matches!(approve(&mut scope,&decisions).await, Err(Error::Invalid(code)) if code == "CATALOG_APPROVALS_BOUNDS")
+	);
+	assert!(scope.writes.is_empty());
+	let bindings =
+		approve_reviewed_with_satisfied(&mut scope, &decisions, &BTreeSet::new(), &BTreeSet::new())
+			.await
+			.unwrap();
+	assert_eq!(bindings.len(), 129);
 }

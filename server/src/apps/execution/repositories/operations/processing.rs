@@ -2,7 +2,12 @@
 use super::reconciliation::Repository;
 use crate::Result as NativeResult;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use aidash_application::{Result, ports::capabilities::processing::OperationProcessingRepository};
+use aidash_application::{
+	Result,
+	ports::capabilities::{
+		pod_usage::PodUsageRepository, processing::OperationProcessingRepository,
+	},
+};
 use aidash_domain::capabilities::operations::processing::Receipt;
 use async_trait::async_trait;
 use reinhardt::query::{
@@ -17,12 +22,17 @@ const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 #[async_trait]
 impl OperationProcessingRepository for Repository<'_> {
+	fn pod_usage(&self) -> Option<&dyn PodUsageRepository> {
+		let usage: &dyn PodUsageRepository = self;
+		self.store.capabilities.0.runner.is_some().then_some(usage)
+	}
+
 	async fn begin_receipt_output(
 		&self,
 		receipt: &Receipt,
 	) -> Result<Box<dyn aidash_application::ports::capabilities::processing::ReceiptOutputScope + '_>>
 	{
-		super::receipt_output::begin(self.store, receipt)
+		super::stopped_logs::begin(self.store, receipt)
 			.await
 			.map_err(Into::into)
 	}

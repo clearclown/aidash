@@ -64,6 +64,32 @@ pub async fn live_ticket(
 	)
 }
 
+/// `POST /api/human-requests/{id}/handover`: the one-time ticket URL of the
+/// Agent Browser's screen for a Browser Handover.
+#[post(
+	"/api/human-requests/{id}/handover",
+	name = "!core_human_request_handover",
+	auth = "protected"
+)]
+pub async fn handover_ticket(
+	#[inject] service: Depends<CapabilitiesManagement>,
+	#[inject] actor: Actor,
+	request: Request,
+	Path(id): Path<Uuid>,
+) -> ViewResult<Response> {
+	let origin = request
+		.headers
+		.get("origin")
+		.and_then(|value| value.to_str().ok())
+		.map(str::to_owned)
+		.unwrap_or_else(|| service.runtime.config.dashboard_origin.clone());
+	crate::http::json(
+		api::handover_ticket(service.runtime.clone(), actor, id, origin)
+			.await
+			.map(PreviewTicket::from),
+	)
+}
+
 #[get(
 	"/api/preview-limits/{tenant}",
 	name = "!core_preview_limits",

@@ -1,6 +1,6 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
-use crate::egress_tests::{settings, tenant_roots};
+use crate::{egress_tests::settings, tenant_roots};
 use aidash_application::egress::Admission;
 use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget};
 
@@ -139,6 +139,7 @@ impl ScopeAuthority for Authority {
 			request: Uuid::new_v4(),
 			service: service.into(),
 			definition: aidash_domain::egress::ExternalService {
+				oauth_connection: None,
 				base_url: "https://maps.example/".into(),
 				methods: vec!["GET".into()],
 				secret: None,
@@ -160,6 +161,7 @@ impl ScopeAuthority for Authority {
 fn admitted(outcome: ExternalAdmission) -> Admission {
 	match outcome {
 		ExternalAdmission::Admitted(admission) => *admission,
+		ExternalAdmission::Reconnect { resource } => panic!("Reconnect {resource}"),
 		ExternalAdmission::Refused(refusal) => panic!("refused: {refusal:?}"),
 	}
 }
@@ -304,7 +306,7 @@ impl BudgetRig {
 				"agent",
 				"traffic-agent",
 				serde_json::json!({
-					"schema_version": 1, "model": {"id": "traffic-model", "version": "1.0.0"},
+					"model": {"id": "traffic-model", "version": "1.0.0"},
 					"instructions": "Test traffic accounting", "bindings": [], "remove_default": [],
 				}),
 			),
@@ -338,8 +340,10 @@ impl BudgetRig {
 						title: title.into(),
 						description: "Traffic budget".into(),
 						requirements: serde_json::json!({}),
+						goal: None,
 						dependencies: vec![],
 						parent_id: None,
+						task_model: None,
 					},
 					"alice",
 					None,
@@ -527,12 +531,16 @@ async fn reversing_connection_accounting_restores_the_scoped_receipt_table(
 		.get_migration("execution", "0166_scope_connection_debits")
 		.await
 		.unwrap();
+	let plugin_data_bounds = source
+		.get_migration("execution", "0187_plugin_data_file_count")
+		.await
+		.unwrap();
 	let owner = database.owner_connection.clone();
 	let history = source.all_migrations().await.unwrap();
 	let mut executor =
 		DatabaseMigrationExecutor::new(owner.clone()).with_migration_history(history.clone());
 	executor
-		.rollback_migrations(std::slice::from_ref(&migration))
+		.rollback_migrations(&[migration, plugin_data_bounds])
 		.await
 		.unwrap();
 	let sql = owner.into_postgres().unwrap();
@@ -1136,6 +1144,7 @@ async fn insert_space(
 ) -> Uuid {
 	let now = Utc::now();
 	let space = aidash_domain::scratch::ScratchSpace {
+		is_default: false,
 		id: Uuid::new_v4(),
 		node: tenant_roots::fixture_node_name(tenant),
 		name: "scope".to_owned(),
@@ -1143,6 +1152,7 @@ async fn insert_space(
 		state: aidash_domain::scratch::ScratchState::Active,
 		revision: 0,
 		wipe_generation: 0,
+		wipe_completed_generation: 0,
 		settings,
 		members: Default::default(),
 		created_at: now,
@@ -1193,19 +1203,31 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 		..Default::default()
 	};
 	chosen.allowed_hosts = aidash_domain::scratch::HostAllowlist::Hosts(
-		["registry.npmjs.org", "not-allowed-by-the-tenant.example"]
+		["registry.npmjs.org", "api.x.com"]
 			.map(str::to_owned)
 			.into(),
 	);
 	let space = insert_space(&federation, "acme", chosen).await;
-	let policy = federation.config.scratch_policy.clone();
+	let run_id = Uuid::new_v4();
+	let mut policy = federation.config.scratch_policy.clone();
+	let default_authority =
+		ScratchAuthority::with_key(federation.store.clone(), policy.clone(), KEY);
+	let credential = default_authority.credential("acme", space, run_id).unwrap();
+	let default_scope = default_authority.authenticate(&credential).await.unwrap();
+	assert!(
+		default_scope
+			.allowed_hosts
+			.permits("api.x.com", default_scope.operator_allows_all)
+	);
+
+	policy
+		.tenant_hosts
+		.insert("acme".into(), vec!["registry.npmjs.org".into()]);
 	let authority = Arc::new(ScratchAuthority::with_key(
 		federation.store.clone(),
 		policy,
 		KEY,
 	));
-	let run_id = Uuid::new_v4();
-	let credential = authority.credential("acme", space, run_id).unwrap();
 	let durable = DurableScopes::new(federation.store.clone(), authority.clone());
 
 	let resolved = durable.resolve(&credential).await.unwrap();
@@ -1286,6 +1308,98 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 	delete_space(&federation, "acme", space).await;
 	assert!(matches!(
 		durable.resolve(&other).await,
+		Err(aidash_application::Error::Unauthorized)
+	));
+}
+
+/// The Agent Browser's credential reaches any host the Tenant may choose, while
+/// the Run credential keeps the Scratch Space's own list, and the Deployment's
+/// all-hosts switch and the Tenant's host list still win (ADR 0154, ADR 0163).
+#[rstest::rstest]
+#[tokio::test]
+#[timeout(std::time::Duration::from_secs(180))]
+async fn the_browser_credential_reaches_every_host_the_tenant_may_choose(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
+	let settings = settings::settings_for(&database.url);
+	let federation = crate::bootstrap::initialize(&context, &settings, database.connection.clone())
+		.await
+		.unwrap();
+	tenant_roots::tenant_root(&federation, "acme").await;
+	let chosen = aidash_domain::scratch::ScratchSettings {
+		allowed_hosts: aidash_domain::scratch::HostAllowlist::Hosts(
+			["registry.npmjs.org"].map(str::to_owned).into(),
+		),
+		..Default::default()
+	};
+	let space = insert_space(&federation, "acme", chosen).await;
+	let run = Uuid::new_v4();
+	let reach = |scope: &ScopeSettings, host: &str| {
+		scope.allowed_hosts.permits(host, scope.operator_allows_all)
+	};
+	let durable_for = |policy| {
+		let authority = Arc::new(ScratchAuthority::with_key(
+			federation.store.clone(),
+			policy,
+			KEY,
+		));
+		(
+			authority.clone(),
+			DurableScopes::new(federation.store.clone(), authority),
+		)
+	};
+
+	let (authority, durable) = durable_for(federation.config.scratch_policy.clone());
+	let browser = authority.browser_credential("acme", space, run).unwrap();
+	let run_credential = authority.credential("acme", space, run).unwrap();
+	let resolved = durable.resolve(&browser).await.unwrap();
+	assert_eq!(resolved.run_id, Some(run));
+	assert!(reach(&resolved, "example.org"), "any host for the browser");
+	assert!(
+		durable
+			.check_active(&resolved, &browser)
+			.await
+			.map(|current| reach(&current, "example.org"))
+			.unwrap()
+	);
+	let narrow = durable.resolve(&run_credential).await.unwrap();
+	assert!(reach(&narrow, "registry.npmjs.org"));
+	assert!(
+		!reach(&narrow, "example.org"),
+		"the Run credential is unchanged"
+	);
+
+	// The Deployment turned all hosts off: the browser has no more than the Space.
+	let mut off = federation.config.scratch_policy.clone();
+	off.ceilings.all_hosts_allowed = false;
+	let (authority, durable) = durable_for(off);
+	let browser = authority.browser_credential("acme", space, run).unwrap();
+	let resolved = durable.resolve(&browser).await.unwrap();
+	assert!(!reach(&resolved, "example.org"));
+	assert!(reach(&resolved, "registry.npmjs.org"));
+
+	// An explicit Tenant host list does the same.
+	let mut listed = federation.config.scratch_policy.clone();
+	listed
+		.tenant_hosts
+		.insert("acme".into(), vec!["registry.npmjs.org".into()]);
+	let (authority, durable) = durable_for(listed);
+	let browser = authority.browser_credential("acme", space, run).unwrap();
+	let resolved = durable.resolve(&browser).await.unwrap();
+	assert!(!reach(&resolved, "example.org"));
+
+	// Another key's credential is refused.
+	let foreign = ScratchAuthority::with_key(
+		federation.store.clone(),
+		federation.config.scratch_policy.clone(),
+		"another-key",
+	)
+	.browser_credential("acme", space, run)
+	.unwrap();
+	assert!(matches!(
+		durable.resolve(&foreign).await,
 		Err(aidash_application::Error::Unauthorized)
 	));
 }

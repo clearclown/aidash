@@ -1,0 +1,255 @@
+//! Tenant-scoped upload rows. Every read names the Tenant and the person who
+//! started the upload, so one person never sees another's upload.
+use crate::Result;
+use reinhardt::db::{
+	backends::TransactionExecutor,
+	orm::{QueryRow, execution::convert_values},
+};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SelectStatement, SimpleExpr, Value,
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use uuid::Uuid;
+
+pub(super) const UPLOADS: &str = "core_tus_uploads";
+pub(super) const PARTS: &str = "core_tus_upload_parts";
+
+pub(super) fn col(name: &str) -> Expr {
+	Expr::col(Alias::new(name))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct Row {
+	pub id: Uuid,
+	pub length: i64,
+	pub received: i64,
+	pub filename: String,
+	pub media_type: String,
+	pub sha256: String,
+	pub digest: Option<String>,
+	pub claim: Option<String>,
+	pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct Part {
+	pub offset: i64,
+	pub size: i64,
+	pub digest: String,
+}
+
+pub(super) async fn rows<T: DeserializeOwned>(
+	tx: &mut dyn TransactionExecutor,
+	query: &SelectStatement,
+) -> Result<Vec<T>> {
+	let (sql, values) = query.build(PostgresQueryBuilder);
+	tx.fetch_all(&sql, convert_values(values))
+		.await?
+		.into_iter()
+		.map(|row| serde_json::from_value(QueryRow::from_backend_row(row).data).map_err(Into::into))
+		.collect()
+}
+
+pub(super) async fn insert<const N: usize>(
+	tx: &mut dyn TransactionExecutor,
+	table: &str,
+	columns: [&str; N],
+	values: [Value; N],
+) -> Result<()> {
+	let (sql, values) = Query::insert()
+		.into_table(Alias::new(table))
+		.columns(columns.map(Alias::new))
+		.values_panic(values)
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	Ok(())
+}
+
+/// The person's upload, locked against a concurrent request for it. `None`
+/// also when another transaction holds it: nobody waits behind an assembly.
+pub(super) async fn locked(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	owner: &str,
+	id: Uuid,
+) -> Result<Option<Row>> {
+	let query = Query::select()
+		.expr(Expr::cust("*"))
+		.from(Alias::new(UPLOADS))
+		.and_where(col("tenant").eq(Expr::value(tenant)))
+		.and_where(col("owner").eq(Expr::value(owner)))
+		.and_where(col("id").eq(Expr::value(id)))
+		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::SkipLocked)
+		.to_owned();
+	Ok(rows::<Row>(tx, &query).await?.pop())
+}
+
+/// An upload of the Tenant to assemble, locked for the assembly's whole
+/// transaction. `None` when it is gone or another transaction holds it.
+pub(super) async fn assembling(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+) -> Result<Option<Row>> {
+	let query = Query::select()
+		.expr(Expr::cust("*"))
+		.from(Alias::new(UPLOADS))
+		.and_where(col("tenant").eq(Expr::value(tenant)))
+		.and_where(col("id").eq(Expr::value(id)))
+		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::SkipLocked)
+		.to_owned();
+	Ok(rows::<Row>(tx, &query).await?.pop())
+}
+
+/// An upload as it is now, without a lock; with `owner`, only that person's.
+pub(super) async fn peek(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	owner: Option<&str>,
+	id: Uuid,
+) -> Result<Option<Row>> {
+	let mut query = Query::select();
+	query
+		.expr(Expr::cust("*"))
+		.from(Alias::new(UPLOADS))
+		.and_where(col("tenant").eq(Expr::value(tenant)))
+		.and_where(col("id").eq(Expr::value(id)));
+	if let Some(owner) = owner {
+		query.and_where(col("owner").eq(Expr::value(owner)));
+	}
+	Ok(rows::<Row>(tx, &query).await?.pop())
+}
+
+/// Takes the Tenant's assembly turn until the transaction ends, without
+/// waiting: `false` while another assembly of the Tenant holds it.
+pub(super) async fn assembly_turn(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<bool> {
+	#[derive(Deserialize)]
+	struct Turn {
+		taken: bool,
+	}
+	let query = Query::select()
+		.expr_as(
+			SimpleExpr::CustomWithExpr(
+				"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
+				vec![Expr::value(format!("core-upload-assembly:{tenant}")).into()],
+			),
+			Alias::new("taken"),
+		)
+		.to_owned();
+	Ok(rows::<Turn>(tx, &query)
+		.await?
+		.pop()
+		.is_some_and(|turn| turn.taken))
+}
+
+pub(super) async fn parts(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	upload: Uuid,
+) -> Result<Vec<Part>> {
+	let query = Query::select()
+		.columns([
+			Alias::new("offset"),
+			Alias::new("size"),
+			Alias::new("digest"),
+		])
+		.from(Alias::new(PARTS))
+		.and_where(col("tenant").eq(Expr::value(tenant)))
+		.and_where(col("upload_id").eq(Expr::value(upload)))
+		.order_by(Alias::new("offset"), Order::Asc)
+		.to_owned();
+	rows(tx, &query).await
+}
+
+pub(super) async fn update(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+	values: impl IntoIterator<Item = (&'static str, SimpleExpr)>,
+) -> Result<()> {
+	let mut query = Query::update();
+	query
+		.table(Alias::new(UPLOADS))
+		.and_where(col("tenant").eq(Expr::value(tenant)))
+		.and_where(col("id").eq(Expr::value(id)));
+	for (key, value) in values {
+		query.value_expr(Alias::new(key), value);
+	}
+	let (sql, values) = query.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	Ok(())
+}
+
+pub(super) async fn delete(
+	tx: &mut dyn TransactionExecutor,
+	table: &str,
+	tenant: &str,
+	condition: SimpleExpr,
+) -> Result<()> {
+	let (sql, values) = Query::delete()
+		.from_table(Alias::new(table))
+		.and_where(col("tenant").eq(Expr::value(tenant)))
+		.and_where(condition)
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	Ok(())
+}
+
+/// Of this upload's part digests, those that nothing but this upload's own
+/// parts names: the blobs collection frees once the parts go.
+pub(super) async fn freed_by_parts(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	upload: Uuid,
+) -> Result<Vec<Part>> {
+	let part = |column: &str| Expr::col((Alias::new(PARTS), Alias::new(column)));
+	let mut query = Query::select();
+	query
+		.columns([
+			(Alias::new(PARTS), Alias::new("offset")),
+			(Alias::new(PARTS), Alias::new("size")),
+			(Alias::new(PARTS), Alias::new("digest")),
+		])
+		.from(Alias::new(PARTS))
+		.and_where(part("tenant").eq(Expr::value(tenant)))
+		.and_where(part("upload_id").eq(Expr::value(upload)));
+	for table in crate::apps::execution::repositories::reclamation::BLOB_OWNERS {
+		let mut owner = Query::select();
+		owner
+			.expr(Expr::value(1))
+			.from_as(Alias::new(table), Alias::new("owner"))
+			.and_where(
+				Expr::col((Alias::new("owner"), Alias::new("tenant")))
+					.equals((Alias::new(PARTS), Alias::new("tenant"))),
+			)
+			.and_where(
+				Expr::col((Alias::new("owner"), Alias::new("digest")))
+					.equals((Alias::new(PARTS), Alias::new("digest"))),
+			);
+		if table == PARTS {
+			owner.and_where(
+				Expr::col((Alias::new("owner"), Alias::new("upload_id"))).ne(Expr::value(upload)),
+			);
+		}
+		query.and_where(Expr::not_exists(owner));
+	}
+	rows(tx, &query).await
+}
+
+/// Whether the Tenant already stores a blob with this digest.
+pub(super) async fn blob_exists(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	digest: &str,
+) -> Result<bool> {
+	let query = Query::select()
+		.column(Alias::new("digest"))
+		.from(Alias::new("core_blobs"))
+		.and_where(col("tenant").eq(Expr::value(tenant)))
+		.and_where(col("digest").eq(Expr::value(digest)))
+		.to_owned();
+	Ok(!rows::<serde_json::Value>(tx, &query).await?.is_empty())
+}

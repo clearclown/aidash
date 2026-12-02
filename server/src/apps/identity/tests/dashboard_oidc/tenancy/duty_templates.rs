@@ -35,7 +35,7 @@ impl Fixture {
 			(
 				"agent",
 				"reporter",
-				json!({"schema_version":1,"model":{"id":"reporter-model","version":"1.0.0"},"instructions":"Report","bindings":[],"remove_default":[]}),
+				json!({"model":{"id":"reporter-model","version":"1.0.0"},"instructions":"Report","bindings":[],"remove_default":[]}),
 			),
 		] {
 			let entry: aidash_server::registry::Entry = serde_json::from_value(json!({"id":key,"version":"1.0.0","kind":kind,"name":{"en":key},"description":{"en":"Duty template fixture"},"schema":{},"config":config})).unwrap();
@@ -255,7 +255,7 @@ async fn a_published_duty_installs_as_the_installers_own_duty(
 		.bob(
 			"POST",
 			&format!("/api/threads/{own_thread}/delete"),
-			json!({"idempotency_key": Uuid::new_v4(), "files": []}),
+			json!({"idempotency_key": Uuid::new_v4()}),
 		)
 		.await;
 	assert_eq!(status, 200, "{deleted}");

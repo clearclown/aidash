@@ -289,7 +289,8 @@ refusals are being answered at once; then it is dropped. Both are counted in
 
 The chart renders `<release>-preview-sandbox` in `execution.sandboxNamespace`:
 only the gateway Pods of this release may reach an Execution Pod, and only on
-`preview.podPort` (the port a Live preview declares; W6 sets it). Without a
+`preview.podPort` (the port a Live preview declares; W6 sets it) and
+`preview.handoverPort` (default 6080, the Agent Browser's handover screen). Without a
 preview domain the dashboard reports Previews unavailable and opens no HTML or
 PDF File previews. See
 [File previews and Retained versions](../../../docs/file-previews-and-retained-versions.md)

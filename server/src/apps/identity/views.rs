@@ -33,6 +33,7 @@ pub mod provenance;
 pub mod state_management;
 
 pub mod desktop;
+pub mod mcp_oauth;
 
 pub mod provider_credentials;
 pub mod tenant_secrets;
@@ -55,3 +56,6 @@ pub(crate) mod org_chart;
 pub(crate) mod standing_instructions;
 
 pub mod oauth_connections;
+
+pub(crate) mod embedding_settings;
+pub mod site_signins;

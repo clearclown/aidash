@@ -169,7 +169,6 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 		("GET", "/api/dashboard/registrations", 1 << 20),
 		("POST", "/api/transactions", 1 << 20),
 		("POST", "/api/threads", 1 << 20),
-		("POST", "/api/references/uploads", 6 << 20),
 	] {
 		let response = http_client
 			.request(method.parse().unwrap(), app.url(path))
@@ -182,10 +181,19 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 		assert_eq!(response.status(), 413, "{method} {path}");
 		assert!(response.headers().contains_key("x-request-id"));
 	}
-	for (path, limit) in [
-		("/api/threads", 1 << 20),
-		("/api/references/uploads", 6 << 20),
-	] {
+	// One tus part (ADR 0168) may carry 16 MiB, and no more. This fixture
+	// serves without the production admission hook, so the native listener
+	// refuses the body before the Gateway sees it.
+	let part = http_client
+		.patch(app.url("/api/uploads/00000000-0000-0000-0000-000000000001"))
+		.bearer_auth("deployment-administrator-execution-fixture")
+		.header(http::header::CONTENT_LENGTH, ((16 << 20) + 1).to_string())
+		.body(vec![b' '; (16 << 20) + 1])
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(part.status(), 413);
+	for (path, limit) in [("/api/threads", 1 << 20), ("/api/references", 1 << 20)] {
 		let body = reqwest::Body::wrap_stream(futures_util::stream::iter([
 			Ok::<_, std::io::Error>(Bytes::from(vec![b' '; limit])),
 			Ok(Bytes::from_static(b"{}")),

@@ -35,7 +35,7 @@ async fn seed_executor(f: &aidash_server::federation::Federation) {
 	f.registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), serde_json::from_value(json!({
 		"id":"executor","version":"1.0.0","kind":"agent",
 		"name":{"en":"Executor"},"description":{"en":"Run codec fixture"},
-		"config":{"schema_version":1,"model":{"id":"test-model","version":"1.0.0"},"instructions":"Test persisted state","bindings":[],"remove_default":[]}
+		"config":{"model":{"id":"test-model","version":"1.0.0"},"instructions":"Test persisted state","bindings":[],"remove_default":[]}
 	})).unwrap()).await.unwrap();
 }
 
@@ -197,6 +197,133 @@ async fn update_run_state(
 	.map(|_| ())
 }
 
+/// #1242: `wire_api` (ADR 0103), `reasoning_passback` (#942) and
+/// `provider_max_output_tokens` are ModelConfig fields, so PostgreSQL must
+/// admit them with values the domain accepts and refuse any other value.
+#[rstest::rstest]
+#[tokio::test]
+async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_limit(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	// Arrange
+	let (f, _url, _schema) = fixture.parts();
+	let pool = f.store.pool.fixture_driver();
+	let good = serde_json::to_value(model()).unwrap();
+	let accepted = [
+		("wire_api", json!("responses")),
+		("wire_api", json!("chat")),
+		("reasoning_passback", json!(false)),
+		("reasoning_passback", json!(true)),
+		("provider_max_output_tokens", json!(1)),
+		("provider_max_output_tokens", json!(4_294_967_295_u64)),
+		("provider_max_output_tokens", Value::Null),
+	];
+	let refused = [
+		("wire_api", json!("completions"), "registry_model_wire_api"),
+		("wire_api", json!(true), "registry_model_wire_api"),
+		(
+			"reasoning_passback",
+			json!("false"),
+			"registry_model_reasoning_passback",
+		),
+		(
+			"reasoning_passback",
+			json!(0),
+			"registry_model_reasoning_passback",
+		),
+		(
+			"provider_max_output_tokens",
+			json!(0),
+			"registry_model_provider_max_output_tokens",
+		),
+		(
+			"provider_max_output_tokens",
+			json!(-1),
+			"registry_model_provider_max_output_tokens",
+		),
+		(
+			"provider_max_output_tokens",
+			json!(4096.5),
+			"registry_model_provider_max_output_tokens",
+		),
+		(
+			"provider_max_output_tokens",
+			json!(4_294_967_296_u64),
+			"registry_model_provider_max_output_tokens",
+		),
+		(
+			"provider_max_output_tokens",
+			json!("4096"),
+			"registry_model_provider_max_output_tokens",
+		),
+	];
+
+	// Act / Assert: each admitted value is stored under its own version.
+	for (index, (field, value)) in accepted.into_iter().enumerate() {
+		let mut entry = good.clone();
+		entry["version"] = json!(format!("1.1.{index}"));
+		entry["config"][field] = value.clone();
+		insert_entry(pool, &entry)
+			.await
+			.unwrap_or_else(|error| panic!("{field} = {value} must be admitted: {error}"));
+	}
+	for (index, (field, value, constraint)) in refused.into_iter().enumerate() {
+		let mut entry = good.clone();
+		entry["version"] = json!(format!("1.2.{index}"));
+		entry["config"][field] = value;
+		check_rejected(insert_entry(pool, &entry).await, constraint);
+	}
+	// All three together, as an OpenRouter Responses model declares them.
+	let mut combined = good.clone();
+	combined["version"] = json!("1.3.0");
+	combined["config"]["wire_api"] = json!("responses");
+	combined["config"]["reasoning_passback"] = json!(false);
+	combined["config"]["provider_max_output_tokens"] = json!(128_000);
+	insert_entry(pool, &combined).await.unwrap();
+}
+
+/// #1242: reversing registry 0096 as the migration owner, whom row-level
+/// security binds, must see every Tenant's models. A stored `wire_api` refuses
+/// the rollback with SQLSTATE 55000 and its hint, not a raw CheckViolation.
+#[rstest::rstest]
+#[tokio::test]
+async fn reversing_model_config_keys_refuses_stored_wire_api_as_the_owner(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	// Arrange: a Tenant's model declares wire_api.
+	let (f, _url, _schema) = fixture.parts();
+	let pool = f.store.pool.fixture_driver();
+	let mut entry = serde_json::to_value(model()).unwrap();
+	entry["config"]["wire_api"] = json!("responses");
+	insert_entry(pool, &entry).await.unwrap();
+	let owner = sqlx::PgPool::connect(fixture.owner_url()).await.unwrap();
+	let mut tx = owner.begin().await.unwrap();
+
+	// Act: the reverse SQL runs in one transaction, as the atomic migration does.
+	let error = sqlx::raw_sql(include_str!(
+		"../../../../migrations/registry/sql/backward/0096_model_config_keys.sql"
+	))
+	.execute(&mut *tx)
+	.await
+	.unwrap_err();
+	tx.rollback().await.unwrap();
+	owner.close().await;
+
+	// Assert: the guard counted the row and refused before any DDL ran.
+	let error = error.as_database_error().expect("a database error");
+	assert_eq!(error.code().as_deref(), Some("55000"), "{error}");
+	assert!(
+		error
+			.message()
+			.starts_with("registry 0096_model_config_keys cannot be reversed: 1 Definitions"),
+		"{error}"
+	);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn registry_constraints_reject_invalid_models_without_application_validation(
@@ -354,8 +481,10 @@ async fn thread_task_and_run_constraints_preserve_local_and_remote_boundaries(
 		.await
 		.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
+		goal: None,
 		requirements: json!({}),
 		dependencies: vec![],
 		parent_id: None,
@@ -468,52 +597,6 @@ async fn thread_task_and_run_constraints_preserve_local_and_remote_boundaries(
 		result.as_database_error().unwrap().constraint(),
 		Some("tasks_parent_thread")
 	);
-	let artifact = Query::insert()
-		.into_table(Alias::new("artifacts"))
-		.columns(
-			[
-				"id",
-				"thread_id",
-				"task_id",
-				"kind",
-				"name",
-				"content",
-				"created_by",
-				"idempotency_key",
-				"tenant",
-			]
-			.map(Alias::new),
-		)
-		.from_subquery(
-			Query::select()
-				.expr(Expr::cust("gen_random_uuid()"))
-				.expr(Expr::cust("$1"))
-				.expr(Expr::cust("$2"))
-				.expr(Expr::value("text"))
-				.expr(Expr::value("Result"))
-				.expr(Expr::cust("'{}'::jsonb"))
-				.expr(Expr::value("human"))
-				.expr(Expr::value("artifact-key"))
-				.expr(Expr::value("acme"))
-				.to_owned(),
-		)
-		.to_string(PostgresQueryBuilder);
-	let error = sqlx::query(&artifact)
-		.bind(other.id)
-		.bind(task.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap_err();
-	assert_eq!(
-		error.as_database_error().unwrap().constraint(),
-		Some("artifacts_task_thread")
-	);
-	sqlx::query(&artifact)
-		.bind(thread.id)
-		.bind(task.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
 	// Remote runs are allowed even if their thread/task only exist at their home node.
 	let mut remote = task.clone();
 	remote.id = uuid::Uuid::new_v4();
@@ -605,8 +688,10 @@ async fn nonblank_constraints_match_rust_unicode_whitespace(
 			&ACME,
 			thread.id,
 			&NewTask {
+				task_model: None,
 				title: "Task".into(),
 				description: "Work".into(),
+				goal: None,
 				requirements: json!({}),
 				dependencies: vec![],
 				parent_id: None,
@@ -668,7 +753,7 @@ async fn nonblank_constraints_match_rust_unicode_whitespace(
 				entry["config"]["model_id"] = json!(content);
 			} else {
 				entry["config"] = if kind == "agent" {
-					json!({"instructions":content, "model":{"id":"test-model", "version":"1.0.0"},"schema_version":1,"bindings":[],"remove_default":[]})
+					json!({"instructions":content, "model":{"id":"test-model", "version":"1.0.0"},"bindings":[],"remove_default":[]})
 				} else {
 					json!({"instructions":content})
 				};
@@ -787,7 +872,7 @@ async fn registry_json_shapes_remain_deserializable(
 			"registry_metadata_shape",
 		);
 	}
-	for field in ["capabilities", "tags", "languages", "skills"] {
+	for field in ["capabilities", "tags", "languages"] {
 		for invalid in [
 			json!(7),
 			Value::Null,
@@ -810,7 +895,7 @@ async fn registry_json_shapes_remain_deserializable(
 		insert_entry(f.store.pool.fixture_driver(), &unknown).await,
 		"registry_metadata_shape",
 	);
-	for field in ["capabilities", "tags", "languages", "skills"] {
+	for field in ["capabilities", "tags", "languages"] {
 		unknown.as_object_mut().unwrap().remove(field);
 	}
 	unknown.as_object_mut().unwrap().remove("unexpected");
@@ -830,7 +915,7 @@ async fn registry_json_shapes_remain_deserializable(
 	);
 	let mut full = good;
 	full["id"] = json!("full");
-	for field in ["capabilities", "tags", "languages", "skills"] {
+	for field in ["capabilities", "tags", "languages"] {
 		full[field] = json!(["one", "two"]);
 	}
 	insert_entry(f.store.pool.fixture_driver(), &full)
@@ -882,15 +967,24 @@ async fn model_and_agent_configs_reject_unusable_shapes(
 	let mut agent = good.clone();
 	agent["id"] = json!("agent");
 	agent["kind"] = json!("agent");
-	agent["config"] =
-		json!({"schema_version":1,"bindings":[],"remove_default":[],"instructions":"Work"});
-	check_rejected(
-		insert_entry(f.store.pool.fixture_driver(), &agent).await,
-		"registry_agent_config",
-	);
+	agent["config"] = json!({"bindings":[],"remove_default":[],"instructions":"Work"});
 	insert_entry(f.store.pool.fixture_driver(), &good)
 		.await
 		.unwrap();
+	// An Agent may omit its model, or name none, and use the Task Model (#1154).
+	for (id, model) in [
+		("modelless-agent", None),
+		("null-model-agent", Some(Value::Null)),
+	] {
+		let mut modelless = agent.clone();
+		modelless["id"] = json!(id);
+		if let Some(model) = model {
+			modelless["config"]["model"] = model;
+		}
+		insert_entry(f.store.pool.fixture_driver(), &modelless)
+			.await
+			.unwrap();
+	}
 	let mut other_kind = serde_json::to_value(model()).unwrap();
 	other_kind["id"] = json!("not-a-model");
 	other_kind["kind"] = json!("tool");
@@ -906,7 +1000,6 @@ async fn model_and_agent_configs_reject_unusable_shapes(
 		.await
 		.unwrap();
 	for invalid in [
-		Value::Null,
 		json!([]),
 		json!({}),
 		json!({"id":"m"}),
@@ -947,30 +1040,24 @@ async fn model_and_agent_configs_reject_unusable_shapes(
 			"registry_agent_config",
 		);
 	}
-	let mut fractional_steps = agent.clone();
-	fractional_steps["config"]["max_steps"] = json!(1.0);
-	check_rejected(
-		insert_entry(f.store.pool.fixture_driver(), &fractional_steps).await,
-		"registry_agent_config",
-	);
-	let mut integer_steps = agent.clone();
-	integer_steps["id"] = json!("integer-agent");
-	integer_steps["config"]["max_steps"] = json!(1);
-	let _: aidash_server::registry::AgentConfig =
-		serde_json::from_value(integer_steps["config"].clone()).unwrap();
-	insert_entry(f.store.pool.fixture_driver(), &integer_steps)
-		.await
-		.unwrap();
+	// Retired Agent fields are refused, whatever their value (#1019).
+	for (field, retired) in [
+		("schema_version", json!(1)),
+		("max_steps", json!(1)),
+		("tool_parallelism", json!(4)),
+		("cluster", json!({"id":"team","version":"1.0.0"})),
+	] {
+		let mut malformed = agent.clone();
+		malformed["id"] = json!(format!("retired-{field}"));
+		malformed["config"][field] = retired;
+		check_rejected(
+			insert_entry(f.store.pool.fixture_driver(), &malformed).await,
+			"registry_agent_config",
+		);
+	}
 	let _: aidash_server::registry::AgentConfig =
 		serde_json::from_value(agent["config"].clone()).unwrap();
 	insert_entry(f.store.pool.fixture_driver(), &agent)
-		.await
-		.unwrap();
-	let mut cluster = serde_json::to_value(model()).unwrap();
-	cluster["id"] = json!("test-cluster");
-	cluster["kind"] = json!("cluster");
-	cluster["config"] = json!({"coordinator":{"id":"agent","version":"1.0.0"}});
-	insert_entry(f.store.pool.fixture_driver(), &cluster)
 		.await
 		.unwrap();
 	let mut linked_agent_config = agent["config"].clone();
@@ -1119,34 +1206,37 @@ async fn tool_configs_reject_undecodable_shapes(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn the_decider_kind_replaces_compactors_and_embedding_configs_reject_undecodable_shapes(
+async fn retired_kinds_and_undecodable_embedding_configs_are_rejected(
 	#[future(awt)]
 	#[from(common::runtime)]
 	fixture: common::RuntimeFixture,
 ) {
 	let (f, url, schema) = fixture.parts();
 	let mut entry = serde_json::to_value(model()).unwrap();
-	// The compactor kind is gone; approval Deciders remain valid Registry entries.
-	entry["id"] = json!("compactor");
-	entry["kind"] = json!("compactor");
-	entry["config"] = json!({"provider_credential":"openrouter","model":"typesafe/jev-1.13"});
-	check_rejected(
-		insert_entry(f.store.pool.fixture_driver(), &entry).await,
-		"registry_kind_check",
-	);
-	entry["id"] = json!("decider");
-	entry["kind"] = json!("decider");
-	entry["config"] = json!({"hook":"compaction"});
-	check_rejected(
-		insert_entry(f.store.pool.fixture_driver(), &entry).await,
-		"registry_no_compaction_decider",
-	);
-	entry["config"] = aidash_application::registry::system::approval_decider()
-		.unwrap()
-		.config;
-	insert_entry(f.store.pool.fixture_driver(), &entry)
-		.await
-		.unwrap();
+	// Compactors went first; Deciders and the other retired kinds followed (#1019).
+	for (kind, config) in [
+		(
+			"compactor",
+			json!({"provider_credential":"openrouter","model":"typesafe/jev-1.13"}),
+		),
+		(
+			"decider",
+			aidash_application::registry::system::approval_decider()
+				.unwrap()
+				.config,
+		),
+		("memory", json!({})),
+		("reranker", json!({})),
+		("tokenizer", json!({})),
+	] {
+		entry["id"] = json!(kind);
+		entry["kind"] = json!(kind);
+		entry["config"] = config;
+		check_rejected(
+			insert_entry(f.store.pool.fixture_driver(), &entry).await,
+			"registry_active_kind",
+		);
+	}
 
 	entry["id"] = json!("embedding");
 	entry["kind"] = json!("embedding");
@@ -1199,8 +1289,10 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			&ACME,
 			thread.id,
 			&NewTask {
+				task_model: None,
 				title: "Task".into(),
 				description: "Work".into(),
+				goal: None,
 				requirements: json!({}),
 				dependencies: vec![],
 				parent_id: None,
@@ -1240,7 +1332,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			"tasks_content",
 		);
 	}
-	let valid = json!({"kind":null,"query":"text","capability":"code","language":"en","skill":"read","tag":"tag","model":"model"});
+	let valid = json!({"kind":null,"query":"text","capability":"code","language":"en","tag":"tag","model":"model"});
 	let _: aidash_server::registry::Search = serde_json::from_value(valid.clone()).unwrap();
 	update(
 		f.store.pool.fixture_driver(),
@@ -1334,8 +1426,10 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			&ACME,
 			thread.id,
 			&NewTask {
+				task_model: None,
 				title: "Other request task".into(),
 				description: "Work".into(),
+				goal: None,
 				requirements: json!({}),
 				dependencies: vec![],
 				parent_id: None,
@@ -1441,8 +1535,10 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			&ACME,
 			thread.id,
 			&NewTask {
+				task_model: None,
 				title: "Second task".into(),
 				description: "Work".into(),
+				goal: None,
 				requirements: json!({}),
 				dependencies: vec![],
 				parent_id: None,
@@ -1483,8 +1579,10 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			&ACME,
 			thread.id,
 			&NewTask {
+				task_model: None,
 				title: "Third task".into(),
 				description: "Work".into(),
+				goal: None,
 				requirements: json!({}),
 				dependencies: vec![],
 				parent_id: None,
@@ -1891,25 +1989,22 @@ async fn semantic_specs_and_sources_reject_undecodable_records(
 	.await
 	.unwrap();
 	let id = uuid::Uuid::new_v4();
-	for kind in ["artifact", "message"] {
-		for id in [
-			id.to_string(),
-			id.simple().to_string(),
-			id.urn().to_string(),
-			id.braced().to_string(),
-		] {
-			let source = json!({"kind":kind,"id":id});
-			let _: aidash_server::semantic::Source =
-				serde_json::from_value(source.clone()).unwrap();
-			update(
-				f.store.pool.fixture_driver(),
-				"semantic_entries",
-				"source",
-				Expr::value(source),
-			)
-			.await
-			.unwrap();
-		}
+	for id in [
+		id.to_string(),
+		id.simple().to_string(),
+		id.urn().to_string(),
+		id.braced().to_string(),
+	] {
+		let source = json!({"kind":"message","id":id});
+		let _: aidash_server::semantic::Source = serde_json::from_value(source.clone()).unwrap();
+		update(
+			f.store.pool.fixture_driver(),
+			"semantic_entries",
+			"source",
+			Expr::value(source),
+		)
+		.await
+		.unwrap();
 	}
 	update(
 		f.store.pool.fixture_driver(),
@@ -1995,8 +2090,10 @@ async fn concurrent_dependency_changes_cannot_race_target_deletion(
 	common::tenant_scope(&f.store, "acme").await;
 	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
+		goal: None,
 		requirements: json!({}),
 		dependencies: vec![],
 		parent_id: None,
@@ -2074,8 +2171,10 @@ async fn task_parent_cycle_guard_rejects_direct_cycles(
 	common::tenant_scope(&f.store, "acme").await;
 	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
+		goal: None,
 		requirements: json!({}),
 		dependencies: vec![],
 		parent_id: None,
@@ -2124,8 +2223,10 @@ async fn task_dependency_cycles_include_parent_edges(
 	common::tenant_scope(&f.store, "acme").await;
 	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
+		goal: None,
 		requirements: json!({}),
 		dependencies: vec![],
 		parent_id: None,
@@ -2197,8 +2298,10 @@ async fn task_cycle_checks_deduplicate_diamond_reachability(
 	common::tenant_scope(&f.store, "acme").await;
 	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
+		goal: None,
 		requirements: json!({}),
 		dependencies: vec![],
 		parent_id: None,
@@ -2254,8 +2357,10 @@ async fn concurrent_parent_cycle_checks_are_serialized(
 	common::tenant_scope(&f.store, "acme").await;
 	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
+		goal: None,
 		requirements: json!({}),
 		dependencies: vec![],
 		parent_id: None,
@@ -2305,32 +2410,21 @@ async fn concurrent_parent_cycle_checks_are_serialized(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn cluster_and_registry_identity_constraints_match_application_bounds(
+async fn retired_kinds_and_registry_identity_constraints_match_application_bounds(
 	#[future(awt)]
 	#[from(common::runtime)]
 	fixture: common::RuntimeFixture,
 ) {
 	let (f, url, schema) = fixture.parts();
+	// Clusters are no longer a Registry kind (#1019).
 	let mut cluster = serde_json::to_value(model()).unwrap();
 	cluster["id"] = json!("test-cluster");
 	cluster["kind"] = json!("cluster");
-	for config in [
-		json!({}),
-		json!({"coordinator":7}),
-		json!({"coordinator":{"id":"bad id","version":"1.0.0"}}),
-		json!({"coordinator":{"id":"agent","version":"not-semver"}}),
-	] {
-		let mut invalid = cluster.clone();
-		invalid["config"] = config;
-		check_rejected(
-			insert_entry(f.store.pool.fixture_driver(), &invalid).await,
-			"registry_cluster_config",
-		);
-	}
 	cluster["config"] = json!({"coordinator":{"id":"agent","version":"1.2.3+build.01"}});
-	insert_entry(f.store.pool.fixture_driver(), &cluster)
-		.await
-		.unwrap();
+	check_rejected(
+		insert_entry(f.store.pool.fixture_driver(), &cluster).await,
+		"registry_active_kind",
+	);
 
 	let mut build_only = serde_json::to_value(model()).unwrap();
 	build_only["id"] = json!("build-only");
@@ -2352,7 +2446,7 @@ async fn cluster_and_registry_identity_constraints_match_application_bounds(
 	agent["kind"] = json!("agent");
 	agent["config"] = json!({
 		"model":{"id":"test-model","version":"1.0.0"},
-		"instructions":"Work", "schema_version":1,"bindings":[],"remove_default":[]
+		"instructions":"Work","bindings":[],"remove_default":[]
 	});
 	check_rejected(
 		insert_entry(f.store.pool.fixture_driver(), &agent).await,
@@ -2379,8 +2473,10 @@ async fn task_dependencies_enforce_existence_ownership_and_reverse_changes(
 		.await
 		.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
+		goal: None,
 		requirements: json!({}),
 		dependencies: vec![],
 		parent_id: None,
