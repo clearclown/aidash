@@ -48,6 +48,27 @@ fn expired_buckets_never_lock_new_callers_out() {
 	assert_eq!(protection.buckets.lock().unwrap().entries.len(), 1);
 }
 
+#[test]
+fn federation_commands_keep_the_senders_budget_but_other_routes_keep_the_default() {
+	let default = Duration::from_secs(30);
+	assert_eq!(
+		super::response_timeout("/federation/v0.1/scoped/execution/commands", default),
+		aidash_application::federation::authority::HOME_COMMAND_TIMEOUT
+	);
+	// A single-call Home path and a non-Federation route stay at the default.
+	assert_eq!(
+		super::response_timeout("/federation/v0.1/scoped/execution/grants/describe", default),
+		default
+	);
+	assert_eq!(super::response_timeout("/api/tasks/1", default), default);
+	// A deployment that configured a longer deadline keeps it.
+	let longer = Duration::from_secs(120);
+	assert_eq!(
+		super::response_timeout("/federation/v0.1/scoped/execution/commands", longer),
+		longer
+	);
+}
+
 #[tokio::test]
 async fn body_admission_owns_the_request_slot_and_uses_route_limits() {
 	assert_eq!(
