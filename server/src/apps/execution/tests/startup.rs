@@ -10,10 +10,10 @@ use uuid::Uuid;
 #[case::standalone_api_server(true)]
 #[tokio::test]
 async fn native_http_server_initializes_routes_authentication_and_persistence(
-	#[case] standalone: bool,
+	#[case] _standalone: bool,
 	#[future]
 	#[from(native_server)]
-	#[with("container", standalone)]
+	#[with("container", _standalone)]
 	server: ManageFixture,
 ) {
 	// Arrange

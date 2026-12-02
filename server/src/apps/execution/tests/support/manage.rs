@@ -1,4 +1,7 @@
 //! Run the actual manage binary against an isolated native database fixture.
+// rstest injects each fixture as its own argument, and the attribute does not
+// reach the function the #[fixture] macro generates.
+#![allow(clippy::too_many_arguments)]
 use crate::deployment::deployment_command;
 use crate::native_database::{DatabaseFixture, database};
 use reinhardt::test::APIClient;
@@ -20,10 +23,10 @@ pub struct ManageFixture {
 #[fixture]
 pub async fn native_server(
 	#[default("container")] _profile: &str,
-	#[default(false)] standalone: bool,
+	#[default(false)] _standalone: bool,
 	#[future]
 	#[from(native_process)]
-	#[with(false, _profile, standalone)]
+	#[with(false, _profile, _standalone)]
 	process: ManageFixture,
 ) -> ManageFixture {
 	process.await
