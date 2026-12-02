@@ -412,8 +412,6 @@ fn result_of<'a>(results: &'a [(String, Value)], name: &str) -> &'a Value {
 
 #[path = "execution_pods/background.rs"]
 mod background;
-#[path = "execution_pods/checks.rs"]
-mod checks;
 #[path = "execution_pods/commands.rs"]
 mod commands;
 #[path = "execution_pods/files.rs"]

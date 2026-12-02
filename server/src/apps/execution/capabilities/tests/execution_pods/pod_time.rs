@@ -82,21 +82,42 @@ async fn a_pod_time_receipt_is_acknowledged_only_when_it_checks_out(
 	}
 
 	let _worker = CapabilityWorker::start(&p);
+	let read_pages = || {
+		p.runner
+			.worker
+			.all_calls()
+			.into_iter()
+			.filter(|call| call.url.starts_with("/v1/allocations/receipts"))
+			.count()
+	};
+	let ack_count = || {
+		p.runner
+			.worker
+			.all_calls()
+			.into_iter()
+			.filter(|call| call.url.ends_with("/ack"))
+			.count()
+	};
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-	while p
-		.runner
-		.worker
-		.all_calls()
-		.iter()
-		.filter(|call| call.url.starts_with("/v1/allocations/receipts"))
-		.count()
-		< 3
-	{
+	while read_pages() < 1 {
 		assert!(
 			tokio::time::Instant::now() < deadline,
 			"the worker reads receipts"
 		);
-		tokio::time::sleep(Duration::from_millis(100)).await;
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	if matches!(kind, Receipt::Valid) {
+		while ack_count() < 1 {
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"the worker acknowledges a valid receipt"
+			);
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	} else {
+		// A page the worker refused is retried on a backoff, so wait for the
+		// rejected sweep to show that no acknowledgement follows.
+		tokio::time::sleep(Duration::from_millis(500)).await;
 	}
 
 	let acks: Vec<_> = p
