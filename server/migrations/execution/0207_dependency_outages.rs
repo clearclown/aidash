@@ -20,7 +20,15 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("kind", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("state", FieldType::Jsonb).with_not_null(true),
 			],
-			constraints: vec![],
+			constraints: vec![Constraint::ForeignKey {
+				name: "dependency_outages_tenant_fkey".into(),
+				columns: vec!["tenant".into()],
+				referenced_table: "tenants".into(),
+				referenced_columns: vec!["name".into()],
+				on_delete: ForeignKeyAction::NoAction,
+				on_update: ForeignKeyAction::NoAction,
+				deferrable: None,
+			}],
 			without_rowid: None, interleave_in_parent: None, partition: None,
 		})
 		// Reinhardt has no operation for PostgreSQL row-level security policies.
