@@ -646,9 +646,13 @@ class TaskLayerFoldTests(TestCase):
         }
         (source / 'layout.json').write_text(json.dumps(layout))
         (cache / base / 'work/new').write_bytes(b'rebased')
-        with patch('task_layer.os.setxattr', create=True) as set_attr:
-            result = inherited_lower(volume, cache, {'digest': inherited}, base)
-        self.assertEqual(set_attr.call_args.args[1:], ('trusted.overlay.opaque', b'y'))
+        image = self.root / 'image'
+        (image / 'work').mkdir(parents=True)
+        (image / 'work/image-only').touch()
+        with patch('task_layer.os.mknod', create=True) as whiteout:
+            result = inherited_lower(volume, cache, {'digest': inherited}, base, image, 'pinned-image')
+        self.assertEqual(whiteout.call_count, 1)
+        self.assertEqual(whiteout.call_args.args[0].name, 'image-only')
         self.assertEqual((result / 'work/new').read_bytes(), b'rebased')
         self.assertEqual((result / 'etc/setting').read_bytes(), data)
         self.assertEqual((result / 'work/readme').read_bytes(), b'current work')

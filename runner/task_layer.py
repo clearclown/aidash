@@ -4,6 +4,7 @@ import base64
 import ctypes
 import filecmp
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -112,13 +113,37 @@ def apply_patch(volume, work, cache, patch):
         os.close(fd)
 
 
-def inherited_lower(volume, cache, version, base):
+def mask_image_entries(image, stage, name):
+    """An inherited opaque directory exposes only restored entries over this pinned image."""
+    source = image
+    for part in name.split('/'):
+        source = source / part
+        # Image and staging directory are private to the supervisor during restore.
+        # Never follow an image symlink or a restored guest symlink.
+        if source.is_symlink() or not source.is_dir():
+            return
+    pending = [(source, stage / name)]
+    while pending:
+        source, restored = pending.pop()
+        for child in source.iterdir():
+            dest = restored / child.name
+            try:
+                mode = dest.lstat().st_mode
+            except FileNotFoundError:
+                os.mknod(dest, stat.S_IFCHR, os.makedev(0, 0))
+                continue
+            if stat.S_ISDIR(mode) and not child.is_symlink() and child.is_dir():
+                pending.append((child, dest))
+
+
+def inherited_lower(volume, cache, version, base, image_root, image_reference):
     """Recreate the parent's immutable upper inside the sandbox, off the host cache."""
     digest = version['digest']
     if not re.fullmatch('[0-9a-f]{64}', digest):
         raise ValueError('invalid inherited manifest')
     cache_root = directory(volume, 'inherited')
-    output = cache_root / (digest + '-' + base)
+    image_key = hashlib.sha256(image_reference.encode()).hexdigest()
+    output = cache_root / (digest + '-' + base + '-' + image_key)
     if output.exists():
         if not stat.S_ISDIR(output.lstat().st_mode):
             raise ValueError('invalid inherited directory')
@@ -186,10 +211,13 @@ def inherited_lower(volume, cache, version, base):
             else:
                 raise ValueError('unsupported inherited file type')
             apply_metadata(path, item)
+        # gVisor can refuse trusted.overlay.opaque on the writable filesystem.
+        # A whiteout masks a missing image subtree, including in a lower layer.
+        for path, item in directories:
+            if item['kind'] == 'opaque':
+                mask_image_entries(image_root, stage, path.relative_to(stage).as_posix())
         for path, item in reversed(directories):
             apply_metadata(path, item)
-            if item['kind'] == 'opaque':
-                os.setxattr(path, 'trusted.overlay.opaque', b'y', follow_symlinks=False)
         os.rename(stage, output)
     finally:
         if stage.exists():
@@ -240,7 +268,7 @@ def mount_task_layer(volume, cache, image_root, digest, image, patch=None, inher
         raise ValueError('Space Base has not been materialized')
     layers = str(image_root) if lower == image_root else f'{lower}:{image_root}'
     if inherited:
-        layers = f'{inherited_lower(volume, cache, inherited, digest)}:{layers}'
+        layers = f'{inherited_lower(volume, cache, inherited, digest, image_root, image)}:{layers}'
     mount(
         'overlay', root, 'overlay', options=f'lowerdir={layers},upperdir={upper},workdir={workdir}'
     )
