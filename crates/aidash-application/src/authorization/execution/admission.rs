@@ -63,11 +63,11 @@ pub async fn admit(
 			|| scope.subjects() != [identity.subject.clone()]
 			|| thread.attributes["conducted"] != true
 			|| thread.attributes["owner"].as_str() != Some(&identity.subject)
-			|| !scope
+			|| scope
 				.bundle()
 				.subjects
 				.get(&identity.subject)
-				.is_some_and(|s| s.kind == aidash_domain::policy::SubjectKind::User)
+				.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
 		{
 			return Err(Error::Forbidden);
 		}
