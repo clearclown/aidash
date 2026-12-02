@@ -602,9 +602,9 @@ pub(crate) async fn running_tasks_in_default(
 /// Wipes that failed in this process, with their failed attempts and when each may be tried
 /// again. A wipe that keeps failing waits out its own backoff, so the others behind it in the
 /// queue still run. The backoff is kept in memory: a restart retries every wipe at once.
-static WIPE_RETRIES: std::sync::LazyLock<
-	std::sync::Mutex<std::collections::HashMap<Uuid, (i64, chrono::DateTime<chrono::Utc>)>>,
-> = std::sync::LazyLock::new(Default::default);
+type WipeRetries = std::collections::HashMap<Uuid, (i64, chrono::DateTime<chrono::Utc>)>;
+static WIPE_RETRIES: std::sync::LazyLock<std::sync::Mutex<WipeRetries>> =
+	std::sync::LazyLock::new(Default::default);
 
 /// Wipes still waiting out their backoff.
 fn deferred_wipes() -> Vec<reinhardt::query::Expr> {

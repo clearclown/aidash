@@ -1028,12 +1028,15 @@ async fn mapped_subjects_need_the_provider_credential_management_permission(
 			"resources":{"kinds":["provider_credential","provider_credential_binding"]}}]
 	}))
 	.unwrap();
-	Authorization {
+	// Startup installs the Configurator's subject (#1155), so read the live revision.
+	let service = Authorization {
 		pool: fixture.f.store.pool.clone(),
-	}
-	.replace("alpha", 1, policy, "deployment_administrator")
-	.await
-	.unwrap();
+	};
+	let revision = service.snapshot("alpha").await.unwrap().revision;
+	service
+		.replace("alpha", revision, policy, "deployment_administrator")
+		.await
+		.unwrap();
 	let started = start_as(&fixture, "browser-a", &context, json!({}), None).await;
 	let (code, _) = fixture.provider.consent(&started.challenge, false);
 	let response = callback(
