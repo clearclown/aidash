@@ -1,4 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
+import type { Snapshot } from "../src/topology/api";
+import type { Topology } from "../src/topology/document";
 import { setup } from "./collaboration-fixture";
 const member = (id: string) => ({
   id,
@@ -23,7 +25,7 @@ const doc = {
   entry_points: ["writer"],
   exit_points: ["reviewer"],
   why_entry_exit: "Publish after review",
-};
+} satisfies Topology;
 const snapshot = {
   conducted: true,
   conductor: {
@@ -44,15 +46,15 @@ const snapshot = {
   topology: { revision: 1, document: doc },
   can_write: true,
   thread_ids: { handover: "nested" },
-};
-async function open(page: Page) {
+} satisfies Snapshot;
+async function open(page: Page, initial: Snapshot = snapshot) {
   await setup(page, {
     subject: true,
     locale: "en-US",
     threadCard: { card_number: 17, conducted: true },
   });
   await page.route("**/api/threads/thread-one/topology", (r) =>
-    r.fulfill({ json: snapshot }),
+    r.fulfill({ json: initial }),
   );
   await page.goto("/collaboration?channel=thread-one");
   await page.getByRole("tab", { name: "Graph View" }).click();
@@ -189,10 +191,7 @@ test("save the current revision as a Registry draft", async ({ page }) => {
 test("an empty conducted Thread allows a writer to design the first team", async ({
   page,
 }) => {
-  await open(page);
-  await page.route("**/api/threads/thread-one/topology", (r) =>
-    r.fulfill({ json: { ...snapshot, topology: null, participants: [] } }),
-  );
+  await open(page, { ...snapshot, topology: null, participants: [] });
   await expect(
     page.getByRole("list", { name: "Participant lanes" }),
   ).toHaveCount(0);
@@ -320,7 +319,6 @@ test("the Duty history previews its pinned Registry topology", async ({
 test("large parallel teams stack equivalent shapes and keep every Participant lane", async ({
   page,
 }) => {
-  await open(page);
   const members = Array.from({ length: 81 }, (_, i) => ({
     ...member("reviewer"),
     id: "slot" + i,
@@ -336,11 +334,10 @@ test("large parallel teams stack equivalent shapes and keep every Participant la
       why: "Compare all batches",
     },
   };
-  await page.route("**/api/threads/thread-one/topology", (r) =>
-    r.fulfill({
-      json: { ...snapshot, topology: { revision: 2, document: parallel } },
-    }),
-  );
+  await open(page, {
+    ...snapshot,
+    topology: { revision: 2, document: parallel },
+  });
   await expect(page.getByText("one ×81", { exact: true })).toBeVisible();
   await expect(
     page.getByRole("list", { name: "Participant lanes" }).getByRole("listitem"),

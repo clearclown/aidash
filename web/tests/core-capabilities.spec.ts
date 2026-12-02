@@ -766,7 +766,7 @@ test("a Tool call approval shows the exact call and is allowed once, for this Ru
   });
   await expect(
     inbox.getByRole("article", { name: "Tool call approval" }),
-  ).toHaveCount(4);
+  ).toHaveCount(5);
   await expect(
     page
       .getByRole("region", { name: "Run grants you gave", exact: true })
