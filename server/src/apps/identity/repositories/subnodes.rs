@@ -285,6 +285,8 @@ impl CreateScope for Creation<'_> {
 			.create_thread_in(
 				&mut self.access.tx,
 				crate::apps::execution::repositories::store::ThreadInsert {
+					card_thread_id: (run.agent_id == aidash_domain::tool::conductor::ID)
+						.then_some(run.thread_id),
 					id: thread_id,
 					tenant: &tenant,
 					node: &run.node,

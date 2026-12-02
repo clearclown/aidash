@@ -19,7 +19,8 @@ use uuid::Uuid;
 pub(crate) struct ThreadDetail {
 	#[serde(flatten)]
 	pub snapshot: ThreadSnapshot,
-	pub card_number: i64,
+	#[schemars(required)]
+	pub card_number: Option<i64>,
 	pub conducted: bool,
 }
 

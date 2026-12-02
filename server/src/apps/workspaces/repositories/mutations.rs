@@ -81,6 +81,7 @@ impl ThreadMutations for NativeMutations<'_> {
 			.create_thread_in(
 				&mut self.access.tx,
 				crate::store::ThreadInsert {
+					card_thread_id: None,
 					id,
 					tenant: &self.access.identity.tenant,
 					node,

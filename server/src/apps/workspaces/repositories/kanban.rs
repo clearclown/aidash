@@ -54,6 +54,7 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 			.from(Alias::new("threads"))
 			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
 			.and_where(Expr::col("node").eq(node.as_str()))
+			.and_where(Expr::col("card_thread_id").is_null())
 			.and_where(Expr::col("deleted_at").is_null())
 			.and_where(Expr::col("archived_at").is_null())
 			.and_where(column_candidates(column))

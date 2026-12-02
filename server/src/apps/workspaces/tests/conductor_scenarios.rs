@@ -393,6 +393,21 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 		.await;
 	let attempts = scenario.attempts().await;
 	let child = waiting.recovery.handoff_task.unwrap();
+	let nested = scenario
+		.runtime
+		.store
+		.task(&TEST_FIXTURE, child)
+		.await
+		.unwrap()
+		.thread_id;
+	let (status, detail) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{nested}"),
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(detail.get("card_number"), Some(&Value::Null));
 	let active = scenario.card().await;
 	assert_eq!(
 		active["participants"][0]["current_work"]["id"],

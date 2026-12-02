@@ -36,6 +36,7 @@ async fn reference(access: &mut Access, thread: &Thread, number: i64) -> Result<
 		.and_where(Expr::col("node").eq(Expr::value(thread.node.as_str())))
 		.and_where(Expr::col("tenant").eq(Expr::value(&access.identity.tenant)))
 		.and_where(Expr::col("card_number").eq(Expr::value(number)))
+		.and_where(Expr::col("card_thread_id").is_null())
 		.and_where(Expr::col("deleted_at").is_null())
 		.and_where(Expr::col("id").ne(Expr::value(thread.id)))
 		.and_where(
