@@ -394,7 +394,7 @@ def claim_task(value):
             os.link(tmp.name, path)
         except FileExistsError:
             if json.loads(path.read_bytes()) != value:
-                raise ValueError('Task Pod already belongs to a different generation')
+                raise ValueError('Task Pod already belongs to a different generation') from None
 
 
 if __name__ == '__main__':
