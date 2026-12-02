@@ -1755,6 +1755,26 @@ async fn remove_agent_cluster_migrates_registry_drafts_requests_and_generation_t
 	tx.rollback().await.unwrap();
 }
 
+fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
+	Thread::build()
+		.scratch_space(scratch_space_id)
+		.created_by("alice")
+		.id(Uuid::new_v4())
+		.tenant("acme")
+		.node(aidash_domain::nodes::NodeName::derived("acme").to_string())
+		.title(title)
+		.revision(0)
+		.deleted_at(None)
+		.scratch_wipe_requested(false)
+		.conducted(false)
+		.node_readable(false)
+		.card_number(0)
+		.closed_at(None)
+		.archived_at(None)
+		.reference_snapshots(None)
+		.finish()
+}
+
 #[rstest]
 #[tokio::test]
 async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
@@ -1780,17 +1800,7 @@ async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
 	let mut connection = lease.handle();
 	fixture.tenant_root("acme").await;
 	let scratch_space_id = fixture.scratch_space("acme").await;
-	let workspace = Thread::build()
-		.scratch_space(scratch_space_id)
-		.created_by("alice")
-		.id(Uuid::new_v4())
-		.tenant("acme")
-		.node(aidash_domain::nodes::NodeName::derived("acme").to_string())
-		.title("After native migration")
-		.revision(0)
-		.deleted_at(None)
-		.scratch_wipe_requested(false)
-		.finish();
+	let workspace = direct_thread(scratch_space_id, "After native migration");
 	Thread::objects()
 		.create_with_conn(&mut connection, &workspace)
 		.await
@@ -2371,17 +2381,7 @@ async fn management_refuses_fake_baseline_rollback_without_changing_data_or_hist
 	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
 	fixture.tenant_root("acme").await;
 	let scratch_space_id = fixture.scratch_space("acme").await;
-	let workspace = Thread::build()
-		.scratch_space(scratch_space_id)
-		.created_by("alice")
-		.id(Uuid::new_v4())
-		.tenant("acme")
-		.node(aidash_domain::nodes::NodeName::derived("acme").to_string())
-		.title("Retained")
-		.revision(0)
-		.deleted_at(None)
-		.scratch_wipe_requested(false)
-		.finish();
+	let workspace = direct_thread(scratch_space_id, "Retained");
 	Thread::objects()
 		.create_with_conn(&mut lease.handle(), &workspace)
 		.await
@@ -2559,17 +2559,7 @@ async fn escaped_whitespace_checks_still_reject_blank_content(
 	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
 	fixture.tenant_root("acme").await;
 	let scratch_space_id = fixture.scratch_space("acme").await;
-	let workspace = Thread::build()
-		.scratch_space(scratch_space_id)
-		.created_by("alice")
-		.id(Uuid::new_v4())
-		.tenant("acme")
-		.node(aidash_domain::nodes::NodeName::derived("acme").to_string())
-		.title(whitespace)
-		.revision(0)
-		.deleted_at(None)
-		.scratch_wipe_requested(false)
-		.finish();
+	let workspace = direct_thread(scratch_space_id, whitespace);
 	// Act
 	let error = Thread::objects()
 		.create_with_conn(&mut lease.handle(), &workspace)
@@ -8466,4 +8456,55 @@ async fn task_model_approval_migration_widens_only_within_the_tenant(
 	);
 	let changed:i64=sqlx::query_scalar("SELECT count(*) FROM authorization_catalog_history WHERE entry_id='task-model-test' AND actor='migration:identity/0119_model_approval_scope'").fetch_one(&mut *tx).await.unwrap();
 	assert_eq!(changed, 2);
+}
+
+#[rstest]
+#[tokio::test]
+async fn card_numbers_follow_creation_order_and_continue_after_upgrade(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("identity", "0131_thread_card_defaults")])
+		.await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let tenant = "card-upgrade";
+	fixture.tenant_root(tenant).await;
+	let scratch = fixture.scratch_space(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant);
+	let insert =
+		"INSERT INTO threads (tenant, node, title, scratch_space_id, created_by, id, created_at)
+                  VALUES ($1, $2, 'Card', $3, 'alice', $4, to_timestamp($5))";
+	for (id, at) in [(2, 1.0_f64), (3, 0.0), (1, 1.0)] {
+		sqlx::query(insert)
+			.bind(tenant)
+			.bind(node.as_str())
+			.bind(scratch)
+			.bind(Uuid::from_u128(id))
+			.bind(at)
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
+	fixture.migrate().await;
+	sqlx::query(insert)
+		.bind(tenant)
+		.bind(node.as_str())
+		.bind(scratch)
+		.bind(Uuid::from_u128(4))
+		.bind(0.0_f64)
+		.execute(&pool)
+		.await
+		.unwrap();
+	let cards: Vec<(Uuid, i64, bool)> = sqlx::query_as(
+		"SELECT id, card_number, conducted FROM threads WHERE tenant = $1 ORDER BY card_number",
+	)
+	.bind(tenant)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		cards,
+		[(3, 1), (1, 2), (2, 3), (4, 4)].map(|(id, number)| (Uuid::from_u128(id), number, false))
+	);
 }
