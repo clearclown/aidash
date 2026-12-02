@@ -2425,6 +2425,8 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 		.mount(&server)
 		.await;
 	let runner = RunnerHttp {
+		directory: None,
+		placement: None,
 		endpoint: server.uri(),
 		credential_env: "test".into(),
 		credentials: Arc::new(Keys),

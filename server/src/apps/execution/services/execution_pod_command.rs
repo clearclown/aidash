@@ -276,6 +276,8 @@ mod tests {
 			.mount(&server)
 			.await;
 		let runner = RunnerHttp {
+			directory: None,
+			placement: None,
 			endpoint: server.uri(),
 			credential_env: "test".into(),
 			credentials: Arc::new(Keys),

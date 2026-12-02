@@ -39,3 +39,25 @@ pub async fn read_manifest(
 	}
 	Ok(SpaceBaseManifest::read(&bytes, digest)?)
 }
+
+/// Immutable inputs for one Task Layer at its current execution generation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TaskPlacement {
+	#[serde(flatten)]
+	pub fence: aidash_domain::scratch::execution_pod::ExecutionFence,
+	pub scratch_space_id: uuid::Uuid,
+	pub layer_id: uuid::Uuid,
+	pub base_manifest: String,
+	pub manifest_bytes: u64,
+}
+
+/// Resolve existing placements for monitoring and cleanup without creating a new Pod.
+#[async_trait::async_trait]
+pub trait TaskPodDirectory: Send + Sync {
+	async fn placements(
+		&self,
+		space: Option<uuid::Uuid>,
+		run: Option<uuid::Uuid>,
+		operation: Option<uuid::Uuid>,
+	) -> Result<Vec<TaskPlacement>>;
+}

@@ -520,6 +520,10 @@ pub struct CommandRefusal {
 /// an interrupted operation has an unknown outcome and must never be replayed.
 #[async_trait]
 pub trait ExecutionPodRuntime: Send + Sync {
+	fn execution_fence(&self) -> Option<aidash_domain::scratch::execution_pod::ExecutionFence> {
+		None
+	}
+
 	async fn ensure(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt>;
 	async fn execute(&self, request: &CommandRequest) -> Result<CommandResult>;
 	async fn result(&self, operation_id: &str) -> Result<CommandResult>;

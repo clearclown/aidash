@@ -37,6 +37,52 @@ fn pod_timeout(path: &str, body: &Value) -> Duration {
 	Duration::from_secs(seconds)
 }
 
+fn aggregate(path: &str, mut replies: Vec<Value>) -> Result<Value> {
+	if replies.len() == 1 {
+		return Ok(replies.pop().unwrap());
+	}
+	let field = match path {
+		"/v2/pods/delete" => "deleted",
+		"/v2/files/clear-thread" => "cleared",
+		"/v2/pods/stop" => "stopped",
+		"/v2/runs/cancel" => "cancelled_waiting",
+		"/v2/background/ended" => "ended",
+		"/v2/runs/stop" | "/v2/runs/stop_sessions" | "/v2/mcp/stop_run" => {
+			let mut stopped = Vec::new();
+			for reply in replies {
+				stopped.extend(
+					reply["stopped"]
+						.as_array()
+						.ok_or_else(|| {
+							aidash_application::Error::External("missing stop confirmations".into())
+						})?
+						.iter()
+						.cloned(),
+				);
+			}
+			return Ok(json!({"stopped":stopped}));
+		}
+		"/v2/files/usage" => {
+			let mut total = 0u64;
+			for reply in replies {
+				total = total
+					.checked_add(reply["bytes"].as_u64().ok_or_else(|| {
+						aidash_application::Error::External("missing usage".into())
+					})?)
+					.ok_or_else(|| aidash_application::Error::Invalid("usage overflow".into()))?;
+			}
+			return Ok(json!({"bytes":total}));
+		}
+		_ => {
+			return Err(aidash_application::Error::Conflict(
+				"a single assigned Task Pod is required".into(),
+			)
+			.into());
+		}
+	};
+	Ok(json!({(field):replies.iter().all(|r|r[field]==true)}))
+}
+
 impl RunnerHttp {
 	/// Allocated bytes of the admitted Scratch Space volume, while its Pod is running.
 	pub async fn scratch_bytes(&self, scratch_space_id: uuid::Uuid) -> Result<u64> {
@@ -97,6 +143,72 @@ impl RunnerHttp {
 
 	async fn pod_call<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
 		let body = serde_json::to_value(body).map_err(aidash_application::Error::from)?;
+		let reply = if let Some(bound) = &self.placement {
+			self.at_placement(path, &body, &bound.placement).await?
+		} else if let Some(directory) = &self.directory {
+			let parse = |value: Option<&Value>| -> Result<Option<uuid::Uuid>> {
+				value
+					.filter(|v| !v.is_null())
+					.map(|v| {
+						v.as_str().and_then(|s| s.parse().ok()).ok_or_else(|| {
+							aidash_application::Error::Invalid("invalid Task Pod lookup".into())
+								.into()
+						})
+					})
+					.transpose()
+			};
+			let space = parse(
+				body.get("scratch_space_id")
+					.or_else(|| body.pointer("/settings/scratch_space_id")),
+			)?;
+			let run = parse(body.get("run_id"))?;
+			let op = parse(body.get("operation_id"))?;
+			let placements = directory.placements(space, run, op).await?;
+			let mut replies = Vec::new();
+			for placement in placements {
+				replies.push(self.at_placement(path, &body, &placement).await?);
+			}
+			aggregate(path, replies)?
+		} else {
+			// Allows standalone protocol fixtures to choose their wire version.
+			self.pod_http(path, &body, pod_timeout(path, &body)).await?
+		};
+		serde_json::from_value(reply)
+			.map_err(aidash_application::Error::from)
+			.map_err(Into::into)
+	}
+
+	async fn at_placement(
+		&self,
+		path: &str,
+		body: &Value,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+	) -> Result<Value> {
+		let deadline = pod_timeout(path, body);
+		let mut body = body.clone();
+		let fields = body
+			.as_object_mut()
+			.ok_or_else(|| aidash_application::Error::Invalid("invalid Task Pod request".into()))?;
+		if fields
+			.get("scratch_space_id")
+			.and_then(Value::as_str)
+			.is_some_and(|s| s != binding.scratch_space_id.to_string())
+		{
+			return Err(aidash_application::Error::Forbidden.into());
+		}
+		fields.insert(
+			"placement".into(),
+			serde_json::to_value(binding).map_err(aidash_application::Error::from)?,
+		);
+		let route = format!(
+			"/v3/tasks/{}/{}",
+			binding.fence.task_id,
+			path.trim_start_matches("/v2/")
+		);
+		self.pod_http(&route, &body, deadline).await
+	}
+
+	async fn pod_http(&self, path: &str, body: &Value, deadline: Duration) -> Result<Value> {
 		let url = reqwest::Url::parse(&self.endpoint)
 			.map_err(|_| aidash_application::Error::Invalid("invalid runner endpoint".into()))?;
 		if url.scheme() != "https"
@@ -122,7 +234,7 @@ impl RunnerHttp {
 			.redirect(reqwest::redirect::Policy::none())
 			.build()
 			.map_err(crate::http_error)?;
-		let deadline = pod_timeout(path, &body);
+
 		let (status, value): (_, Value) = tokio::time::timeout(deadline, async {
 			let response = client
 				.post(format!("{}{path}", self.endpoint.trim_end_matches('/')))
@@ -156,9 +268,7 @@ impl RunnerHttp {
 				message: message.into(),
 			});
 		}
-		serde_json::from_value(value)
-			.map_err(aidash_application::Error::from)
-			.map_err(Into::into)
+		Ok(value)
 	}
 	/// Stop a Background process through `path` and wait until the Runner shows
 	/// it ended: a stop route answers `stopping` as soon as it signals the
@@ -201,7 +311,12 @@ impl RunnerHttp {
 }
 #[async_trait]
 impl ExecutionPodRuntime for RunnerHttp {
+	fn execution_fence(&self) -> Option<aidash_domain::scratch::execution_pod::ExecutionFence> {
+		self.placement.as_ref().map(|p| p.placement.fence)
+	}
+
 	async fn ensure(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt> {
+		self.stage_base().await?;
 		self.pod_call("/v2/pods/ensure", settings).await
 	}
 	async fn execute(&self, request: &CommandRequest) -> Result<CommandResult> {
@@ -432,5 +547,66 @@ mod timeout_tests {
 				"{path}"
 			);
 		}
+	}
+}
+
+impl RunnerHttp {
+	async fn stage_base(&self) -> Result<()> {
+		use base64::{Engine as _, engine::general_purpose::STANDARD};
+		use std::collections::BTreeSet;
+		use tokio::io::AsyncReadExt as _;
+		let Some(bound) = &self.placement else {
+			return Ok(());
+		};
+		let digest =
+			bound.placement.base_manifest.parse().map_err(|_| {
+				aidash_application::Error::Invalid("invalid Space Base digest".into())
+			})?;
+		if bound.placement.manifest_bytes == 2 {
+			// The canonical empty manifest has no files. Validate its content address.
+			let empty = aidash_domain::scratch::space_base::SpaceBaseManifest::read(b"{}", digest)
+				.map_err(aidash_application::Error::from)?;
+			debug_assert!(empty.files().next().is_none());
+			return Ok(());
+		}
+		let manifest = aidash_application::scratch::space_base::read_manifest(
+			bound.blobs.as_ref(),
+			&bound.tenant,
+			digest,
+			bound.placement.manifest_bytes,
+		)
+		.await?;
+		let mut unique = BTreeSet::from([digest.to_string()]);
+		unique.extend(manifest.files().map(|(_, d)| d.to_string()));
+		for hash in unique {
+			let present: bool = self
+				.pod_call("/v2/base/has", &json!({"digest":hash}))
+				.await?;
+			if present {
+				continue;
+			}
+			let file = hash
+				.parse()
+				.map_err(|_| aidash_application::Error::Invalid("invalid file digest".into()))?;
+			let mut input = bound
+				.blobs
+				.get(&bound.tenant, file, None)
+				.await?
+				.ok_or_else(|| aidash_application::Error::NotFound("Space Base blob".into()))?;
+			let mut bytes = vec![0; 1 << 20];
+			let mut offset = 0u64;
+			loop {
+				let count = input
+					.read(&mut bytes)
+					.await
+					.map_err(|e| aidash_application::Error::External(e.to_string()))?;
+				let _:bool=self.pod_call("/v2/base/chunk",&json!({"digest":hash,"offset":offset,"data":STANDARD.encode(&bytes[..count]),"complete":count==0})).await?;
+				if count == 0 {
+					break;
+				}
+				offset += count as u64;
+			}
+		}
+		Ok(())
 	}
 }

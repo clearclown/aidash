@@ -503,6 +503,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 	}
 	let context = match repository.context(&operation).await {
 		Ok(context) => context,
+		Err(Error::QueueLimit) if operation.state == "prepared" => return Ok(()),
 		Err(Error::Forbidden | Error::NotFound(_) | Error::Unauthorized)
 			if operation.state == "prepared" =>
 		{
@@ -552,6 +553,24 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 		}
 		Err(error) => return Err(error),
 	};
+	if operation.state != "prepared"
+		&& let Some(fence) = context.runtime.execution_fence()
+		&& operation.result.get("execution_fence") != Some(&json!(fence))
+	{
+		let mut result = operation.result.clone();
+		if !result.is_object() {
+			result = json!({});
+		}
+		result["outcome"] = json!("unknown");
+		result["error"] = error_value(
+			"POD_INTERRUPTED",
+			"The Task Pod generation changed while the command was in flight. Its effects are unknown.",
+		);
+		repository
+			.save(operation.id, &operation.state, "uncertain", &result)
+			.await?;
+		return Ok(());
+	}
 	let dispatch_pending = operation.result["dispatch_pending"] == true;
 	match operation.state.as_str() {
 		"prepared" => {
@@ -574,6 +593,9 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			let mut pending = operation.result.clone();
 			if !pending.is_object() {
 				pending = json!({});
+			}
+			if let Some(fence) = context.runtime.execution_fence() {
+				pending["execution_fence"] = json!(fence);
 			}
 			pending["dispatch_pending"] = json!(true);
 			pending["runner_acknowledged"] = json!(true);
