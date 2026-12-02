@@ -1226,8 +1226,19 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 		.unwrap();
 	let finished = d.drive(run.id).await;
 	completed(&finished);
-	let context = durable(&finished);
+	let requests = d.requests().await;
+	let (catch_up, ordinary): (Vec<_>, Vec<_>) = requests.iter().partition(|body| {
+		common::captured_context(body)["snapshot"]["turn_instructions"]
+			.to_string()
+			.contains(CATCH_UP)
+	});
+	assert!(!catch_up.is_empty() && !ordinary.is_empty(), "{requests:?}");
+	let context = common::captured_context(catch_up.last().unwrap());
 	let reads = results(&context, "thread_read");
+	assert!(
+		reads.len() >= 2,
+		"the provider needs both parts of the record"
+	);
 	let mut record = String::new();
 	for page in reads {
 		assert_eq!(page["offset"], record.chars().count());
@@ -1241,13 +1252,6 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 		message["content"],
 		"担当者も教えてください。Also name the release owner."
 	);
-	let requests = d.requests().await;
-	let (catch_up, ordinary): (Vec<_>, Vec<_>) = requests.iter().partition(|body| {
-		common::captured_context(body)["snapshot"]["turn_instructions"]
-			.to_string()
-			.contains(CATCH_UP)
-	});
-	assert!(!catch_up.is_empty() && !ordinary.is_empty(), "{requests:?}");
 	for body in &catch_up {
 		assert_eq!(tool_names(body), BTreeSet::from(["thread_read".to_owned()]));
 	}
