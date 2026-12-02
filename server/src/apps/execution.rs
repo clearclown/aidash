@@ -24,8 +24,6 @@ pub mod activation;
 
 pub mod generation;
 pub(crate) mod observation;
-#[doc(hidden)]
-pub use observation::observe_once_for_test;
 
 #[cfg(test)]
 mod tests;

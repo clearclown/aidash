@@ -74,21 +74,25 @@ async fn an_overflow_the_smaller_window_cannot_fix_pauses_without_dispatching(
 }
 
 #[rstest::rstest]
+#[case::length("length", Failure::OutputTruncated)]
+#[case::content_filter("content_filter", Failure::Refused)]
 #[tokio::test]
-async fn a_truncated_answer_pauses_and_never_dispatches_its_tool_call(
+async fn a_terminal_answer_pauses_and_never_dispatches_its_tool_call(
+	#[case] finish: &str,
+	#[case] reason: Failure,
 	#[future(awt)]
 	#[from(common::runtime)]
 	runtime: RuntimeFixture,
 ) {
-	// Arrange: the provider stops at its length limit in the middle of a tool call.
+	// The provider includes a tool call alongside a terminal finish reason.
 	let l = LongRun::new(runtime, json!({})).await;
 	let run = l.delegate().await;
-	l.raw(json!({"choices":[{"index":0,"finish_reason":"length","message":{"role":"assistant",
+	l.raw(json!({"choices":[{"index":0,"finish_reason":finish,"message":{"role":"assistant",
 		"content":null,"tool_calls":[{"id":"cut","type":"function","function":{"name":"plugin_0","arguments":"{}"}}]}}],
 		"usage":{"prompt_tokens":10,"completion_tokens":1024}}));
 
 	// Act
-	let paused = l.context_paused(run.id, Failure::OutputTruncated).await;
+	let paused = l.context_paused(run.id, reason).await;
 
 	// Assert
 	assert_eq!(l.inferences().len(), 1);

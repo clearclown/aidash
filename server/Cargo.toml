@@ -179,8 +179,8 @@ name = "context_compaction"
 path = "src/apps/execution/tests/context_compaction.rs"
 
 [[test]]
-name = "approval_observation"
-path = "src/apps/execution/tests/approval_observation.rs"
+name = "approval_judge"
+path = "src/apps/execution/tests/approval_judge.rs"
 
 [[test]]
 name = "research_pdf"
