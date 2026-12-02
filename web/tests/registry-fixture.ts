@@ -6,6 +6,16 @@ export const tenantSubject = {
   subject: "alice",
 } as const;
 
+/** An Agent version's Reference Document extractions (#1168). Agent details
+ * poll them; a version without uploaded documents lists none. */
+export const noAgentDocuments = {
+  documents: [],
+  extracting: 0,
+  cancelled: 0,
+} as const;
+export const isAgentDocuments = (path: string) =>
+  /^\/api\/agents\/personal\/[^/]+\/[^/]+\/documents$/.test(path);
+
 /** The Node a Tenant starts with: Catalog Approvals are decided on it. */
 export const defaultNode = {
   name: "default-node",

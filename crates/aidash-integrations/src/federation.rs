@@ -88,8 +88,12 @@ impl HttpTransport {
 			// receipt is finalized; the outer request must allow those calls to finish.
 			let timeout = if path == "/scoped/semantic/query" {
 				Duration::from_secs(120)
-			} else if path == "/scoped/execution/commands"
-				|| path.starts_with("/scoped/execution/deliveries/")
+			} else if matches!(
+				path,
+				"/scoped/execution/commands"
+					| "/scoped/execution/inspect"
+					| "/scoped/generation/prepare"
+			) || path.starts_with("/scoped/execution/deliveries/")
 				|| path.starts_with("/scoped/execution/grants/")
 				|| path.starts_with("/scoped/execution/admissions")
 				|| path.starts_with("/scoped/usage/")

@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
+import { isAgentDocuments, noAgentDocuments } from "./registry-fixture";
 import { meshScene } from "./mesh-scene.mjs";
 import type { Core } from "cytoscape";
 import { cytoscapeCamera, expectCytoscapeFitted } from "./graph-fit-assertions";
@@ -63,6 +64,8 @@ async function setup(
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/events/stream") return route.abort();
+    if (isAgentDocuments(path))
+      return route.fulfill({ json: noAgentDocuments });
     // A revoked Thread is refused, as the server does.
     if (path === "/api/threads/product-lab" && !data.threads.length)
       return route.fulfill({ status: 404, json: { error: "not found" } });
