@@ -1,0 +1,11 @@
+//! The Conductor's Topology document and its pure checks (#1271, decision 32).
+mod document;
+mod form;
+mod relations;
+mod validation;
+
+pub use document::*;
+pub use validation::*;
+
+#[cfg(test)]
+mod tests;

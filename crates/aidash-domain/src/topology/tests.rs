@@ -1,0 +1,328 @@
+use super::*;
+use serde_json::{Value, json};
+
+fn agent(id: &str) -> Value {
+	json!({"id":id,"agent":"worker@1","role":"Work","why":"standard"})
+}
+
+fn one() -> Value {
+	json!({"participants":[agent("a")],"threads":[],"shape":{"one":"a","why":"standard"},
+        "entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard"})
+}
+
+fn link() -> Value {
+	json!({"id":"ab","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[],"why":"standard"})
+}
+
+fn errors(v: &Value) -> Vec<Violation> {
+	match decode(&v.to_string()) {
+		Ok(doc) => validate(&doc, &STAGE_ONE),
+		Err(e) => e,
+	}
+}
+
+fn has(errors: &[Violation], rule: Rule, code: &str, path: &str) {
+	assert!(
+		errors
+			.iter()
+			.any(|e| e.rule == rule && e.code == code && e.path == path),
+		"{errors:#?}"
+	);
+}
+
+#[test]
+fn one_round_trips_and_matches_schema() {
+	let value = one();
+	let doc = parse(&value.to_string(), &STAGE_ONE).unwrap();
+	let schema = serde_json::to_value(schemars::schema_for!(Topology)).unwrap();
+	let validator = jsonschema::validator_for(&schema).unwrap();
+	assert!(validator.is_valid(&value));
+	assert!(parse(&serde_json::to_string(&doc).unwrap(), &STAGE_ONE).is_ok());
+	for path in ["/shape", "/participants/0", ""] {
+		let mut bad = value.clone();
+		bad.pointer_mut(path).unwrap()["unknown"] = json!(true);
+		assert!(!validator.is_valid(&bad));
+		assert!(parse(&bad.to_string(), &STAGE_ONE).is_err());
+	}
+}
+
+#[test]
+fn size_counts_bytes_before_parsing_and_text_counts_scalars() {
+	let mut doc = one();
+	doc["participants"][0]["role"] = json!("界".repeat(2000));
+	doc["participants"][0]["why"] = json!("界".repeat(500));
+	let mut input = doc.to_string();
+	input.push_str(&" ".repeat(MAX_DOCUMENT_BYTES - input.len()));
+	assert!(parse(&input, &STAGE_ONE).is_ok());
+	assert_eq!(
+		parse(&("!".repeat(MAX_DOCUMENT_BYTES + 1)), &STAGE_ONE).unwrap_err()[0].code,
+		"document_size"
+	);
+	doc["participants"][0]["role"] = json!("界".repeat(2001));
+	doc["participants"][0]["why"] = json!("界".repeat(501));
+	doc["why_entry_exit"] = json!("　 ");
+	let e = errors(&doc);
+	for (code, path) in [
+		("role_length", "/participants/0/role"),
+		("why_length", "/participants/0/why"),
+		("why_length", "/why_entry_exit"),
+	] {
+		has(&e, Rule::Form, code, path);
+	}
+}
+
+#[test]
+fn vocabulary_is_decoded_before_host_support_is_checked() {
+	let child = one()["shape"].clone();
+	for mut shape in [
+		json!({"chain":["a","b"]}),
+		json!({"star":{"hub":"a","spokes":["b"]}}),
+		json!({"tree":{"root":"a","children":{"a":["b"]}}}),
+		json!({"ring":{"order":["a","b"],"rounds":2}}),
+		json!({"mesh":{"members":["a","b"]}}),
+		json!({"board":{"members":["a","b"],"wake":{"moderator":"a"}}}),
+		json!({"parallel":[child,child]}),
+		json!({"series":[child,child]}),
+		json!({"overlay":[child,child]}),
+		json!({"loop":{"body":child,"rounds":1}}),
+		json!({"substitute":{"in":child,"replace":"a","with":child}}),
+	] {
+		shape["why"] = json!("standard");
+		let mut doc = one();
+		doc["shape"] = shape;
+		has(&errors(&doc), Rule::Form, "not_supported_yet", "/shape");
+	}
+	for (key, value) in [
+		("person", json!("requester")),
+		("node", json!("remote")),
+		("draft", json!({"policy":"p","instructions":"work"})),
+	] {
+		let mut doc = one();
+		let p = doc["participants"][0].as_object_mut().unwrap();
+		p.remove("agent");
+		p.insert(key.into(), value);
+		has(
+			&errors(&doc),
+			Rule::Form,
+			"not_supported_yet",
+			"/participants/0",
+		);
+	}
+}
+
+#[test]
+fn rounds_are_unbounded_and_references_include_nested_shapes() {
+	let mut doc = one();
+	doc["shape"] = json!({"loop":{"body":{"ring":{"order":["x"],"rounds":0},"why":" "},"rounds":12345},"why":"standard"});
+	let raw = doc.to_string().replace("12345", &"9".repeat(400));
+	let e = parse(&raw, &STAGE_ONE).unwrap_err();
+	has(
+		&e,
+		Rule::Form,
+		"round_count",
+		"/shape/loop/body/ring/rounds",
+	);
+	has(
+		&e,
+		Rule::Form,
+		"unknown_participant",
+		"/shape/loop/body/ring/order/0",
+	);
+	has(&e, Rule::Form, "why_length", "/shape/loop/body/why");
+	assert_eq!(e.iter().filter(|e| e.code == "round_count").count(), 1);
+}
+
+#[test]
+fn malformed_shape_and_participant_fields_are_rejected() {
+	for shape in [
+		r#"{"one":"a","why":"x","one":"a"}"#,
+		r#"{"one":"a","why":"x","chain":[]}"#,
+		r#"{"one":"a"}"#,
+	] {
+		let input = one()
+			.to_string()
+			.replace(&one()["shape"].to_string(), shape);
+		assert!(parse(&input, &STAGE_ONE).is_err());
+	}
+	let mut doc = one();
+	doc["participants"][0]["person"] = json!("requester");
+	assert!(parse(&doc.to_string(), &STAGE_ONE).is_err());
+}
+
+#[test]
+fn reports_independent_violations_together() {
+	let mut doc = one();
+	doc["participants"] = json!([agent("a"), agent("b"), agent("c")]);
+	let mut thread = link();
+	thread["pass"] = json!([["a", "b"], ["b", "a"]]);
+	doc["threads"] = json!([thread]);
+	doc["exit_points"] = json!([]);
+	let e = errors(&doc);
+	has(&e, Rule::EntryExit, "empty_points", "/exit_points");
+	has(&e, Rule::Reachability, "unreachable", "/participants/2");
+	has(&e, Rule::Carriers, "stranded_carrier", "/participants/1");
+	assert!(e.iter().any(|e| e.rule == Rule::Cycles));
+	has(&e, Rule::Expansion, "unexpected_thread", "/threads/0");
+	has(&e, Rule::Expansion, "different_points", "/exit_points");
+}
+
+#[test]
+fn asked_spoke_can_return_without_being_an_exit_but_passed_work_cannot() {
+	let mut doc = one();
+	doc["participants"] = json!([agent("a"), agent("b")]);
+	let mut thread = link();
+	thread["ask"] = json!([["a", "b"]]);
+	doc["threads"] = json!([thread]);
+	assert!(errors(&doc).iter().all(|v| v.rule == Rule::Expansion));
+	doc["threads"][0]["ask"] = json!([]);
+	has(
+		&errors(&doc),
+		Rule::Reachability,
+		"unreachable",
+		"/participants/1",
+	);
+	doc["threads"][0]["pass"] = json!([["a", "b"]]);
+	has(
+		&errors(&doc),
+		Rule::Carriers,
+		"stranded_carrier",
+		"/participants/1",
+	);
+}
+
+#[test]
+fn people_nodes_and_board_rules_use_the_written_relations() {
+	let mut doc = one();
+	doc["participants"] = json!([agent("a"),{"id":"b","node":"remote","role":"answer","why":"standard"},
+        {"id":"c","person":"requester","role":"approve","why":"standard"}]);
+	let mut thread = link();
+	thread["participants"] = json!(["a", "b", "c"]);
+	thread["writers"] = json!(["a"]);
+	thread["pass"] = json!([["a", "b"]]);
+	thread["ask"] = json!([["b", "c"]]);
+	thread["wake"] = json!({"moderator":"c"});
+	doc["threads"] = json!([thread]);
+	doc["entry_points"] = json!(["a", "c"]);
+	let e = errors(&doc);
+	has(&e, Rule::EntryExit, "person_point", "/entry_points/1");
+	has(
+		&e,
+		Rule::PeopleAndNodes,
+		"node_thread",
+		"/threads/0/participants/1",
+	);
+	has(
+		&e,
+		Rule::PeopleAndNodes,
+		"person_receiver",
+		"/threads/0/ask/0/1",
+	);
+	has(&e, Rule::PeopleAndNodes, "node_giver", "/threads/0/ask/0/0");
+	has(
+		&e,
+		Rule::PeopleAndNodes,
+		"node_pass_target",
+		"/threads/0/pass/0/1",
+	);
+	has(
+		&e,
+		Rule::Boards,
+		"board_moderator",
+		"/threads/0/wake/moderator",
+	);
+	assert!(!e.iter().any(|e| e.rule == Rule::Reachability));
+}
+
+#[test]
+fn malformed_objects_report_the_independent_field_paths() {
+	let mut doc = one();
+	doc["participants"][0]
+		.as_object_mut()
+		.unwrap()
+		.remove("why");
+	doc["shape"]["typo/why"] = json!("text");
+	doc["extra"] = json!([]);
+	let e = errors(&doc);
+	has(&e, Rule::Form, "missing_field", "/participants/0/why");
+	has(&e, Rule::Form, "unknown_field", "/shape/typo~1why");
+	has(&e, Rule::Form, "unknown_field", "/extra");
+}
+
+#[test]
+fn board_uses_distinct_members_and_writers_for_reachability() {
+	let mut doc = one();
+	let mut board = link();
+	let names: Vec<String> = (1..=9).map(|i| format!("m{i}")).collect();
+	doc["participants"] = json!(names.iter().map(|s| agent(s)).collect::<Vec<_>>());
+	doc["entry_points"] = json!([names[0]]);
+	doc["exit_points"] = json!([names[0]]);
+	doc["shape"]["one"] = json!(names[0]);
+	board["participants"] = json!(names);
+	board["writers"] = json!([names[0]]);
+	board["wake"] = json!("all");
+	doc["threads"] = json!([board]);
+	let e = errors(&doc);
+	has(&e, Rule::Boards, "wake_all_limit", "/threads/0/wake");
+	assert!(!e.iter().any(|e| e.rule == Rule::Reachability));
+	doc["threads"][0]["writers"] = json!([]);
+	let e = errors(&doc);
+	has(&e, Rule::Boards, "board_writers", "/threads/0/writers");
+	has(&e, Rule::Reachability, "unreachable", "/participants/1");
+}
+
+#[test]
+fn admission_collects_one_stage_before_interpreting_its_output() {
+	let mut doc = one();
+	doc["threads"] = json!([link()]);
+	doc["entry_points"] = json!([]);
+	let e = parse(&doc.to_string(), &STAGE_ONE).unwrap_err();
+	assert!(e.len() >= 2 && e.iter().all(|v| v.rule == Rule::Form));
+	doc["participants"] = json!([agent("a"), agent("b")]);
+	let e = parse(&doc.to_string(), &STAGE_ONE).unwrap_err();
+	assert_eq!(e.len(), 2);
+	assert!(e.iter().all(|v| v.rule == Rule::Expansion));
+	doc["threads"] = json!([]);
+	doc["entry_points"] = json!(["a"]);
+	has(
+		&parse(&doc.to_string(), &STAGE_ONE).unwrap_err(),
+		Rule::Reachability,
+		"unreachable",
+		"/participants/1",
+	);
+}
+
+#[test]
+fn duplicate_ids_and_thread_local_references_are_reported_at_their_use() {
+	let mut doc = one();
+	doc["participants"] = json!([agent("a"), agent("b"), agent("b"), agent("c")]);
+	let mut t = link();
+	t["id"] = json!("a");
+	t["writers"] = json!(["c"]);
+	t["pass"] = json!([["a", "c"]]);
+	doc["threads"] = json!([t]);
+	let e = errors(&doc);
+	for (code, path) in [
+		("duplicate_id", "/participants/2/id"),
+		("duplicate_id", "/threads/0/id"),
+		("outside_thread", "/threads/0/writers/0"),
+		("outside_thread", "/threads/0/pass/0/1"),
+	] {
+		has(&e, Rule::Form, code, path);
+	}
+}
+
+#[test]
+fn a_host_cannot_admit_an_operator_before_its_expansion_exists() {
+	let mut doc = one();
+	doc["shape"] = json!({"chain":["a"],"why":"standard"});
+	let host = Support {
+		operators: &[Operator::Chain],
+		..STAGE_ONE
+	};
+	has(
+		&parse(&doc.to_string(), &host).unwrap_err(),
+		Rule::Expansion,
+		"no_expansion",
+		"/shape",
+	);
+}
