@@ -1593,7 +1593,7 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 	cleanup(f, &url, &schema).await;
 }
 
-/// A stand-in Runner for the Execution Pod file routes. Since the Node
+/// A stand-in Runner for the Task Pod file routes (#1239). Since the Node
 /// Scratch Space (#1176), attachment_copy writes into the Run's Scratch Space
 /// and thread_message reads the files it posts from there, both through the
 /// Runner; this keeps those files in memory.
@@ -1606,7 +1606,7 @@ fn scratch_runner() -> Arc<Router> {
 	let (write, manifest, read) = (files.clone(), files.clone(), files);
 	Arc::new(
 		reinhardt::test::stub::StubRouter::new()
-			.route("/v2/files/write", http::Method::POST, reply(move |request: reinhardt::Request| {
+			.route("/v3/tasks/{task}/files/write", http::Method::POST, reply(move |request: reinhardt::Request| {
 				let files = write.clone();
 				async move {
 					let body = request.json::<Value>().unwrap();
@@ -1619,7 +1619,7 @@ fn scratch_runner() -> Arc<Router> {
 					reinhardt::Response::ok().with_json(&json!({"size": file.len()})).unwrap()
 				}
 			}))
-			.route("/v2/files/manifest", http::Method::POST, reply(move |request: reinhardt::Request| {
+			.route("/v3/tasks/{task}/files/manifest", http::Method::POST, reply(move |request: reinhardt::Request| {
 				let files = manifest.clone();
 				async move {
 					let body = request.json::<Value>().unwrap();
@@ -1636,7 +1636,7 @@ fn scratch_runner() -> Arc<Router> {
 						.unwrap()
 				}
 			}))
-			.route("/v2/files/read", http::Method::POST, reply(move |request: reinhardt::Request| {
+			.route("/v3/tasks/{task}/files/read", http::Method::POST, reply(move |request: reinhardt::Request| {
 				let files = read.clone();
 				async move {
 					let body = request.json::<Value>().unwrap();
@@ -1654,6 +1654,9 @@ fn scratch_runner() -> Arc<Router> {
 				}
 			}))
 			.route("/v2/runs/stop", http::Method::POST, reply(|_request: reinhardt::Request| async {
+				reinhardt::Response::ok().with_json(&json!({"stopped": []})).unwrap()
+			}))
+			.route("/v3/tasks/{task}/runs/stop", http::Method::POST, reply(|_request: reinhardt::Request| async {
 				reinhardt::Response::ok().with_json(&json!({"stopped": []})).unwrap()
 			}))
 			.into_server_router(),

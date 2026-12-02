@@ -81,6 +81,10 @@ fn aggregate(path: &str, mut replies: Vec<Value>) -> Result<Value> {
 			.into());
 		}
 	};
+	// No Task Pod answered, so nothing proves a Background process ended.
+	if field == "ended" && replies.is_empty() {
+		return Ok(json!({"ended": false}));
+	}
 	Ok(json!({(field):replies.iter().all(|r|r[field]==true)}))
 }
 
@@ -204,6 +208,7 @@ impl RunnerHttp {
 					"/v2/pods/delete"
 						| "/v2/pods/stop" | "/v2/files/clear-status"
 						| "/v2/runs/stop" | "/v2/runs/stop_sessions"
+						| "/v2/background/ended"
 						| "/v2/layer/checkpoint"
 						| "/v2/layer/read" | "/v2/layer/manifest"
 						| "/v2/layer/release"
@@ -801,6 +806,22 @@ impl RunnerHttp {
 #[cfg(test)]
 mod timeout_tests {
 	use super::*;
+
+	#[test]
+	fn no_task_pod_does_not_prove_a_background_process_ended() {
+		assert_eq!(
+			aggregate("/v2/background/ended", Vec::new()).unwrap(),
+			json!({"ended": false})
+		);
+		assert_eq!(
+			aggregate(
+				"/v2/background/ended",
+				vec![json!({"ended":true}), json!({"ended":true})]
+			)
+			.unwrap(),
+			json!({"ended": true})
+		);
+	}
 
 	#[test]
 	fn each_pod_route_uses_its_required_wait_limit() {

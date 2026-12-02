@@ -14,7 +14,7 @@ struct Family {
 
 impl Family {
 	async fn new(db: &DatabaseFixture) -> Self {
-		let scope = db.tenant("acme").await;
+		db.tenant("acme").await;
 		let mut store = Store::from_pool(
 			db.connection.clone().into_postgres().unwrap(),
 			DeploymentId::parse("aidash://final-fold").unwrap(),
@@ -28,6 +28,8 @@ impl Family {
 			.with_blob_store(std::sync::Arc::new(
 				aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
 			));
+		// Threads need the Tenant's authorization bundle, which the bare root lacks.
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let thread = store
 			.create_thread(&scope, "alice", "Final Fold")
 			.await

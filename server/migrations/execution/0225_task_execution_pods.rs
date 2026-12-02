@@ -118,6 +118,10 @@ pub(super) fn migration() -> Migration {
 					deferrable: None,
 				},
 				Constraint::Unique {
+					name: "execution_task_layers_tenant_id_key".into(),
+					columns: vec!["tenant".into(), "id".into()],
+				},
+				Constraint::Unique {
 					name: "execution_task_layers_task_key".into(),
 					columns: vec!["tenant".into(), "task_id".into()],
 				},
@@ -222,6 +226,14 @@ pub(super) fn migration() -> Migration {
 		})
 
 
+		// Checkpoints name their Stint together with its Tenant.
+		.add_operation(Operation::AddConstraintDefinition {
+			table: "stints".into(),
+			constraint: Constraint::Unique {
+				name: "stints_tenant_id_key".into(),
+				columns: vec!["tenant".into(), "id".into()],
+			},
+		})
 		.add_operation(Operation::CreateTable {
 			name: "execution_layer_checkpoints".into(),
 			columns: vec![
@@ -243,18 +255,18 @@ pub(super) fn migration() -> Migration {
 				Constraint::ForeignKey { name: "execution_layer_checkpoints_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::ForeignKey {
 					name: "execution_layer_checkpoints_layer_id_fk".into(),
-					columns: vec!["layer_id".into()],
+					columns: vec!["tenant".into(), "layer_id".into()],
 					referenced_table: "execution_task_layers".into(),
-					referenced_columns: vec!["id".into()],
+					referenced_columns: vec!["tenant".into(), "id".into()],
 					on_delete: ForeignKeyAction::Cascade,
 					on_update: ForeignKeyAction::NoAction,
 					deferrable: None,
 				},
 				Constraint::ForeignKey {
 					name: "execution_layer_checkpoints_id_fk".into(),
-					columns: vec!["id".into()],
+					columns: vec!["tenant".into(), "id".into()],
 					referenced_table: "stints".into(),
-					referenced_columns: vec!["id".into()],
+					referenced_columns: vec!["tenant".into(), "id".into()],
 					on_delete: ForeignKeyAction::Cascade,
 					on_update: ForeignKeyAction::NoAction,
 					deferrable: None,
