@@ -713,3 +713,6 @@ async fn a_request_only_start_needs_a_task_model_before_creating_a_card(
 	assert!((400..500).contains(&status), "{body}");
 	assert!(body.to_string().contains("task_model_required"), "{body}");
 }
+
+#[path = "conductor_scenarios.rs"]
+mod scenarios;

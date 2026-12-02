@@ -1,0 +1,309 @@
+//! Real worker, local scripted provider, and authenticated Card APIs.
+use crate::common::{self, upstream_fixtures};
+use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_domain::{Run, RunPhase, nodes::NodeAddress};
+use aidash_server::{federation::Federation, harness::Harness};
+use reinhardt::test::{fixtures::server::TestServerGuard, stub::StubRouter};
+use serde_json::{Value, json};
+use std::{
+	collections::VecDeque,
+	sync::{Arc, Mutex},
+};
+use uuid::Uuid;
+
+struct Scenario {
+	runtime: Federation,
+	app: common::TestApplication,
+	token: String,
+	thread: Uuid,
+	run: Uuid,
+	responses: Arc<Mutex<VecDeque<Value>>>,
+	requests: Arc<Mutex<Vec<Value>>>,
+	_provider: TestServerGuard,
+}
+
+fn say(text: &str) -> Value {
+	json!({"role":"assistant","content":text})
+}
+
+fn call(name: &str, args: Value) -> Value {
+	json!({"role":"assistant","content":null,"tool_calls":[{
+		"id":Uuid::new_v4().to_string(),"type":"function",
+		"function":{"name":name,"arguments":args.to_string()}}]})
+}
+
+fn document(tools: &[&str]) -> Value {
+	json!({"participants":[{"id":"worker","agent":"research@1.0.0","role":"Check the report","why":"standard","tools":tools}],
+		"shape":{"one":"worker","why":"standard"},"threads":[],"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"})
+}
+
+impl Scenario {
+	async fn open(fixture: &common::ApplicationFixture, script: Vec<Value>) -> Self {
+		let (runtime, _, _) = fixture.runtime.parts();
+		let responses = Arc::new(Mutex::new(VecDeque::from(script)));
+		let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+		let capture = requests.clone();
+		let replies = responses.clone();
+		let router = StubRouter::new().route("/v1/chat/completions", http::Method::POST,
+			upstream_fixtures::reply(move |request: reinhardt::Request| {
+				capture.lock().unwrap().push(request.json().unwrap());
+				let response = replies.lock().unwrap().pop_front();
+				async move {
+					let Some(message) = response else { return reinhardt::Response::internal_server_error(); };
+					let finish = if message["tool_calls"].is_array() {"tool_calls"} else {"stop"};
+					reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":finish,"message":message}],"usage":{"prompt_tokens":12,"completion_tokens":5}})).unwrap()
+				}
+			})).into_server_router();
+		let provider = upstream_fixtures::upstream(Arc::new(router)).await;
+		let app = fixture.application.clone();
+		let (policy, token, _) = common::bootstrap(&runtime, &app, &provider.url).await;
+		let mut bundle = serde_json::from_value(policy).unwrap();
+		let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
+		aidash_application::registry::system::install_subjects(&mut bundle, &node);
+		common::replace_policy(&runtime.store, "acme", json!(bundle)).await;
+		let (status, opened) = common::post(
+			&app,
+			&token,
+			"/api/threads",
+			json!({
+				"request":"Check the report.","node":node.node,
+				"task_model":{"model":{"id":"model","version":"1.0.0"}}
+			}),
+		)
+		.await;
+		assert_eq!(status, 200, "{opened}");
+		assert_eq!(
+			opened["delegation"]["agent_id"],
+			aidash_domain::tool::conductor::ID
+		);
+		let thread = serde_json::from_value(opened["id"].clone()).unwrap();
+		let run = runtime
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|r| r.thread_id == thread)
+			.unwrap()
+			.id;
+		Self {
+			runtime,
+			app,
+			token,
+			thread,
+			run,
+			responses,
+			requests,
+			_provider: provider,
+		}
+	}
+	async fn card(&self) -> Value {
+		let (status, card) = common::get(
+			&self.app,
+			&self.token,
+			&format!("/api/threads/{}/topology", self.thread),
+		)
+		.await;
+		assert_eq!(status, 200, "{card}");
+		card
+	}
+	async fn until(&self, phase: RunPhase) -> Run {
+		let worker = Harness {
+			federation: self.runtime.clone(),
+		};
+		for _ in 0..50 {
+			let run = self
+				.runtime
+				.store
+				.run(&TEST_FIXTURE, self.run)
+				.await
+				.unwrap();
+			if run.phase() == phase {
+				return run;
+			}
+			assert!(
+				!run.phase().is_terminal(),
+				"{:?}: {:?}",
+				run.phase(),
+				run.error
+			);
+			assert!(
+				worker.worker_once().await.unwrap(),
+				"Run stopped at {:?}",
+				run.state
+			);
+		}
+		panic!("Conductor did not reach {phase:?}");
+	}
+	async fn followup(&self, text: &str) {
+		let (status, msg) = common::post(
+			&self.app,
+			&self.token,
+			&format!("/api/threads/{}/channel-messages", self.thread),
+			json!({"content":text,"idempotency_key":Uuid::new_v4()}),
+		)
+		.await;
+		assert_eq!(status, 200, "{msg}");
+		aidash_server::apps::workspaces::services::reopening::sweep(&self.runtime)
+			.await
+			.unwrap();
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn words_only_closes_without_team_and_reopening_uses_the_same_run(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(
+		&fixture,
+		vec![
+			call("goal_propose", json!({"goal":"Explain the report."})),
+			say("The report is ready."),
+			say(r#"{"verdict":"met","reason":"The explanation was delivered."}"#),
+		],
+	)
+	.await;
+	let card = scenario.card().await;
+	assert!(card["topology"].is_null());
+	assert!(card["participants"].as_array().unwrap().is_empty());
+	scenario.until(RunPhase::Completed).await;
+	let card = scenario.card().await;
+	assert!(card["topology"].is_null());
+	assert_eq!(
+		card["conductor"]["goal"]["verdicts"][0]["judgment"]["verdict"],
+		"met"
+	);
+	for (text, answers) in [
+		(
+			"An unrelated project",
+			vec![say(r#"{"continues":false,"reason":"Different report."}"#)],
+		),
+		(
+			"Another unrelated project",
+			vec![say("bad"), say("unreadable")],
+		),
+		(
+			"Correct that report",
+			vec![say(r#"{"continues":true,"reason":"A correction."}"#)],
+		),
+	] {
+		let expected = answers.len();
+		scenario.responses.lock().unwrap().extend(answers);
+		let before = scenario.requests.lock().unwrap().len();
+		scenario.followup(text).await;
+		let captured = scenario.requests.lock().unwrap();
+		assert_eq!(captured.len() - before, expected, "{text}");
+		for request in &captured[before..] {
+			assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
+			assert!(request["messages"].to_string().contains(text));
+		}
+	}
+	let resumed = scenario
+		.runtime
+		.store
+		.run(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	assert_eq!(resumed.phase(), RunPhase::Thinking);
+	assert!(scenario.card().await["conductor"]["goal"]["goal"].is_null());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn no_handoff_before_goal_and_question_goes_to_the_requester(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(
+		&fixture,
+		vec![
+			call("work_handoff", json!({"instruction":"Start now"})),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which report?"}),
+			),
+		],
+	)
+	.await;
+	scenario.until(RunPhase::Waiting).await;
+	let card = scenario.card().await;
+	assert!(card["topology"].is_null());
+	assert_eq!(card["conductor"]["state"], "waiting_on_person");
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, board) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/nodes/{node}/kanban"),
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	assert!(
+		board["your_turn"]["cards"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|c| c["thread_id"] == json!(scenario.thread))
+	);
+	assert!(
+		scenario.requests.lock().unwrap()[1]["messages"]
+			.to_string()
+			.contains("Goal")
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn applied_team_waits_for_the_person_before_granting_a_tool(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = document(&["thread_read"]);
+	let mut bad = document(&["not_bound"]);
+	bad["participants"][0]["secrets"] = json!(["not_available"]);
+	bad["shape"]["why"] = json!("");
+	let scenario = Scenario::open(
+		&fixture,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_check", json!({"document":bad.to_string()})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call(
+				"work_handoff",
+				json!({"instruction":"Check the report for errors."}),
+			),
+			say("No errors found."),
+			say("The report is correct."),
+			say(r#"{"verdict":"not_yet","reason":"Include the result."}"#),
+			say("The participant checked the report and found no errors."),
+			say(r#"{"verdict":"met","reason":"The final answer includes the result."}"#),
+		],
+	)
+	.await;
+	let waiting = scenario.until(RunPhase::Waiting).await;
+	let (id, _) = common::awaited_tool_call(&waiting).expect("Tool grant needs the requester");
+	assert!(scenario.card().await["topology"].is_null());
+	let checked = scenario.requests.lock().unwrap()[2]["messages"].to_string();
+	assert!(
+		checked.contains("tool_unavailable") && checked.contains("secret_unavailable"),
+		"{checked}"
+	);
+	let (status, approved) =
+		common::decide_tool_call(&scenario.app, &scenario.token, id, "allow_once").await;
+	assert_eq!(status, 200, "{approved}");
+	scenario.until(RunPhase::Completed).await;
+	let card = scenario.card().await;
+	assert_eq!(card["topology"]["revision"], 1);
+	assert_eq!(card["participants"][0]["id"], "worker");
+	assert_eq!(
+		card["conductor"]["goal"]["verdicts"]
+			.as_array()
+			.unwrap()
+			.len(),
+		2
+	);
+}

@@ -44,7 +44,7 @@ fn parse(text: &str) -> Option<Judgment> {
 	(!j.reason.trim().is_empty() && j.reason.chars().count() <= 2000).then_some(j)
 }
 
-pub(crate) async fn sweep(f: &Federation) -> Result<()> {
+pub async fn sweep(f: &Federation) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::ThreadReopening);
 	let sql = Query::select()
 		.columns(["id", "thread_id", "tenant"].map(Alias::new))
