@@ -1,6 +1,7 @@
 //! Duties (#1011, ADR 0142; from the Schedules of #557, ADR 0134):
 //! registration, the time triggers every replica runs, the Requester losing
 //! access, the Duty's own Thread and the Agent tools.
+use super::deferred_exposure_tests::scripted_core;
 use super::*;
 use aidash_server::apps::workspaces::services::duties::{agent_tool, pass};
 use chrono::{DateTime, Duration as Span, Utc};
@@ -1292,6 +1293,369 @@ fn router_duty(title: &str) -> Value {
 		json!({"language": "python", "source": "import json, sys\nprint(json.dumps({'action': 'drop'}))\n"}),
 	);
 	body
+}
+
+/// The scheduler delegates the Router as the Requester. Without Python
+/// approval and a Binding, the Run's reason settles the originating event.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_router_run_without_bound_python_fails_without_calling_a_model(
+	#[future] scripted_core: super::deferred_exposure_tests::Deferred,
+) {
+	let d = Box::pin(scripted_core).await;
+	let c = &d.c;
+	let duty = register(c, thread(c).await, router_duty("CI router")).await;
+	let id = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(c, id, json!({"kind": "webhook"})).await;
+	let (status, receipt) = send_event(
+		c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"requester":"bob","check_run":{"conclusion":"neutral"}}"#,
+	)
+	.await;
+	assert_eq!(status, 200, "{receipt}");
+	assert_eq!(receipt["outcome"], "routing");
+
+	let (task, _) = script_task(c, id, "router").await;
+	let run =
+		c.f.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.task_id == task)
+			.unwrap();
+	let requester: String =
+		sqlx::query_scalar("SELECT root_subject FROM authorization_execution WHERE run_id = $1")
+			.bind(run.id)
+			.fetch_one(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(json!(requester), duty["requester"]);
+	let failed = d.drive(run.id).await;
+	assert_eq!(
+		failed.phase(),
+		aidash_domain::RunPhase::Failed,
+		"{failed:?}"
+	);
+	let reason = failed.error.as_deref().unwrap();
+	assert!(reason.contains("cannot run python scripts"), "{reason}");
+	assert!(d.requests().is_empty());
+	assert_eq!(pass(&c.f, Utc::now()).await.unwrap().scripts_settled, 1);
+	let events = events_of(c, id).await;
+	let event = events
+		.iter()
+		.find(|event| event["id"] == receipt["event_id"])
+		.unwrap();
+	assert_eq!(event["outcome"], "failed", "{event}");
+	assert!(
+		event["reason"].as_str().unwrap().contains(reason),
+		"{event}"
+	);
+	d.close().await;
+}
+
+const RUNNER_INSTANCE: &str = "76e6941d-07c1-4d01-a3bc-c9a831e13ba6";
+
+/// Expose the real Runner protocol to the operation worker. Only the
+/// sandbox's health and command result are supplied by the test.
+#[rstest::fixture]
+fn duty_runner() -> Shared<BoxFuture<'static, Arc<reinhardt_test::msw::MockServiceWorker>>> {
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+	async move {
+		let runner = MockServiceWorker::new();
+		runner.handle(
+			rest::get("/v1/allocations/receipts").respond(MockResponse::json(json!({
+				"instance":RUNNER_INSTANCE,"receipts":[],"next_after":"","pending_evidence":0
+			}))),
+		);
+		runner.start().await;
+		Arc::new(runner)
+	}
+	.boxed()
+	.shared()
+}
+
+const SHELL_PROFILE_CHILD: &str = "AIDASH_SHELL_PROFILE_TEST_CHILD";
+
+async fn run_with_shell_profile() {
+	// Registry seeding reads the process environment. Use a child process
+	// instead of changing it while other integration tests are running.
+	let directory = tempfile::tempdir().unwrap();
+	let profile = directory.path().join("profile.json");
+	std::fs::write(
+		&profile,
+		json!({
+			"admission":true,"storage":directory.path().join("storage"),
+			"runner":{"endpoint":"http://127.0.0.1:19999","token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+				"image":"stub","runtime_class":"stub","namespace":"stub"}
+		})
+		.to_string(),
+	)
+	.unwrap();
+	let thread = std::thread::current();
+	let test = thread.name().expect("libtest names its test thread");
+	let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+		.args(["--exact", test, "--nocapture"])
+		.env("AIDASH_CAPABILITY_PROFILE", profile)
+		.env(SHELL_PROFILE_CHILD, "1")
+		.output()
+		.await
+		.unwrap();
+	assert!(
+		output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+		"{}{}",
+		String::from_utf8_lossy(&output.stdout),
+		String::from_utf8_lossy(&output.stderr)
+	);
+}
+
+/// What the Runner reports for the script's last command.
+#[derive(Clone, Copy, Debug)]
+enum ScriptReply {
+	/// The script printed the Router's decision.
+	Decides,
+	/// Output longer than one tool result page, read through `shell_poll`.
+	Paged,
+	/// The Runner cut the output at its limit.
+	Truncated,
+	/// The script exited with a nonzero code and wrote to stderr.
+	Exited,
+	/// The command ran but never reached the script.
+	NeverRan,
+	/// The first write of a multi-command script failed before execution.
+	WriteFailed,
+	/// The Runner stopped the command at its deadline.
+	TimedOut,
+}
+
+/// A webhook Router with a bound shell runs as a real script Run. The
+/// persisted stdout is interpreted by the Duty scheduler on its next pass;
+/// output that cannot be read whole, or a script that failed or never ran,
+/// fails the Run with the reason and settles the event as failed (ADR 0142).
+#[rstest::rstest]
+#[case::decides(ScriptReply::Decides)]
+#[case::paged(ScriptReply::Paged)]
+#[case::truncated(ScriptReply::Truncated)]
+#[case::exited(ScriptReply::Exited)]
+#[case::never_ran(ScriptReply::NeverRan)]
+#[case::write_failed(ScriptReply::WriteFailed)]
+#[case::timed_out(ScriptReply::TimedOut)]
+#[tokio::test]
+async fn a_bound_router_records_its_script_result_without_model_inference(
+	#[case] reply: ScriptReply,
+	#[from(duty_runner)] runner: Shared<
+		BoxFuture<'static, Arc<reinhardt_test::msw::MockServiceWorker>>,
+	>,
+	#[from(capability_fixture)]
+	#[with("aidash://duty-script",super::deferred_exposure_tests::msw_endpoint(runner.clone()),FixtureRunner::Stub(super::deferred_exposure_tests::msw_endpoint(runner.clone())))]
+	core: CoreFuture,
+	worker_control: WorkerControl,
+) {
+	use super::deferred_exposure_tests::{CHAT, settled};
+	use aidash_domain::{RunPhase, RunState, WaitingState};
+	use base64::{Engine, engine::general_purpose::STANDARD};
+	use reinhardt_test::msw::{MockResponse, rest};
+	use std::time::Duration;
+
+	if std::env::var_os(SHELL_PROFILE_CHILD).is_none() {
+		run_with_shell_profile().await;
+		return;
+	}
+
+	let c = core.await;
+	let runner = runner.await;
+	let stdout = r#"{"action":"drop"}"#;
+	const MARK: &str = "\u{1e}aidash-duty-script-output\n";
+	// Before the mark: what ran ahead of the script, never part of its output.
+	let preamble = match reply {
+		ScriptReply::Paged => "shell startup notice\n".repeat(2048),
+		_ => "shell startup notice\n".to_owned(),
+	};
+	let (printed, exit_code, truncated) = match reply {
+		ScriptReply::Decides | ScriptReply::Paged => {
+			(format!("{preamble}{MARK}{stdout}"), 0, false)
+		}
+		ScriptReply::Truncated => (format!("{preamble}{MARK}{stdout}"), 0, true),
+		ScriptReply::Exited => (
+			format!("{preamble}{MARK}\n\u{1e}aidash-duty-script-error 3\nrouter table is missing"),
+			3,
+			false,
+		),
+		ScriptReply::WriteFailed => ("no space left".to_owned(), 1, false),
+		ScriptReply::TimedOut => (
+			format!("first line\n{}last progress", "界".repeat(520)),
+			-9,
+			false,
+		),
+		ScriptReply::NeverRan => ("base64: command not found".to_owned(), 0, false),
+	};
+	let reason = match reply {
+		ScriptReply::Decides | ScriptReply::Paged => None,
+		ScriptReply::Truncated => Some("cut at the Runner's limit"),
+		ScriptReply::Exited => Some("router table is missing"),
+		ScriptReply::WriteFailed => {
+			Some("could not be written into the Scratch Space (exit code 1): no space left")
+		}
+		ScriptReply::TimedOut => Some("COMMAND_TIMED_OUT"),
+		ScriptReply::NeverRan => Some("the script did not run: base64: command not found"),
+	};
+	runner.handle(rest::post("/v2/pods/ensure").respond(MockResponse::json(
+		json!({"protocol":"aidash-runner/2","pod":"duty-pod","claim":"duty-claim"}),
+	)));
+	runner.handle(
+		rest::post("/v2/commands/submit")
+			.expect(1)
+			.respond_with(|request| {
+				let body: Value = request.body_json().unwrap();
+				MockResponse::json(json!({"operation_id":body["operation_id"],"status":"running"}))
+			}),
+	);
+	runner.handle(
+		rest::post("/v2/commands/result").respond_with(move |request| {
+			let body: Value = request.body_json().unwrap();
+			let status = if matches!(reply, ScriptReply::TimedOut) {
+				"timed_out"
+			} else {
+				"completed"
+			};
+			MockResponse::json(json!({
+				"operation_id":body["operation_id"],"status":status,"exit_code":exit_code,
+				"truncated":truncated,"stdout":STANDARD.encode(&printed)
+			}))
+		}),
+	);
+	runner.handle(rest::post("/v2/runs/stop").respond(MockResponse::json(json!({"stopped":[]}))));
+	runner.handle(
+		rest::get("/v1/health").respond(MockResponse::json(json!({"instance":RUNNER_INSTANCE}))),
+	);
+
+	let source = r#"echo '{"action":"drop"}'"#;
+	let source = if matches!(reply, ScriptReply::WriteFailed) {
+		format!("#{}\n{source}", "x".repeat(50 * 1024))
+	} else {
+		source.to_owned()
+	};
+	let mut body = router_duty("Shell router");
+	body["router"] = json!({"language":"shell","source":source});
+	let duty = register(&c, thread(&c).await, body).await;
+	let id = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind":"webhook"})).await;
+	let (status, receipt) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"check_run":{"conclusion":"neutral"}}"#,
+	)
+	.await;
+	assert_eq!(status, 200, "{receipt}");
+	assert_eq!(receipt["outcome"], "routing");
+	let (task, stdin) = script_task(&c, id, "router").await;
+	let run =
+		c.f.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.task_id == task)
+			.unwrap();
+
+	let worker = CapabilityWorker {
+		stop: worker_control.stop,
+		handle: tokio::spawn(aidash_server::capabilities::operations::run(
+			c.f.store.clone(),
+			worker_control.receiver,
+		)),
+	};
+	let harness = aidash_server::harness::Harness {
+		federation: c.f.clone(),
+	};
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+	let mut waited = false;
+	let finished = loop {
+		harness.worker_once().await.unwrap();
+		let current = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		waited |= matches!(&current.state, RunState::Waiting(wait)
+			if matches!(wait.as_ref(), WaitingState::Operation { .. }));
+		if settled(&current) {
+			break current;
+		}
+		assert!(tokio::time::Instant::now() < deadline, "{current:?}");
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	};
+	assert!(waited, "the script must wait for the Pod result");
+	assert_eq!(runner.calls_to(CHAT).count(), 0);
+	let submitted: Value = runner
+		.calls_to("/v2/commands/submit")
+		.first()
+		.unwrap()
+		.body_json()
+		.unwrap();
+	assert_eq!(submitted["run_id"], json!(run.id));
+	let code = submitted["code"].as_str().unwrap();
+	if matches!(reply, ScriptReply::WriteFailed) {
+		assert!(code.contains(&STANDARD.encode(&source.as_bytes()[..24])));
+		assert!(!code.contains(&STANDARD.encode(stdin)));
+	} else {
+		assert!(code.contains(&STANDARD.encode(source)));
+		assert!(code.contains(&STANDARD.encode(stdin)));
+	}
+	let snapshot =
+		c.f.store
+			.snapshot(&TEST_FIXTURE, run.thread_id)
+			.await
+			.unwrap();
+	let results: Vec<_> = snapshot
+		.messages
+		.iter()
+		.filter(|message| {
+			message
+				.completion
+				.as_ref()
+				.is_some_and(|details| details.task_id == task)
+		})
+		.map(|message| message.content.as_str())
+		.collect();
+	match reason {
+		None => {
+			assert_eq!(finished.phase(), RunPhase::Completed, "{finished:?}");
+			// Paged output is read whole: only the stdout after the mark remains.
+			assert_eq!(results, [stdout]);
+		}
+		Some(reason) => {
+			assert_eq!(finished.phase(), RunPhase::Failed, "{finished:?}");
+			let error = finished.error.as_deref().unwrap_or_default();
+			assert!(error.contains(reason), "{error}");
+			assert!(results.is_empty(), "a failed script leaves no result");
+			if matches!(reply, ScriptReply::TimedOut) {
+				assert!(error.contains("last progress"), "{error}");
+				assert!(!error.contains("first line"), "{error}");
+			}
+		}
+	}
+
+	assert_eq!(pass(&c.f, Utc::now()).await.unwrap().scripts_settled, 1);
+	let events = events_of(&c, id).await;
+	let event = events
+		.iter()
+		.find(|event| event["id"] == receipt["event_id"])
+		.unwrap();
+	match reason {
+		None => assert_eq!(event["outcome"], "dropped", "{event}"),
+		Some(reason) => {
+			assert_eq!(event["outcome"], "failed", "{event}");
+			assert!(
+				event["reason"].as_str().unwrap().contains(reason),
+				"{event}"
+			);
+		}
+	}
+	assert!(ticks(&c, id).await.is_empty());
+	worker.stop.send(true).unwrap();
+	worker.await.unwrap().unwrap();
+	runner.verify();
+	c.close().await;
 }
 
 /// A Router decides what each event does instead of the default: drop it,
