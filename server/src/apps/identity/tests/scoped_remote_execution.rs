@@ -1249,6 +1249,7 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 				}
 			)
 		}) || run.phase().is_terminal()
+			|| run.control.as_str() == "PAUSED"
 		{
 			break;
 		}
