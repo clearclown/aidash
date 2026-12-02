@@ -1,10 +1,18 @@
-/** Synthetic, deterministic graph records for tests and local visual QA only. */
-export function meshScene(now = Date.now()) {
+/** Shared Node, Thread and Kanban records for the native desktop suites. */
+export function desktopScene(now = Date.now()) {
   const time = (minutes) => new Date(now - minutes * 60_000).toISOString();
   const home = "aidash://product-lab";
+  const node = {
+    name: "default",
+    label: "Default",
+    default: true,
+    state: "live",
+    address: `${home}/default`,
+  };
+  const subject = { kind: "subject", tenant: "acme", subject: "alice" };
   const peer = "aidash://acme-corp";
   const ref = (id) => ({ id, version: "1.0.0" });
-  const principal = (id, node = home) => `${node}/agents/${id}@1.0.0`;
+  const principal = (id) => `${node.address}/agents/${id}@1.0.0`;
   const entry = (id, kind, name, config = {}, description = name) => ({
     ...ref(id),
     kind,
@@ -65,6 +73,8 @@ export function meshScene(now = Date.now()) {
     {
       id: "product-lab",
       title: "Product Lab",
+      node: node.name,
+      created_by: "Ryota",
       goal: "Launch Aidash v0.1",
       state: {},
       revision: 1,
@@ -112,7 +122,7 @@ export function meshScene(now = Date.now()) {
       id: `run-${id}`,
       task_id: tasks[[0, 0, 1, 1, 2][i]].id,
       thread_id: "product-lab",
-      home_node: home,
+      home_node: node.address,
       agent_id: id,
       agent_version: "1.0.0",
       phase: i === 4 ? "WAITING" : i === 1 ? "COMPLETED" : "THINKING",
@@ -162,15 +172,49 @@ export function meshScene(now = Date.now()) {
     ].map((entity) => ({ node_id: peer, entity })),
     errors: [],
   };
+  const [thread] = threads;
+  const counts = {};
+  for (const task of tasks)
+    counts[task.status] = (counts[task.status] ?? 0) + 1;
+  const changed = time(3);
+  const empty = { cards: [], next_cursor: null };
   return {
+    node,
+    kanban: {
+      planning: empty,
+      your_turn: empty,
+      doing: empty,
+      stuck: empty,
+      ended: {
+        cards: [
+          {
+            thread_id: thread.id,
+            number: 1,
+            title: thread.title,
+            requester: thread.created_by,
+            conducted: false,
+            column: "ended",
+            ending: "completed",
+            tasks_by_status: counts,
+            open_questions: 0,
+            open_approvals: 0,
+            last_changed_at: changed,
+            closed_at: changed,
+          },
+        ],
+        next_cursor: null,
+      },
+    },
     data: {
-      access: { kind: "deployment_administrator" },
+      access: subject,
       deployment: {
         id: home,
         endpoint: "http://localhost",
         protocol_version: "0.1",
         key: null,
       },
+      installations: [],
+      unconfirmed: [],
       registry,
       threads,
       tasks,
