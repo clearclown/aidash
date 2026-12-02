@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import resource
 import socket
+import subprocess
 
 
 def process_limit_locked(soft, hard):
@@ -29,6 +30,25 @@ def write_status(path):
 
 def writable(path):
     return write_status(path) == 'writable'
+
+
+def fork_denied_within(target):
+    # Prove the guest RLIMIT_NPROC ceiling by one bounded fork burst.
+    if target <= 0 or target > 4096:
+        return False
+    children = []
+    try:
+        for _ in range(target + 1):
+            try:
+                children.append(subprocess.Popen(['sleep', '30']))
+            except OSError as error:
+                return error.errno == errno.EAGAIN
+        return False
+    finally:
+        for child in children:
+            child.terminate()
+        for child in children:
+            child.wait()
 
 
 def probe():
@@ -59,7 +79,8 @@ def probe():
             'no_new_privs': int(fields['NoNewPrivs']),
             'caps': {key: int(fields[key], 16) for key in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')},
             'process_limit': [soft, hard], 'process_limit_unraiseable': unraiseable,
-            'process_limit_locked': process_limit_locked(soft, hard), 'raw_socket': raw_socket,
+            'process_limit_locked': process_limit_locked(soft, hard),
+            'fork_denied': fork_denied_within(soft), 'raw_socket': raw_socket,
             'system_absent': not os.path.lexists('/scratch-system'),
             'user_namespace_blocked': user_namespace_blocked, 'proc_root_blocked': proc_root_blocked,
             'service_account_absent': not Path('/var/run/secrets/kubernetes.io/serviceaccount/token').exists(),

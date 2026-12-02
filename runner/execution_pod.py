@@ -4518,7 +4518,8 @@ def verify_user_probe(report, *, docker, processes):
         raise ValueError('user process restrictions do not match the profile')
     if not docker and (report.get('process_limit') != [processes, processes]
                        or report.get('process_limit_locked') is not True
-                       or report.get('process_limit_unraiseable') is not True):
+                       or report.get('process_limit_unraiseable') is not True
+                       or report.get('fork_denied') is not True):
         raise ValueError('user process ceiling is not enforced')
     if any(report.get(key) is not True for key in ('system_absent', 'user_namespace_blocked', 'proc_root_blocked')):
         raise ValueError('chroot isolation evidence is incomplete')

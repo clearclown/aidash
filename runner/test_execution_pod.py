@@ -4254,6 +4254,7 @@ class RootAdmissionTest(unittest.TestCase):
         report = {'uid': 0, 'kernel': '4.19.0-gvisor', 'no_new_privs': 1,
                   'caps': {name: 0 for name in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')},
                   'process_limit': [128, 128], 'process_limit_locked': True, 'process_limit_unraiseable': True,
+                  'fork_denied': True,
                   'system_absent': True, 'user_namespace_blocked': True, 'proc_root_blocked': True,
                   'service_account_absent': True, 'raw_socket': False,
                   'root_writable': True, 'helpers_read_only': True}
@@ -4273,6 +4274,8 @@ class RootAdmissionTest(unittest.TestCase):
             verify_user_probe(dict(report, service_account_absent=False), docker=False, processes=128)
         with self.assertRaisesRegex(ValueError, 'process'):
             verify_user_probe(dict(report, process_limit_locked=False), docker=False, processes=128)
+        with self.assertRaisesRegex(ValueError, 'process'):
+            verify_user_probe(dict(report, fork_denied=False), docker=False, processes=128)
 
     def test_guard_allows_only_same_sentry_to_transition_from_init_to_execution(self):
         import json
