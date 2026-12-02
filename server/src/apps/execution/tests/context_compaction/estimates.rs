@@ -15,46 +15,19 @@ async fn estimates(l: &LongRun, run: Uuid) -> Vec<(String, i64, Option<i64>, Opt
 
 #[rstest::rstest]
 #[tokio::test]
-#[ignore = "bug: #1260"]
-async fn a_tokenized_model_counts_below_bytes_and_more_reported_input_demotes_it(
+async fn the_registry_refuses_an_active_tokenizer_override(
 	#[future(awt)]
 	#[from(common::runtime)]
 	runtime: RuntimeFixture,
 ) {
-	// Arrange: an o200k model. The second answer reports far more input than any
-	// count of the request; the tool result is long multilingual text.
-	let l = LongRun::new(
-		runtime,
-		json!({"request_estimator":{"tokenized":"o200k_base"}}),
-	)
-	.await;
-	let run = l.delegate().await;
-	l.call("call-0", "plugin_0", json!({}), None);
-	l.reply(
-		json!({"role":"assistant","content":null,"tool_calls":[{"id":"call-1","type":"function",
-		"function":{"name":"plugin_0","arguments":"{}"}}]}),
-		1_000_000,
-	);
-	l.tool_result(json!({"text":"東京の資料 tokenizer probe ".repeat(100)}));
-	l.tool_result(json!({"ok":true}));
-	l.reply(json!({"role":"assistant","content":"Finished"}), 1);
-
-	// Act
-	l.complete(run.id).await;
-
-	// Assert: the first steps count with the encoding, below the byte bound.
-	let rows = estimates(&l, run.id).await;
-	assert_eq!(rows.len(), 3, "{rows:?}");
-	let (estimator, tokens, basis, _) = &rows[0];
-	assert_eq!(estimator, "tokenized", "{rows:?}");
-	assert!(*tokens < basis.unwrap() + 1024, "{rows:?}");
-	assert_eq!(rows[1].0, "tokenized", "{rows:?}");
-	// The provider reported more input than the second step estimated, so the
-	// following step falls back to the byte bound.
-	assert_eq!(rows[1].3, Some(1_000_000));
-	assert!(rows[1].1 < 1_000_000);
-	assert_eq!(rows[2].0, "bytes", "{rows:?}");
-	assert!(rows[2].1 >= rows[2].2.unwrap(), "{rows:?}");
+	let l = LongRun::new(runtime, json!({})).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut model = l.f.registry.get(&tenant, "small", "1.0.0").await.unwrap();
+	model.version = "1.0.1".into();
+	model.config["request_estimator"] = json!({"tokenized": "o200k_base"});
+	let (status, body) = common::post(&l.app, &l.token, "/api/registry", json!(model)).await;
+	assert_eq!(status, 400, "{body}");
+	assert!(body.to_string().contains("request_estimator"), "{body}");
 	l.close().await;
 }
 

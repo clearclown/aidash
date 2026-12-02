@@ -155,7 +155,6 @@ impl LongRun {
 		agent.binding_normalization = None;
 		agent.config["model"] = json!({"id":"small","version":"1.0.0"});
 		agent.config["remove_default"] = json!(aidash_domain::registry::bindings::DEFAULT_TOOLS);
-		agent.config["max_steps"] = json!(1000);
 		let (status, body) = common::post(&app, &token, "/api/registry", json!(agent)).await;
 		assert_eq!(status, 200, "{body}");
 		let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog",
