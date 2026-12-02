@@ -6,6 +6,29 @@ use crate::{
 use aidash_server::authorization::{Authorization, identity::Actor, thread::Threads};
 use serde_json::{Value, json};
 
+// A conducted request can be opened on a Node with no Agent definitions.
+async fn node_owner(app: &EndpointFixture) -> String {
+	let store = &app.runtime.store;
+	crate::endpoint::tenant_root_in(store.pool.fixture_driver(), "acme").await;
+	let auth = Authorization {
+		pool: store.pool.clone(),
+	};
+	auth.replace(
+		"acme",
+		0,
+		serde_json::from_value(json!({
+			"tenant":"acme", "subjects":{"alice":{"kind":"user"}},
+			"policies":[{"id":"owner","effect":"allow","subjects":{"any":true},
+						 "actions":["*"],"resources":{"kinds":["*"]}}]
+		}))
+		.unwrap(),
+		"deployment_administrator",
+	)
+	.await
+	.unwrap();
+	subject_credential(store, "acme", "alice").await
+}
+
 async fn service(app: &EndpointFixture, token: &str) -> Threads {
 	let store = app.runtime.store.clone();
 	let Actor::Subject(identity) = (Authorization {
@@ -59,11 +82,14 @@ async fn ended_card_accepts_one_reopen_decision_and_preserves_the_root(
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let store = &app.runtime.store;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = aidash_server::registry::Registry::new(store.pool.clone(), &store.deployment)
-		.unwrap()
-		.get(&tenant, "research", "1.0.0")
+	crate::endpoint::register_fixture_agent(&app, "card-worker").await;
+	let agent = app
+		.runtime
+		.registry
+		.get(&tenant, "card-worker", "1.0.0")
 		.await
 		.unwrap();
+	crate::endpoint::approve_agent(&app.runtime, "acme", &agent).await;
 	let node = aidash_domain::nodes::NodeAddress {
 		deployment: store.deployment.clone(),
 		node: thread.node.clone(),
@@ -96,6 +122,28 @@ async fn ended_card_accepts_one_reopen_decision_and_preserves_the_root(
 	let (_, board) = request(&app, &token, "GET", &path, Value::Null).await;
 	let ended = &board["ended"]["cards"][0];
 	assert_eq!(ended["ending"], "completed");
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/threads/{}/scratch/clear", thread.id),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+	let (status, body) = request(
+		&app,
+		&token,
+		"PUT",
+		&format!(
+			"/api/threads/{}/attachments/{}/description",
+			thread.id,
+			uuid::Uuid::new_v4()
+		),
+		json!({"description":"Changed"}),
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
 	let (followup, _) = threads
 		.open_conducted(
 			"Follow up",
@@ -164,7 +212,7 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 	#[future] endpoint: EndpointFixture,
 ) {
 	let app = endpoint.await;
-	let token = tenant_token(&app.runtime.store, "acme").await;
+	let token = node_owner(&app).await;
 	replace_policy(&app.runtime.store,"acme",json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"},"outsider":{"kind":"user"}},"policies":[{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"no-node","effect":"deny","subjects":{"ids":["outsider"]},"actions":["node.use"],"resources":{"kinds":["node"]}}]})).await;
 	let bob = subject_credential(&app.runtime.store, "acme", "bob").await;
 	let alice = service(&app, &token).await;
@@ -177,15 +225,9 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 	let path = format!("/api/nodes/{}/kanban", private.node);
 	let (_, own) = request(&app, &token, "GET", &path, Value::Null).await;
 	let hidden = own["planning"]["cards"][0]["number"].as_i64().unwrap();
-	for path in [
-		"/api/threads",
-		"/api/tasks",
-		"/api/state",
-		"/api/events?after=0",
-		&path,
-	] {
+	for path in ["/api/threads", "/api/tasks", "/api/events?after=0", &path] {
 		let (status, body) = request(&app, &bob, "GET", path, Value::Null).await;
-		assert_eq!(status, 200, "{body}");
+		assert_eq!(status, 200, "{path}: {body}");
 		assert!(
 			!body.to_string().contains(&private.id.to_string()),
 			"{body}"
@@ -250,6 +292,17 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 	let outsider = subject_credential(&app.runtime.store, "acme", "outsider").await;
 	let outsider_threads = service(&app, &outsider).await;
 	assert!(outsider_threads.snapshot(public.id).await.is_err());
+	for cursor in [public.id, uuid::Uuid::new_v4()] {
+		let (status, body) = request(
+			&app,
+			&outsider,
+			"GET",
+			&format!("/api/threads?cursor={cursor}"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 400, "{body}");
+	}
 
 	threads
 		.open_conducted(
@@ -269,7 +322,7 @@ async fn archive_keeps_references_until_the_current_tenant_retention_expires(
 ) {
 	let app = endpoint.await;
 	let store = &app.runtime.store;
-	let token = tenant_token(store, "acme").await;
+	let token = node_owner(&app).await;
 	let threads = service(&app, &token).await;
 	let policy = &app.runtime.config.scratch_policy;
 	let (a, b) = tokio::join!(
@@ -314,17 +367,33 @@ async fn archive_keeps_references_until_the_current_tenant_retention_expires(
 		.open_conducted("Followup", &format!("See @T-{number}"), None, policy)
 		.await
 		.unwrap();
-	let mut tx = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
 	let snapshots = threads.request_references(with_ref.id).await.unwrap();
 	assert_eq!(snapshots[0].request.as_deref(), Some("古い依頼"));
 	assert_eq!(snapshots[0].title, "Older");
 	assert!(snapshots[0].final_answer.is_none());
-	sqlx::query("INSERT INTO tenant_execution_settings (tenant,lease_recovery_limit,archived_thread_retention_days,revision,updated_at,updated_by) VALUES ('acme',5,1,1,now(),'alice')").execute(&mut *tx).await.unwrap();
-	tx.commit().await.unwrap();
+	let admin = crate::endpoint::browser_mapping(&app, "acme", "alice").await;
+	let settings = "/api/tenants/acme/execution-settings";
+	let (status, initial) = admin.send("GET", settings, Value::Null).await;
+	assert_eq!(status, 200, "{initial}");
+	assert_eq!(initial["archived_thread_retention_days"], 365);
+	for days in [0, 366, 1] {
+		let (status, saved) = admin
+			.send(
+				"PUT",
+				settings,
+				json!({
+					"lease_recovery_limit":initial["lease_recovery_limit"],
+					"expected_revision":initial["revision"], "archived_thread_retention_days":days
+				}),
+			)
+			.await;
+		if days == 1 {
+			assert_eq!(status, 200, "{saved}");
+			assert_eq!(saved["archived_thread_retention_days"], 1);
+		} else {
+			assert_eq!(status, 400, "{saved}");
+		}
+	}
 	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
 		.await
 		.unwrap();
@@ -346,7 +415,7 @@ async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_roo
 	let app = endpoint.await;
 	let store = &app.runtime.store;
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let token = tenant_token(store, "acme").await;
+	let token = node_owner(&app).await;
 	let threads = service(&app, &token).await;
 	let policy = &app.runtime.config.scratch_policy;
 	let direct = threads.create("Direct", None, None, policy).await.unwrap();
@@ -394,11 +463,50 @@ async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_roo
 	assert_eq!(board["doing"]["cards"][0]["thread_id"], json!(direct.id));
 	assert!(board["ended"]["cards"].as_array().unwrap().is_empty());
 	assert!(board["stuck"]["cards"].as_array().unwrap().is_empty());
+
+	let failed = store.task(&scope, root.id).await.unwrap();
+	store
+		.transition(
+			&scope,
+			root.id,
+			failed.revision,
+			"alice",
+			aidash_domain::TaskStatus::Cancelled,
+		)
+		.await
+		.unwrap();
+	let (_, board) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(board["ended"]["cards"][0]["ending"], "cancelled");
+	let (status, posted) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/threads/{}/channel-messages", conducted.id),
+		json!({"content":"Resume planning", "idempotency_key": uuid::Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	let request_id = serde_json::from_value(posted["message"]["id"].clone()).unwrap();
+	threads
+		.decide_reopen(conducted.id, request_id, None)
+		.await
+		.unwrap();
+	let reopened = store.task(&scope, root.id).await.unwrap();
+	assert_eq!(reopened.status, aidash_domain::TaskStatus::Open);
+	assert!(reopened.owner.is_none());
+	let followup = serde_json::from_value(
+		json!({"title":"Continue", "description":"Follow up on the request", "parent_id":root.id}),
+	)
+	.unwrap();
+	let child = threads
+		.create_task(conducted.id, &followup, None)
+		.await
+		.unwrap();
+	assert_eq!(child.parent_id, Some(root.id));
 }
 
 // The signed peer fixture exercises the receiving Node's production graph projection.
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod graph_fixture;
+use crate::common as graph_fixture;
 
 #[rstest::rstest]
 #[tokio::test]
@@ -435,6 +543,15 @@ async fn peer_graph_hides_a_private_card_and_its_root_before_pagination(
 		.await
 		.unwrap();
 	let issued = crate::endpoint::issued_credential(&runtime.store, "acme", "bob").await;
+	// Dashboard state also projects the Registry. Use this seeded Tenant to
+	// compare local and signed-peer disclosure for the same mapped Subject.
+	let (status, state) =
+		graph_fixture::get(&app, issued["token"].as_str().unwrap(), "/api/state").await;
+	assert_eq!(status, 200, "{state}");
+	let state = state.to_string();
+	assert!(state.contains(&visible_task.to_string()), "{state}");
+	assert!(!state.contains(&private.id.to_string()));
+	assert!(!state.contains(&root.id.to_string()));
 	let (status, mapping) = graph_fixture::set_peer_mapping(
 		&runtime,
 		"acme",
@@ -468,7 +585,7 @@ async fn peer_graph_hides_a_private_card_and_its_root_before_pagination(
 #[tokio::test]
 async fn a_node_target_opened_over_http_is_a_direct_card(#[future] endpoint: EndpointFixture) {
 	let app = endpoint.await;
-	let token = tenant_token(&app.runtime.store, "acme").await;
+	let token = node_owner(&app).await;
 	let node = crate::endpoint::default_node(&app.runtime.store, "acme")
 		.await
 		.node;
@@ -496,4 +613,54 @@ async fn a_node_target_opened_over_http_is_a_direct_card(#[future] endpoint: End
 	let card = &board["doing"]["cards"][0];
 	assert_eq!(card["thread_id"], opened["id"]);
 	assert_eq!(card["conducted"], false);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn planning_cursor_continues_after_fifty_readable_cards(#[future] endpoint: EndpointFixture) {
+	let app = endpoint.await;
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (oldest, _) = threads
+		.open_conducted("First", "First request", None, policy)
+		.await
+		.unwrap();
+	for number in 2..=51 {
+		threads
+			.open_conducted(
+				&format!("Request {number}"),
+				"Plan it",
+				Some(&oldest.node),
+				policy,
+			)
+			.await
+			.unwrap();
+	}
+	let path = format!("/api/nodes/{}/kanban", oldest.node);
+	let (status, first) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{first}");
+	let page = &first["planning"];
+	let cards = page["cards"].as_array().unwrap();
+	assert_eq!(cards.len(), 50);
+	assert!(
+		cards
+			.windows(2)
+			.all(|pair| pair[0]["number"].as_i64().unwrap() > pair[1]["number"].as_i64().unwrap())
+	);
+	assert_eq!(page["next_cursor"], cards.last().unwrap()["number"]);
+	let cursor = page["next_cursor"].as_i64().unwrap();
+	let (status, next) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("{path}?planning={cursor}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{next}");
+	let page = &next["planning"];
+	assert_eq!(page["cards"].as_array().unwrap().len(), 1);
+	assert_eq!(page["cards"][0]["thread_id"], json!(oldest.id));
+	assert!(page["next_cursor"].is_null());
 }

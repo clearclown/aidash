@@ -11,6 +11,7 @@ use uuid::Uuid;
 struct Candidate {
 	id: Uuid,
 	title: String,
+	created_by: String,
 	card_number: i64,
 	created_at: DateTime<Utc>,
 	closed_at: Option<DateTime<Utc>>,
@@ -20,6 +21,7 @@ struct Candidate {
 crate::native_record!(Candidate {
 	id,
 	title,
+	created_by,
 	card_number,
 	created_at,
 	closed_at,
@@ -40,6 +42,7 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 				[
 					"id",
 					"title",
+					"created_by",
 					"card_number",
 					"created_at",
 					"closed_at",
@@ -282,7 +285,7 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 		number: row.card_number,
 		title: row.title,
 		conducted: row.conducted,
-		requester: root.created_by,
+		requester: row.created_by,
 		column,
 		ending,
 		open_questions: questions,
