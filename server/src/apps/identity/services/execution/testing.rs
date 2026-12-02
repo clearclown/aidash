@@ -20,6 +20,8 @@ pub struct ConductedHandoff {
 	pub thread: Thread,
 	/// Its one Root Task, the Conductor's.
 	pub root: Task,
+	/// The Conductor's delegation of the Root Task.
+	pub delegation: Option<aidash_domain::federation::Delegation>,
 	/// The Conductor Run, already waiting for the hand-over to return.
 	pub conductor_run: Run,
 	/// The Agent Task the host handed the request and the Goal to.
@@ -57,6 +59,7 @@ pub async fn start_conducted_handoff(
 	)
 	.await?;
 	let thread = opened.thread;
+	let delegation = opened.delegation;
 	let root = opened
 		.task
 		.ok_or_else(|| Error::NotFound("Conducted Root Task".into()))?;
@@ -141,6 +144,7 @@ pub async fn start_conducted_handoff(
 	Ok(ConductedHandoff {
 		thread,
 		root: task,
+		delegation,
 		conductor_run: run,
 		agent_task,
 		agent_run,

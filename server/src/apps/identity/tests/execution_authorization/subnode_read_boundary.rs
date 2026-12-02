@@ -26,25 +26,26 @@ impl SubnodeRig {
 			Self::register(f, app, &MEMBERS, true, files, "http://127.0.0.1:9").await;
 		policy["policies"][0]["actions"] = json!(aidash_domain::identity::tenancy::MEMBER_ACTIONS);
 		set_policy(f, app, &policy).await;
-		let (status, created) = request(
-			app,
+		let handoff = common::start_conducted_handoff(
+			f,
 			&token,
-			"POST",
-			"/api/threads",
-			json!({"title":"Coordinate","request":"Coordinate the work","target":{"id":"subnode-creator","version":"1.0.0"},"target_kind":"agent"}),
+			&aidash_server::registry::EntityRef {
+				id: "subnode-creator".into(),
+				version: "1.0.0".into(),
+			},
+			Some(aidash_server::domain::TaskModel {
+				model: aidash_server::registry::EntityRef {
+					id: "model".into(),
+					version: "1.0.0".into(),
+				},
+				reasoning_effort: None,
+			}),
+			"Coordinate",
+			"Coordinate the work",
+			"Coordinate the work",
 		)
 		.await;
-		assert_eq!(status, 200, "conversation: {created}");
-		let thread = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
-		let creator_run = f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.thread_id == thread)
-			.expect("the conversation started the creator")
-			.id;
+		let creator_run = handoff.agent_run.id;
 		Self {
 			f: f.clone(),
 			app: app.clone(),
