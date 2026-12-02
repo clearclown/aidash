@@ -655,7 +655,7 @@ impl ToolOperations for Operations {
 		let Some(coordination) = authority.subnode_coordination(&self.0.run).await? else {
 			return Ok(specifications);
 		};
-		for name in coordination {
+		for name in &coordination {
 			specifications.insert(
 				(*name).to_owned(),
 				providers

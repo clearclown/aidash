@@ -214,16 +214,10 @@ pub(crate) fn own_duty(
 		.limit(1)
 		.to_owned();
 	let parent = Query::select()
-		.column(("creator", "thread_id"))
-		.from_as(Alias::new("subnodes"), Alias::new("seat"))
-		.join(
-			JoinType::InnerJoin,
-			TableRef::table_alias(Alias::new("tasks"), Alias::new("creator")),
-			Expr::col(("seat", "creator_task_id")).equals(("creator", "id")),
-		)
-		.and_where(Expr::col(("seat", "thread_id")).eq(thread.clone()))
-		.and_where(Expr::col(("creator", "tenant")).eq(tenant.clone()))
-		.limit(1)
+		.column(("nested", "card_thread_id"))
+		.from_as(Alias::new("threads"), Alias::new("nested"))
+		.and_where(Expr::col(("nested", "id")).eq(thread.clone()))
+		.and_where(Expr::col(("nested", "tenant")).eq(tenant.clone()))
 		.to_owned();
 	let card = Func::coalesce(vec![Expr::subquery(parent).into(), thread]);
 	let invocation = Query::select()

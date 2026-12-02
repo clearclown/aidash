@@ -35,8 +35,10 @@ pub struct Thread {
 	pub conducted: bool,
 	#[field(default = false)]
 	pub node_readable: bool,
-	#[field(default = 0)]
-	pub card_number: i64,
+	#[field(null = true)]
+	pub card_number: Option<i64>,
+	#[field(null = true)]
+	pub card_thread_id: Option<uuid::Uuid>,
 	#[field(null = true)]
 	pub closed_at: Option<DateTime<Utc>>,
 	#[field(null = true)]

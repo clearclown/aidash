@@ -43,7 +43,8 @@ impl RunInput {
 				let is_data = record
 					.idempotency_key
 					.starts_with(aidash_domain::run_input::SUBNODE_RESULT_PREFIX)
-					|| record.idempotency_key.starts_with(BACKGROUND_EXIT_PREFIX);
+					|| record.idempotency_key.starts_with(BACKGROUND_EXIT_PREFIX)
+					|| record.idempotency_key.starts_with("team-notice:");
 				InputContract {
 					seq: record.seq,
 					sender: record.sender,
@@ -327,6 +328,27 @@ impl RunInput {
 
 	/// Admit what another Run writes to `run`. Its copy in `run`'s Thread names
 	/// the writing Run, as that Run's own messages do.
+	pub(crate) async fn team_message(
+		tx: &mut dyn TransactionExecutor,
+		node: &str,
+		run: Uuid,
+		message: &MessageContract,
+		key: &str,
+		limit: usize,
+	) -> Result<()> {
+		Self::admit_with_media(
+			tx,
+			node,
+			run,
+			(&message.sender, &message.content, key),
+			limit,
+			false,
+			Publication::Existing(message.id),
+		)
+		.await?;
+		Ok(())
+	}
+
 	pub(crate) async fn admit_from_run(
 		tx: &mut dyn TransactionExecutor,
 		node: &str,

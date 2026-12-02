@@ -93,6 +93,7 @@ impl Adapter<'_> {
 			.create_thread_in(
 				&mut self.access.tx,
 				crate::apps::execution::repositories::store::ThreadInsert {
+					card_thread_id: None,
 					id,
 					tenant: &tenant,
 					node: &node,
@@ -914,7 +915,12 @@ pub(crate) async fn start_with(
 	if scheduled && let Some(mode) = definition.approval_mode {
 		conductor::set_participant_mode(access, thread, mode).await?;
 	}
-	run.recovery.handoff_task = Some(serde_json::from_value(handoff["task_id"].clone())?);
+	if handoff["team_wait"] == true {
+		run.recovery.team_tasks = serde_json::from_value(handoff["team_tasks"].clone())?;
+		run.recovery.team_wait = true;
+	} else {
+		run.recovery.handoff_task = Some(serde_json::from_value(handoff["task_id"].clone())?);
+	}
 	run.suspend(|resume| WaitingState::TaskWait {
 		wake_at: Utc::now() + Duration::hours(1),
 		cursor: 0,

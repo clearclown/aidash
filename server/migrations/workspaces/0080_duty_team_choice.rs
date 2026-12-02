@@ -2,8 +2,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0079_duty_team_choice", "workspaces")
-		.add_dependency("workspaces", "0078_duty_topology")
+	Migration::new("0080_duty_team_choice", "workspaces")
+		.add_dependency("workspaces", "0079_duty_topology")
 		.atomic(true)
 		.add_operation(Operation::AlterColumn {
 			table: "duties".into(),

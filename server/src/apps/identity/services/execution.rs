@@ -480,7 +480,7 @@ impl WorkerAuthority {
 	pub(crate) async fn subnode_coordination(
 		&self,
 		run: &Run,
-	) -> Result<Option<&'static [&'static str]>> {
+	) -> Result<Option<Vec<&'static str>>> {
 		let mut none = std::collections::BTreeMap::<String, ()>::new();
 		aidash_application::authorization::tools::filter_subnode(
 			&crate::bootstrap::agent_tool_repository(None, &self.access, run),
@@ -500,7 +500,17 @@ impl WorkerAuthority {
 		// A search leaves a Node that did not answer alone for a while, like the
 		// lists a person reads; the Run's other reads still ask it (#770, Q16).
 		let lists = std::mem::replace(&mut access.lists, true);
-		let result = Self::thread_search_in(&mut access, store, run, input).await;
+		let result = async {
+			let mut result = Self::thread_search_in(&mut access, store, run, input.clone()).await?;
+			if let Some(matches) =
+				crate::apps::workspaces::repositories::team_search::search(&mut access, run, &input)
+					.await?
+			{
+				result["card_matches"] = json!(matches);
+			}
+			Ok(result)
+		}
+		.await;
 		access.lists = lists;
 		result
 	}
@@ -2161,7 +2171,7 @@ impl WorkerAuthority {
 		}
 		let candidate = match command {
 			Command::Add { agent, .. } => Some((agent, Some("subnode_add_member"))),
-			Command::Task { .. } => Some((&subnode.leader, None)),
+			Command::Task { .. } => Some((subnode.leader.as_ref().ok_or(Error::Forbidden)?, None)),
 			_ => None,
 		};
 		if let Some((candidate, tool)) = candidate {
@@ -2468,7 +2478,11 @@ impl WorkerAuthority {
 			.all_with_executor(lease.tx.native_mut())
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?;
-		if matching.is_empty() {
+		if matching.is_empty()
+			&& !crate::apps::workspaces::repositories::team_search::scope(&mut lease, run)
+				.await?
+				.contains(&thread)
+		{
 			use crate::apps::identity::repositories::visibility::records;
 			if records::in_creator_thread(&mut lease, run.thread_id, kind, id).await? {
 				return Err(records::creator_thread_boundary());
@@ -3209,7 +3223,7 @@ impl Guard {
 	pub(crate) async fn subnode_tool_filter(
 		&self,
 		tools: &mut aidash_application::ports::execution::Tools,
-	) -> Result<Option<&'static [&'static str]>> {
+	) -> Result<Option<Vec<&'static str>>> {
 		aidash_application::authorization::tools::filter_subnode(
 			&crate::bootstrap::agent_tool_repository(self.remote.as_ref(), &self.access, &self.run),
 			tools,

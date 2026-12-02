@@ -42,7 +42,7 @@ fn agent() -> EntityRef {
 }
 fn input() -> Create {
 	Create {
-		leader: agent(),
+		leader: Some(agent()),
 		members: vec![agent()],
 		allowance: Allowance::default(),
 		title: None,
@@ -346,7 +346,7 @@ impl Management {
 					id: run.agent_id,
 					version: run.agent_version,
 				},
-				leader: agent(),
+				leader: Some(agent()),
 				members: vec![Member {
 					agent_id: "leader".into(),
 					agent_version: "1".into(),

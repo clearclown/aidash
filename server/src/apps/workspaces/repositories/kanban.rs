@@ -177,6 +177,7 @@ fn candidates(access: &Access, node: &NodeName) -> reinhardt::query::SelectState
 	.from(Alias::new("threads"))
 	.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
 	.and_where(Expr::col("node").eq(node.as_str()))
+	.and_where(Expr::col("card_thread_id").is_null())
 	.and_where(Expr::col("deleted_at").is_null())
 	.and_where(
 		Expr::col("conducted")
