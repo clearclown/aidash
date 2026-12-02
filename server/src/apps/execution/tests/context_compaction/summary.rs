@@ -215,3 +215,62 @@ async fn reading_one_journal_range_repeatedly_requests_a_summary_while_the_reque
 	assert!(!done.context.offload_reads.summary_pending);
 	l.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn searching_the_journal_and_reading_distinct_pages_does_not_request_a_summary(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+) {
+	let l = LongRun::new(runtime, json!({})).await;
+	let run = l.delegate().await;
+	let needle = "ORIGINAL-JOURNAL-TEXT";
+	l.call("big", "plugin_0", json!({}), None);
+	l.tool_result(json!({"body": format!("{}{needle}{}", "東".repeat(500), "z".repeat(18_000))}));
+	let offloaded = l
+		.step_until(run.id, 16, |current| {
+			tool_results(current)
+				.iter()
+				.any(|(id, result)| id == "big" && result["journal"]["from_seq"].is_u64())
+		})
+		.await;
+	let results = tool_results(&offloaded);
+	let marker = &results.iter().find(|(id, _)| id == "big").unwrap().1;
+	let seq = marker["journal"]["from_seq"].as_u64().unwrap();
+	assert!(!marker.to_string().contains(needle));
+
+	l.call(
+		"search",
+		"journal_search",
+		json!({"query":needle.to_lowercase(),"from_seq":seq,"through_seq":seq}),
+		None,
+	);
+	for offset in [0, 200, 400] {
+		l.call(
+			&format!("page-{offset}"),
+			"journal_read",
+			json!({"from_seq":seq,"through_seq":seq,"offset":offset,"max_chars":200}),
+			None,
+		);
+	}
+	l.reply(json!({"role":"assistant","content":"Finished"}), 1);
+	let done = l.complete(run.id).await;
+
+	let results = tool_results(&done);
+	let search = &results.iter().find(|(id, _)| id == "search").unwrap().1;
+	let hits = search["results"].as_array().unwrap();
+	assert_eq!(hits.len(), 1);
+	assert_eq!(hits[0]["seq"], seq);
+	assert!(hits[0]["snippet"].as_str().unwrap().contains(needle));
+	for offset in [0, 200, 400] {
+		let id = format!("page-{offset}");
+		let page = &results.iter().find(|(call, _)| call == &id).unwrap().1;
+		assert_eq!(page["offset"], offset);
+		assert_eq!(page["next_offset"], offset + 200);
+		assert_eq!(page["text"].as_str().unwrap().chars().count(), 200);
+	}
+	assert!(l.summary_calls().is_empty());
+	assert!(!done.context.offload_reads.summary_pending);
+	l.close().await;
+}
