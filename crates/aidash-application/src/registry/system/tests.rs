@@ -23,7 +23,6 @@ fn compare_develop_builtin_declarations() {
 		.unwrap()
 		.into_iter()
 		.chain(legacy_workspace_entries(&validation, NODE).unwrap())
-		.chain(legacy_connection_entries(&validation, NODE).unwrap())
 		.chain(legacy_goal_entries(&validation, NODE).unwrap())
 		.chain(legacy_file_entries(&validation, NODE).unwrap())
 		.chain(pre_scratch_entries(&validation, NODE).unwrap())
@@ -82,7 +81,6 @@ fn compare_develop_builtin_declarations() {
 		changed,
 		[
 			"aidash.workspace_read",
-			"aidash.connection_request",
 			"aidash.workspace_observe",
 			"aidash.workspace_search",
 			"aidash.workspace_wait",
