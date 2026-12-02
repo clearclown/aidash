@@ -1124,6 +1124,52 @@ pub async fn start_conducted_handoff(
 	.unwrap()
 }
 
+/// The fallible form of [`start_research_handoff`], for the tests that
+/// assert a refused admission leaves no Thread behind.
+pub async fn try_start_research_handoff(
+	f: &Federation,
+	token: &str,
+	title: &str,
+	request: &str,
+	goal: &str,
+) -> aidash_server::Result<
+	aidash_server::authorization::services::execution::testing::ConductedHandoff,
+> {
+	let reference = fixture_topology(
+		f,
+		&EntityRef {
+			id: "research".into(),
+			version: "1.0.0".into(),
+		},
+	)
+	.await;
+	let Actor::Subject(identity) = (Authorization {
+		pool: f.store.pool.clone(),
+	})
+	.authenticate(token)
+	.await
+	.unwrap() else {
+		panic!("the fixture token is not a subject");
+	};
+	aidash_server::authorization::services::execution::testing::start_conducted_handoff(
+		f,
+		&identity,
+		title,
+		request,
+		goal,
+		&reference,
+		Some(aidash_server::domain::TaskModel {
+			model: EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			reasoning_effort: None,
+		}),
+		None,
+	)
+	.await
+}
+
 /// Start the retirement path for the fixture's `research@1.0.0` and
 /// `model@1.0.0`, which `bootstrap` registered and approved.
 pub async fn start_research_handoff(
@@ -1133,25 +1179,9 @@ pub async fn start_research_handoff(
 	request: &str,
 	goal: &str,
 ) -> aidash_server::authorization::services::execution::testing::ConductedHandoff {
-	start_conducted_handoff(
-		f,
-		token,
-		&EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		Some(aidash_server::domain::TaskModel {
-			model: EntityRef {
-				id: "model".into(),
-				version: "1.0.0".into(),
-			},
-			reasoning_effort: None,
-		}),
-		title,
-		request,
-		goal,
-	)
-	.await
+	try_start_research_handoff(f, token, title, request, goal)
+		.await
+		.unwrap()
 }
 
 /// The one-Agent Topology the retirement fixture starts from, registered and
