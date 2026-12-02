@@ -2200,8 +2200,8 @@ print(json.dumps(r))'''
         if publish_saved:
             limit = self.config.get('output_bytes', getattr(self.backend, 'config', {}).get('output_bytes', 8388608))
             preview = {'output': BoundedOutput(limit), 'offsets': {'stdout': 0, 'stderr': 0}}
-        interval = (5 if record.get('background') else 2) if publish_saved else .5
-        while deadline is None or time.monotonic() < deadline:
+        interval = 5 if publish_saved and record.get('background') else 2
+        while True:
             if self._read_command(operation_id).get('status') == 'interrupted':
                 return None
             try:
@@ -2219,7 +2219,10 @@ print(json.dumps(r))'''
                 if observed.returncode == 0:
                     outcome = json.loads(observed.stdout)
                     if not self._background_proof_valid(record, outcome):
-                        raise ValueError('unverified Background result')
+                        raise ValueError('unverified command result')
+                    if record.get('result_proof_key') and not verify_adopted_result(
+                            outcome, record['result_proof_key'].encode('ascii')):
+                        raise ValueError('invalid command result signature')
                     return outcome
                 pod = self._get('pod', name)
                 if not pod or pod.get('metadata', {}).get('uid') != record['pod_uid']:
@@ -2232,8 +2235,16 @@ print(json.dumps(r))'''
                     return None
                 running = self.backend.kube(['exec', name, '-c', 'execution', '--'] +
                                             helper_command('running', operation_id), check=False)
-                if running.returncode == 0 and json.loads(running.stdout).get('running') is True:
+                state = json.loads(running.stdout) if running.returncode == 0 else {}
+                if state.get('running') is True:
                     missing_since = None
+                    marker = state.get('supervisor', {})
+                    started = marker.get('running_at')
+                    key = record.get('result_proof_key')
+                    if (deadline is not None and key and type(started) in (float, int)
+                            and marker.get('operation_id') == operation_id and marker.get('pod_uid') == record['pod_uid']
+                            and verify_adopted_result(marker, key.encode('ascii'))):
+                        deadline = time.monotonic() + started + record['timeout_seconds'] + 60 - time.time()
                 elif running.returncode == 0:
                     if missing_since is None:
                         missing_since = time.monotonic()
@@ -2243,8 +2254,9 @@ print(json.dumps(r))'''
                     missing_since = None
             except Exception:
                 missing_since = None
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
             time.sleep(interval)
-        return None
 
     def _execute_command(self, operation_id):
         import secrets
@@ -2285,26 +2297,25 @@ print(json.dumps(r))'''
         try:
             recover_output = False
             transport_timeout = None if deadline == 'background' else record['timeout_seconds'] + 180
-            result_deadline = None if transport_timeout is None else time.monotonic() + transport_timeout
+            from control import START_LIMIT_SECONDS
+            result_deadline = None if transport_timeout is None else time.monotonic() + START_LIMIT_SECONDS
             transport = drain_process(argv, self.backend.environment, limit, transport_timeout, publish,
                                       frame_token=frame_token, **({'input_prefix': bundle} if bundle else {}),
                                       **({'capture_tail': True} if record.get('notify_on_exit') else {}),
                                       input_data=''.join(line + '\n' for line in supervisor_input).encode() or None)
             if self._read_command(operation_id)['status'] == 'interrupted':
                 return
-            if record['docker_enabled']:
+            if record['docker_enabled'] and (transport.get('framed_result') is not None or not proof_key):
                 outcome = transport.get('framed_result')
-                # The framed result is authenticated by the nonce; the saved files are not trusted here,
-                # so lost forwarding can only be reported, not recovered.
                 if isinstance(outcome, dict) and outcome.get('forward_incomplete'):
                     transport['output']['truncated'] = True
             else:
                 outcome = self._await_normal_result(record, result_deadline)
                 if self._read_command(operation_id)['status'] == 'interrupted':
                     return
-                recover_output = transport['exit_code'] != 0 or (
+                recover_output = transport['transport_timed_out'] or transport['exit_code'] != 0 or (
                     isinstance(outcome, dict) and outcome.get('forward_incomplete'))
-            if (transport['transport_timed_out'] or not isinstance(outcome, dict)
+            if (not isinstance(outcome, dict)
                     or outcome.get('operation_id') != operation_id or outcome.get('run_id') != record['run_id']
                     or outcome.get('status') not in ('completed', 'timed_out', 'stopped')
                     or not self._background_proof_valid(record, outcome)):

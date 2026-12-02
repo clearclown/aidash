@@ -483,7 +483,7 @@ def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, 
             tracker.start()
     argv = chroot_helper_command('docker' if docker_enabled else 'normal', root, cwd, '/bin/sh', '-c', code)
     try:
-        if capture_tail and left_auth:
+        if left_auth:
             marker.update(operation_id=operation_id, running_at=time.time(), protocol_version=HELPER_PROTOCOL)
             marker['auth'] = sign_result(marker, left_auth)
             publish_running(marker)

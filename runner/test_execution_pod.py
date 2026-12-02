@@ -1792,7 +1792,7 @@ class LeadReviewRegressionTest(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
         from execution_pod import ExecutionPodController
-        for exit_code, forward_lost in [(1, False), (0, True)]:
+        for exit_code, forward_lost, timed_out in [(1, False, False), (0, True, False), (1, False, True)]:
             with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as directory:
                 backend = SimpleNamespace(root=Path(directory), command=['kubectl'], environment={}, kube=Mock())
                 controller = ExecutionPodController(backend, {}, admitted=True)
@@ -1803,7 +1803,7 @@ class LeadReviewRegressionTest(unittest.TestCase):
                 controller._await_normal_result = Mock(return_value={'operation_id': self.op, 'run_id': 'r',
                     'status': 'completed', 'exit_code': 0, 'forward_incomplete': forward_lost})
                 controller._saved_output = Mock(return_value={'stdout': 'c2F2ZWQ=', 'stderr': '', 'truncated': False})
-                transport = {'exit_code': exit_code, 'transport_timed_out': False,
+                transport = {'exit_code': exit_code, 'transport_timed_out': timed_out,
                              'output': {'stdout': 'cGFydA==', 'stderr': '', 'truncated': False}}
                 with patch('execution_pod.drain_process', return_value=transport):
                     controller._execute_command(self.op)
