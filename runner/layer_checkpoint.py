@@ -19,6 +19,10 @@ def archive(root, output):
     root = Path(root)
 
     def attributes(info):
+        # Overlay deletion markers are identified by their device number. The
+        # sandbox cannot open the 0:0 character device to enumerate attributes.
+        if info.ischr() and (info.devmajor, info.devminor) == (0, 0):
+            return info
         path = root / info.name
         for name in os.listxattr(path, follow_symlinks=False):
             value = os.getxattr(path, name, follow_symlinks=False)

@@ -432,6 +432,37 @@ class TaskPodTests(TestCase):
                 tar.getmember('./file').pax_headers['AIDASH.xattr.user.demo'], 'dmFsdWU='
             )
 
+    def test_checkpoint_serializes_whiteout_device_identity_without_opening_it(self):
+        import os
+        import tarfile
+        from layer_checkpoint import archive
+
+        whiteout = self.root / 'removed'
+        whiteout.touch()
+        getinfo = tarfile.TarFile.gettarinfo
+
+        def info(tar, name, *args, **kwargs):
+            item = getinfo(tar, name, *args, **kwargs)
+            if Path(name) == whiteout:
+                item.type, item.devmajor, item.devminor = tarfile.CHRTYPE, 0, 0
+            return item
+
+        def attrs(name, **_):
+            self.assertNotEqual(Path(name), whiteout)
+            return []
+
+        output = io.BytesIO()
+        with (
+            patch.object(tarfile.TarFile, 'gettarinfo', info),
+            patch.object(os, 'listxattr', create=True, side_effect=attrs),
+        ):
+            archive(self.root, output)
+        output.seek(0)
+        with tarfile.open(fileobj=output) as tar:
+            deletion = tar.getmember('./removed')
+            self.assertTrue(deletion.ischr())
+            self.assertEqual((deletion.devmajor, deletion.devminor), (0, 0))
+
     def test_only_unpinned_space_packages_are_evicted_before_immutable_lowers(self):
         from node_cache import CacheFull
         from task_layer import EMPTY_MANIFEST
