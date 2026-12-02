@@ -123,8 +123,6 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 	.fetch_optional(f.store.pool.in_scope(&scope))
 	.await?;
 	let Some(m) = metadata else { return Ok(()) };
-	let run = f.store.run(&scope, m.id).await?;
-	let limit = f.run_message_limit(&run).await?;
 	for index in 0..=2 {
 		let mut access = execution::access_for_run(&f.store, &m, true)
 			.await?
@@ -132,6 +130,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 		if !conducted::closed(&mut access.tx, thread).await? {
 			return access.finish(Ok(())).await;
 		}
+		let run = access.run_for_action(m.id).await?;
 		let Some(message): Option<Message> = crate::database::query_as(
 			&Query::select()
 				.column(ColumnRef::Asterisk)
@@ -172,6 +171,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 		if let Some(data) = recorded {
 			let verdict: Judgment = serde_json::from_value(data["judgment"].clone())?;
 			let reason = (!verdict.continues).then_some(verdict.reason.as_str());
+			let limit = f.run_message_limit(&run).await?;
 			let result = settle(f, &mut access, &task, &run, &message, reason, limit).await;
 			access.finish(result).await?;
 			f.notify.notify_waiters();
@@ -220,10 +220,23 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 			.as_ref()
 			.ok_or(Error::Forbidden)?;
 		let agent = AgentConfig::from_snapshot(snapshot)?;
+		aidash_application::authorization::inference::authorize(
+			&mut crate::bootstrap::inference_approval_scope(&mut access, &run, false),
+			&m,
+			&agent,
+		)
+		.await?;
 		let model = agent.required_model()?.clone();
 		let entry =
 			crate::authorization::catalog::entry(&mut access, &model, "model.infer").await?;
-		let config = ModelConfig::from_stored(entry.config)?;
+		let mut config = ModelConfig::from_stored(entry.config)?;
+		if let Some(effort) = snapshot
+			.task_model
+			.as_ref()
+			.and_then(|m| m.reasoning_effort)
+		{
+			config.reasoning_effort = Some(effort);
+		}
 		let data = json!({
 			"request": task.description, "goal": task.goal,
 			"final_answer": run.context.final_completion.as_ref().map(|answer| answer.text.as_str()),
