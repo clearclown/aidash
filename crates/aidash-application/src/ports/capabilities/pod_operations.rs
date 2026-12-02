@@ -23,7 +23,7 @@ pub trait PodAdmission: Send + Sync {
 	async fn refused(
 		&self,
 		_context: &PodContext,
-		_code: ExecutionPodErrorCode,
+		_code: &ExecutionPodErrorCode,
 		_message: &str,
 	) -> Result<Option<DependencyWait>> {
 		Ok(None)
@@ -56,7 +56,7 @@ impl PodContext {
 	/// sent. Returns `None` when no admission adapter is installed.
 	pub async fn refused(
 		&self,
-		code: ExecutionPodErrorCode,
+		code: &ExecutionPodErrorCode,
 		message: &str,
 	) -> Option<DependencyWait> {
 		self.admission

@@ -79,7 +79,7 @@ impl ProviderRelease {
 			.iter()
 			.filter_map(|(run, slot)| match slot {
 				Some((_, until)) => (*until <= now).then_some(*run),
-				None => (self.idle.get(run).unwrap_or(&self.since) + Duration::seconds(60) <= now)
+				None => (*self.idle.get(run).unwrap_or(&self.since) + Duration::seconds(60) <= now)
 					.then_some(*run),
 			})
 			.collect();
@@ -594,7 +594,7 @@ impl PodAdmission for PodGates {
 	async fn refused(
 		&self,
 		_context: &PodContext,
-		code: Code,
+		code: &Code,
 		_message: &str,
 	) -> aidash_application::Result<Option<DependencyWait>> {
 		let (gate, reason) = match code {
