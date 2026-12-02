@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
 	agent_plugin::{
-		AgentPluginRef, MAX_AGENT_PLUGINS, PinnedAgentPlugin,
+		AgentPluginRef, PinnedAgentPlugin,
 		fixtures::{SOURCE, plugin, reference},
 	},
 	capabilities::skills,
@@ -150,6 +150,7 @@ fn snapshot_of(agent: &AgentBindings, agent_plugins: Vec<PinnedAgentPlugin>) -> 
 	}
 	definitions.push(ResolvedDefinition::new(qualified("agent"), root).unwrap());
 	BindingSnapshot {
+		task_model: None,
 		schema_version: BINDING_SCHEMA,
 		agent: qualified("agent"),
 		remote: false,
@@ -206,7 +207,7 @@ fn a_definition_without_plugins_keeps_its_bytes_and_its_digest() {
 	assert!(stored.get("agent_plugins").is_none());
 	assert_eq!(
 		crate::registry::rules::digest(&stored),
-		"sha256:380ce0a4cfe57fb73733edda426d1a929f9f991e697b81aadd0510bb91ad9538"
+		"sha256:8e44d01307a3a511115c10a83aa3e77b74e111485145aad449517dd06791471c"
 	);
 	let config = AgentConfig::from_definition(serde_json::from_value(stored.clone()).unwrap());
 	assert_eq!(serde_json::to_value(&config).unwrap(), stored);
@@ -245,7 +246,7 @@ fn implicit_thread_source_uses_the_reader_version_in_the_snapshot() {
 		};
 	// Today's Agent reads through the Thread tool (#1008).
 	let declaration = native.declaration_for_snapshot(&source, &snapshot);
-	assert!(reads(&declaration, "aidash.thread_read", "1.0.0"));
+	assert!(reads(&declaration, "aidash.thread_read", "1.2.0"));
 	// An Agent normalized before #1008 reads through the Workspace tool it pins.
 	let binding = snapshot
 		.bindings
@@ -256,7 +257,7 @@ fn implicit_thread_source_uses_the_reader_version_in_the_snapshot() {
 	binding.identity.version = "1.1.0".into();
 	let declaration = native.declaration_for_snapshot(&source, &snapshot);
 	assert!(reads(&declaration, "aidash.workspace_read", "1.1.0"));
-	assert!(!reads(&declaration, "aidash.thread_read", "1.0.0"));
+	assert!(!reads(&declaration, "aidash.thread_read", "1.1.0"));
 	// An explicit source policy stays exact.
 	let mut declared = native.declaration(&source);
 	for tool in &mut declared.tools.read {
@@ -282,16 +283,14 @@ fn a_definition_records_its_plugins_and_the_settings_view_returns_them() {
 	assert_eq!(serde_json::to_value(&config).unwrap(), stored);
 }
 
-#[rstest]
-#[case::at_the_limit(MAX_AGENT_PLUGINS, true)]
-#[case::past_the_limit(MAX_AGENT_PLUGINS + 1, false)]
-fn an_agent_takes_in_a_bounded_number_of_plugins(#[case] count: usize, #[case] accepted: bool) {
+#[test]
+fn an_agent_can_attach_more_than_eight_plugins() {
 	let mut definition = agent();
-	definition.agent_plugins = (0..count)
+	definition.agent_plugins = (0..9)
 		.map(|n| reference(&format!("plugin-{n}"), &[]))
 		.collect();
 
-	assert_eq!(definition.validate().is_ok(), accepted);
+	definition.validate().unwrap();
 }
 
 #[test]
@@ -329,18 +328,14 @@ fn empty_instructions_need_a_plugin_that_carries_a_skill(
 }
 
 #[test]
-fn the_plugin_skills_of_one_agent_stay_within_what_a_run_pins() {
+fn an_agent_accepts_more_than_thirty_two_plugin_skills() {
 	let names = |from: usize, to: usize| (from..to).map(|n| format!("s{n:02}")).collect::<Vec<_>>();
 	let mut definition = agent();
 	definition.agent_plugins = vec![reference("first", &[]), reference("second", &[])];
-	definition.agent_plugins[0].skills = names(0, 16);
-	definition.agent_plugins[1].skills = names(16, 32);
+	definition.agent_plugins[0].skills = names(0, 17);
+	definition.agent_plugins[1].skills = names(17, 33);
+
 	definition.validate().unwrap();
-
-	definition.agent_plugins.push(reference("third", &[]));
-	definition.agent_plugins[2].skills = names(32, 33);
-
-	assert!(definition.validate().is_err());
 }
 
 #[test]

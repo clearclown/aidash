@@ -129,6 +129,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 			preview: None,
 			dashboard_origin: "http://localhost:3000".into(),
 			transaction_seed_key: [7; 32],
+			upload_expiry_seconds: 86_400,
 			scratch_policy: Default::default(),
 			egress_prices: Default::default(),
 			credential_max_seconds: 90 * 24 * 60 * 60,
@@ -141,8 +142,10 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 		&f,
 		identity,
 		aidash_application::threads::ConversationRequest {
+			task_model: None,
 			title: "Conversation",
 			request: "Delegate research",
+			goal: None,
 			target: &reference("coordinator"),
 			target_kind: "agent",
 			node: None,
@@ -151,8 +154,15 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 	)
 	.await
 	.unwrap();
+	// Starting the conversation gave the Thread its index with the Tenant
+	// embedding, which Built-in Memory searches with (#1022, #1123). Point that
+	// index at the fixture endpoint instead of the default provider.
+	let index =
+		aidash_server::semantic::service::get_index(&f.store, &actor, conversation.thread.id)
+			.await
+			.unwrap();
 	aidash_server::semantic::service::configure(&f.store, &actor, conversation.thread.id, aidash_server::semantic::ConfigureIndex {
-        expected_revision: 0,
+        expected_revision: index.revision,
         acknowledge_memory_embeddings: false,
         spec: aidash_server::semantic::IndexSpec {
             embedding: serde_json::from_value(json!({"provider":"openai_compatible","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3})).unwrap(),
@@ -232,22 +242,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 	})
 	.await
 	.expect("coordinator delegates to the member");
-	let principal: String = aidash_server::database::native::query_scalar(
-		&Query::select()
-			.column(("memory_participants", "principal"))
-			.from(Alias::new("memory_run_bindings"))
-			.inner_join(
-				Alias::new("memory_participants"),
-				Expr::col(("memory_run_bindings", "participant_id"))
-					.equals(("memory_participants", "id")),
-			)
-			.and_where(Expr::col(("memory_run_bindings", "run_id")).eq(Expr::value(member.id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(f.store.pool.in_scope(&TEST_FIXTURE))
-	.await
-	.unwrap();
-	assert_eq!(principal, "alice");
+
 	f.store
 		.control(
 			&TEST_FIXTURE,
@@ -277,6 +272,23 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 	})
 	.await
 	.expect("member reaches its first tool calls");
+	// Built-in Memory admits its participant lazily at the first recall.
+	let principal: String = aidash_server::database::native::query_scalar(
+		&Query::select()
+			.column(("memory_participants", "principal"))
+			.from(Alias::new("memory_run_bindings"))
+			.inner_join(
+				Alias::new("memory_participants"),
+				Expr::col(("memory_run_bindings", "participant_id"))
+					.equals(("memory_participants", "id")),
+			)
+			.and_where(Expr::col(("memory_run_bindings", "run_id")).eq(Expr::value(member.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(f.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	assert_eq!(principal, "alice");
 	if let Some(revoke_run) = revoke_run {
 		let denial = if revoke_run {
 			json!({"id":"revoke-run","effect":"deny","subjects":{"ids":[member_subject]},"actions":["run.read"],"resources":{"kinds":["run"],"ids":[member.id.to_string()]}})

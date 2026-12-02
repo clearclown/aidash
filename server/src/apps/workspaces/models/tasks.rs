@@ -28,6 +28,12 @@ pub struct Task {
 	pub title: String,
 	#[field(field_type = "text")]
 	pub description: String,
+	#[field(field_type = "text", null = true)]
+	pub goal: Option<String>,
+	#[field(null = true)]
+	pub goal_history: Option<Json<Value>>,
+	#[field(null = true)]
+	pub goal_verdicts: Option<Json<Value>>,
 	#[field(field_type = "text", max_length = 64)]
 	pub status: TaskStatus,
 	#[field]
@@ -51,6 +57,8 @@ pub struct Task {
 	pub parent: ForeignKeyField<crate::apps::workspaces::models::Task>,
 	#[field(null = true)]
 	pub started_by_duty: Option<Uuid>,
+	#[field(null = true)]
+	pub task_model: Option<Json<aidash_domain::TaskModel>>,
 	#[field(default = 0)]
 	pub revision: i64,
 	#[field(field_type = "text", null = true)]

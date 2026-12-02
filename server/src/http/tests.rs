@@ -96,22 +96,55 @@ async fn body_admission_owns_the_request_slot_and_uses_route_limits() {
 		http::StatusCode::SERVICE_UNAVAILABLE
 	);
 	drop(admitted);
-	let upload = "/api/threads/00000000-0000-0000-0000-000000000001/attachments"
+	// One tus part (ADR 0168) may carry 16 MiB; the former single-body
+	// attachment route is gone, so it is an ordinary request now.
+	let patch = http::Method::PATCH;
+	let part = "/api/uploads/00000000-0000-0000-0000-000000000001"
 		.parse()
 		.unwrap();
 	let admitted = RequestAdmission::admit(
 		&protection,
 		RequestHead {
-			method: &method,
-			uri: &upload,
+			method: &patch,
+			uri: &part,
 			headers: &headers,
 			remote_addr: None,
 		},
 	)
 	.await
 	.unwrap();
-	assert_eq!(admitted.max_body_size, 8 * 1024 * 1024);
+	assert_eq!(admitted.max_body_size, 16 * 1024 * 1024);
 	drop(admitted);
+	assert_eq!(
+		super::request_body_limit(&http::Method::POST, "/api/uploads"),
+		super::BODY_LIMIT
+	);
+	assert_eq!(
+		super::request_body_limit(&http::Method::PATCH, "/api/uploads/not-an-id"),
+		super::BODY_LIMIT
+	);
+	assert_eq!(
+		super::request_body_limit(
+			&http::Method::POST,
+			"/api/threads/00000000-0000-0000-0000-000000000001/attachments"
+		),
+		super::BODY_LIMIT
+	);
+	assert_eq!(
+		super::request_body_limit(&http::Method::POST, "/api/references/batch"),
+		super::BODY_LIMIT
+	);
+	assert_eq!(
+		super::request_body_limit(
+			&http::Method::POST,
+			"/federation/v0.1/scoped/execution/deliveries/chunks"
+		),
+		6 * 1024 * 1024
+	);
+	assert_eq!(
+		super::request_body_limit(&http::Method::POST, "/api/nodes/n/drive/uploads/x/chunks"),
+		super::BODY_LIMIT
+	);
 	let ordinary = "/api/tasks".parse().unwrap();
 	let admitted = RequestAdmission::admit(
 		&protection,

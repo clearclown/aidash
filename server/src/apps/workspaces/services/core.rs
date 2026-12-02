@@ -1,4 +1,4 @@
-//! Durable channel conversations; message creation does not authorize execution.
+//! Durable channel conversations and authorized composer delivery.
 #[path = "access.rs"]
 pub mod access;
 #[path = "attachments.rs"]
@@ -9,8 +9,8 @@ pub mod history;
 pub mod posting;
 
 pub use crate::apps::workspaces::serializers::{
-	ChannelAttachment, ChannelAttachmentUploadQuery, ChannelHistoryQuery, ChannelMessage,
-	ChannelMessageInput, ChannelMessagePage,
+	ChannelAttachment, ChannelAttachmentFromUpload, ChannelAttachmentUploadQuery,
+	ChannelHistoryQuery, ChannelMessage, ChannelMessageInput, ChannelMessagePage,
 };
 
 #[path = "entities.rs"]

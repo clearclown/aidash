@@ -1,5 +1,7 @@
 # A Tool Batch runs under one Run authority lease
 
+Amended by ADR 0153 (2026-11-28): a step's batched calls are counted when the step is admitted against the Work pool; startup only checks that one step fits the pool.
+
 Decided on 2026-10-09 (#119). Every call of a Tool Batch runs under the Run's single outer authority lease. That lease is the authorization transaction that holds its shared row locks for the whole step. Each call opens its own inner transaction from that lease. Authority checks and admission for every call finish before any call is dispatched. A revocation therefore waits until the slowest call in the batch has finished. The outer scope is a read/write lock. Only core tool dispatch takes the read side; every other user takes the write side.
 
 ## Considered Options
@@ -10,6 +12,6 @@ Decided on 2026-10-09 (#119). Every call of a Tool Batch runs under the Run's si
 ## Consequences
 
 - How long a revocation waits now depends on the slowest call in the batch, not on one call. That wait is bounded by existing tool timeouts and by the Run and process Tool Parallelism ceilings.
-- Each concurrent call holds one data connection for its inner transaction. The per-process ceiling is capped at the runtime worker pool size minus the worker slots, and startup rejects a ceiling that leaves no pool headroom.
+- Each concurrent call holds one data connection for its inner transaction. Step Admission counts them for each step before it starts (ADR 0153), and startup rejects a ceiling at which one step does not fit the pool.
 - Batched calls must not need the outer scope exclusively while they execute. Only operations whose execution uses an inner transaction can declare Concurrency safety. `memory_recall` borrows the outer scope mutably, so it stays Sequential until that changes.
 - Since 2026-11-07, a revocation that cannot finish within a limit is refused instead of waiting on, and new work waits behind one that is waiting ([ADR 0121](0121-an-authority-change-raises-a-flag-and-new-work-checks-it-at-its-entrance.md)). Nothing admitted under the old rules runs on after a change has returned.

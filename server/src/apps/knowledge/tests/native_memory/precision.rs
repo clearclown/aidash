@@ -1,16 +1,16 @@
-//! Nanosecond input must survive the canonical SQL and independent ledger boundary.
+//! Nanosecond input must survive the canonical SQL boundary and an exact replay.
 use super::*;
 use chrono::{DateTime, SubsecRound, Utc};
 
 #[rstest]
 #[tokio::test]
-async fn nanosecond_occurrence_is_canonical_across_admission_replay_and_restore(
+async fn nanosecond_occurrence_is_canonical_across_admission_and_replay(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,
 
 	#[future(awt)]
-	#[from(nanosecond_occurrence_is_canonical_across_admission_replay_and_restore_provider)]
-	fixture: NanosecondOccurrenceIsCanonicalAcrossAdmissionReplayAndRestoreProvider,
+	#[from(nanosecond_occurrence_is_canonical_across_admission_and_replay_provider)]
+	fixture: NanosecondOccurrenceIsCanonicalAcrossAdmissionAndReplayProvider,
 ) {
 	let server = fixture.server;
 
@@ -52,10 +52,10 @@ async fn nanosecond_occurrence_is_canonical_across_admission_replay_and_restore(
 		})
 	);
 	let read = memory::ReadBank {
-		provider: reference("p"),
-		bank: bank.clone(),
+		provider: builtin_memory(),
+		bank,
 	};
-	let persisted = memory::list(&store, &administrator(&store).await, read.clone())
+	let persisted = memory::list(&store, &administrator(&store).await, read)
 		.await
 		.unwrap();
 	let replayed = memory::mutate(&store, &administrator(&store).await, request)
@@ -69,42 +69,30 @@ async fn nanosecond_occurrence_is_canonical_across_admission_replay_and_restore(
 			recovery::digest(unit).unwrap()
 		);
 	}
-	let directory = database.recovery_directory.path();
-	let archive =
-		aidash_server::semantic::services::memory_recovery::backup(&store, directory, bank)
-			.await
-			.unwrap();
-	let report =
-		aidash_server::semantic::services::memory_recovery::restore(&store, directory, &archive)
-			.await
-			.unwrap();
-	assert_eq!((report.restored, report.withheld), (1, 0));
-	let restored = memory::list(&store, &administrator(&store).await, read)
-		.await
-		.unwrap();
-	assert_eq!(restored[0].content, unit.content);
-	assert_eq!(restored[0].learned_at, unit.learned_at);
+	// Built-in Memory banks never enter the recovery ledger (ADR 0126), so
+	// there is no backup or restore boundary left to cross.
 	drop(server);
 }
 
 #[fixture]
-fn nanosecond_occurrence_is_canonical_across_admission_replay_and_restore_router()
--> std::sync::Arc<Router> {
+fn nanosecond_occurrence_is_canonical_across_admission_and_replay_router() -> std::sync::Arc<Router>
+{
 	std::sync::Arc::new(reinhardt::test::stub::StubRouter::new()
 .route("/v1/embeddings", http::Method::POST, reply(|request: reinhardt::Request| {let input = request.json::<serde_json::Value>().unwrap();async move {
 			reinhardt::Response::ok().with_json(&json!({"model":input["model"],"data":[{"index":0,"embedding":[1.,0.1,0.]}],"usage":{"prompt_tokens":1}})).unwrap()
 		}})).into_server_router())
 }
-struct NanosecondOccurrenceIsCanonicalAcrossAdmissionReplayAndRestoreProvider {
+struct NanosecondOccurrenceIsCanonicalAcrossAdmissionAndReplayProvider {
 	server: reinhardt::test::fixtures::server::TestServerGuard,
 }
 #[fixture]
-async fn nanosecond_occurrence_is_canonical_across_admission_replay_and_restore_provider(
-	#[from(nanosecond_occurrence_is_canonical_across_admission_replay_and_restore_router)] _router:std::sync::Arc<Router>,
+async fn nanosecond_occurrence_is_canonical_across_admission_and_replay_provider(
+	#[from(nanosecond_occurrence_is_canonical_across_admission_and_replay_router)]
+	_router: std::sync::Arc<Router>,
 	#[future(awt)]
 	#[from(upstream::upstream)]
 	#[with(_router.clone())]
 	server: reinhardt::test::fixtures::server::TestServerGuard,
-) -> NanosecondOccurrenceIsCanonicalAcrossAdmissionReplayAndRestoreProvider {
-	NanosecondOccurrenceIsCanonicalAcrossAdmissionReplayAndRestoreProvider { server }
+) -> NanosecondOccurrenceIsCanonicalAcrossAdmissionAndReplayProvider {
+	NanosecondOccurrenceIsCanonicalAcrossAdmissionAndReplayProvider { server }
 }

@@ -35,8 +35,14 @@ pub struct RunMessagePage {
 	pub has_more: bool,
 }
 
-/// Keep a Subnode member's message explicitly below instruction authority.
-pub fn run_message_value(input: &aidash_domain::run_input::RunInput, value: Value) -> Value {
+/// Render the input as it appears in context, including existing channel
+/// records that the model may read for attachments and other details.
+pub fn run_message_value(input: &aidash_domain::run_input::RunInput, mut value: Value) -> Value {
+	if input.is_channel_message()
+		&& let Some(id) = input.message_id
+	{
+		value["record"] = json!({"kind":"message","id":id});
+	}
 	if input.is_data {
 		serde_json::to_value(aidash_domain::projection::native::Envelope::subnode_result(
 			&input.sender,
@@ -794,15 +800,6 @@ pub fn workspace_observation_event_fits(
 	)
 }
 
-pub fn result_artifact_name(title: &str) -> String {
-	let limit = 64_000 - " result".len();
-	let mut end = title.len().min(limit);
-	while !title.is_char_boundary(end) {
-		end -= 1;
-	}
-	format!("{} result", &title[..end])
-}
-
 pub fn choose_inference_media(
 	selected_parts: Vec<aidash_domain::provider::ContentPart>,
 	human_parts: Vec<aidash_domain::provider::ContentPart>,
@@ -813,8 +810,7 @@ pub fn choose_inference_media(
 	let mut combined = selected_parts;
 	combined.extend(human_parts.iter().cloned());
 	let defer_selected = human_batch_present
-		&& (!aidash_domain::provider::ModelRequest::media_within_limits(&combined)
-			|| media_request_headroom(headroom, &combined, model).is_err()
+		&& (media_request_headroom(headroom, &combined, model).is_err()
 			|| !model.has_current_media_route_for_parts(&combined));
 	(
 		if defer_selected {

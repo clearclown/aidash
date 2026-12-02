@@ -101,7 +101,7 @@ async fn expand(
 		"/api/federation/graph",
 		json!({
 			"node_id":target,"scope_thread":null,"mode":"mesh",
-			"kinds":kinds,"relations":["goal","contains","tool","model"],
+			"kinds":kinds,"relations":["contains","tool","model"],
 			"hours":0,"limit":2,"cursor":cursor,
 		}),
 	)
@@ -124,8 +124,8 @@ async fn three_databases_enforce_two_subjects_and_no_transitive_graph(
 	#[with("c")]
 	c: Node,
 ) {
-	let (mut a_policy, alice_a, _) = bootstrap(&a.f, &a.app, "http://localhost:1").await;
-	let (mut b_policy, _, _) = bootstrap(&b.f, &b.app, "http://localhost:1").await;
+	let (_, alice_a, _) = bootstrap(&a.f, &a.app, "http://localhost:1").await;
+	let _ = bootstrap(&b.f, &b.app, "http://localhost:1").await;
 	let _ = bootstrap(&c.f, &c.app, "http://localhost:1").await;
 	connect(&a, &b).await;
 	connect(&b, &a).await;
@@ -134,6 +134,14 @@ async fn three_databases_enforce_two_subjects_and_no_transitive_graph(
 	let a_node = common::default_node(&a.f.store, "acme").await;
 	let b_node = common::default_node(&b.f.store, "acme").await;
 	let target = b_node.to_string();
+	let (status, a_snapshot) =
+		common::get(&a.app, &a.f.config.api_token, "/api/authorization/acme").await;
+	assert_eq!(status, 200, "{a_snapshot}");
+	let mut a_policy = a_snapshot["bundle"].clone();
+	let (status, b_snapshot) =
+		common::get(&b.app, &b.f.config.api_token, "/api/authorization/acme").await;
+	assert_eq!(status, 200, "{b_snapshot}");
+	let mut b_policy = b_snapshot["bundle"].clone();
 	a_policy["subjects"]["bob"] = json!({"kind":"user"});
 	a_policy["policies"].as_array_mut().unwrap().push(json!({
 		"id":"source-registry-deny","effect":"deny","subjects":{"ids":["alice"]},
@@ -145,7 +153,7 @@ async fn three_databases_enforce_two_subjects_and_no_transitive_graph(
 			&a.f.config.api_token,
 			"POST",
 			"/api/authorization/acme",
-			json!({"expected_revision":1,"bundle":a_policy})
+			json!({"expected_revision":a_snapshot["revision"],"bundle":a_policy})
 		)
 		.await
 		.0,
@@ -165,7 +173,7 @@ async fn three_databases_enforce_two_subjects_and_no_transitive_graph(
 			&b.f.config.api_token,
 			"POST",
 			"/api/authorization/acme",
-			json!({"expected_revision":1,"bundle":b_policy})
+			json!({"expected_revision":b_snapshot["revision"],"bundle":b_policy})
 		)
 		.await
 		.0,
@@ -188,7 +196,7 @@ async fn three_databases_enforce_two_subjects_and_no_transitive_graph(
 	}
 	let hidden = json!({"id":"hidden","version":"1.0.0","kind":"agent","name":{"en":"Hidden B Agent"},
 		"description":{"en":"private"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},
-		"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"private","schema_version":1,"bindings":[],"remove_default":[]}});
+		"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"private","bindings":[],"remove_default":[]}});
 	b.f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
@@ -212,7 +220,7 @@ async fn three_databases_enforce_two_subjects_and_no_transitive_graph(
 		&target,
 		&alice_a,
 		None,
-		&["thread", "goal", "task", "agent", "tool", "model"],
+		&["thread", "task", "agent", "tool", "model"],
 	)
 	.await;
 	assert_eq!(status, 200, "{alice_page}");
@@ -228,7 +236,7 @@ async fn three_databases_enforce_two_subjects_and_no_transitive_graph(
 			&target,
 			&alice_a,
 			Some(&token),
-			&["thread", "goal", "task", "agent", "tool", "model"],
+			&["thread", "task", "agent", "tool", "model"],
 		)
 		.await;
 		assert_eq!(status, 200, "{page}");
@@ -258,7 +266,7 @@ async fn three_databases_enforce_two_subjects_and_no_transitive_graph(
 			&target,
 			&bob_a,
 			Some(stolen),
-			&["thread", "goal", "task", "agent", "tool", "model"]
+			&["thread", "task", "agent", "tool", "model"]
 		)
 		.await
 		.0,
@@ -276,7 +284,7 @@ async fn three_databases_enforce_two_subjects_and_no_transitive_graph(
 			&target,
 			&alice_a,
 			Some(stolen),
-			&["thread", "goal", "task", "agent", "tool", "model"]
+			&["thread", "task", "agent", "tool", "model"]
 		)
 		.await
 		.0,
@@ -290,7 +298,7 @@ async fn three_databases_enforce_two_subjects_and_no_transitive_graph(
 			&target,
 			&bob_a,
 			cursor.as_deref(),
-			&["thread", "goal", "task", "agent", "tool", "model"],
+			&["thread", "task", "agent", "tool", "model"],
 		)
 		.await;
 		assert_eq!(status, 200, "{page}");
@@ -324,7 +332,7 @@ async fn three_databases_enforce_two_subjects_and_no_transitive_graph(
 			&target,
 			&alice_a,
 			Some(stolen),
-			&["thread", "goal", "task", "agent", "tool", "model"]
+			&["thread", "task", "agent", "tool", "model"]
 		)
 		.await
 		.0,

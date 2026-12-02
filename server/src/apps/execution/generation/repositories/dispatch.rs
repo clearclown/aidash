@@ -1,5 +1,5 @@
-//! PostgreSQL dispatch CAS and owned leases preserve the original query boundaries.
-use crate::{federation::Federation, store::Store};
+//! PostgreSQL dispatch CAS and Visibility Epochs preserve the query boundaries.
+use crate::{database::visibility::VisibilityEpoch, federation::Federation, store::Store};
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::{
 	Result,
@@ -67,7 +67,7 @@ struct Preparation {
 }
 struct Visibility {
 	store: Store,
-	lease: crate::transactions::gate::ReadLease,
+	_visibility: VisibilityEpoch,
 }
 
 #[async_trait]
@@ -235,7 +235,7 @@ impl GenerationDispatchRepository for NativeDispatch {
 	async fn begin_visibility(&self) -> Result<Box<dyn DispatchVisibility>> {
 		Ok(Box::new(Visibility {
 			store: self.store.clone(),
-			lease: crate::transactions::gate::ReadLease::begin(&self.store).await?,
+			_visibility: VisibilityEpoch::begin_for(&self.store, "dispatch").await?,
 		}))
 	}
 	async fn mark_peer_finalized(&self, attempt: Uuid) -> Result<()> {
@@ -319,9 +319,6 @@ impl DispatchVisibility for Visibility {
 		.scalar_all(self.store.pool.in_scope(&reconcile()))
 		.await?;
 		Ok(ids)
-	}
-	async fn suspend(&mut self) -> Result<()> {
-		self.lease.suspend().await.map_err(Into::into)
 	}
 }
 

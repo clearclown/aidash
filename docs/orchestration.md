@@ -212,8 +212,13 @@ and draining. A startup probe allows the migration check and initial connections
 finish before liveness checks begin. Unavailable PostgreSQL removes a Pod from service
 without putting it in a liveness-driven restart loop. A background service logs a
 database failure and retries it, and `aidash_background_service_failures_total`
-counts each failure. A service that still ends, through a panic or a lost listener,
-terminates the process so the Deployment can replace it.
+counts each failure. When the API, probe or metrics listener fails to accept a
+connection, it waits one second and tries again. A temporary file descriptor
+shortage can clear between attempts. During a sustained shortage, `/live` stops
+answering. The chart checks liveness every 10 seconds with a 2-second timeout and
+restarts the Pod after three consecutive failures, clearing any descriptor leak.
+A service that ends through a panic or a listener bind error terminates the
+process so the Deployment can replace it.
 
 ## Observe
 

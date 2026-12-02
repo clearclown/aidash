@@ -12,6 +12,7 @@ use uuid::Uuid;
 #[schemars(rename = "ModelCallPurpose")]
 pub enum Purpose {
 	CompactionSummary,
+	GoalJudge,
 	MemoryRole,
 	WorkbenchTest,
 	McpSampling,
@@ -27,6 +28,7 @@ impl Purpose {
 
 	pub const fn as_str(self) -> &'static str {
 		match self {
+			Self::GoalJudge => "goal_judge",
 			Self::CompactionSummary => "compaction_summary",
 			Self::MemoryRole => "memory_role",
 			Self::WorkbenchTest => "workbench_test",
@@ -39,8 +41,15 @@ impl Purpose {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "ModelCallOwner")]
 pub enum Owner {
-	Stint { stint_id: Uuid, run_id: Uuid },
-	Node { tenant: String, node: String },
+	Stint {
+		/// The Stint that first dispatched the logical Model Call.
+		stint_id: Uuid,
+		run_id: Uuid,
+	},
+	Node {
+		tenant: String,
+		node: String,
+	},
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -68,6 +77,7 @@ pub struct ModelCall {
 	pub purpose: Purpose,
 	pub owner: Owner,
 	pub model: EntityRef,
+	/// Digest of the first request for this logical call, retained across retries.
 	pub request_digest: String,
 	pub outcome: Option<Outcome>,
 	pub usage: Option<ReportedUsage>,

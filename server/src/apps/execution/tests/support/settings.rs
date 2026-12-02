@@ -40,7 +40,9 @@ pub fn settings_for(database_url: &str) -> ProjectSettings {
 					"deployment",
 					json!({
 						"id":"aidash://endpoint-test", "endpoint":"http://localhost",
-						"api_token":"deployment-administrator-endpoint-fixture", "background_enabled":false
+						"api_token":"deployment-administrator-endpoint-fixture", "background_enabled":false,
+						// Fixtures keep objects on the shared host disk, which other work fills.
+						"object_storage_full_percent":100
 					}),
 				),
 		)

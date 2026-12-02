@@ -6,20 +6,30 @@ import { authorizePopup } from "./popup";
 export function connect({
   tenant,
   resource,
+  scratchSpace,
+  issuer,
   scopes = [],
   tool,
+  returnTo,
 }: {
   tenant: string;
   resource: string;
+  scratchSpace?: string;
+  issuer?: string;
   scopes?: string[];
   tool?: ConnectionToolReference;
+  returnTo?: string;
 }) {
   return authorizePopup(async () => {
     const result = await connectionStart(encodeURIComponent(tenant), {
       resource,
+      scratch_space: scratchSpace,
+      issuer,
       scopes,
       tool,
-      return_to: `${window.location.pathname}${window.location.search}${window.location.hash}`,
+      return_to:
+        returnTo ??
+        `${window.location.pathname}${window.location.search}${window.location.hash}`,
     });
     return result.authorization_url;
   });

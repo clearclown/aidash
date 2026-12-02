@@ -28,7 +28,6 @@ fn plugin() -> AgentPluginRef {
 
 fn agent(settings: PluginSettings, deferred: bool) -> AgentBindings {
 	let mut agent: AgentBindings = serde_json::from_value(json!({
-		"schema_version": 1,
 		"model": {"id": "model", "version": "1.0.0"},
 		"instructions": "Work on the Task.",
 	}))
@@ -242,10 +241,9 @@ fn a_schema_digest_is_sha256_in_lowercase_hex(#[case] schema_digest: String, #[c
 	assert_eq!(accepted(settings, false), ok);
 }
 
-#[rstest]
-#[case::at_the_limit(MAX_SERVER_TOOLS, true)]
-#[case::past_the_limit(MAX_SERVER_TOOLS + 1, false)]
-fn a_server_allows_a_bounded_allowlist(#[case] count: usize, #[case] ok: bool) {
+#[test]
+fn a_server_allows_a_large_allowlist() {
+	let count = 70;
 	let settings = on(
 		REMOTE,
 		ServerSettings {
@@ -254,16 +252,12 @@ fn a_server_allows_a_bounded_allowlist(#[case] count: usize, #[case] ok: bool) {
 		},
 	);
 
-	assert_eq!(accepted(settings, false), ok);
+	assert!(accepted(settings, false));
 }
 
-#[rstest]
-#[case::at_the_limit(MAX_SERVER_TOOLS, true)]
-#[case::past_the_limit(MAX_SERVER_TOOLS + 1, false)]
-fn a_server_allows_a_bounded_number_of_read_only_declarations(
-	#[case] count: usize,
-	#[case] ok: bool,
-) {
+#[test]
+fn a_server_allows_many_read_only_declarations() {
+	let count = 70;
 	let settings = on(
 		REMOTE,
 		ServerSettings {
@@ -275,7 +269,7 @@ fn a_server_allows_a_bounded_number_of_read_only_declarations(
 		},
 	);
 
-	assert_eq!(accepted(settings, false), ok);
+	assert!(accepted(settings, false));
 }
 
 #[rstest]

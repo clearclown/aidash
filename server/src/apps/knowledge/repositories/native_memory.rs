@@ -104,6 +104,13 @@ pub(crate) async fn bank_id(
 	Ok(Some(id))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MutationSource {
+	Person,
+	Agent,
+	Automatic,
+}
+
 /// Exact receipts contain identities/revisions, not a second copy of memory bodies.
 pub(crate) async fn mutate(
 	lease: &mut Lease<'_>,
@@ -113,11 +120,38 @@ pub(crate) async fn mutate(
 	let origin = lease.access().and_then(|access| access.read_run);
 	mutate_origin(lease, mutation, bounds, origin).await
 }
+
+pub(crate) async fn mutate_by_person(
+	lease: &mut Lease<'_>,
+	mutation: &Mutation,
+	bounds: &Bounds,
+) -> Result<Vec<Unit>> {
+	mutate_from(lease, mutation, bounds, None, MutationSource::Person).await
+}
+pub(crate) async fn mutate_by_agent(
+	lease: &mut Lease<'_>,
+	mutation: &Mutation,
+	bounds: &Bounds,
+) -> Result<Vec<Unit>> {
+	let origin = lease.access().and_then(|access| access.read_run);
+	mutate_from(lease, mutation, bounds, origin, MutationSource::Agent).await
+}
+
 pub(crate) async fn mutate_origin(
 	lease: &mut Lease<'_>,
 	mutation: &Mutation,
 	bounds: &Bounds,
 	origin: Option<Uuid>,
+) -> Result<Vec<Unit>> {
+	mutate_from(lease, mutation, bounds, origin, MutationSource::Automatic).await
+}
+
+async fn mutate_from(
+	lease: &mut Lease<'_>,
+	mutation: &Mutation,
+	bounds: &Bounds,
+	origin: Option<Uuid>,
+	source: MutationSource,
 ) -> Result<Vec<Unit>> {
 	mutation.validate_bounds(bounds)?;
 	lock_thread(lease, mutation.bank.thread, true).await?;
@@ -179,6 +213,8 @@ pub(crate) async fn mutate_origin(
 	let policy =
 		crate::semantic::native_memory::policy(lease, &mutation.bank.tenant, &mutation.provider)
 			.await?;
+	let builtin = super::bank_settings::is_builtin(lease, &mutation.bank).await?;
+	let mut person_deletions = Vec::new();
 	let record_count: i64 = native::query_scalar(
 		&Query::select()
 			.expr(Func::count(Expr::col(ColumnRef::Asterisk).into()))
@@ -288,6 +324,7 @@ pub(crate) async fn mutate_origin(
 					updated_at: now,
 					deleted: false,
 					stale: false,
+					deletion_marks: vec![],
 				}
 			}
 			Change::Correct {
@@ -312,9 +349,23 @@ pub(crate) async fn mutate_origin(
 				unit.updated_at = now;
 				unit.stale = false;
 				match change {
-					Change::Correct { content, .. } => unit.content = content.clone(),
+					Change::Correct { content, .. } => {
+						if source != MutationSource::Automatic
+							&& content
+								.evidence
+								.iter()
+								.any(|evidence| !unit.content.evidence.contains(evidence))
+						{
+							unit.deletion_marks.clear();
+						}
+						unit.content = content.clone();
+					}
 					Change::Delete { .. } => {
+						if source == MutationSource::Person && builtin {
+							person_deletions.push(unit.clone());
+						}
 						unit.deleted = true;
+						unit.deletion_marks.clear();
 						unit.content.text.clear();
 						unit.content.mental_model = None;
 						unit.content.entities.clear();
@@ -391,6 +442,27 @@ pub(crate) async fn mutate_origin(
 				}
 			}
 		}
+		if builtin
+			&& !unit.deleted
+			&& (matches!(change, Change::Add { .. }) || unit.content.kind == Kind::Observation)
+		{
+			let inherited =
+				super::deletion_marks::inherited(lease, &unit, bounds.max_graph_visits).await?;
+			for mark in inherited {
+				if !unit
+					.deletion_marks
+					.iter()
+					.any(|existing| existing.deleted_unit() == mark.deleted_unit())
+				{
+					unit.deletion_marks.push(mark);
+				}
+			}
+			if unit.deletion_marks.len() > bounds.max_graph_visits {
+				return Err(Error::Conflict(
+					"memory deletion impact exceeds its declared bound".into(),
+				));
+			}
+		}
 		save_origin(
 			lease,
 			bank_id,
@@ -412,6 +484,29 @@ pub(crate) async fn mutate_origin(
 			}
 		}
 		if unit.deleted {
+			native::query(
+				&Query::update()
+					.table(Alias::new("memory_units"))
+					.value(
+						Alias::new("removed_by"),
+						if source == MutationSource::Person {
+							"person"
+						} else {
+							"automatic"
+						},
+					)
+					.value(
+						Alias::new("deleted_quote"),
+						person_deletions
+							.last()
+							.filter(|root| root.id == id)
+							.map(|root| root.content.text.clone()),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **lease.tx())
+			.await?;
 			super::purge::schedule(lease, bank_id, &unit, &policy.retention).await?;
 		}
 		super::purge::history(lease, &unit, &policy.retention).await?;
@@ -492,6 +587,9 @@ pub(crate) async fn mutate_origin(
 		};
 		Box::pin(mutate_origin(lease, &eviction, bounds, origin)).await?;
 	}
+	for deleted in &person_deletions {
+		super::deletion_marks::apply(lease, deleted, bounds.max_graph_visits).await?;
+	}
 	let changed: Vec<Unit> = result
 		.iter()
 		.filter(|unit| !unchanged.contains(&unit.id))
@@ -548,6 +646,13 @@ pub(crate) async fn mutate_origin(
 			origin,
 		)
 		.await?;
+	}
+	if !person_deletions.is_empty() {
+		for unit in result.iter_mut().filter(|unit| !unit.deleted) {
+			*unit = units::load(lease, unit.id, false)
+				.await?
+				.ok_or(Error::Forbidden)?;
+		}
 	}
 	let outcome: Vec<_> = result.iter().map(Unit::evidence).collect();
 	super::memory_receipts::reserve(
@@ -719,6 +824,20 @@ async fn save_origin(
 	)
 	.execute(&mut **lease.tx())
 	.await?;
+	native::query(
+		&Query::update()
+			.table(Alias::new("memory_units"))
+			.value(
+				Alias::new("deletion_marks"),
+				(!unit.deletion_marks.is_empty())
+					.then(|| serde_json::to_value(&unit.deletion_marks))
+					.transpose()?,
+			)
+			.and_where(Expr::col("id").eq(Expr::value(unit.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **lease.tx())
+	.await?;
 	columns[0] = Alias::new("unit_id");
 	columns.extend(["operation_id", "actor"].map(Alias::new));
 	select.expr(Expr::value(operation)).expr(Expr::value(actor));
@@ -794,7 +913,6 @@ pub(crate) async fn refresh_dependencies(
 				}
 				Evidence::Unit { id, revision, .. } => ("unit", *id, *revision),
 				Evidence::Message { id, revision, .. } => ("message", *id, *revision),
-				Evidence::Artifact { id, revision, .. } => ("artifact", *id, *revision),
 				Evidence::Run { id, revision, .. } => ("run", *id, *revision),
 			};
 			if !dependencies.insert((kind, id, revision)) {
@@ -1339,6 +1457,7 @@ async fn load_snapshot(
 			.ok_or(Error::Forbidden)?;
 		let current = async {
 			units::unexpired(lease, &unit).await?;
+			super::deletion_marks::require_read(lease, &unit).await?;
 			units::current(lease, bank.thread, &unit.content.evidence, max_graph_visits).await
 		}
 		.await;
@@ -1502,6 +1621,7 @@ pub(crate) async fn keyword(
 			.and_where(expression)
 			.and_where(Expr::col("deleted").eq(false))
 			.and_where(Expr::col("stale").eq(false))
+			.order_by_expr(Expr::col("deletion_marks").is_not_null(), Order::Asc)
 			.order_by_expr(score, Order::Desc)
 			.order_by(Alias::new("id"), Order::Asc)
 			.limit(limit as u64)

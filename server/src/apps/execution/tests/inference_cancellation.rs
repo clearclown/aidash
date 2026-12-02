@@ -14,7 +14,6 @@ use tokio::{
 	task::JoinSet,
 	time::timeout,
 };
-use uuid::Uuid;
 
 struct StalledProvider {
 	endpoint: String,
@@ -242,7 +241,14 @@ async fn cancel_stalled_inference(
 		.snapshot(&TEST_FIXTURE, run.thread_id)
 		.await
 		.unwrap();
-	assert!(snapshot.artifacts.is_empty());
+	assert!(
+		snapshot
+			.messages
+			.into_iter()
+			.filter(|message| message.completion.is_some())
+			.collect::<Vec<_>>()
+			.is_empty()
+	);
 	assert!(!snapshot.events.iter().any(|e| e.kind == "model.completed"));
 	assert!(!harness.worker_once().await.unwrap());
 	cleanup(f, &url, &schema).await;
@@ -574,17 +580,9 @@ async fn inference_completion_waits_for_visibility_gate_reacquisition(
 		.await
 		.expect("worker must reach the provider")
 		.unwrap();
+	// A participant mid-commit holds the gate's exclusive lock (ADR 0153).
 	let mut reservation = f.store.control_pool.fixture_driver().begin().await.unwrap();
-	let update = Query::update()
-		.table(Alias::new("atomic_gate"))
-		.value_expr(Alias::new("transaction_id"), Expr::cust("$1"))
-		.and_where(
-			reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("singleton")))
-				.eq(Expr::cust("TRUE")),
-		)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&update)
-		.bind(Option::<Uuid>::None)
+	sqlx::query("SELECT pg_advisory_xact_lock(71153001)")
 		.execute(&mut *reservation)
 		.await
 		.unwrap();

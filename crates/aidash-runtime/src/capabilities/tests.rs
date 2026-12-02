@@ -213,29 +213,3 @@ impl ReadRecheckRepository for Repository {
 		Err(Error::Forbidden)
 	}
 }
-
-#[async_trait]
-impl aidash_application::ports::capabilities::pod_usage::PodUsageRepository for Repository {
-	async fn pending_allocations(
-		&self,
-		_: Option<Uuid>,
-	) -> Result<aidash_application::ports::capabilities::pod_usage::AllocationPage> {
-		Ok(
-			aidash_application::ports::capabilities::pod_usage::AllocationPage {
-				instance: Uuid::nil(),
-				receipts: vec![],
-				next_after: None,
-				pending_evidence: 0,
-			},
-		)
-	}
-	async fn deliver_allocation(&self, _: aidash_application::usage::PodTime) -> Result<()> {
-		Err(Error::Forbidden)
-	}
-	async fn acknowledge_allocation(
-		&self,
-		_: &aidash_application::ports::capabilities::pod_usage::AllocationReceipt,
-	) -> Result<()> {
-		Err(Error::Forbidden)
-	}
-}

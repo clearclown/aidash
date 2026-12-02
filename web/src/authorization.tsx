@@ -221,6 +221,10 @@ function TenantAuthorization({
   const [issuedChoices, setIssuedChoices] = useState<Credential[]>([]);
   const [revoking, setRevoking] = useState<Credential | null>(null);
   const [error, setError] = useState("");
+  // Warnings from the last saved policy; the policy is saved regardless (#1170).
+  const [policyWarnings, setPolicyWarnings] = useState<
+    { code: string; message: string }[]
+  >([]);
   const busyRetry = useBusyRetry();
   const [busy, setBusy] = useState(false);
   const snapshot = useQuery({
@@ -332,6 +336,13 @@ function TenantAuthorization({
             {t("transactionRevocationPending")}
           </Notice>
         )}
+        {policyWarnings.map((warning) => (
+          <Notice key={warning.code} tone="warning" role="status">
+            {warning.code === "no_administrator_group"
+              ? t("authPolicyNoAdministratorGroup")
+              : warning.message}
+          </Notice>
+        ))}
         {error && !modal && <Alert {...busyRetry.alert}>{error}</Alert>}
         {access.can("policy.read") && snapshot.isPending && <Loading />}
         {access.can("policy.read") && snapshot.isError && !missing && (
@@ -537,11 +548,13 @@ function TenantAuthorization({
             errorActions={busyRetry.alert}
             save={async (bundle) => {
               await mutate(
-                () =>
-                  authorizationReplace(path, {
+                async () => {
+                  const saved = await authorizationReplace(path, {
                     expected_revision: editor.revision,
                     bundle,
-                  }),
+                  });
+                  setPolicyWarnings(saved.warnings);
+                },
                 () => setEditor(null),
               );
             }}

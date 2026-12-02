@@ -895,3 +895,11 @@ fn a_reused_reasoning_index_with_another_type_is_a_new_entry() {
 		})
 	);
 }
+#[test]
+fn a_size_refusal_inside_a_stream_is_kept_for_the_provider_to_name() {
+	let error = rejected(&json!({"message":"Image file size exceeds the maximum allowed size"}));
+	assert!(
+		matches!(&error, Error::ProviderRejected { reason, .. } if reason.starts_with("provider_input_too_large")),
+		"{error:?}"
+	);
+}

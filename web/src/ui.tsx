@@ -121,6 +121,7 @@ const statusTones: Record<string, StatusTone> = {
   QUESTION: "warning",
   INFORMATION_REQUEST: "warning",
   MCP_ELICITATION: "warning",
+  BROWSER_HANDOVER: "warning",
   UNCERTAIN: "warning",
   REFUSED: "warning",
   PENDING_APPROVAL: "warning",

@@ -27,7 +27,6 @@ struct Scope {
 	grants: Vec<ExecutionGrant>,
 	claim_args: Option<(i64, String)>,
 	bound_origin: Option<(Uuid, Uuid, Uuid)>,
-	deciders: Vec<(EntityRef, Entry)>,
 }
 impl Scope {
 	fn new() -> Self {
@@ -38,16 +37,18 @@ impl Scope {
 			title: "task".into(),
 			description: String::new(),
 			status: TaskStatus::Open,
+			goal: None,
 			requirements: json!({}),
 			owner: None,
 			created_by: "root".into(),
 			dependencies: vec![],
 			parent_id: None,
+			task_model: None,
 			started_by_duty: None,
 			revision: 7,
 			created_at: chrono::Utc::now(),
 		};
-		Self{task:Some(task),entry:serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{},"description":{},"config":{"schema_version":1,"instructions":"Fixture","bindings":[],"remove_default":[],"model":{"id":"model","version":"1.0.0"}}})).unwrap(),bundle:serde_json::from_value(json!({"tenant":"tenant","subjects":{subject:{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme"),"delegated_by":null}}})).unwrap(),identity:ExecutionPrincipal{tenant:"tenant".into(),subject:"root".into(),credential_id:Uuid::from_u128(4)},subjects:vec!["root".into()],context:json!({}),calls:vec![],fail:None,deny:None,active:true,origin:None,remote:None,federated:false,plan_admissions:vec![],mapping:false,grants:vec![],claim_args:None,bound_origin:None,deciders:vec![]}
+		Self{task:Some(task),entry:serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{},"description":{},"config":{"instructions":"Fixture","bindings":[],"remove_default":[],"model":{"id":"model","version":"1.0.0"}}})).unwrap(),bundle:serde_json::from_value(json!({"tenant":"tenant","subjects":{subject:{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme"),"delegated_by":null}}})).unwrap(),identity:ExecutionPrincipal{tenant:"tenant".into(),subject:"root".into(),credential_id:Uuid::from_u128(4)},subjects:vec!["root".into()],context:json!({}),calls:vec![],fail:None,deny:None,active:true,origin:None,remote:None,federated:false,plan_admissions:vec![],mapping:false,grants:vec![],claim_args:None,bound_origin:None}
 	}
 	fn call(&mut self, name: &str) -> Result<()> {
 		self.calls.push(name.into());
@@ -120,6 +121,7 @@ impl ExecutionAdmissionSession for Scope {
 	}
 	async fn bindings(
 		&mut self,
+		_task_model: Option<&aidash_domain::TaskModel>,
 		entry: &Entry,
 	) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
 		let _: aidash_domain::registry::bindings::AgentBindings =
@@ -159,14 +161,6 @@ impl ExecutionAdmissionSession for Scope {
 	async fn executable_entry(&mut self, _: &EntityRef) -> Result<Entry> {
 		self.call("entry")?;
 		Ok(self.entry.clone())
-	}
-	async fn decider_entry(&mut self, reference: &EntityRef) -> Result<Entry> {
-		self.call("decider")?;
-		self.deciders
-			.iter()
-			.find(|(held, _)| held == reference)
-			.map(|(_, entry)| entry.clone())
-			.ok_or(Error::Forbidden)
 	}
 	async fn active_installation(&mut self, _: &Entry) -> Result<bool> {
 		self.call("active")?;
@@ -489,4 +483,28 @@ async fn an_agent_without_the_default_never_looks_up_a_compaction_decider() {
 
 fn node() -> aidash_domain::nodes::NodeAddress {
 	"aidash://node/brave-otter-k3m9q2xa".parse().unwrap()
+}
+
+#[tokio::test]
+async fn configurator_rejects_a_mapped_member_before_claiming_the_task() {
+	use aidash_domain::identity::{tenancy, tenant_administration};
+	let mut scope = Scope::new();
+	scope.mapping = true;
+	scope.bundle = tenancy::initial_policy("tenant", true).unwrap();
+	tenant_administration::add_user_subject(
+		&mut scope.bundle,
+		"root",
+		&[tenancy::MEMBERS.to_owned()].into(),
+	)
+	.unwrap();
+	let mut agent = agent();
+	agent.id = crate::registry::system::configurator::ID.into();
+	let error = admit(&mut scope, Uuid::from_u128(1), None, &agent, false)
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(error,Error::Invalid(ref code) if code=="tenant_configurator_administrator_required")
+	);
+	assert!(scope.grants.is_empty());
+	assert!(scope.claim_args.is_none());
 }

@@ -56,6 +56,10 @@ pub struct InstallDutyTemplate {
 	/// when omitted.
 	#[serde(default)]
 	pub agent: Option<EntityRef>,
+	/// The model and reasoning effort for an Agent without its own model
+	/// (#1154). An Agent with its own model ignores it.
+	#[serde(default)]
+	pub task_model: Option<aidash_domain::TaskModel>,
 	pub idempotency_key: Uuid,
 }
 

@@ -63,7 +63,7 @@ async fn registry_contract_bounds_tool_parallelism_and_concurrency_narrowing(
 	let (f, url, schema) = runtime.parts();
 	let pool = f.store.pool.fixture_driver().clone();
 	let agent = |parallelism: Option<Value>, narrow: Value| {
-		let mut config = json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Test",
+		let mut config = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Test",
 			"bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"http","version":"1.0.0"},"alias":"plugin_0","narrow":narrow}]});
 		if let Some(parallelism) = parallelism {
 			config["tool_parallelism"] = parallelism;
@@ -72,19 +72,13 @@ async fn registry_contract_bounds_tool_parallelism_and_concurrency_narrowing(
 	};
 	let accepts =
 		async |config| contract_accepts(&pool, "aidash_agent_bindings_is_valid", config).await;
-	// Act / Assert: a definition without the field keeps its meaning.
+	// Act / Assert: an Agent no longer sets its own Tool Parallelism (#1019);
+	// the Node's Tool Slots bound it, so any value of the field is refused.
 	assert!(accepts(agent(None, json!({}))).await);
-	// The maximum is 64 since #1009 (registry 0077).
-	for valid in [1, 2, 16, 17, 64] {
+	for retired in [json!(1), json!(64), json!(0), json!("2"), Value::Null] {
 		assert!(
-			accepts(agent(Some(json!(valid)), json!({}))).await,
-			"{valid}"
-		);
-	}
-	for invalid in [json!(0), json!(65), json!("2"), json!(2.5), Value::Null] {
-		assert!(
-			!accepts(agent(Some(invalid.clone()), json!({}))).await,
-			"{invalid}"
+			!accepts(agent(Some(retired.clone()), json!({}))).await,
+			"{retired}"
 		);
 	}
 	for valid in ["sequential", "shared_read"] {
@@ -111,7 +105,7 @@ async fn registry_contract_bounds_tool_parallelism_and_concurrency_narrowing(
 			"{kind}"
 		);
 	}
-	for kind in ["skill", "memory", "source"] {
+	for kind in ["skill", "source"] {
 		assert!(accepts(binding(kind, json!({}))).await, "{kind}");
 		assert!(
 			!accepts(binding(kind, json!({"concurrency":"sequential"}))).await,
@@ -148,6 +142,31 @@ async fn registry_contract_bounds_tool_parallelism_and_concurrency_narrowing(
 			"core.files@1",
 			"sandboxed",
 			"shared_read"
+		))
+		.await
+	);
+	// The Agent Browser's built-in tools (registry 0095, ADR 0163) are admitted as seeded,
+	// and only the pinned operations are.
+	for operation in aidash_domain::browser::FORWARDED_TOOLS
+		.iter()
+		.chain([&aidash_domain::browser::HANDOVER_TOOL])
+	{
+		let seeded = aidash_domain::tool::providers::core_descriptor(
+			f.config.deployment.as_str(),
+			operation,
+		)
+		.unwrap();
+		assert!(
+			describes(vec![serde_json::to_value(seeded).unwrap()]).await,
+			"{operation}"
+		);
+	}
+	assert!(
+		!describes(descriptor(
+			"browser_evaluate",
+			"core.browser@1",
+			"sandboxed",
+			"sequential"
 		))
 		.await
 	);
@@ -243,12 +262,7 @@ struct Batching {
 const AGENT_VERSION: &str = "1.0.1";
 
 impl Batching {
-	async fn new(
-		runtime: RuntimeFixture,
-		model: ScriptedModel,
-		parallelism: u8,
-		slots: usize,
-	) -> Self {
+	async fn new(runtime: RuntimeFixture, model: ScriptedModel, slots: usize) -> Self {
 		let ScriptedModel {
 			server: provider,
 			responses,
@@ -260,15 +274,13 @@ impl Batching {
 			.prefix("aidash-tool-batches-")
 			.tempdir()
 			.unwrap();
-		let mut profile = Profile {
+		// The fixture model's 128000-token window gives file calls the 16 KiB
+		// floor (#1168 decision 9), which the batch planner's budget allows.
+		let profile = Profile {
 			admission: true,
 			storage: root.path().to_owned(),
 			..Profile::default()
 		};
-		// The batch planner budgets every result at seven times its byte bound
-		// (worst-case escaping). The default 32 KiB search bound alone exceeds
-		// the fixture model's 128000-token window, so lower it as the Node's configuration may.
-		profile.limits.search_bytes = 4096;
 		f.store.capabilities = Runtime::new(profile).unwrap();
 		f.store.tool_slots = ToolSlots::new(slots);
 		let app = common::application(f.clone()).await;
@@ -284,11 +296,6 @@ impl Batching {
 			.unwrap();
 		agent.version = AGENT_VERSION.into();
 		agent.binding_normalization = None;
-		// A sequential Agent omits the field, as definitions written before it did.
-		if parallelism != 1 {
-			agent.config["tool_parallelism"] = json!(parallelism);
-		}
-		agent.config["max_steps"] = json!(1000);
 		let (status, body) = common::post(&app, &token, "/api/registry", json!(agent)).await;
 		assert_eq!(status, 200, "{body}");
 		let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":AGENT_VERSION},"expected_revision":0,"enabled":true}))
@@ -370,7 +377,7 @@ impl Batching {
 		let (status, area) = common::get(
 			&self.app,
 			&self.token,
-			&format!("/api/executions/{}/working-area", run.id),
+			&format!("/api/executions/{}/execution-scope", run.id),
 		)
 		.await;
 		assert_eq!(status, 200, "{area}");
@@ -505,8 +512,8 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 	runtime: RuntimeFixture,
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
-	// Arrange: Agent and Node ceilings of two, one text file in the Working Area.
-	let b = Batching::new(runtime, scripted_model, 2, 2).await;
+	// Arrange: a Node ceiling of two, one text file in the Working Area.
+	let b = Batching::new(runtime, scripted_model, 2).await;
 	let run = b.delegate(b.task).await;
 	let file = b
 		.file(&run, "notes/東京.txt", &"東京の資料\n".repeat(4))
@@ -627,7 +634,7 @@ async fn batched_reads_share_the_working_area_row(
 		QueryStatementBuilder as _,
 	};
 	// Arrange: a Run positioned at a two-read model response.
-	let b = Batching::new(runtime, scripted_model, 2, 2).await;
+	let b = Batching::new(runtime, scripted_model, 2).await;
 	let run = b.delegate(b.task).await;
 	let file = b.file(&run, "notes/a.txt", "東京\n").await;
 	b.script(&[
@@ -655,7 +662,7 @@ async fn batched_reads_share_the_working_area_row(
 	sqlx::query(
 		&Query::select()
 			.column(Alias::new("id"))
-			.from(Alias::new("core_areas"))
+			.from(Alias::new("core_execution_scopes"))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(area)))
 			.lock(LockType::Share)
 			.to_string(PostgresQueryBuilder),
@@ -680,7 +687,7 @@ async fn run_area(b: &Batching, run: &Run) -> Value {
 	let (status, area) = common::get(
 		&b.app,
 		&b.token,
-		&format!("/api/executions/{}/working-area", run.id),
+		&format!("/api/executions/{}/execution-scope", run.id),
 	)
 	.await;
 	assert_eq!(status, 200, "{area}");
@@ -740,7 +747,7 @@ async fn batch_admission_journals_every_call_with_the_run_and_replays_unchanged(
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
 	// Arrange
-	let b = Batching::new(runtime, scripted_model, 1, 1).await;
+	let b = Batching::new(runtime, scripted_model, 1).await;
 	let (run, worker) = leased_tool_run(&b).await;
 	let (keys, inputs) = batch_calls(&run);
 	// Act
@@ -818,7 +825,7 @@ async fn rejected_batch_admission_writes_nothing(
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
 	// Arrange
-	let b = Batching::new(runtime, scripted_model, 1, 1).await;
+	let b = Batching::new(runtime, scripted_model, 1).await;
 	let (run, mut worker) = leased_tool_run(&b).await;
 	let (keys, inputs) = batch_calls(&run);
 	let driver = b.f.store.pool.fixture_driver();
@@ -936,9 +943,9 @@ async fn tool_parallelism_rollback_refuses_unfinished_runs_pinning_shared_read_t
 		backends::{DatabaseConnection, dialect::PostgresBackend},
 		migrations::{DatabaseMigrationExecutor, FilesystemSource, MigrationSource},
 	};
-	// Arrange: a sequential Agent stores no parallelism field, yet its admitted
+	// Arrange: an Agent stores no parallelism field, yet its admitted
 	// Run pins the shared-read file tools' provider contracts.
-	let b = Batching::new(runtime, scripted_model, 1, 1).await;
+	let b = Batching::new(runtime, scripted_model, 1).await;
 	let run = b.delegate(b.task).await;
 	assert!(
 		run.context
@@ -1006,7 +1013,7 @@ async fn tool_batch_latency_benchmark(
 ) {
 	const ITERATIONS: usize = 10;
 	const READS: usize = 4;
-	let b = Batching::new(runtime, scripted_model, 4, 4).await;
+	let b = Batching::new(runtime, scripted_model, 4).await;
 	let first = b.delegate(b.task).await;
 	complete(&b.f, first.id).await;
 	let mut sequential = b.f.clone();
@@ -1139,7 +1146,7 @@ async fn an_invocation_records_the_tenant_secret_it_carried_and_others_stay_null
 ) {
 	use sqlx::Row as _;
 	// Arrange
-	let b = Batching::new(runtime, scripted_model, 1, 1).await;
+	let b = Batching::new(runtime, scripted_model, 1).await;
 	let (run, worker) = leased_tool_run(&b).await;
 	let (keys, inputs) = batch_calls(&run);
 	admit(&b.f.store, &run, worker, &keys, &inputs)
@@ -1196,7 +1203,7 @@ async fn offloaded_result_enqueues_while_the_next_worker_step_runs(
 				.build()
 				.unwrap()
 				.block_on(async move {
-					let b = Batching::new(runtime, scripted_model, 1, 1).await;
+					let b = Batching::new(runtime, scripted_model, 1).await;
 					let run = b.delegate(b.task).await;
 					// JSON escaping makes this result exceed a quarter of the model window
 					// while remaining within the file tool's admitted byte limit.
@@ -1330,12 +1337,12 @@ fn start_recall_units(run: &Run) -> Vec<Uuid> {
 
 /// Have `run` add each of `facts` to its built-in memory through the model's
 /// `memory_mutate`, citing the Run's first Journal event, and finish the Run.
-async fn learn(b: &Batching, run: &Run, facts: &[&str]) -> Vec<Uuid> {
+async fn learn(b: &Batching, run: &Run, facts: &[&str], probe: &str) -> Vec<Uuid> {
 	let pool = b.f.store.pool.fixture_driver().clone();
 	b.script(&[(
 		"probe",
 		"memory_recall",
-		json!({"text":"staging deploy key","time":null,"kinds":[],"max_tokens":8192}),
+		json!({"text":probe,"time":null,"kinds":[],"max_tokens":8192}),
 	)]);
 	let worker = Harness {
 		federation: b.f.clone(),
@@ -1411,7 +1418,7 @@ async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
 				.unwrap()
 				.block_on(async move {
 					// Arrange: a fact learned in the Thread, recalled by a new Run.
-					let b = Batching::new(runtime, scripted_model, 1, 1).await;
+					let b = Batching::new(runtime, scripted_model, 1).await;
 					let pool = b.f.store.pool.fixture_driver().clone();
 					let gone = "The staging deploy key rotates every quarter.";
 					let source = b.delegate(b.task).await;
@@ -1429,7 +1436,7 @@ async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
 						.collect();
 					let mut facts = vec![gone, retained[0], retained[1]];
 					facts.extend(oversized.iter().map(String::as_str));
-					let units = learn(&b, &source, &facts).await;
+					let units = learn(&b, &source, &facts, "staging deploy key").await;
 					let reader = b
 						.delegate(
 							task_in_thread(
@@ -1544,7 +1551,7 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 				.unwrap()
 				.block_on(async move {
 					// Arrange: the research Agent learns a fact in its first Thread.
-					let b = Batching::new(runtime, scripted_model, 1, 1).await;
+					let b = Batching::new(runtime, scripted_model, 1).await;
 					let pool = b.f.store.pool.fixture_driver().clone();
 					let fact = "The staging deploy key rotates every quarter.";
 					let weaker = "Deploy jobs use rolling restarts.";
@@ -1554,7 +1561,7 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 						"Toner inventory updated. ".repeat(28)
 					);
 					let source = b.delegate(b.task).await;
-					let units = learn(&b, &source, &[weaker, fact, unrelated, &printer]).await;
+					let units = learn(&b, &source, &[weaker, fact, unrelated, &printer], "staging deploy key").await;
 					let title = "Rotate the staging deploy key";
 					let description = "Check who can handle this before Friday.";
 
@@ -1562,7 +1569,7 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 					let local = b
 						.delegate(task_in_new_thread(&b, title, description).await)
 						.await;
-					let local_units = learn(&b, &local, &[&printer]).await;
+					let local_units = learn(&b, &local, &[&printer], "staging deploy key").await;
 					let local_only = b
 						.delegate(task_in_thread(&b, local.thread_id, title, description).await)
 						.await;
@@ -1634,13 +1641,14 @@ async fn narrowing_the_scope_stops_a_run_that_recalled_a_changed_foreign_fact(
 				.unwrap()
 				.block_on(async move {
 					// Arrange: a fact from another Thread, recalled at start.
-					let b = Batching::new(runtime, scripted_model, 1, 1).await;
+					let b = Batching::new(runtime, scripted_model, 1).await;
 					let pool = b.f.store.pool.fixture_driver().clone();
 					let source = b.delegate(b.task).await;
 					let unit = learn(
 						&b,
 						&source,
 						&["The staging deploy key rotates every quarter."],
+						"staging deploy key",
 					)
 					.await[0];
 					sqlx::query(
@@ -1722,6 +1730,259 @@ async fn narrowing_the_scope_stops_a_run_that_recalled_a_changed_foreign_fact(
 						"lost authority must stop the Run: {:?}",
 						reader.state
 					);
+					b.close().await;
+				});
+		})
+		.unwrap()
+		.join()
+		.unwrap();
+}
+
+/// Exercise the person-facing deletion, the Run's read journal and the next
+/// provider request together. The learned facts cite the reader's Journal.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	std::thread::Builder::new()
+		.stack_size(16 * 1024 * 1024)
+		.spawn(move || {
+			tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(4)
+				.thread_stack_size(16 * 1024 * 1024)
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(async move {
+					let b = Batching::new(runtime, scripted_model, 1).await;
+					let source = b.delegate(b.task).await;
+					let thread = source.thread_id;
+					let deleted = "The staging deploy key rotates every quarter.";
+					let first = learn(&b, &source, &[deleted], "staging deploy key").await[0];
+					let reader = b
+						.delegate(
+							task_in_thread(
+								&b,
+								thread,
+								"Staging deploy key",
+								"Check this before Friday.",
+							)
+							.await,
+						)
+						.await;
+					let quote = "The warehouse dispatch schedule allows same-day orders.";
+					let unrelated = "Invoices are settled by bank transfer.";
+					let learned =
+						learn(&b, &reader, &[quote, unrelated], "staging deploy key").await;
+					let reader = b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap();
+					assert!(start_recall_units(&reader).contains(&first));
+
+					let downstream = b
+						.delegate(
+							task_in_thread(
+								&b,
+								thread,
+								"Warehouse dispatch schedule",
+								"Check this before Friday.",
+							)
+							.await,
+						)
+						.await;
+					let invoice = "Warehouse dispatch logs use consecutive numbers.";
+					let downstream_id =
+						learn(&b, &downstream, &[invoice], "warehouse dispatch schedule").await[0];
+					let downstream = b.f.store.run(&TEST_FIXTURE, downstream.id).await.unwrap();
+					assert!(start_recall_units(&downstream).contains(&learned[0]));
+					assert!(!start_recall_units(&downstream).contains(&first));
+
+					let active = b
+						.delegate(
+							task_in_thread(
+								&b,
+								thread,
+								"Warehouse dispatch schedule",
+								"Check this before Friday.",
+							)
+							.await,
+						)
+						.await;
+					let worker = Harness {
+						federation: b.f.clone(),
+					};
+					assert!(worker.worker_once().await.unwrap());
+					let active = b.f.store.run(&TEST_FIXTURE, active.id).await.unwrap();
+					assert_eq!(active.phase(), RunPhase::Thinking);
+					assert!(start_recall_units(&active).contains(&learned[0]));
+
+					let bank = reader
+						.context
+						.history
+						.iter()
+						.find_map(|entry| {
+							let ContextEvent::MemoryRecall { sources, .. } = &entry.event else {
+								return None;
+							};
+							sources.iter().find_map(|source| match source {
+								aidash_domain::memory::Evidence::Unit { id, bank, .. }
+									if *id == first =>
+								{
+									Some(bank)
+								}
+								_ => None,
+							})
+						})
+						.unwrap();
+					let provider = json!({"id":"aidash.memory","version":"1.0.0"});
+					let (status, preview) = common::post(
+						&b.app,
+						&b.token,
+						&format!("/api/threads/{thread}/memory/units/impact"),
+						json!({"bank":bank,"provider":provider,"units":[first]}),
+					)
+					.await;
+					assert_eq!(status, 200, "{preview}");
+					assert_eq!(
+						preview["units"][0]["person_deletion"],
+						json!({"facts_to_mark":3,"runs_to_notify":1})
+					);
+					assert!(!preview.to_string().contains(deleted));
+
+					let (status, outcome) = common::post(
+						&b.app,
+						&b.token,
+						&format!("/api/threads/{thread}/memory/units/mutate"),
+						json!({"operation_id":Uuid::now_v7(),"bank":bank,"provider":provider,"changes":[
+							{"operation":"delete","id":first,"expected_revision":1}
+						]}),
+					)
+					.await;
+					assert_eq!(status, 200, "{outcome}");
+
+					let request_start = b.requests.lock().unwrap().len();
+					complete(&b.f, active.id).await;
+					let active = b.f.store.run(&TEST_FIXTURE, active.id).await.unwrap();
+					assert_eq!(active.phase(), RunPhase::Completed, "{:?}", active.error);
+					let notices: Vec<_> = active
+						.context
+						.events()
+						.map(|event| serde_json::to_value(event).unwrap())
+						.filter(|event| event["kind"] == "memory_deletion_notice")
+						.collect();
+					assert_eq!(notices.len(), 1);
+					assert_eq!(notices[0]["notice"]["deleted_text"], deleted);
+					assert_eq!(notices[0]["notice"]["read_deleted_unit"], false);
+					let (status, details) =
+						common::get(&b.app, &b.token, &format!("/api/executions/{}", active.id))
+							.await;
+					assert_eq!(status, 200, "{details}");
+					assert_eq!(details["memory_notice_received"], true);
+					assert!(
+						notices[0]["notice"]["marked_facts"]
+							.as_array()
+							.unwrap()
+							.contains(&json!({"id":learned[0],"text":quote}))
+					);
+					assert!(
+						b.requests.lock().unwrap()[request_start]
+							.to_string()
+							.contains(deleted)
+					);
+
+					let (status, listed) = common::post(
+						&b.app,
+						&b.token,
+						&format!("/api/threads/{thread}/memory/units/query"),
+						json!({"bank":bank,"provider":provider}),
+					)
+					.await;
+					assert_eq!(status, 200, "{listed}");
+					for id in [learned[0], learned[1], downstream_id] {
+						let fact = listed["units"]
+							.as_array()
+							.unwrap()
+							.iter()
+							.find(|fact| fact["id"] == id.to_string())
+							.unwrap();
+						assert_eq!(fact["revision"], 1);
+						assert_eq!(fact["stale"], false);
+						assert_eq!(fact["deletion_marks"][0]["deleted_text"], deleted);
+					}
+
+					// Purging the deleted Unit drops its quote everywhere it was
+					// copied, but keeps each mark and queued notice.
+					use reinhardt::query::{
+						Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
+						QueryStatementBuilder as _,
+					};
+					let pool = b.f.store.pool.fixture_driver().clone();
+					sqlx::query(
+						&Query::update()
+							.table(Alias::new("memory_purge_jobs"))
+							.value(
+								Alias::new("purge_after"),
+								chrono::Utc::now() - chrono::Duration::seconds(1),
+							)
+							.and_where(Expr::col("unit_id").eq(Expr::value(first)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&pool)
+					.await
+					.unwrap();
+					aidash_server::semantic::worker::sweep(&b.f.store)
+						.await
+						.unwrap();
+					let state: String = sqlx::query_scalar(
+						&Query::select()
+							.column(Alias::new("state"))
+							.from(Alias::new("memory_purge_jobs"))
+							.and_where(Expr::col("unit_id").eq(Expr::value(first)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.fetch_one(&pool)
+					.await
+					.unwrap();
+					assert_eq!(state, "purged");
+					let quote: Option<String> = sqlx::query_scalar(
+						&Query::select()
+							.column(Alias::new("deleted_quote"))
+							.from(Alias::new("memory_units"))
+							.and_where(Expr::col("id").eq(Expr::value(first)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.fetch_one(&pool)
+					.await
+					.unwrap();
+					assert_eq!(
+						quote.as_deref(),
+						Some(aidash_domain::memory::DeletionMark::PURGED_TEXT)
+					);
+					for (table, column) in [
+						("memory_units", "deletion_marks"),
+						("memory_run_read_gates", "deletion_notices"),
+						("memory_remote_read_gates", "deletion_notices"),
+					] {
+						let copies: Vec<Option<Value>> = sqlx::query_scalar(
+							&Query::select()
+								.column(Alias::new(column))
+								.from(Alias::new(table))
+								.to_string(PostgresQueryBuilder),
+						)
+						.fetch_all(&pool)
+						.await
+						.unwrap();
+						let copies = serde_json::to_string(&copies).unwrap();
+						assert!(!copies.contains(deleted), "{table} kept the quote");
+						if table != "memory_remote_read_gates" {
+							assert!(
+								copies.contains(&json!(first).to_string()),
+								"{table} must keep the mark or notice"
+							);
+						}
+					}
 					b.close().await;
 				});
 		})

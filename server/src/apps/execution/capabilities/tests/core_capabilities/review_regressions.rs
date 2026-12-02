@@ -13,7 +13,7 @@ async fn withdrawn_operation_fixture(
 		&c.app,
 		&c.token,
 		"GET",
-		&format!("/api/executions/{}/working-area", run.id),
+		&format!("/api/executions/{}/execution-scope", run.id),
 		Value::Null,
 	)
 	.await;
@@ -78,7 +78,7 @@ async fn withdrawn_operation_fixture(
 		let query_bind_1 = serde_json::from_value::<Uuid>(area["id"].clone()).unwrap();
 		sqlx::query(
 			&Query::update()
-				.table(Alias::new("core_areas"))
+				.table(Alias::new("core_execution_scopes"))
 				.value(Alias::new("state"), "running")
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(query_bind_1.to_owned())))
 				.to_string(PostgresQueryBuilder),
@@ -92,7 +92,7 @@ async fn withdrawn_operation_fixture(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn authority_withdrawal_before_dispatch_keeps_saved_files_usable(
+async fn authority_withdrawal_before_dispatch_leaves_the_execution_scope_usable(
 	#[future]
 	#[from(running_withdrawn_operation_fixture)]
 	withdrawn_operation_fixture: (
@@ -140,7 +140,7 @@ async fn authority_withdrawal_before_dispatch_keeps_saved_files_usable(
 		sqlx::query_scalar(
 			&Query::select()
 				.column(Alias::new("state"))
-				.from(Alias::new("core_areas"))
+				.from(Alias::new("core_execution_scopes"))
 				.and_where(
 					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
 						SimpleExpr::CustomWithExpr(
@@ -159,8 +159,16 @@ async fn authority_withdrawal_before_dispatch_keeps_saved_files_usable(
 		state, "active",
 		"an undispatched operation has no uncertain effects"
 	);
-	let (status,patched) = request(&c.app,&c.token,"POST",&path_for_patch(run.id),json!({"idempotency_key":Uuid::new_v4(),"expected_revision":area["revision"],"preconditions":{"saved.txt":null},"patch":"*** Begin Patch\n*** Add File: saved.txt\n+still usable\n*** End Patch"})).await;
-	assert_eq!(status, 200, "{patched}");
+	let (status, result) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/executions/{}/files/search", run.id),
+		json!({"query":"","mode":"path","scope":"references"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	assert!(result["matches"].is_array(), "{result}");
 	c.close().await;
 }
 
@@ -169,7 +177,8 @@ async fn extraction_queue_fixture(
 	#[future] capability_fixture: CoreFixture,
 ) -> (CoreFixture, String) {
 	let mut c = Box::pin(capability_fixture).await;
-	let bytes = b"%PDF-private original";
+	// Distinct content per file: the same content would return one Reference.
+	let original = |index: usize| format!("%PDF-private original {index}").into_bytes();
 
 	let mut uploads = vec![];
 	for index in 0..9 {
@@ -182,34 +191,17 @@ async fn extraction_queue_fixture(
 		.await;
 		assert_eq!(status, 200, "{credential}");
 		let token = credential["token"].as_str().unwrap();
-		let (status, upload) = request(&c.app,token,"POST","/api/references/uploads",json!({"idempotency_key":Uuid::new_v4(),"name":format!("record-{index}.txt"),"media_type":"text/plain","size":bytes.len(),"digest":aidash_server::capabilities::objects::digest(bytes)})).await;
-		assert_eq!(status, 200, "{upload}");
-		let id: Uuid = serde_json::from_value(upload["reference_id"].clone()).unwrap();
+		let (status, added) = tus_reference(
+			&c.app,
+			token,
+			&format!("record-{index}.txt"),
+			"text/plain",
+			&original(index),
+		)
+		.await;
+		assert_eq!(status, 200, "{added}");
+		let id: Uuid = serde_json::from_value(added["reference"]["reference_id"].clone()).unwrap();
 		let path = format!("/api/references/{id}");
-		assert_eq!(
-			request(
-				&c.app,
-				token,
-				"POST",
-				&format!("{path}/chunks"),
-				json!({"offset":0,"data":STANDARD.encode(bytes)})
-			)
-			.await
-			.0,
-			200
-		);
-		assert_eq!(
-			request(
-				&c.app,
-				token,
-				"POST",
-				&format!("{path}/commit"),
-				Value::Null
-			)
-			.await
-			.0,
-			200
-		);
 		uploads.push((
 			id,
 			path,
@@ -295,7 +287,8 @@ async fn stale_extraction_credentials_do_not_starve_later_uploads(
 	assert_eq!(status, 200, "{original}");
 	assert_eq!(
 		STANDARD.decode(original["data"].as_str().unwrap()).unwrap(),
-		b"%PDF-private original"
+		b"%PDF-private original 8",
+		"the last of the nine uploads"
 	);
 	c.close().await;
 }
@@ -379,7 +372,7 @@ async fn mounted_skills_require_writable_capacity_before_operation_commit(
 		&c.app,
 		&c.token,
 		"GET",
-		&format!("/api/executions/{}/working-area", run.id),
+		&format!("/api/executions/{}/execution-scope", run.id),
 		Value::Null,
 	)
 	.await;
@@ -660,7 +653,7 @@ async fn command_cleanup_fixture(
 	let id = Uuid::new_v4();
 	sqlx::query(
 		&Query::insert()
-			.into_table(Alias::new("core_areas"))
+			.into_table(Alias::new("core_execution_scopes"))
 			.columns(
 				[
 					"id",
@@ -688,7 +681,6 @@ async fn command_cleanup_fixture(
 	.execute(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	fixture_revision(f.store.pool.fixture_driver(), area, 1, json!([])).await;
 	for index in 0..operation_count {
 		let id = if index == 0 { id } else { Uuid::new_v4() };
 		sqlx::query(
@@ -1036,7 +1028,7 @@ async fn a_withdrawn_undelivered_operation_has_no_effects_and_is_acknowledged(
 	let area_state: String = sqlx::query_scalar(
 		&Query::select()
 			.column(Alias::new("state"))
-			.from(Alias::new("core_areas"))
+			.from(Alias::new("core_execution_scopes"))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(area)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -1170,10 +1162,10 @@ async fn stopped_uncertain_output_without_an_ack_flag_is_adopted_and_acknowledge
 		assert_eq!(result["error"], "sandbox lost");
 		if result["runner_acknowledged"] == true {
 			let output = &result["stopped_output"];
-			for (file, bytes) in [
-				(&output["files"][0], b"new".as_slice()),
-				(&output["output_file"], b"recovered partial".as_slice()),
-			] {
+			// Only the logs are kept; files left in the Execution Pod stay in
+			// its Scratch Space (#1020).
+			assert!(output.get("files").is_none(), "{output}");
+			for (file, bytes) in [(&output["output_file"], b"recovered partial".as_slice())] {
 				let digest = file["digest"].as_str().unwrap();
 				assert_eq!(digest, aidash_server::capabilities::objects::digest(bytes));
 				let blob = c
@@ -1278,8 +1270,14 @@ async fn node_deletion_retries_original_terminal_writer_without_rewriting_output
 		let profile = (*c.f.store.capabilities.0).clone();
 		let mut constrained = profile.clone();
 		constrained.working_bytes = 4;
-		constrained.retained_bytes = 4;
 		c.f.store.capabilities = Runtime::new(constrained).unwrap();
+		// A Deployment Administrator limits the Tenant's storage (#1168).
+		sqlx::query(
+			"INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) VALUES ('acme', 4, 1)",
+		)
+		.execute(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
 		let (stop, receiver) = tokio::sync::watch::channel(false);
 		let failed = CapabilityWorker {
 			stop,
@@ -1288,15 +1286,21 @@ async fn node_deletion_retries_original_terminal_writer_without_rewriting_output
 				receiver,
 			)),
 		};
-		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
-		loop {
-			let reads = requests
+		// The saved logs exceed the constrained quota, so each attempt reads the
+		// stopped output again instead of acknowledging it.
+		let operation = format!("/v1/operations/{id}");
+		let reads = || {
+			requests
 				.lock()
 				.unwrap()
 				.iter()
-				.filter(|r| r["path"].as_str().is_some_and(|p| p.contains("/files/")))
-				.count();
-			if reads >= 2 {
+				.filter(|r| r["path"] == operation)
+				.count()
+		};
+		let before = reads();
+		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+		loop {
+			if reads() >= before + 2 {
 				break;
 			}
 			assert!(
@@ -1332,6 +1336,10 @@ async fn node_deletion_retries_original_terminal_writer_without_rewriting_output
 			"failed adoption rolls back objects and quota together"
 		);
 		c.f.store.capabilities = Runtime::new(profile).unwrap();
+		sqlx::query("DELETE FROM core_capacity_limits WHERE tenant = 'acme'")
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
 	}
 	if !acknowledged {
 		// Stop proof alone cannot retire the queue. Let the production receipt
@@ -1353,10 +1361,9 @@ async fn node_deletion_retries_original_terminal_writer_without_rewriting_output
 				expected["runner_acknowledged"] = json!(true);
 				let output = &result["stopped_output"];
 				assert!(result["stopped_output_digest"].is_string());
-				for (file, bytes) in [
-					(&output["files"][0], b"new".as_slice()),
-					(&output["output_file"], b"recovered partial".as_slice()),
-				] {
+				// Only the logs are kept (#1020).
+				assert!(output.get("files").is_none(), "{output}");
+				for (file, bytes) in [(&output["output_file"], b"recovered partial".as_slice())] {
 					let digest = file["digest"].as_str().unwrap();
 					let path = c
 						.root
@@ -1496,92 +1503,4 @@ async fn node_deletion_due_cursor_visits_later_jobs_after_a_failed_page(
 		0
 	);
 	cleanup(c.f, &c.url, &c.schema).await;
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn waiting_area_reader_sees_the_committed_revision(
-	#[future] capability_fixture: CoreFixture,
-) {
-	use reinhardt::query::{IntoValue as _, LockType, QueryStatementBuilder as _};
-	let c = Box::pin(capability_fixture).await;
-	let run = admit(&c).await;
-	let path = format!("/api/executions/{}/working-area", run.id);
-	let (status, before) = request(&c.app, &c.token, "GET", &path, Value::Null).await;
-	assert_eq!(status, 200, "{before}");
-	let area: Uuid = serde_json::from_value(before["id"].clone()).unwrap();
-	let revision = before["revision"].as_i64().unwrap() + 1;
-	let files = json!([{"file_id": Uuid::new_v4(), "path": "committed.txt", "digest": "a".repeat(64), "size": 1, "media_type": "text/plain", "scope": "working", "provenance": {}}]);
-	let mut writer = c.f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("core_areas"))
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(area)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut *writer)
-	.await
-	.unwrap();
-	sqlx::query(
-		&Query::insert()
-			.into_table(Alias::new("core_manifest_revisions"))
-			.columns(["tenant", "area_id", "revision", "manifest"].map(Alias::new))
-			.values(vec![
-				"acme".into(),
-				area.into(),
-				revision.into(),
-				files.clone().into_value(),
-			])
-			.unwrap()
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *writer)
-	.await
-	.unwrap();
-	sqlx::query(
-		&Query::update()
-			.table(Alias::new("core_areas"))
-			.value(Alias::new("revision"), revision)
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(area)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *writer)
-	.await
-	.unwrap();
-	{
-		let blocker: i32 = sqlx::query_scalar(
-			&Query::select()
-				.expr(Expr::cust("pg_backend_pid()"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(&mut *writer)
-		.await
-		.unwrap();
-		let reader = request(&c.app, &c.token, "GET", &path, Value::Null);
-		tokio::pin!(reader);
-		tokio::select! {
-			result = &mut reader => panic!("reader did not wait for the Area lock: {result:?}"),
-			_ = super::lifecycle_tests::wait_for_blocked_connection(c.f.store.pool.fixture_driver(), blocker) => {}
-		}
-		writer.commit().await.unwrap();
-		let (status, after) = reader.await;
-		assert_eq!(status, 200, "{after}");
-		assert_eq!(after["revision"], revision);
-		assert_eq!(after["manifest"], files);
-	}
-	sqlx::query(
-		&Query::delete()
-			.from_table(Alias::new("core_manifest_revisions"))
-			.and_where(Expr::col(Alias::new("area_id")).eq(Expr::value(area)))
-			.and_where(Expr::col(Alias::new("revision")).eq(Expr::value(revision)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	let (status, _) = request(&c.app, &c.token, "GET", &path, Value::Null).await;
-	assert_ne!(status, 200, "a missing revision must fail closed");
-	c.close().await;
 }

@@ -147,6 +147,38 @@ def send_cell(path, code, timeout, output_bytes, *, cwd='.'):
         return _receive(connection)
 
 
+def _enter_task_folder(root, cwd):
+    """Create a Task's folder (`threads/<id>` or `duties/<id>`) the first time a cell runs in it.
+
+    A shell command creates it through `pod_base.enter_working_directory`; a Python cell may be
+    the first command of a new Thread. Each level is opened with O_NOFOLLOW, so a folder replaced
+    by a link is refused rather than followed. Other paths are left to the caller's checks.
+    """
+    import uuid
+
+    parts = cwd.split('/')
+    if len(parts) != 2 or parts[0] not in ('threads', 'duties'):
+        return
+    try:
+        if str(uuid.UUID(parts[1])) != parts[1]:
+            return
+    except ValueError:
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(root, flags)
+    try:
+        for part in parts:
+            try:
+                os.mkdir(part, dir_fd=directory)
+            except FileExistsError:
+                pass
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+    finally:
+        os.close(directory)
+
+
 def serve(path):
     if os.path.lexists(path):
         raise FileExistsError('Python session socket already exists')
@@ -172,10 +204,11 @@ def serve(path):
                         code, limit = request['code'], request['output_bytes']
                         cwd = request['cwd']
                         if not isinstance(cwd, str) or cwd.startswith('/') or '..' in cwd.split('/') or '\x00' in cwd:
-                            raise ValueError('cwd must be relative to /scratch')
+                            raise ValueError('cwd must be relative to /work')
+                        _enter_task_folder(scratch_root, cwd)
                         target = os.path.realpath(os.path.join(scratch_root, cwd))
                         if os.path.commonpath([scratch_root, target]) != scratch_root:
-                            raise ValueError('cwd must resolve beneath /scratch')
+                            raise ValueError('cwd must resolve beneath /work')
                         os.chdir(target)
                         if not isinstance(code, str) or len(code.encode('utf-8')) > 65536:
                             raise ValueError('Python code exceeds the limit')

@@ -17,6 +17,7 @@ pub(crate) async fn definition<E: OrmExecutor>(
 ) -> Result<Definition> {
 	Definition::objects()
 		.filter(Definition::field_tenant().eq(tenant.as_str().to_owned()))
+		.filter(Definition::field_kind().is_in(DefinitionKind::ALL))
 		.filter(Definition::field_id().eq(id.to_owned()))
 		.filter(Definition::field_version().eq(version.to_owned()))
 		.first_with_db(db)
@@ -33,9 +34,13 @@ pub(crate) async fn definitions<E: OrmExecutor>(
 ) -> Result<Vec<Definition>> {
 	let mut query = Definition::objects()
 		.filter(Definition::field_tenant().eq(tenant.as_str().to_owned()))
+		.filter(Definition::field_kind().is_in(DefinitionKind::ALL))
 		.order_by(&["id", "version"])
 		.offset(offset);
 	if let Some(kind) = kind {
+		if !aidash_domain::registry::rules::registry_kind(kind) {
+			return Ok(Vec::new());
+		}
 		let Ok(kind) = serde_json::from_value::<DefinitionKind>(Value::String(kind.to_owned()))
 		else {
 			return Ok(Vec::new());
@@ -167,3 +172,39 @@ use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
+
+/// The stored extracted texts of a knowledge row, by document index.
+pub(crate) async fn texts<E: OrmExecutor>(
+	db: &mut E,
+	tenant: &TenantName,
+	entry: &Entry,
+) -> Result<Vec<(usize, String)>> {
+	use super::AgentKnowledgeText;
+	let (sql, values) = Query::select()
+		.column(Alias::new("document_index"))
+		.expr_as(
+			Expr::cust("convert_from(bytes, 'UTF8')"),
+			Alias::new("text"),
+		)
+		.from(Alias::new(AgentKnowledgeText::table_name()))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant.as_str())))
+		.and_where(Expr::col("agent_id").eq(Expr::value(&entry.id)))
+		.and_where(Expr::col("agent_version").eq(Expr::value(&entry.version)))
+		.order_by(Alias::new("document_index"), reinhardt::query::Order::Asc)
+		.build(PostgresQueryBuilder);
+	db.fetch_all(&sql, convert_values(values))
+		.await?
+		.into_iter()
+		.map(|row| {
+			let row = QueryRow::from_backend_row(row).data;
+			let index = row["document_index"]
+				.as_u64()
+				.and_then(|index| usize::try_from(index).ok())
+				.ok_or_else(|| Error::Invalid("invalid private text index".into()))?;
+			let text = row["text"]
+				.as_str()
+				.ok_or_else(|| Error::Invalid("invalid private text".into()))?;
+			Ok((index, text.to_owned()))
+		})
+		.collect()
+}

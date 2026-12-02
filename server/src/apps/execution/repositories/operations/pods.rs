@@ -89,14 +89,20 @@ fn context(
 		.ok_or_else(|| NativeError::Conflict("RUNTIME_UNAVAILABLE: no isolated runner".into()))?
 		.image;
 	let settings = pod_settings(space, tenant, policy, image)?;
-	let credential =
-		ScratchAuthority::new(store.clone(), policy.clone()).credential(tenant, space.id, run)?;
+	let authority = ScratchAuthority::new(store.clone(), policy.clone());
+	let credential = authority.credential(tenant, space.id, run)?;
+	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod
+	// use goes on (ADR 0163).
+	let browser_credential = authority
+		.browser_credential(tenant, space.id, run)
+		.unwrap_or_default();
 	let runtime: Arc<dyn ExecutionPodRuntime> =
 		Arc::new(crate::bootstrap::operation_runner(store)?);
 	Ok(PodContext {
 		runtime,
 		settings,
 		credential: Some(EgressCredential(credential)),
+		browser_credential,
 	})
 }
 
@@ -145,6 +151,31 @@ async fn context_for_tool(
 		return Err(NativeError::Forbidden.into());
 	}
 	Ok(Some(context(store, &policy, &space, &tenant, run.id)?))
+}
+
+/// The Run's Task selects the Duty directory when a Duty started it.
+pub(crate) async fn working_directory(
+	access: &mut Access,
+	run: &RunMetadata,
+) -> NativeResult<String> {
+	let duty = if run.is_local(&access.node_id) {
+		let sql = Query::select()
+			.column(Alias::new("started_by_duty"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("tenant").eq(access.identity.tenant.clone()))
+			.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
+			.to_string(PostgresQueryBuilder);
+		crate::database::native::query_scalar::<Option<Uuid>>(&sql)
+			.scalar_optional(&mut **access.tx)
+			.await?
+			.flatten()
+	} else {
+		None
+	};
+	Ok(aidash_domain::scratch::working_directory(
+		run.thread_id,
+		duty,
+	))
 }
 
 /// The Scratch Space whose Execution Pod a Run's tools use.

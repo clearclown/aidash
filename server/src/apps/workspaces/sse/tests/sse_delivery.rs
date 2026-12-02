@@ -13,7 +13,7 @@ use common::*;
 use futures_util::FutureExt;
 use futures_util::{StreamExt, stream::BoxStream};
 use http::Request;
-use reinhardt::query::{Alias, PostgresQueryBuilder, Query};
+use reinhardt::query::{Alias, Expr, IntoIden, PostgresQueryBuilder, Query, SimpleExpr};
 use rstest::fixture;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -421,12 +421,13 @@ async fn closed_gate_suppresses_reads_and_resumes_without_a_new_hint(
 		.begin()
 		.await
 		.unwrap();
-	// Hold the real durable gate's exclusive row lock. No production test hooks.
+	// Hold the participant's exclusive visibility lock (ADR 0153).
 	sqlx::query(
 		&Query::select()
-			.column(Alias::new("singleton"))
-			.from(Alias::new("atomic_gate"))
-			.lock(reinhardt::query::LockType::Update)
+			.expr(SimpleExpr::FunctionCall(
+				"pg_advisory_xact_lock".into_iden(),
+				vec![Expr::value(71_153_001_i64).into()],
+			))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut *gate)

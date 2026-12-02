@@ -28,61 +28,11 @@ fn dispatch_fixture(
 		c.f.store.capabilities = Runtime::new(profile).unwrap();
 		c.app.context.set_singleton(c.f.clone());
 		let bytes = format!("%PDF-{}", "東京\t\u{0001}\n".repeat(2000)).into_bytes();
-		let (status, upload) = request(&c.app, &c.token, "POST", "/api/references/uploads", json!({"idempotency_key":Uuid::new_v4(),"name":"bounded.txt","media_type":"text/plain","size":bytes.len(),"digest":aidash_server::capabilities::objects::digest(&bytes)})).await;
-		assert_eq!(status, 200, "{upload}");
-		let id: Uuid = serde_json::from_value(upload["reference_id"].clone()).unwrap();
-		{
-			let query_bind_1 = id;
-			let query_bind_2 = chrono::Utc::now() + chrono::Duration::seconds(3);
-			sqlx::query(
-				&Query::update()
-					.table(Alias::new("core_records"))
-					.value_expr(
-						Alias::new("expires_at"),
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						),
-					)
-					.and_where(
-						reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-							SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							),
-						),
-					)
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(c.f.store.pool.fixture_driver())
-			.await
-		}
-		.unwrap();
+		let (status, added) =
+			tus_reference(&c.app, &c.token, "bounded.txt", "text/plain", &bytes).await;
+		assert_eq!(status, 200, "{added}");
+		let id: Uuid = serde_json::from_value(added["reference"]["reference_id"].clone()).unwrap();
 		let path = format!("/api/references/{id}");
-		assert_eq!(
-			request(
-				&c.app,
-				&c.token,
-				"POST",
-				&format!("{path}/chunks"),
-				json!({"offset":0,"data":STANDARD.encode(&bytes)})
-			)
-			.await
-			.0,
-			200
-		);
-		assert_eq!(
-			request(
-				&c.app,
-				&c.token,
-				"POST",
-				&format!("{path}/commit"),
-				Value::Null
-			)
-			.await
-			.0,
-			200
-		);
 		DispatchFixture {
 			c,
 			id,
@@ -120,7 +70,7 @@ async fn record(f: &DispatchFixture) -> Value {
 #[case("mismatch")]
 #[case("output")]
 #[tokio::test]
-async fn extraction_requires_current_runner_limits_and_respects_lower_output_budget(
+async fn extraction_requires_current_runner_limits_and_its_text_passes_any_output_budget(
 	#[case] case: &str,
 	#[with(case)]
 	#[future]
@@ -195,18 +145,9 @@ async fn extraction_requires_current_runner_limits_and_respects_lower_output_bud
 	loop {
 		let (_, state) = request(&f.c.app, &f.c.token, "GET", &f.path, Value::Null).await;
 		if state["state"] == "ready" {
-			assert_eq!(
-				state["extraction_state"],
-				if case == "output" {
-					"text_limit"
-				} else {
-					"ready"
-				},
-				"{state}"
-			);
-			if case == "output" {
-				assert!(state["extraction"]["size"].as_u64().unwrap() <= 640);
-			}
+			// The text is fetched as a file in parts, so a small command
+			// output budget no longer cuts it (#1168 decision 6).
+			assert_eq!(state["extraction_state"], "ready", "{state}");
 			break;
 		}
 		assert!(tokio::time::Instant::now() < deadline, "{state}");

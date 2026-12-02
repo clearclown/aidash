@@ -52,6 +52,7 @@ pub struct ReferenceAttachment {
 	pub path: String,
 }
 
+pub mod extraction;
 pub mod references;
 pub mod skills;
 
@@ -64,11 +65,7 @@ pub mod approvals;
 
 pub mod reclamation;
 
-pub mod retention;
-
 pub mod sessions;
-
-pub mod cleanup;
 
 pub mod python;
 

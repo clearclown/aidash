@@ -67,7 +67,7 @@ A verified email domain that routes sign-in to exactly one Tenant Binding's GCIP
 _Avoid_: domain (unqualified), home realm, domain route, authorized domain
 
 **Catalog Approval**:
-A decision, by a subject its Tenant's policy permits, that one exact version of a definition in the Tenant's Registry may be used on the Nodes of its Approval Scope, optionally only by certain subjects or Assignable Groups there. The restriction applies to whoever uses the definition directly: for an agent version, who may start its Runs; for a definition an agent depends on, which agents may use it. Built-in definitions need none, except Sandboxed ones, Page reading, Provider tools and Deciders. Approving an agent version also makes that agent a subject of the Tenant's policy, so that it can run. It can be withdrawn but never turned into a standing refusal. It governs use and what is offered for use: withdrawing it stops the Runs using that version and takes the version off offer, and who may read what Runs have already produced still depends on `registry.read`.
+A decision, by a subject its Tenant's policy permits, that one exact version of a definition in the Tenant's Registry may be used on the Nodes of its Approval Scope, optionally only by certain subjects or Assignable Groups there. The restriction applies to whoever uses the definition directly: for an agent version, who may start its Runs; for a definition an agent depends on, which agents may use it. Built-in definitions need none, except Sandboxed ones, Page reading and Provider tools. Approving an agent version also makes that agent a subject of the Tenant's policy, so that it can run. It can be withdrawn but never turned into a standing refusal. It governs use and what is offered for use: withdrawing it stops the Runs using that version and takes the version off offer, and who may read what Runs have already produced still depends on `registry.read`.
 _Avoid_: installation (taking something from the Marketplace into the Registry), operator approval, deny
 
 **Approval Review**:
@@ -112,7 +112,7 @@ _Avoid_: federation mapping, remote user, Mapping (unqualified, an External Iden
 
 **Authorization Decision**:
 The recorded outcome of one policy check: who asked to do what to which resource, under which policy revision, and why it was allowed or denied. Together they are part of a Tenant's audit history. They are not an access log: because of Read Coalescing, the absence of a row does not mean a read was not checked.
-_Avoid_: access log, audit row, Decision Evidence (a Decider's record), decision (unqualified)
+_Avoid_: access log, audit row, Decision Evidence (an Approval Judge record), decision (unqualified)
 
 **Read Recheck**:
 The check, repeated at each worker boundary and every 30 seconds for a running command or Live preview, that everyone on the Run's delegation chain may still read everything the Run has read and everything the Runs it read from have read. It hands over nothing new; it is what makes a revoked permission to read stop a Run. It never looks at a Catalog Approval; that is the Use Recheck's job. No outcome is remembered from one Read Recheck to the next. A Node that does not answer has not refused: a Run pauses at its worker boundary, a running command goes on to its own limit, and a Live preview stops after five misses in a row.
@@ -131,7 +131,7 @@ The rule that repeating a check with the same outcome adds no new Authorization 
 _Avoid_: audit dedupe, audit sampling, deduplication
 
 **Read dependency**:
-Something a Run read, recorded with the Run: a Task, Artifact, Message, memory record or definition, or an Agent it found on another Node. A Run's outputs are shown only to a reader who may still read every Read dependency of that Run and of the Runs it read from, and one held by another Node is confirmed with that Node, except an Agent found on another Node of the same Tenant, which that Tenant's policy decides without asking. When that Node does not answer, the output stays hidden and the reader is told the Node could not be reached; that is not a refusal. The exception is the Run that produced the output: it always sees its own outputs, because its own Read Recheck is what checks its Read dependencies.
+Something a Run read, recorded with the Run: a Task, Message, memory record or definition, or an Agent it found on another Node. A Run's outputs are shown only to a reader who may still read every Read dependency of that Run and of the Runs it read from, and one held by another Node is confirmed with that Node, except an Agent found on another Node of the same Tenant, which that Tenant's policy decides without asking. When that Node does not answer, the output stays hidden and the reader is told the Node could not be reached; that is not a refusal. The exception is the Run that produced the output: it always sees its own outputs, because its own Read Recheck is what checks its Read dependencies.
 _Avoid_: provenance, taint, dependency (unqualified)
 
 **Unconfirmed item**:
@@ -203,8 +203,14 @@ _Avoid_: ChatGPT credential, subscription key, ChatGPT login
 An access or refresh token held by a Plan Connection. Aidash obtains one only by exchanging an authorization code it requested itself, or by refreshing; a Plan Token is never typed, pasted or uploaded into Aidash. It is kept in the Secret Store, is never returned or logged, and is not Key Material.
 _Avoid_: ChatGPT token, plan credential, Key Material
 
+**OAuth Connection**:
+A person's authorization for Aidash to call a particular resource in one Tenant. MCP servers, HTTP tools and External services can use it. At dispatch Aidash refreshes an access token that expires within 60 seconds. The Run's root person owns the grant.
+
+**OAuth Client**:
+A personal or Tenant registration with an OAuth authorization server. For a provider without MCP discovery, it records the authorization and token endpoints, the protected resource and scopes. A confidential client also has a write-only secret.
+
 **Tenant Secret**:
-A named value a Tenant stores so that its own tool definitions can send it to the services they call, and only to the hosts recorded with it. It can be written and replaced but never read back, and it is neither Key Material nor a Provider Credential. On Cloud and Dedicated only the Credential Broker ever reads it, and its hosts are sealed together with each value, so changing where it may go there means entering the value again.
+A named value a Tenant stores so that its External services and tool definitions can send it to the services they call, and only to the hosts recorded with it. It can be written and replaced but never read back, and it is neither Key Material nor a Provider Credential. On Cloud and Dedicated only the Credential Broker ever reads it, and its hosts are sealed together with each value, so changing where it may go there means entering the value again.
 _Avoid_: Secret Vault, vault entry, tool secret, credential (unqualified)
 
 **Deployment secret**:
@@ -330,7 +336,7 @@ An open Task that nobody is working on or can start: none of its Runs is under w
 _Avoid_: orphan Task, unstarted child, undelegated Task
 
 **Run**:
-One attempt by one agent version at one Task. Authority, budgets, cancellation, recovery and the Completion Gate all apply per Run. A Task can have several Runs, such as a follow-up after new input or a delegated attempt elsewhere. A Run is not tied to any container: the place its commands execute outlives it.
+One attempt by one agent version at one Task. Authority, budgets, cancellation and recovery all apply per Run. A Task can have several Runs, such as a follow-up after new input or a delegated attempt elsewhere. A Run is not tied to any container: the place its commands execute outlives it.
 _Avoid_: session, job, execution (unqualified), container
 
 **Sandboxed**:
@@ -446,7 +452,7 @@ The definitions of agents, models, tools, skills and other components that belon
 _Avoid_: shared registry, global registry, catalog
 
 **Built-in definition**:
-A definition the Deployment provides to every Tenant, one Aidash itself defines and that works inside Aidash or inside an Execution Pod. No Tenant can change it, no Tenant definition can take its identifier, and it may be used without a Catalog Approval unless it is Sandboxed or a Decider. A tool whose work is to reach something outside, such as reading a Web page, is a Preinstalled tool instead.
+A definition the Deployment provides to every Tenant, one Aidash itself defines and that works inside Aidash or inside an Execution Pod. No Tenant can change it, no Tenant definition can take its identifier, and it may be used without a Catalog Approval unless it is Sandboxed. A tool whose work is to reach something outside, such as reading a Web page, is a Preinstalled tool instead.
 _Avoid_: system entry, core definition, host package
 
 **Preinstalled tool**:
@@ -457,24 +463,16 @@ _Avoid_: built-in tool (works inside Aidash), default tool (bound implicitly), b
 The Built-in agent that changes a Tenant's settings to fit what a Tenant Administrator says they want. Only a Tenant Administrator starts it, and it acts as that person: it may do whatever they may, including approvals and policy changes no other Agent makes, except purging a Tenant or a Node.
 _Avoid_: setup wizard, admin agent, configuration bot
 
-**Cluster**:
-A Registry definition that names one agent version as its Coordinator, so that work given to it runs as that Coordinator's Run. The Cluster alone records who coordinates it; the agent names no Cluster, and one agent version may coordinate several Clusters. Its other members are whichever agents the Coordinator delegates to.
-_Avoid_: team, Kubernetes cluster (always qualified as "Kubernetes cluster")
-
-**Coordinator**:
-The agent a Cluster names to run it. It must be able to create Tasks, delegate them and discover agents.
-_Avoid_: lead, orchestrator, cluster member
-
 **Subnode**:
 A group of agents that an agent creates inside its own Node to carry out one part of a larger Task, lasting until its creator dissolves it or the creating Run ends. It is not a Node: it has no identity or address of its own. Its members are agent versions approved on that Node, the creator's own agent among them if it chooses, and one of them, its leader, runs every Task given to the Subnode. Its members may use only what the creating Run, the Subnode's allowance and their own definitions all permit, and hand work only to each other, though they may write to the agent that created it. The creator and the members alike may add approved agents to it or remove idle ones. It has its own Workspace, which the creating Run may read and which stays readable with the creating Run's records once the Subnode ends. Once it ends, nothing new can be written to that Workspace, and no Agent can write to its Memory or ask a person anything from it. A Run that was working there can still end, and a person can still correct or delete that Memory. A Read Recheck of the creating Run crosses into that Workspace, though only the creating Run reads it directly. A Task the creating Run gives the Subnode reaches its members without a Read Recheck of what that Run had read, so withdrawing what that Run read does not stop them; anyone else who opens it is still checked. The other way does not hold: what a member writes to the creating Run stays bound to what that member read, so withdrawing it hides the message from everyone and stops the creating Run that received it. A Subnode never creates another Subnode. A Subnode Task may carry a range of the creating Run's Context Journal, which counts as that Run's read and which the members read only through Journal Query.
-_Avoid_: Crew, team, Node (a Subnode has no identity), Cluster (a Registry definition)
+_Avoid_: Crew, team, Node (a Subnode has no identity)
 
 **Agent Plugin**:
 A package in the open Agent Plugins format, carrying Skills and MCP servers, that an Agent version holds as a pinned copy, together with the exact packages its stdio MCP servers need, so that only that Agent's Runs can use them. It comes from a GitHub repository or from the Marketplace. It adds no definition of its own to the Tenant's Registry, and a changed copy needs a new Agent version.
 _Avoid_: plugin (unqualified)
 
 **Agent Plugin data**:
-The files an Agent Plugin's stdio MCP servers keep between Runs, one set per Scratch Space, Agent and Agent Plugin. Everyone allowed to use that Scratch Space shares it, as they share the space's content, and it survives new Agent versions and the space's wipes. It is never part of a Working Area. It disappears with its Scratch Space or its Agent, and anyone allowed to use the space can clear it for one Agent Plugin.
+The files an Agent Plugin's stdio MCP servers keep between Runs, one set per Scratch Space, Agent and Agent Plugin. Everyone allowed to use that Scratch Space shares it, as they share the space's content, and it survives new Agent versions and the space's wipes. It disappears with its Scratch Space or its Agent, and anyone allowed to use the space can clear it for one Agent Plugin.
 _Avoid_: plugin state (also used for session memory), plugin data (unqualified)
 
 **Marketplace**:
@@ -482,7 +480,7 @@ The one place, operated by Aidash, where Publishers offer Listings that set up o
 _Avoid_: store, app store, plugin registry, Shared Package (removed)
 
 **Listing**:
-One thing a Publisher offers on the Marketplace, free or for sale, publicly or only to the Tenants and people it names: a Registry definition of any kind but a Node, an Agent Plugin, or a Pack. Aidash checks it automatically and does not review it by hand.
+One thing a Publisher offers on the Marketplace, free or for sale, publicly or only to the Tenants and people it names: a Registry definition, an Agent Plugin, or a Pack. Aidash checks it automatically and does not review it by hand.
 _Avoid_: Merchandise, product (Aidash itself), item, offer, Offering
 
 **Pack**:
@@ -522,7 +520,7 @@ A Built-in definition of a model or embedding model, whose model and version (an
 _Avoid_: self-hosted model, self-hosted embeddings, local model, in-deployment model, built-in model
 
 **Reference Document**:
-A text or an image registered together with one agent version as that agent's private knowledge. The agent's definition carries only its digest, so discovering or reading the agent never reveals its content.
+A text or an image registered together with one agent version as that agent's private knowledge. The agent's definition carries only its digest, so discovering or reading the agent never reveals its content. While the version's Reference Documents are small they are sent with every request; above that threshold each request carries only their table of contents, and the agent opens a document when it needs it, in Runs of that version only.
 _Avoid_: personal agent (for an agent registered with them; collides with Personal Tenant), knowledge file, attachment
 
 **Cluster Node**:
@@ -541,20 +539,20 @@ _Avoid_: seed or seed data (writing Built-in definitions into every Registry), f
 The one gVisor-isolated Pod of a Scratch Space, from the image its settings name, in which every command, interpreter session, stdio MCP server and Live preview of the Agents using that Scratch Space runs. It keeps running between commands and Runs and stops after going unused for a while, though not while a Background process started with a time limit is still within it; its processes may outlive the Run that started them. It can reach nothing but the Egress gateway, nothing but the Preview gateway reaches it, and no Tenant Secret ever enters it.
 _Avoid_: sandbox (unqualified), runner pod, container, workstation
 
+**Execution Pod base**:
+The digest-pinned image that supplies the loader, Python, bootstrap and guest-root entry used by an Execution Pod. It mounts the Scratch Space at `/work`. The Runner streams the operation helper separately for each exec. A base update may wait up to 24 hours for time-limited Background processes unless a Deployment Administrator applies it immediately.
+_Avoid_: helper image (the operation helper has its own version), execution image (the image that supplies the guest root)
+
 **Background process**:
 A process that an Agent's command leaves running in the Execution Pod after the command returns, whether started on purpose or left behind by a command that finished. One started on purpose has a time limit and keeps its Execution Pod running until it ends or the limit passes; one left behind has no limit and keeps nothing running. It belongs to the Run that started it, is listed with that Run, and its output can be read later. A person or an Agent can stop it, and it stops when that Run is cancelled or its authority to read what it read is revoked, but not when the Run completes.
 _Avoid_: daemon, detached job, orphan process
 
-**Check Pod**:
-A disposable, gVisor-isolated Pod in which Aidash runs one Check against a Working Area's registered content, with its Scratch Space readable but unchanged. Its file changes are discarded.
-_Avoid_: Execution Pod (the long-running Pod of a Scratch Space), verifier pod
-
 **External service**:
-A definition of one secure Web address with a Tenant Secret that Sandboxed code may reach through the Egress gateway, with the methods it allows; the secret is attached on the way. A Tenant defines its own and makes it available to a Scratch Space, whose users' Agents may then all use it; no Agent definition names one, and only code in an Execution Pod can reach one. It is usable there only through a Catalog Approval that covers the Scratch Space's Node and is not limited to certain users or Agents, and always in the newest version so approved. Withdrawing that approval, or taking the service off the Scratch Space, also stops requests already under way. Approving one admits anything the code sends to it.
+A definition of one secure Web address that Sandboxed code may reach through the Egress gateway using the methods it allows. The gateway can attach a Tenant Secret or the Run owner's OAuth access token. A Tenant defines its own and makes it available to a Scratch Space, whose users' Agents may then all use it; no Agent definition names one, and only code in an Execution Pod can reach one. It is usable there only through a Catalog Approval that covers the Scratch Space's Node and is not limited to certain users or Agents, and always in the newest version so approved. Withdrawing that approval, or taking the service off the Scratch Space, also stops requests already under way. Approving one admits anything the code sends to it.
 _Avoid_: egress allowlist, allowed domain, proxy target, Agent's External service binding
 
 **Egress gateway**:
-The only destination an Execution Pod can reach. It lets code reach the hosts its Scratch Space allows, recording the host and the bytes, and forwards requests to the External services available to that Scratch Space, attaching their Tenant Secrets and recording each request.
+The only destination an Execution Pod can reach. It lets code reach the hosts its Scratch Space allows, recording the host and the bytes, and forwards requests to the External services available to that Scratch Space, attaching their configured credentials and recording each request.
 _Avoid_: proxy (unqualified), NAT, sandbox network
 
 **Host connection**:
@@ -564,6 +562,10 @@ _Avoid_: proxy connection, tunnel, HTTPS proxy
 **Egress fair share**:
 The share of Host connections and External service requests that each Tenant with open connections gets while an Egress gateway runs short of open files or memory: an equal part of what is open. Otherwise nothing caps them. A new connection over its Tenant's share waits until a shortage of open files ends, and its wait is recorded; during a shortage of memory it is refused instead, because a waiting connection holds memory itself.
 _Avoid_: connection limit, tunnel limit, connection quota, rate limit
+
+**Database fair share**:
+The share of a server process's database connections for Tenant work that each Tenant holding some gets while most of them are in use: an equal part of them, and never less than one. Otherwise nothing caps a Tenant. Work over its Tenant's share waits its turn behind the other Tenants, so many Tenants are served in rotation, and after a short wait it is refused with a reason naming the share. Connections for state changes and for maintenance are not shared out by Tenant.
+_Avoid_: connection limit, DB quota, connection quota
 
 **Scratch Space egress allowance**:
 An optional cap, set in a Scratch Space's settings and absent by default, on the bytes its code may send, and on those it may receive, through the Egress gateway in one day, counted apart. It covers both its Host connections and its requests to External services; an External service may have a smaller share of its own. A slow store does not count as running out of it.
@@ -577,6 +579,10 @@ _Avoid_: NAT pool, egress pool
 The record of one request that Sandboxed code makes through the Egress gateway to an External service. Its status is the one the client received, not the one the upstream answered. Like a Host connection's, the Run it names is the one the code says it is.
 _Avoid_: egress log, audit entry
 
+**Database fair share**:
+The share of a server process's database connections for Tenant work that each Tenant holding some gets while most of them are in use: an equal part of them, and never less than one. Otherwise nothing caps a Tenant. Work over its Tenant's share waits its turn behind the other Tenants, so many Tenants are served in rotation, and after a short wait it is refused with a reason naming the share. Connections for state changes and for maintenance are not shared out by Tenant.
+_Avoid_: connection limit, DB quota, connection quota
+
 **Retention Rules**:
 The rules for how long Aidash keeps content it holds only for a while. The deployment-wide periods are the same in every Offering unless whoever runs the deployment sets other finite periods, and they are also the longest any Tenant may keep. A Tenant may keep its own shorter periods. A change applies to everything already kept, not only to what is kept afterwards.
 _Avoid_: retention policy (collides with a memory policy's retention), TTL
@@ -589,23 +595,35 @@ _Avoid_: retry (a step that returned an error), restart, reclaim
 The step after a Lease Recovery, run with nothing else in flight in its process, so that a process death during it can be attributed to that Run alone.
 _Avoid_: quarantine, exclusive run
 
+**Step Admission** (#1166, ADR 0153):
+A worker waiting, before it claims a Run, until the database can give that step every connection it may hold at once. A step that cannot be admitted waits; it never starts and then fails for lack of a connection.
+_Avoid_: worker slots, throttling, concurrency limit
+
 **Crash Loop Failure**:
 The terminal failure of a Run whose step never got saved across a bounded number of consecutive Lease Recoveries. The Run is not handed out again, and its failure says the worker kept stopping on that step.
 _Avoid_: crash (unqualified), poison Run, retries exhausted
 
+**Step Admission** (#1166, ADR 0153):
+A worker waiting, before it claims a Run, until the database can give that step every connection it may hold at once. A step that cannot be admitted waits; it never starts and then fails for lack of a connection.
+_Avoid_: worker slots, throttling, concurrency limit
+
 ### Preview
 
-**File version**:
-One unchangeable content of one path in a Working Area. Changing the path makes a new File version; a File preview and a correction request point at one.
-_Avoid_: revision (counts a Working Area's publications), file (unqualified when the version matters), snapshot
-
-**Retained version**:
-A File version that something refers to, kept after a later publication replaces it until the last reference goes, its Working Area is cleaned up or its Tenant is deleted. When an HTML File version is referred to, the File versions of the rest of its Working Area at that revision are retained with it.
-_Avoid_: snapshot, history, backup, pinned file
-
 **File preview**:
-The dashboard's display of one exact File version as a document rather than as bytes.
+The dashboard's display of a Drive File at one exact Drive Version as a document rather than as bytes.
 _Avoid_: preview (unqualified), artifact preview, rendered file
+
+**Agent Browser**:
+A real browser an Agent drives inside its Scratch Space's Execution Pod, to work on Web pages for which no API exists. It reaches any public host, ends with its Run, and is not a boundary: other code in the same Execution Pod can use it.
+_Avoid_: browser session (a person's sign-in to Aidash), headless browser, Live preview (a person's view of a Web server)
+
+**Browser Handover**:
+A Run's wait while one person operates its Agent Browser on their own screen, typically to sign in, pass a second factor or solve a CAPTCHA. Only the person asked may see or operate it, and the Agent does not touch the browser until they finish or the wait ends.
+_Avoid_: takeover (a Duty's change of owner), remote desktop, Live preview
+
+**Saved Site Sign-in**:
+What a person's sign-in to one site leaves in the Agent Browser, kept per person and Tenant so that later Runs acting for that person, including Duties, stay signed in for as long as the site allows. It is never used for another person's Run or a Run delegated through Federation.
+_Avoid_: browser sign-in (signing in to Aidash), session cookie, Tenant Secret
 
 **Live preview**:
 A person's view, in their own browser, of a Web server that Sandboxed code runs in an Execution Pod. It belongs to the Run that started it and outlives that Run's completion only within its limits.
@@ -618,11 +636,11 @@ _Avoid_: ingress, reverse proxy (unqualified), tunnel
 ### Model-facing context
 
 **Projection Version**:
-The immutable rule for rendering a Context Projection into the bytes of a model request. Native is the only one; Legacy and Ordered were removed, and a definition that names none means Native. An Agent definition names it, it is copied into the Run's Binding snapshot, and it never changes during the Run. It is separate from the State Version, which versions persisted state.
+The immutable rule for rendering a Context Projection into the bytes of a model request. Native is the only active version and is the default when omitted. Historical definitions keep their Legacy or Ordered pins, and admission and dispatch refuse those pins with `projection_retired`. An Agent definition names it, it is copied into the Run's Binding snapshot, and it never changes during the Run. It is separate from the State Version, which versions persisted state.
 _Avoid_: prompt version, layout version, protocol version
 
 **Harness Contract**:
-The versioned text Aidash itself gives every Agent's model about how Aidash works: which content instructs and which is data, what completes a task, and where tool aliases are defined. An Agent definition names it, it is copied into the Run's Binding snapshot, and each version declares the Projection Versions it can be rendered with. Agent definition instructions and Skill bodies are not part of it.
+The versioned text Aidash itself gives every Agent's model about how Aidash works: which content instructs and which is data, what completes a task, and where tool aliases are defined. An Agent definition names it, it is copied into the Run's Binding snapshot, and Native renders the active Structured contracts. Admission and dispatch refuse a retired pin. Agent definition instructions and Skill bodies are not part of it.
 _Avoid_: system prompt, boilerplate, prompt version, base prompt
 
 **Instruction precedence**:
@@ -658,7 +676,7 @@ The inputs that determine one Run's semantic retrieval: query inputs, the Run-fi
 _Avoid_: cache key, retrieval cache key, boundary
 
 **Outage Wait**:
-A Run waiting, without holding a worker, for a service it needs that does not answer: the database, a Decider, an embedding or vector service, an index still being built, another Node, or a used-up plan allowance. Attempts made while waiting count against no limit and no charge. The Run goes on by itself once the service answers; after 24 hours it pauses until a person resumes it. A confirmed Authority Change is never an Outage Wait.
+A Run waiting, without holding a worker, for a service it needs that does not answer: the database, the Approval Judge, an embedding or vector service, an index still being built, another Node, or a used-up plan allowance. Attempts made while waiting count against no limit and no charge. The Run goes on by itself once the service answers; after 24 hours it pauses until a person resumes it. A confirmed Authority Change is never an Outage Wait.
 _Avoid_: outage pause, dependency wait, service wait
 
 **Degraded context**:
@@ -683,7 +701,7 @@ _Avoid_: calibration snapshot, estimate cache
 
 **Token Encoding**:
 A code-defined rule, from a closed list, that turns text into the tokens of one model family, such as `o200k_base`. A model definition names one explicitly to have its requests counted token by token; it is never inferred from the model's identifier and is not a Registry definition. Counting covers only the text the model sees, so a tokenized Request Estimate is still an upper bound, not the provider's count.
-_Avoid_: tokenizer (a Registry definition kind for memory policies), vocabulary, exact estimate
+_Avoid_: tokenizer (a retired Registry kind), vocabulary, exact estimate
 
 **Usage Record**:
 The append-only record of one Inference Attempt's provider-reported tokens, cache reads and writes, cost, rejection class and Request Estimate. Any value the provider did not report is unknown, never zero.
@@ -696,15 +714,15 @@ One provider call, owned by exactly one Stint (for a step of its Run) or one Mod
 _Avoid_: attempt (unqualified), request, claim
 
 **Model Call**:
-One model request made for a purpose other than a step of a Run: a compaction summary, a memory role, a Workbench test or an MCP sampling. It is sent in the Native form and is to these purposes what a Stint is to a Run's steps: the owner of their Inference Attempts. One made during a Run belongs to the Stint awake at the time and counts against that Run's Budgets; one made outside a Run belongs to its Tenant and Node. It records its purpose, owner, model version, a digest of what was sent (never the content), its outcome, usage and cost, and when it started and ended. A Compaction Attempt keeps its own record and names the Model Call it used; a Decider's request is not a Model Call.
+One model request made for a purpose other than a step of a Run: a compaction summary, a Goal judgment, a memory role, a Workbench test or MCP sampling. It is sent in the Native form and is to these purposes what a Stint is to a Run's steps: the owner of their Inference Attempts. One made during a Run belongs to the Stint awake at the time and counts against that Run's Budgets; one made outside a Run belongs to its Tenant and Node. It records its purpose, owner, model version, a digest of what was sent (never the content), its outcome, usage and cost, and when it started and ended. A Compaction Attempt keeps its own record and names the Model Call it used; an Approval Judge request is a Decision Attempt.
 _Avoid_: Call (unqualified; a Call is a tool call), auxiliary request, side call, Inference Attempt
 
 **Accepted Response**:
-The single complete model response of an Inference Attempt that passed the same validation as a non-streamed response and ended with an accepted finish reason. Only an Accepted Response enters ToolCall state, accepted context or the completion gate.
+The single complete model response of an Inference Attempt that passed the same validation as a non-streamed response and ended with an accepted finish reason. Only an Accepted Response enters ToolCall state or accepted context. A final Accepted Response without tool calls can trigger Goal judgment.
 _Avoid_: final delta, completed stream
 
 **Inference Progress**:
-Bounded, sanitized, tentative display data from one Inference Attempt: text deltas and tool-call identity, name and argument size. It never carries partial tool arguments or provider reasoning, is never executed, never enters context and never becomes an Artifact.
+Bounded, sanitized, tentative display data from one Inference Attempt: text deltas and tool-call identity, name and argument size. It never carries partial tool arguments or provider reasoning, is never executed, never enters context and never becomes a Completion Message.
 _Avoid_: partial response, delta journal, streaming output
 
 **Progress Outcome**:
@@ -760,7 +778,7 @@ The pipeline step that folds older Context Journal events into the Execution Sum
 _Avoid_: Summarization fallback, auto-summary
 
 **Execution Summary**:
-The bounded, structured summary in a Context Projection. It records goal, constraints, decisions, unresolved work, artifacts and verification references, the exact journal range it covers and that range's source dependencies.
+The bounded, structured summary in a Context Projection. It records intent, constraints, decisions, unresolved work and references, the exact journal range it covers and that range's source dependencies.
 _Avoid_: Summary (unqualified), run message summary
 
 **Offloaded Result**:
@@ -776,7 +794,7 @@ A memory fact that reconciling other facts produces: an observation or a mental 
 _Avoid_: summary fact, inferred fact, consolidated fact
 
 **Deletion Mark**:
-A note on a Built-in Memory fact saying that a Run it was learned from had recalled a fact a person later deleted, quoting the deleted fact. A marked fact stays recallable, ranks below unmarked ones and asks the model to rely on it only if it does not depend on the deleted fact. The mark spreads to facts learned from Runs that recalled a marked fact, and a new revision with new evidence clears it. Adding or clearing it is not a change for Memory Invalidation.
+A note on a Built-in Memory fact saying that a Run it was learned from had recalled a fact a person later deleted, quoting the deleted fact. A marked fact stays recallable, ranks below unmarked ones and asks the model to rely on it only if it does not depend on the deleted fact. The mark spreads to facts learned from Runs that recalled a marked fact and to observations reconciled from it, and a new revision with new evidence clears it. Adding or clearing it is not a change for Memory Invalidation.
 _Avoid_: stale (for this), withdrawn, unverified
 
 **Memory Invalidation**:
@@ -801,29 +819,17 @@ _Avoid_: Context limit error, too-long error
 
 ### Decision layer
 
-**Decider**:
-A Registry definition that answers fixed, typed questions about a state Aidash computes, with probabilities and never with text. Its exact version fixes its Decider Routes in order, and with each Route the thresholds that turn that Route's answers into actions; an Agent's Binding can only make them stricter.
-_Avoid_: compactor, judge, classifier, decision model, Decision API
-
-**Decider Route**:
-One way a Decider version can be answered, tried in the version's order when an earlier Route is unavailable: one model, the hosts allowed to run it, and that model's own thresholds and state budget. Approving the version approves every Route in it and every host it names. A Route is never chosen for its answer, only for its availability.
-_Avoid_: fallback provider, decision model, provider (unqualified)
+**Approval Judge**:
+Aidash's built-in judge for Auto Approval Mode. It applies Aidash's fixed risk threshold to a pending approval, within the person's authority and the Tenant's policy.
+_Avoid_: Decider (a retired Registry kind), tenant-selected judge
 
 **Decision Attempt**:
-One request that a Run sends to one Decider Route. It has a public identifier and is the provider call one Capability Token is issued for. Its provider-reported cost is kept in the Decision Evidence, never in a Usage Record. One decision may send several.
-_Avoid_: Jev call, decision request, Inference Attempt
+One provider call the Approval Judge makes for a pending approval. Its provider-reported cost is kept in the Decision Evidence.
+_Avoid_: Inference Attempt, Model Call
 
 **Decision Evidence**:
-The record of one decision: the pinned Decider version, a digest of the state, the options, the returned probabilities, the action taken and its later outcome. It is kept apart from the Context Journal for as long as its Run, replays its branch without contacting the Decider, and holds the state itself only when the Decider version asks for that; the Catalog Approval of that version is what allows it. A decision that changes the Run is recorded together with that change and names the projection it produced, including a pruning that was not enough on its own and that the Summary Stage completed.
-_Avoid_: decision log, audit log, journal entry
-
-**Shadow**:
-The mode of a Decider version whose decisions are recorded as Decision Evidence but never applied. A Run whose Decider is in Shadow continues as if no Decider were bound.
-_Avoid_: dry run, observe mode
-
-**Enforce**:
-The mode of a Decider version whose decisions are applied, always within the hard rules Aidash keeps in code.
-_Avoid_: live mode, active mode
+The record of an Approval Judge decision, including the judge version, input digest, returned probabilities and ruling. It lets the Run replay the ruling without calling the judge again.
+_Avoid_: Context Journal, audit entry
 
 ### Tool execution
 
@@ -872,11 +878,11 @@ The moment a running command's Time Limit ends and Aidash stops it. A command th
 _Avoid_: kill time, expiry
 
 **Timed-out Command**:
-A command or Python cell that Aidash stopped, with the stop confirmed, because it was still running at its Time Limit, whatever exit code it then gave. Its Run goes on. What it wrote to its Working Area is kept unless the save is refused; the rest of its sandbox is gone. Unlike an Unconfirmed Command, it is settled.
+A command or Python cell that Aidash stopped, with the stop confirmed, because it was still running at its Time Limit, whatever exit code it then gave. Its Run goes on. Changes already written to its Scratch Space remain. Unlike an Unconfirmed Command, it is settled.
 _Avoid_: killed command, expired command
 
 **Unconfirmed Command**:
-A command whose time limit has passed without Aidash being able to confirm that it stopped. Its Run goes on, its Working Area stays busy and it can no longer reach outside. Aidash keeps watching and settles it on its own once the stop is confirmed; nobody reconciles it, unlike an Uncertain Call.
+A command whose time limit has passed without Aidash being able to confirm that it stopped. Its Run goes on, it can no longer reach outside. Aidash keeps watching and settles it on its own once the stop is confirmed; nobody reconciles it, unlike an Uncertain Call.
 _Avoid_: uncertain operation, lost command
 
 **Authority Pause**:
@@ -894,7 +900,7 @@ _Avoid_: server tool (collides with MCP server), OpenRouter plugin, web flag, on
 ### Approvals
 
 **Approval Mode**:
-Who decides, for one person's Runs, an approval they would otherwise wait for: Manual asks a person, Auto leaves it to the Decider the Tenant chose, Don't ask refuses it so the Run never waits, and Bypass approves whatever the Tenant's policy lets that person approve. A person has a default and may switch it in any Thread at any time; the Tenant's policy decides which modes each subject may use.
+Who decides, for one person's Runs, an approval they would otherwise wait for: Manual asks a person, Auto uses the Approval Judge, Don't ask refuses it so the Run never waits, and Bypass approves whatever the Tenant's policy lets that person approve. A person has a default and may switch it in any Thread at any time; the Tenant's policy decides which modes each subject may use.
 _Avoid_: Permission mode (a permission is what the Tenant's policy allows), autonomy level, approval policy
 
 **Approval Rule**:
@@ -918,7 +924,7 @@ An MCP server's request, made while one of its tool calls is open, for a person 
 _Avoid_: Human Request, server question, form prompt
 
 **Setting Request**:
-A form the Tenant Configurator shows in its Thread for something only a person can do or should type: a secret for a tool, an OAuth consent, a payment, a purge, a choice or a short answer. Aidash checks every answer against the form before using it; a secret goes straight into the setting it names, and the model learns only the setting's name and whether it was saved. An unanswered one is handled like a Human Request.
+A form the Tenant Configurator shows in its Thread for something only a person can do or should type: a secret for a tool, an OAuth consent, a payment, a purge, a choice or a short answer. Aidash checks every answer against the form before using it; a secret goes straight into the setting it names, and the model learns only the setting's name and whether it was saved. A text answer can supply an OAuth Client ID, a secret answer can supply its client secret, and an OAuth button starts the person's consent flow. An unanswered one is handled like a Human Request.
 _Avoid_: secret prompt, setup form, Elicitation (an MCP server's form)
 
 **Task Model**:
@@ -945,79 +951,56 @@ _Avoid_: standing approval, allowlist, allow for this Run (the button, not the r
 
 ### Completion
 
-**Working Area**:
-The kept files of one subject's Runs of one Agent in one workspace thread: what an Agent explicitly registered from its Scratch Space as worth keeping, never what can be regenerated, such as build output or installed dependencies. Follow-up Runs share it, one at a time, in the order they join its queue; a Run waiting its turn has not failed. Its revision counts registrations and says nothing about whether its content changed.
-_Avoid_: workspace (a different thing), sandbox, area (unqualified)
+**Working Area** (retired, #1019):
+The former file store and Run queue. Nodes now provide Scratch Space for work in progress and Drive for versioned files.
 
 **Scratch Space**:
-A named, disposable place where Agents actually work: they install tools, download data and keep build output there across commands, Runs and conversations. Every Workspace uses one Scratch Space, chosen when it is created or made just for it, and never changes it; everyone allowed to use the space shares its content. It has its own settings, such as its capacity, how long it may go unused and which hosts it may reach. Nothing in it is kept as a File version. After going unused for its set period its content is wiped the next time it is used, and someone can clear the content at any time; the space itself disappears only when someone deletes it. Only what is registered into a Working Area outlives its content.
-_Avoid_: shared workspace (a Workspace is a different thing), scratch (unqualified), temp folder, sandbox
+A disposable place where Agents actually work: they install tools, download data and keep build output there across commands and Tasks. Every Node has one that its Threads, Duties and Subnodes share, and anyone who may give work to the Node can see it; a separate named one can be made in the Node for work that must be kept apart. Nothing in it is kept as a File version and nothing wipes it on a timer: its content goes only when someone clears it or its Node goes. What should outlive it is published to a Drive.
+_Avoid_: shared workspace, scratch (unqualified), temp folder, sandbox, desk (an analogy only)
 
-**Completion Policy**:
-The versioned rule in an Agent definition, fixed with a Run's Binding snapshot, that names the Checks a Completion Candidate must pass and the bounds on verifying and repairing it. An Agent definition that names none requires no verification.
-_Avoid_: completion settings, acceptance criteria, done policy
+**Default Scratch Space**:
+The Scratch Space available to people who can give work to a Node and to its administrators. It holds the Node's shared files and the working folders for its Threads and Duties.
 
-**Check**:
-One entry of a Completion Policy: a bound capability that Aidash itself invokes, with arguments the policy fixes, to test a Completion Candidate. Its file changes are discarded, so it never changes the Working Area, and the model can neither choose its arguments nor stand in for its outcome.
-_Avoid_: verifier (also an OAuth term), test, validation
-
-**Completion Candidate**:
-An Accepted Response without tool calls, offered to complete its Run, together with the exact content of the files mounted in the Run's Working Area at that moment. It is identified by its Run, that content and the Completion Policy, never by its text.
-_Avoid_: final answer, draft, result
-
-**Verification Evidence**:
-The record of one Check's actual invocation against exact Working Area content, with its outcome and bounded diagnostics. It counts only for the same Run, Check, capability version and content; a model's statement that something passed is never Verification Evidence.
-_Avoid_: test result, proof, verification claim
-
-**Completion Gate**:
-The deterministic decision, taken before a Run's Task is completed, that lets a Completion Candidate complete only when current Verification Evidence supports it, its Completion Policy requires none, or a Completion Exception is recorded. A probabilistic judgment may send a candidate back or escalate it, but never lets through one that the deterministic decision refused.
-_Avoid_: verify-on-stop, acceptance check, done check
-
-**Completion Basis**:
-How a Task came to be completed: verified, not required, or excepted. Only verified means that current Verification Evidence supported the Completion Candidate.
-_Avoid_: verification outcome (the result of one Check), completion status, verification status
-
-**Completion Exception**:
-A permitted person's recorded decision, with a reason, to complete one exact Completion Candidate that its Checks did not support. Only a Completion Policy that allows it admits one; it never restores revoked authority and leaves failed Verification Evidence failed.
-_Avoid_: human exception, override, waiver, force-complete
-
-**Repair Allowance**:
-How many times a Run may send a refused Completion Candidate back to its model for repair before it pauses for a person. Each accepted human input renews it; the Completion Policy's time and cost bounds still cover the whole Run.
-_Avoid_: retry count, attempts (unqualified)
-
-**Completion Review**:
-The request for a person that a Run raises when its Completion Gate can neither let its Completion Candidate through nor send it back for repair. A person answers it by asking for the Checks to run again or, where the Completion Policy allows, with a Completion Exception; new input or cancelling the Run also ends it.
-_Avoid_: completion approval, verification pause, escalation (unqualified)
+**Named Scratch Space**:
+A Scratch Space on a Node shared by its creator and explicit members. A Thread can select it when it starts.
 
 ### Collaboration
 
 **Thread**:
-The ordered exchange inside one Workspace where a person requests work, answers questions, decides approvals, receives Deliverables and asks for corrections. Tasks, Runs, approvals and File versions are referred to from it, never copied into it. Each message records its sender: a person, or the Agent whose Run wrote it, never the person who started that Run.
+The ordered exchange inside one Workspace where a person requests work, answers questions, decides approvals, receives Deliverables and asks for corrections. Tasks, Runs, approvals and Drive Versions are referred to from it, never copied into it. Each message records its sender: a person, or the Agent whose Run wrote it, never the person who started that Run.
 _Avoid_: conversation (starting one creates a Thread), chat, channel
+
+**Thread target**:
+The Agent or Node a person addresses when starting work in a Thread. Work given to a Node starts as an open Root Task.
+_Avoid_: Cluster (a retired Registry kind), Coordinator (a retired Cluster role)
 
 **Harness Bridge**:
 The way an outside agent harness, such as Claude Code, Codex or an ACP client, hands work to an Aidash Agent and follows it in the name of the person who signed the harness in: the Deployment's MCP entrance and the local ACP command that speaks to it. Answers it gives to approvals and questions count as that person's, and record that they came through it. It is neither Federation, which joins Nodes, nor a Host connection, which leaves the Deployment.
 _Avoid_: ACP server, MCP server (unqualified), outward adapter, connector
 
 **Thread Attachment**:
-A file a person or an Agent posts together with one message in a Thread. Every reader of the Thread sees that it is there; an Agent's model sees its content only after that Agent selects it, under its own Run's authority. It is neither a Working Area File nor a Reference Document.
+A file a person or an Agent posts together with one message in a Thread. Every reader of the Thread sees that it is there; an Agent's model sees its content only after that Agent selects it, under its own Run's authority. Its content belongs to the message.
 _Avoid_: attachment (unqualified), upload, channel attachment
 
 **Image Description**:
 A text written for one image in a Thread Attachment, by the person who posted it or, always, by the Agent that posted it. Only its writer changes it. It helps find the image and stands in for the image for a model that cannot read images.
 _Avoid_: alt text, caption, generated description
 
+**Tenant Embedding Model**:
+The exact Registry embedding version used by a Tenant's Thread indexes, Built-in Memory and Drive indexes. A new Tenant starts on the built-in default.
+_Avoid_: per-Agent embedding role, Thread embedding setting
+
 **Embedding Switch**:
-Replacing the embedding model a Workspace's semantic index uses. The new model embeds every text and image again from where it is kept while searches keep using the old model, and searches move to the new model all at once. Whoever starts it first sees how much will be embedded and what it will cost, and items the new model cannot embed drop out of search. An agent version keeps the embedding model of its Reference Documents; changing it takes a new agent version.
-_Avoid_: re-embedding (one item), reindex (same model), migration (schema)
+A Tenant Administrator's confirmed change to the Tenant Embedding Model after seeing an estimate of the data to re-embed. Searches keep using the old model until the new indexes are ready. Reference Documents keep the embedding model pinned to their Agent version.
+_Avoid_: reindex (same model), migration (schema)
 
 **Deliverable**:
-The File versions one completed Task presents as its result, shown as complete only when the Task passed its Completion Gate and always with its Completion Basis; a Task completed without required verification shows its Deliverable as unchecked.
-_Avoid_: artifact (an existing record with no versions), output, result (unqualified)
+The Drive versions, Completion Message attachments and Outside Versions that a Task presents as its result.
+_Avoid_: artifact, output, result (unqualified)
 
 **Correction Request**:
-A person's request in a Thread to change one Deliverable, naming the exact File versions it concerns. It starts a new Task that records what it corrects; the corrected File versions stay as they were, and nothing the earlier Task did outside Aidash is repeated or approved again without a fresh approval.
-_Avoid_: revision (counts a Working Area's publications), redo, rerun, retry
+A person's request in a Thread to change one Deliverable, naming the exact Drive Versions it concerns. It starts a new Task that records what it corrects; the corrected Drive Versions stay as they were, and nothing the earlier Task did outside Aidash is repeated or approved again without a fresh approval.
+_Avoid_: revision (use Drive Version), redo, rerun, retry
 
 **Schedule**:
 A recurring trigger, a cron expression in a time zone or a fixed interval, that starts a Task for one Agent of its Tenant with a fixed request, each time as a Run whose delegation chain starts at its Registrant. A tick missed while Aidash was down runs once late, unless it is later than the Schedule allows; a tick that comes while the previous Run is unfinished is skipped. A person registers one directly, or an Agent registers one for the person at the root of its Run's chain; a Run started by a Schedule never registers or changes one. There are no Tenant-owned Schedules.
@@ -1029,15 +1012,11 @@ _Avoid_: owner, schedule creator
 
 **Reference file**:
 One document uploaded for Agents to read on demand, placed at a folder path by the Source that binds it. Its text reaches a model only when an Agent reads it, unlike a Reference Document.
-_Avoid_: Reference Document (an agent's private knowledge, sent with every request), attachment (Thread Attachment)
+_Avoid_: Reference Document (an agent's private knowledge, sent with every request or as a table of contents), attachment (Thread Attachment)
 
 **Reference set**:
-All the Reference files one Agent version can read, across every Source it binds. Its limits count all of them together.
+All the Reference files one Agent version can read, across every Source it binds. Its files count against the Tenant's storage like any other; the set itself has no file, size or text limit.
 _Avoid_: document set, knowledge
-
-**Reference copy**:
-A Reference file copied into a Working Area. As made, only the file's uploader can download it, and it cannot be shared, not even copied again with the same content. Revoking the file makes the Area holding it unusable; withdrawing the Source's Catalog Approval does not. Once edited, it is the editor's own file.
-_Avoid_: materialized file
 
 **Source**:
 A definition in the Registry that gives the Agent versions binding it something to draw on, such as Workspace retrieval, memory, Skills or Reference files. It is not a Source record, which identifies a candidate Web source.
@@ -1088,24 +1067,28 @@ An optional spending allowance on a Tenant, Node, Duty or person, per month or i
 _Avoid_: quota, token budget, spend cap
 
 **Drive**:
-The versioned files one Node keeps as its own: what its Tasks published there when they completed and what people put there directly. Everyone in the Tenant may read it unless the Node closes it, only work inside that Node writes to it, and when the Node is deleted its Drive is moved to another Node or deleted with it.
-_Avoid_: Cabinet, Library, Archive, shared drive, Google Drive (an outside tool a Deliverable may be sent to), Reference set (an Agent version's fixed reading material)
+A Node's collection of versioned files. A person who may give work to the Node can publish directly, and a Task can publish during its work. An open Drive is readable within the Tenant, while a private folder is visible only to its owner and the Node's administrators.
+_Avoid_: Cabinet, Library, Archive, shared drive, Google Drive (an outside tool), Reference set (an Agent version's fixed reading material)
+
+**Drive File**:
+A file kept at a path in a Drive. A particular Drive Version identifies the bytes at that path. An Agent reads one in place, or copies it into its Scratch Space when everyone who can read that Scratch Space can read the file.
+_Avoid_: Working Area File, Thread Attachment, Reference File
+
+**Drive Version**:
+The contents of a Drive after one publication, with its author and the Task when one published it. A Deliverable names its Task's Drive Versions and the paths it changed.
+_Avoid_: Working Area revision, Outside Version
 
 **Instruction precedence** (supersedes the earlier entry, #1010):
 The order in which a model resolves conflicting directions: the Harness Contract, then human answers, then Tenant Instructions, then Node Instructions, then the Agent definition's instructions and Skills, then a Duty's mission and procedure, then the task and its messages, then Repository rules, then data, which never directs. It shapes only how work is done; runtime authorization alone decides what may execute.
 _Avoid_: priority, override order, trust order
 
 **Goal**:
-The completion condition of one Task, written by the person who requested it, by the Duty that started it or by the Agent that split it off. Each time the Task's Agent stops with an answer, a model other than the one doing the work judges it as met, not yet met or impossible; a Task without a Goal completes when its Agent says it is done.
-_Avoid_: Completion Condition, Duty Goal, Completion Policy (removed), acceptance criteria, Root Task (a Task, not its condition)
-
-**Scratch Space** (supersedes the earlier entry, #1019):
-A disposable place where Agents actually work: they install tools, download data and keep build output there across commands and Tasks. Every Node has one that its Threads, Duties and Subnodes share, and anyone who may give work to the Node can see it; a separate named one can be made in the Node for work that must be kept apart. Nothing in it is kept as a File version and nothing wipes it on a timer: its content goes only when someone clears it or its Node goes. What should outlive it is published to a Drive.
-_Avoid_: shared workspace, scratch (unqualified), temp folder, sandbox, desk (an analogy only)
+The completion condition of one Task, supplied by its requester, its Duty's procedure or the Agent that created it. When the Agent stops with an answer, the Goal judge returns met, not yet met or impossible. A Task without a Goal completes when its Agent says it is done.
+_Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
 
 **Completion Message**:
-The Thread message a Task posts when it ends because its Goal was judged met or impossible, or, without a Goal, because its Agent said it was done. It carries the Agent's final answer, the verdict and the Task's Deliverable, and a Correction Request points at it.
-_Avoid_: completion report, Report (a person's periodic Report), artifact, result message
+The Thread message that records a Task's final answer, its verdict when it had a Goal, and its Deliverable. The Task posts it after a met or impossible verdict, or when its Agent finishes a Task that has no Goal.
+_Avoid_: completion report, Report, artifact, result message
 
 **Outside Version**:
 One exact version of something kept outside Aidash, such as a commit, a document revision or a sent message, that a Deliverable names. Aidash records it without asking the outside system whether it exists.
@@ -1145,8 +1128,12 @@ _Avoid_: digest, dashboard, status report (a message an Agent writes)
 A set of Thread, Task and Run changes on one or more Nodes that a coordinator Node commits on all of them or on none. The submitter's manifest names every change; only the coordinator holds it.
 _Avoid_: distributed transaction (fine in prose), saga, batch
 
-**Transaction Share** (#1107, ADR 0146):
-What one participant of an Atomic Transaction holds: the transaction header, every participant's Seal and only its own changes. A participant never receives another participant's changes.
+**Visibility Epoch** (#1166, ADR 0153):
+A number that moves forward each time an Atomic Transaction commits on a Node. A unit of work remembers the number it started at; if the number has moved when it next touches the database, it discards what it saw and starts again, so it never mixes what it saw before and after one Atomic Transaction.
+_Avoid_: read lease, visibility lock, gate lease
+
+**Transaction Share** (#1107, ADR 0151):
+What one participant of an Atomic Transaction holds: the transaction header, every participant's Seal and only its own changes. A Task completion in that share carries its Completion Message text. Other participants see the corresponding Claim in the Seal.
 _Avoid_: manifest (the coordinator's whole list), slice
 
 **Seal**:

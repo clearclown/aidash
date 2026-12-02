@@ -1,0 +1,351 @@
+//! `drive_copy`: a Drive file into the Run's Scratch Space (#1168 decision
+//! 21). The copy is refused when someone who can read the Scratch Space could
+//! not read the Drive file, and it streams in parts, so neither side holds the
+//! whole file.
+//!
+//! The copy holds no database transaction while it streams: one short
+//! transaction admits it and records the read, the bytes move with no lease
+//! held, and a second short transaction checks the Run and the disclosure
+//! again and records the result under the call's idempotency key.
+use super::{repository as db, transfer};
+use crate::{Error, Result, authorization::access::Access, store::Store};
+use aidash_application::{
+	capabilities::pod::files, ports::capabilities::pod_operations::PodContext,
+	scratch::copy_would_disclose, tenancy::TenancyScope,
+};
+use aidash_domain::{Run, nodes::NodeName};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+/// The Scratch Space directory Drive copies land in, below its root.
+pub(crate) const DESTINATION: &str = "shared/drive";
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Copy {
+	/// Repeating a call with the same key returns its first result.
+	pub idempotency_key: Uuid,
+	/// The Drive file to copy. It lands at `/work/shared/drive/<path>`.
+	pub drive: aidash_domain::drive::FileLocation,
+}
+
+/// Where a Drive file is copied to, relative to the Scratch Space root.
+pub(crate) fn destination(path: &str) -> Result<String> {
+	let path = format!("{DESTINATION}/{}", aidash_domain::drive::path(path)?);
+	aidash_domain::registry::rules::validate_path(&path)?;
+	Ok(path)
+}
+
+/// A copy the caller may make now.
+struct Admitted {
+	node: String,
+	grant: db::Grant,
+	entry: db::Entry,
+	pod: PodContext,
+	path: String,
+	digest: String,
+}
+
+/// What admission decided.
+enum Admission {
+	Copy(Box<Admitted>),
+	/// The answer without copying: an earlier result under the same key, or a
+	/// refusal such as `copy_would_disclose`.
+	Answer(Value),
+}
+
+pub(super) async fn copy(store: &Store, access: Access, run: &Run, input: Copy) -> Result<Value> {
+	let mut phases = Phases {
+		store,
+		access: Some(access),
+		run,
+		input,
+		tenant: String::new(),
+	};
+	three_phases(&mut phases).await
+}
+
+/// The three phases of a copy, apart so their order can be checked without a
+/// database or an Execution Pod.
+#[async_trait::async_trait]
+trait CopyPhases: Send {
+	type Admitted: Send + Sync;
+	type Reader: Send;
+	/// Phase 1, in one short transaction: admit the copy and record the read,
+	/// or answer at once (an earlier result, or a refusal).
+	async fn admit(&mut self) -> Result<std::result::Result<Self::Admitted, Value>>;
+	/// Open the Drive file. Nothing has reached the destination yet.
+	async fn open(&mut self, admitted: &Self::Admitted) -> Result<Self::Reader>;
+	/// Phase 2, with no transaction open: stream the bytes.
+	async fn stream(&mut self, admitted: &Self::Admitted, reader: Self::Reader) -> Result<u64>;
+	/// Phase 3, in a second short transaction: admit the copy again and record
+	/// its result.
+	async fn complete(&mut self, admitted: &Self::Admitted, written: u64) -> Result<Value>;
+	/// Leave the destination empty.
+	async fn empty(&mut self, admitted: &Self::Admitted) -> Result<()>;
+}
+
+async fn three_phases<P: CopyPhases>(phases: &mut P) -> Result<Value> {
+	let admitted = match phases.admit().await? {
+		Ok(admitted) => admitted,
+		Err(answer) => return Ok(answer),
+	};
+	// Set once bytes may have reached the destination: a copy refused or
+	// failed before that leaves an earlier file there untouched.
+	let mut began = false;
+	let copied = match phases.open(&admitted).await {
+		Ok(reader) => {
+			began = true;
+			phases.stream(&admitted, reader).await
+		}
+		Err(error) => Err(error),
+	};
+	let completed = match copied {
+		Ok(written) => phases.complete(&admitted, written).await,
+		Err(error) => Err(error),
+	};
+	// Bytes that were not admitted a second time must not stay readable.
+	match completed {
+		Ok(value)
+			if value
+				.get("status")
+				.is_some_and(|status| status == "completed") =>
+		{
+			Ok(value)
+		}
+		other if began => {
+			if let Err(error) = phases.empty(&admitted).await {
+				tracing::warn!(%error, "a refused Drive copy could not be emptied");
+			}
+			other
+		}
+		other => other,
+	}
+}
+
+struct Phases<'a> {
+	store: &'a Store,
+	/// The caller's access, used and finished by phase 1.
+	access: Option<Access>,
+	run: &'a Run,
+	input: Copy,
+	tenant: String,
+}
+
+#[async_trait::async_trait]
+impl CopyPhases for Phases<'_> {
+	type Admitted = Box<Admitted>;
+	type Reader = aidash_application::ports::blob_store::BlobReader;
+	async fn admit(&mut self) -> Result<std::result::Result<Box<Admitted>, Value>> {
+		let mut access = self.access.take().ok_or(Error::Forbidden)?;
+		let admitted = match admit(self.store, &mut access, self.run, &self.input).await {
+			Ok(Admission::Copy(admitted)) => admitted,
+			Ok(Admission::Answer(value)) => return access.finish(Ok(Err(value))).await,
+			Err(error) => return access.finish(Err(error)).await,
+		};
+		self.tenant = access.identity.tenant.clone();
+		// A copy is a read of the Drive file; the read is recorded before a
+		// byte moves.
+		let recorded = db::record_reads(&mut access, self.run, [admitted.entry.id]).await;
+		access.finish(recorded).await?;
+		Ok(Ok(admitted))
+	}
+	async fn open(
+		&mut self,
+		admitted: &Box<Admitted>,
+	) -> Result<aidash_application::ports::blob_store::BlobReader> {
+		transfer::open(self.store, &admitted.grant, &admitted.entry, None).await
+	}
+	async fn stream(
+		&mut self,
+		admitted: &Box<Admitted>,
+		reader: aidash_application::ports::blob_store::BlobReader,
+	) -> Result<u64> {
+		let size = u64::try_from(admitted.entry.file.size)
+			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		files::write_stream(
+			&admitted.pod,
+			&self.run.id.to_string(),
+			&admitted.path,
+			reader,
+			size,
+			None,
+		)
+		.await
+		.map_err(Error::from)
+	}
+	async fn complete(&mut self, admitted: &Box<Admitted>, written: u64) -> Result<Value> {
+		finish(
+			self.store,
+			&self.tenant,
+			self.run,
+			&self.input,
+			admitted,
+			written,
+		)
+		.await
+	}
+	async fn empty(&mut self, admitted: &Box<Admitted>) -> Result<()> {
+		empty(admitted, self.run).await.map(|_| ())
+	}
+}
+
+/// Admit the finished copy again in a new transaction, on the Run as it is
+/// now rather than as it was when the copy began.
+async fn finish(
+	store: &Store,
+	tenant: &str,
+	run: &Run,
+	input: &Copy,
+	copied: &Admitted,
+	written: u64,
+) -> Result<Value> {
+	let current = store.run(&TenancyScope::tenant(tenant)?, run.id).await?;
+	let mut access = crate::apps::identity::services::execution::access_for_run(
+		store,
+		&current.metadata(),
+		false,
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
+	let result = complete(store, &mut access, &current, input, copied, written).await;
+	access.finish(result).await
+}
+
+/// Leave the destination empty, so a copy that was refused or failed after
+/// its bytes moved discloses nothing.
+async fn empty(copied: &Admitted, run: &Run) -> Result<u64> {
+	files::write_stream(
+		&copied.pod,
+		&run.id.to_string(),
+		&copied.path,
+		tokio::io::empty(),
+		0,
+		None,
+	)
+	.await
+	.map_err(Into::into)
+}
+
+/// Check the Run, the Drive read authority and the disclosure, and find an
+/// earlier result of the same call.
+async fn admit(store: &Store, access: &mut Access, run: &Run, input: &Copy) -> Result<Admission> {
+	use crate::apps::{
+		execution::{
+			capabilities::sessions,
+			repositories::{operations::pods, subnodes},
+		},
+		workspaces::repositories::scratch,
+	};
+
+	let metadata = run.metadata();
+	if metadata.phase.is_terminal() || run.control != aidash_domain::RunControl::Active {
+		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
+	}
+	subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+	let (drive, grant) = db::drive(access, &NodeName::parse(&input.drive.node)?, false).await?;
+	let entry = db::file(
+		access,
+		&drive,
+		&grant,
+		&input.drive.path,
+		input.drive.version,
+	)
+	.await?;
+	let pod = pods::settle_file_context(store, access, &metadata)
+		.await?
+		.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
+	let space_id = Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Forbidden)?;
+	let tenant = access.identity.tenant.clone();
+	let space = scratch::read(&mut **access.tx, &tenant, space_id)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	// Everyone who can read the Scratch Space must be able to read the file.
+	let Some(readers) = scratch::copy_audience(access, &space).await? else {
+		return Ok(Admission::Answer(copy_would_disclose()));
+	};
+	for subject in readers {
+		if !access
+			.snapshot
+			.bundle
+			.subjects
+			.get(&subject)
+			.is_some_and(|value| value.enabled)
+		{
+			continue;
+		}
+		let audit = access.audit;
+		let mut reader = access.scratch_reader_view(subject).await?;
+		reader.audit = false;
+		let visible = db::source_visible(&mut reader, entry.id).await;
+		drop(reader);
+		access.audit = audit;
+		match visible {
+			Ok(true) => {}
+			Ok(false) | Err(Error::NotFound(_) | Error::Forbidden) => {
+				return Ok(Admission::Answer(copy_would_disclose()));
+			}
+			Err(error) => return Err(error),
+		}
+	}
+	let path = destination(&entry.file.path)?;
+	let digest = crate::registry::digest(&json!([
+		"drive_copy",
+		run.id,
+		entry.id,
+		path,
+		entry.file.digest
+	]));
+	if let Some(cached) = sessions::cached(access, input.idempotency_key, &digest).await? {
+		return Ok(Admission::Answer(cached));
+	}
+	Ok(Admission::Copy(Box::new(Admitted {
+		node: drive.node.to_string(),
+		grant,
+		entry,
+		pod,
+		path,
+		digest,
+	})))
+}
+
+/// Admit the copy again now that its bytes are in place, and record its result.
+/// A copy that would now disclose the file is refused; a Drive file that
+/// changed meanwhile is reported, since the copy holds the old bytes.
+async fn complete(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	input: &Copy,
+	copied: &Admitted,
+	written: u64,
+) -> Result<Value> {
+	use crate::apps::execution::capabilities::sessions;
+	let now = match admit(store, access, run, input).await? {
+		Admission::Copy(now) => now,
+		// Another call with the same key finished first, or the copy would now
+		// disclose the file; the caller empties a refused copy.
+		Admission::Answer(value) => return Ok(value),
+	};
+	if now.entry.id != copied.entry.id || now.digest != copied.digest {
+		return Err(Error::Conflict(
+			"FILE_CHANGED: the Drive file changed while it was copied; copy it again".into(),
+		));
+	}
+	let value = json!({
+		"status": "completed",
+		"location": "scratch",
+		"path": copied.path,
+		"size": written,
+		"digest": copied.entry.file.digest,
+		"media_type": copied.entry.file.media_type,
+		"source": {"drive": {"node": copied.node, "path": copied.entry.file.path, "version": copied.entry.file.added_in_version}},
+	});
+	sessions::cache(access, input.idempotency_key, &copied.digest, &value).await?;
+	Ok(value)
+}
+
+#[cfg(test)]
+mod tests;

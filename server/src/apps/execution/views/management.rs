@@ -1,6 +1,6 @@
 //! Management HTTP endpoints.
 use crate::http::json::Json;
-use crate::{apps::workspaces::serializers::tasks::PageQuery, authorization::identity::Actor};
+use crate::{apps::execution::serializers::runs::RunDetailsQuery, authorization::identity::Actor};
 use reinhardt::Depends;
 use reinhardt::Path;
 use reinhardt::Query;
@@ -101,7 +101,7 @@ pub async fn run_get(
 	#[inject] service: Depends<HarnessManagement>,
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
-	Query(page): Query<PageQuery>,
+	Query(page): Query<RunDetailsQuery>,
 ) -> ViewResult<Response> {
 	crate::http::json(service.run_get(actor, id, page).await)
 }
@@ -215,6 +215,20 @@ pub async fn human_answer(
 	Json(response): Json<Value>,
 ) -> ViewResult<Response> {
 	crate::http::json(service.human_answer(actor, id, response).await)
+}
+
+#[post(
+	"/api/setting-requests/{id}/answer",
+	name = "setting-request-answer",
+	auth = "protected"
+)]
+pub async fn setting_answer(
+	#[inject] service: Depends<HarnessManagement>,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	Json(input): Json<aidash_domain::setting_requests::Answer>,
+) -> ViewResult<Response> {
+	crate::http::json(service.setting_answer(actor, id, input).await)
 }
 
 #[get("/api/events", name = "events", auth = "protected")]

@@ -7,8 +7,8 @@ use crate::{
 	registry::{Entry, Search},
 };
 use aidash_domain::federation::{PeerError, route::Sender};
-use aidash_domain::nodes::NodeName;
-use futures_util::{StreamExt, stream};
+use aidash_domain::nodes::{NodeAddress, NodeName};
+use futures_util::{Stream, StreamExt, stream};
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -31,6 +31,17 @@ pub(crate) async fn discover_in(
 	node: Option<NodeName>,
 	search: &Search,
 ) -> Result<Discovery> {
+	discover_from(f, access, node, search, None).await
+}
+
+/// Limit a discovery check to one destination when authorizing a model picker.
+pub(crate) async fn discover_from(
+	f: &Federation,
+	access: &mut Access,
+	node: Option<NodeName>,
+	search: &Search,
+	target: Option<&NodeAddress>,
+) -> Result<Discovery> {
 	let mut query = search.clone();
 	query.kind = Some("agent".into());
 	let sender = Sender {
@@ -41,13 +52,18 @@ pub(crate) async fn discover_in(
 	// The agents found here are the sending Node's, and carry its address.
 	let sending = routes::sending_node(&mut *access.tx, &sender).await?;
 	access.use_node(sending.clone()).await?;
-	let own = f.config.deployment.node(sending).to_string();
-	let local = catalog::list_in(access, &query).await?;
+	let own = f.config.deployment.node(sending);
+	let local = if target.is_none_or(|target| target == &own) {
+		catalog::list_in(access, &query).await?
+	} else {
+		Vec::new()
+	};
 	let mut result = Discovery {
 		agents: local
 			.into_iter()
+			.filter(discoverable)
 			.map(|entity| DiscoveredAgent {
-				node_id: own.clone(),
+				node_id: own.to_string(),
 				entity,
 			})
 			.collect(),
@@ -55,7 +71,14 @@ pub(crate) async fn discover_in(
 	};
 	// Configuration changes wait for this admitted read: the routes are held
 	// with a shared lock until the authority transaction ends.
-	let routes = routes::all(&mut *access.tx, &f.config.deployment, &sender, true).await?;
+	let routes = match target {
+		Some(target) if target == &own => Vec::new(),
+		Some(target) => routes::route(&mut *access.tx, &f.config.deployment, &sender, target, true)
+			.await?
+			.into_iter()
+			.collect(),
+		None => routes::all(&mut *access.tx, &f.config.deployment, &sender, true).await?,
+	};
 	let mut targets = vec![];
 	// Nodes of the caller's own Tenant: their reads are decided by policy alone (#769).
 	let mut same_tenant = BTreeSet::new();
@@ -77,7 +100,7 @@ pub(crate) async fn discover_in(
 		}
 	}
 	let body = json!({"search":query});
-	let mut responses = stream::iter(targets.into_iter().map(|target| {
+	let responses = peer_responses(targets, |target| {
 		let body = &body;
 		let sender = &sender;
 		async move {
@@ -92,8 +115,8 @@ pub(crate) async fn discover_in(
 				.await;
 			(target, response)
 		}
-	}))
-	.buffer_unordered(8);
+	});
+	tokio::pin!(responses);
 	while let Some((node, response)) = responses.next().await {
 		let entries = match response {
 			Ok(entries) => entries,
@@ -120,7 +143,10 @@ pub(crate) async fn discover_in(
 			});
 			continue;
 		}
-		for entity in entries.into_iter().filter(|entry| query.matches(entry)) {
+		for entity in entries
+			.into_iter()
+			.filter(|entry| query.matches(entry) && discoverable(entry))
+		{
 			// The Tenant's own Agent keeps its id; another Tenant's is named by its Node (#856).
 			let resource = aidash_application::federation::registry_reads::remote_agent_resource(
 				catalog::resource(access, &entity),
@@ -151,3 +177,22 @@ pub(crate) async fn discover_in(
 	access.track_discovery(&result.agents, &same_tenant).await?;
 	Ok(result)
 }
+
+/// Discovery offers delegation targets. The Tenant Configurator is never one:
+/// only a Tenant Administrator starts it, from the dashboard, and no other Run
+/// or Remote Grant can (ADR 0151), so no Node lists it.
+pub(crate) fn discoverable(entity: &Entry) -> bool {
+	entity.id != aidash_application::registry::system::configurator::ID
+}
+
+fn peer_responses<T, F: Future<Output = T>>(
+	targets: Vec<String>,
+	request: impl FnMut(String) -> F,
+) -> impl Stream<Item = T> {
+	// Bound concurrent remote Node requests to one page of 25 Nodes.
+	stream::iter(targets).map(request).buffer_unordered(25)
+}
+
+#[cfg(test)]
+#[path = "discovery/tests.rs"]
+mod tests;
