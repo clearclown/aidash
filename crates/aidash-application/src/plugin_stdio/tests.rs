@@ -329,6 +329,8 @@ impl Host {
 impl StdioPluginHost for Host {
 	async fn pod(&self) -> Result<Option<StdioPod>> {
 		Ok(Some(StdioPod {
+			admission: None,
+			browser_credential: String::new(),
 			runtime: self.pod.clone(),
 			settings: ExecutionPodSettings {
 				fallback_images: Vec::new(),
