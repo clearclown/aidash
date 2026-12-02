@@ -176,7 +176,7 @@ def gone(record):
 
 
 def binding(request, state, **fields):
-    value = {k:v for k,v in request.items() if k != 'code'}
+    value = {k:v for k,v in request.items() if k not in ('code', 'pid_counter', 'host_task_limit')}
     value.update(native_cleanup_root=RUNTIME, native_cleanup_namespace=NAMESPACE)
     if state.get('pid', 0) > 1:
         value.update(sentry_pid=state['pid'], sentry_start=process_identity(state['pid'])[0])
@@ -363,6 +363,38 @@ def sentry_cgroup(pid):
     return CGROUP_ROOT / hierarchy.lstrip('/')
 
 
+def pid_counter(directory):
+    """Read the local Sentry controller and its file identity together."""
+    try:
+        with (directory / 'pids.events').open() as events:
+            identity = os.fstat(events.fileno())
+            count = int(dict(line.split() for line in events)['max'])
+            return [identity.st_dev, identity.st_ino], count
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def sample_pid_rejections(path, record):
+    baseline = record.get('pid_counter')
+    if not baseline or record.get('terminated') or record.get('protocol') != 'aidash-runner/2':
+        return
+    directory = Path(baseline['directory'])
+    if directory.is_absolute() or '..' in directory.parts:
+        return
+    counter = pid_counter(CGROUP_ROOT / directory)
+    if not counter or counter[0] != baseline['identity'] or counter[1] <= baseline['count']:
+        return
+    # The command service can replace a binding between the sample and this lock.
+    with (ROOT / (path.stem + '.lock')).open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = json.loads(path.read_bytes())
+        if (current.get('terminated') or current.get('pid_counter') != baseline or
+                any(current.get(k) != record.get(k) for k in ('pod_uid', 'container_id', 'epoch'))):
+            return
+        current['pid_counter'].update(count=counter[1], last_rejection=time.time())
+        save(path, current)
+
+
 def start_network_listener(nonce):
     """Open a short-lived TCP/UDP positive-control listener on the node."""
     if not isinstance(nonce, str) or not re.fullmatch('[0-9a-f]{32}', nonce):
@@ -462,11 +494,18 @@ def handle(request):
                 and previous.get('protocol') == 'aidash-runner/2'
                 and previous.get('pod_name') == request.get('pod_name')
                 and previous.get('sentry_pid') and previous.get('sentry_start')):
-            if not previous.get('terminated') and not gone(previous):
+            stopped = previous.get('terminated') or gone(previous)
+            last_rejection = (previous.get('pid_counter') or {}).get('last_rejection')
+            if not previous.get('terminated') and stopped and last_rejection is not None:
+                previous['host_task_limit'] = 0 <= time.time() - last_rejection <= 2
+            if not stopped:
                 kill_sandbox({'pid': previous['sentry_pid']}, expected_start=previous['sentry_start'])
             previous.update(terminated=True, deadline=None, frozen=False)
             save(path, previous)
-            return {'termination_confirmed': True}
+            result = {'termination_confirmed': True}
+            if previous.get('host_task_limit'):
+                result['host_task_limit'] = True
+            return result
         previous_stopped = previous and (previous.get('terminated') or gone(previous))
         if previous_stopped:
             if previous.get('container_id') == cid and not bound:
@@ -553,6 +592,7 @@ def handle(request):
                 raise ValueError('Execution Pod protocol required')
             root = CGROUP_ROOT
             current = sentry_cgroup(state['pid'])
+            sandbox_group = current
             guest = None
             if op == 'v2_limits' and 'node_allocatable_bytes' in request:
                 host_tasks, guest = derived_task_limits(
@@ -594,7 +634,15 @@ def handle(request):
                 if guest is not None:
                     result['guest_processes'] = guest
                 result['swap_bytes'] = 0
-                save(path, binding(request, state, frozen=False, deadline=None))
+                record = binding(request, state, frozen=False, deadline=None)
+                counter = pid_counter(sandbox_group)
+                if counter:
+                    record['pid_counter'] = dict(directory=str(sandbox_group.relative_to(root)),
+                                                 identity=counter[0], count=counter[1])
+                    if (previous and previous.get('pod_uid') == pod
+                            and (previous.get('pid_counter') or {}).get('identity') == counter[0]):
+                        record['pid_counter'] = previous['pid_counter']
+                save(path, record)
                 return result
             disk = {}
             for name in ('work', 'temp'):
@@ -774,6 +822,7 @@ def watch():
             for path in ROOT.glob('*.json'):
                 try:
                     record = json.loads(path.read_bytes())
+                    sample_pid_rejections(path, record)
                     if record.get('terminated') and (not record.get('native_cleanup_queued')
                             or record.get('native_cleanup_owner') != str(ROOT)):
                         handle(dict(record, action='status'))

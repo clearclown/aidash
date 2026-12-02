@@ -4090,6 +4090,43 @@ class GuardV2CapacityTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'exactly one'):
                     node_guard.scratch_capacity(pod, 409600)
 
+    def test_only_a_recent_controller_rejection_on_the_bound_dead_sentry_is_reported(self):
+        import json
+        import tempfile
+        import uuid
+        from pathlib import Path
+        from unittest.mock import patch
+        import node_guard
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            group = root / 'sentry'
+            group.mkdir()
+            events = group / 'pids.events'
+            events.write_text('max 3\n')
+            area = str(uuid.uuid4())
+            path = root / (area + '.json')
+            record = dict(protocol='aidash-runner/2', pod_name='pod', pod_uid=str(uuid.uuid4()),
+                          container_id='a' * 64, epoch=1, image='pinned', area_id=area,
+                          sentry_pid=42, sentry_start='123', pid_counter=dict(directory='sentry',
+                          identity=node_guard.pid_counter(group)[0], count=3))
+            with patch.object(node_guard, 'ROOT', root), patch.object(node_guard, 'CGROUP_ROOT', root), \
+                 patch.object(node_guard, 'gone', return_value=True):
+                for elapsed, expected in [(1, True), (3, False)]:
+                    node_guard.save(path, record)
+                    events.write_text('max 4\n')
+                    with patch('time.time', return_value=100):
+                        node_guard.sample_pid_rejections(path, record)
+                    with patch('time.time', return_value=100 + elapsed):
+                        receipt = node_guard.handle(dict(record, action='terminate'))
+                    self.assertEqual(receipt.get('host_task_limit', False), expected)
+                    self.assertTrue(receipt['termination_confirmed'])
+                node_guard.save(path, record)
+                events.rename(group / 'retired-counter')
+                events.write_text('max 99\n')
+                node_guard.sample_pid_rejections(path, record)
+                self.assertNotIn('last_rejection', json.loads(path.read_bytes())['pid_counter'])
+
     def test_guard_enforces_sentry_limits_before_admission(self):
         import tempfile
         import uuid

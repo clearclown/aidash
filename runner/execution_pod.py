@@ -1702,6 +1702,14 @@ print(json.dumps(r))'''
                 state['termination_unconfirmed'] = True
                 save(path, state)
                 raise ExecutionPodError('termination_unconfirmed', 'Node guard did not confirm Pod termination')
+            if result.get('host_task_limit') is True:
+                for crash in state.get('pod_crashes', []):
+                    if crash['uid'] == guard['pod_uid'] and crash['cause'] == 'container_exit':
+                        crash['cause'] = 'host_task_limit'
+                        if sum(other['cause'] == 'host_task_limit' for other in state['pod_crashes']) >= 3:
+                            state['crash_action'] = dict(uid=guard['pod_uid'], cause='host_task_limit',
+                                                         asked='operator', at=crash['at'])
+                        break
             guard['terminated'] = True
             state.setdefault('terminated_pods', []).append(guard['pod_uid'])
             state['termination_unconfirmed'] = False
