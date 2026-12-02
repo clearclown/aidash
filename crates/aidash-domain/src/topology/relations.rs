@@ -2,7 +2,10 @@
 //! intermediate vertex so a large Thread never builds a quadratic edge list.
 use super::{
 	document::*,
-	validation::{Check, Rule},
+	validation::{
+		Check, Rule,
+		expansion::{Class, Expansion, Traffic},
+	},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -85,21 +88,7 @@ fn cycles(graph: &Graph, doc: &Topology, c: &mut Check<'_>) {
 	}
 }
 
-fn needs_cycle_expansion(s: &Shape) -> bool {
-	match s {
-		Shape::Ring { .. } | Shape::Loop { .. } | Shape::Mesh { .. } | Shape::Board { .. } => true,
-		Shape::Parallel { parallel: p, .. } | Shape::Series { series: p, .. } => {
-			p.iter().any(needs_cycle_expansion)
-		}
-		Shape::Overlay { overlay: p, .. } => p.iter().any(|x| needs_cycle_expansion(x)),
-		Shape::Substitute { substitute: s, .. } => {
-			needs_cycle_expansion(&s.r#in) || needs_cycle_expansion(&s.with)
-		}
-		_ => false,
-	}
-}
-
-pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
+pub(super) fn check(doc: &Topology, expanded: &Expansion, c: &mut Check<'_>) {
 	let n = doc.participants.len();
 	let ids: BTreeMap<_, _> = doc
 		.participants
@@ -112,6 +101,18 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 	let entries: Vec<_> = doc.entry_points.iter().filter_map(lookup).collect();
 	let mut pass = vec![vec![]; n];
 	let mut work = vec![vec![]; n];
+	let mut ordinary = BTreeMap::new();
+	for e in expanded.edges() {
+		let included = matches!(
+			e.class,
+			Class::Ordinary | Class::RingStart(_) | Class::Back(0)
+		);
+		ordinary
+			.entry((e.traffic, e.pair))
+			.and_modify(|keep| *keep |= included)
+			.or_insert(included);
+	}
+	let mut acyclic = vec![vec![]; n];
 	let mut notes = vec![vec![]; n + doc.threads.len()];
 	let mut board_edges = Vec::new();
 	for (i, t) in doc.threads.iter().enumerate() {
@@ -218,14 +219,36 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 							);
 						}
 					}
+					let traffic = if key == "pass" {
+						Traffic::Pass
+					} else {
+						Traffic::Ask
+					};
+					if ordinary
+						.get(&(traffic, [from.as_str(), to.as_str()]))
+						.copied()
+						.unwrap_or(true)
+					{
+						acyclic[a].push(b);
+					}
 					work[a].push(b);
 				}
 			}
 		}
 	}
-	if !needs_cycle_expansion(&doc.shape) {
-		cycles(&work, doc, c);
-	}
+	cycles(&acyclic, doc, c);
+	ask_joins(
+		doc,
+		expanded
+			.edges()
+			.filter(|e| e.traffic == Traffic::Pass && !matches!(e.class, Class::Back(_)))
+			.map(|e| e.pair),
+		expanded
+			.edges()
+			.filter(|e| e.traffic == Traffic::Ask)
+			.map(|e| (e.pair, e.source.as_ref())),
+		c,
+	);
 	work.resize_with(notes.len(), Vec::new);
 	for (a, b) in board_edges {
 		work[a].push(b);

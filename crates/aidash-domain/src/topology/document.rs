@@ -115,6 +115,11 @@ pub struct Ring {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Mesh {
+	/// Local interfaces when composition hides the points from the root.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub entry_points: Option<Vec<String>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub exit_points: Option<Vec<String>>,
 	pub members: Vec<String>,
 	pub pairs: Option<Vec<Pair>>,
 }
@@ -122,6 +127,11 @@ pub struct Mesh {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Board {
+	/// Local interfaces when composition hides the points from the root.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub entry_points: Option<Vec<String>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub exit_points: Option<Vec<String>>,
 	pub members: Vec<String>,
 	pub wake: Wake,
 }
