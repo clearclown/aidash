@@ -46,7 +46,7 @@ pub(crate) fn forward() -> String {
 pub(crate) fn nest_existing_subnodes() -> String {
 	use reinhardt::query::{ExprTrait, JoinType, TableRef};
 	let a = Alias::new;
-	let parent = |field: &str| {
+	let parent = |field: &'static str| {
 		Query::select()
 			.column((a("parent"), a(field)))
 			.from(a("subnodes"))
