@@ -558,6 +558,12 @@ async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
 		json!(run.recovery.handoff_task.unwrap())
 	);
 	assert_eq!(scenario.attempts().await, 1);
+	assert!(
+		scenario.requests.lock().unwrap()[0]["messages"]
+			.to_string()
+			.contains("report-team")
+	);
+
 	assert_eq!(card["topology"]["document"]["shape"], doc["shape"]);
 	let (status, draft) = common::post(
 		&scenario.app,

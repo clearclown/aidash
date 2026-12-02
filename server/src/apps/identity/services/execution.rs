@@ -470,13 +470,12 @@ mod image_search_tests {
 }
 
 impl WorkerAuthority {
-	pub(crate) async fn conductor_references(
+	pub(crate) async fn conductor_context(
 		&self,
 		thread: Uuid,
-	) -> Result<Vec<aidash_domain::threads::references::Reference>> {
+	) -> Result<crate::apps::workspaces::repositories::conducted::RequestContext> {
 		let mut access = self.access.write().await;
-		crate::apps::workspaces::repositories::conducted::request_references(&mut access, thread)
-			.await
+		crate::apps::workspaces::repositories::conducted::request_context(&mut access, thread).await
 	}
 	pub(crate) async fn subnode_coordination(
 		&self,

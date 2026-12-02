@@ -701,9 +701,12 @@ impl ExecutionHome for NativeHome {
 				.authority
 				.as_ref()
 				.ok_or(aidash_application::Error::Forbidden)?;
-			let refs = authority.conductor_references(task.thread_id).await?;
-			if !refs.is_empty() {
-				task.requirements["referenced_threads"] = serde_json::to_value(refs)?;
+			let context = authority.conductor_context(task.thread_id).await?;
+			if !context.references.is_empty() {
+				task.requirements["referenced_threads"] = serde_json::to_value(context.references)?;
+			}
+			if let Some(choice) = context.saved_topology {
+				task.requirements["saved_topology"] = choice;
 			}
 		}
 		Ok(task)

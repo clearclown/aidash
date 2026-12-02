@@ -324,14 +324,16 @@ pub(crate) async fn settle_pending(
 	Ok(())
 }
 
-/// Supply the requester's captured context to the Conductor on their behalf.
-pub(crate) async fn request_references(
-	access: &mut Access,
-	thread: Uuid,
-) -> Result<Vec<Reference>> {
+pub(crate) struct RequestContext {
+	pub references: Vec<Reference>,
+	pub saved_topology: Option<serde_json::Value>,
+}
+
+/// Supply the requester's captured context and team choice to the Conductor.
+pub(crate) async fn request_context(access: &mut Access, thread: Uuid) -> Result<RequestContext> {
 	access.require_thread(thread, "thread.read").await?;
 	let sql = Query::select()
-		.column(Alias::new("reference_snapshots"))
+		.columns(["reference_snapshots", "saved_topology"].map(Alias::new))
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("id").eq(Expr::value(thread)))
 		.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
@@ -339,9 +341,12 @@ pub(crate) async fn request_references(
 		.and_where(Expr::col("conducted").eq(true))
 		.and_where(Expr::col("deleted_at").is_null())
 		.to_string(PostgresQueryBuilder);
-	let value: serde_json::Value = crate::database::native::query_scalar(&sql)
-		.scalar_optional(&mut **access.tx)
+	let row = crate::database::native::query(&sql)
+		.fetch_optional(&mut **access.tx)
 		.await?
 		.ok_or_else(|| Error::NotFound("conducted Thread".into()))?;
-	serde_json::from_value(value).map_err(|error| Error::External(error.to_string()))
+	Ok(RequestContext {
+		references: serde_json::from_value(row.try_get("reference_snapshots")?)?,
+		saved_topology: row.try_get("saved_topology")?,
+	})
 }
