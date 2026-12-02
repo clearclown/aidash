@@ -4125,7 +4125,7 @@ async fn an_onward_hop_is_refused_when_an_agent_in_the_chain_may_not_delegate(
 /// and prepares no second grant (#1013 review). Other input under the key is
 /// still a conflict.
 #[rstest::rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_repeated_onward_delegation_answers_its_first_delegation_after_the_target_claimed(
 	#[future(awt)] scoped_pair: Pair,
 ) {
@@ -6889,7 +6889,7 @@ async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_all
 #[rstest::rstest]
 #[case(-1)]
 #[case(1)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn embedding_callback_rejects_a_nonexact_reservation(
 	#[future(awt)]
 	#[with(true, true)]
