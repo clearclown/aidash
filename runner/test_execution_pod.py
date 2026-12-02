@@ -4262,7 +4262,7 @@ class GuardV2TerminationTest(unittest.TestCase):
 
 
 class StartupAdmissionTest(unittest.TestCase):
-    def test_failed_self_test_leaves_v2_closed_and_deletes_probe(self):
+    def test_failed_self_test_leaves_v2_closed_and_deletes_both_probes(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
         from control import Runner
@@ -4273,7 +4273,24 @@ class StartupAdmissionTest(unittest.TestCase):
         runner.activate_execution_pods()
         self.assertFalse(runner.execution_pods.admitted)
         self.assertIn('network probe failed', runner.execution_pods.admission_error)
-        runner.execution_pods.delete.assert_called_once()
+        # A failed admission gets one retry with a fresh Pod and volume.
+        self.assertEqual(runner.execution_pods.ensure.call_count, 2)
+        self.assertEqual(runner.execution_pods.delete.call_count, 2)
+
+    def test_a_transient_start_failure_is_retried_once(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from control import Runner
+        runner = object.__new__(Runner)
+        runner.config = {'image': 'image@sha256:' + 'a' * 64, 'cpu': 2, 'memory_bytes': 2 << 30}
+        runner.execution_pods = SimpleNamespace(config={'enabled': True, 'helper_image': 'helper@sha256:' + 'b' * 64},
+            admitted=False, sweep_canaries=Mock(),
+            ensure=Mock(side_effect=[RuntimeError('waiting on PID 10: WaitPID failed: EOF'), None]), delete=Mock())
+        runner.activate_execution_pods()
+        self.assertTrue(runner.execution_pods.admitted)
+        self.assertIsNone(runner.execution_pods.admission_error)
+        self.assertEqual(runner.execution_pods.ensure.call_count, 2)
+        self.assertEqual(runner.execution_pods.delete.call_count, 2)
 
     def test_self_test_enables_only_after_success_and_cleanup(self):
         from types import SimpleNamespace

@@ -221,7 +221,7 @@ jobs:
         run: scripts/test-capability-cluster.sh --core-capabilities
       - name: Print setup and test failures
         if: failure()
-        run: tail -n 100 private/core-runtime/*/evidence/{controller-tests,setup,runtime,recovery}.log || true
+        run: tail -n 100 private/core-runtime/*/evidence/{controller-tests,setup,runner,runtime,recovery}.log || true
   rust-tests:
     name: Rust tests (${{ matrix.partition }}, ${{ matrix.shard }}/2)
     needs: scope

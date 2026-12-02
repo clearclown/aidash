@@ -1131,6 +1131,8 @@ print(json.dumps(r))'''
             detail = str(error).strip() or type(error).__name__
             # A Pod that waited on a volume the cluster could not provision says so.
             refusal = self._claim_refusal(name)
+            # Keep the container's own message before the cleanup removes the Pod.
+            evidence = self._failure_detail(name)
             try:
                 self.stop(settings['scratch_space_id'])
             except Exception as cleanup:
@@ -1138,7 +1140,9 @@ print(json.dumps(r))'''
                 raise ExecutionPodError('termination_unconfirmed', 'Admission cleanup failed: ' + str(cleanup)) from cleanup
             if refusal:
                 raise ExecutionPodError('volume_unprovisionable', volume_refusal(settings, refusal)) from error
-            raise ExecutionPodError('startup_failed', 'Execution Pod did not become ready: ' + detail[-2000:]) from error
+            if evidence:
+                detail = detail + ' | ' + evidence
+            raise ExecutionPodError('startup_failed', 'Execution Pod did not become ready: ' + detail[-6000:]) from error
         return self._pod_receipt(name, settings['image'])
 
     def _claim_refusal(self, name):
@@ -1153,6 +1157,40 @@ print(json.dumps(r))'''
             return None
         messages = [item.get('message') for item in items if isinstance(item, dict) and item.get('message')]
         return messages[-1] if messages else None
+
+    def _failure_detail(self, name):
+        """Pod status and init logs for an admission that failed before cleanup.
+
+        The gVisor runtime can fail a container start with an error that names
+        only the sandbox (``WaitPID failed: EOF``); the container's own message
+        then exists only in its log. Keep a bounded copy so the typed refusal
+        says why instead of losing it when the Pod is deleted.
+        """
+        parts = []
+        for arguments in (['describe', 'pod', name],
+                          ['logs', name, '-c', 'helpers', '--tail=40'],
+                          ['logs', name, '-c', 'image-root', '--tail=40'],
+                          ['logs', name, '-c', 'execution', '--tail=40']):
+            try:
+                result = self.backend.kube(arguments, check=False)
+            except Exception:
+                continue
+            stdout = getattr(result, 'stdout', b'') or b''
+            stderr = getattr(result, 'stderr', b'') or b''
+            if isinstance(stdout, bytes):
+                stdout = stdout.decode(errors='replace')
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode(errors='replace')
+            stdout = str(stdout).strip()
+            stderr = str(stderr).strip()
+            if arguments[0] == 'logs':
+                label = 'logs ' + arguments[2]
+            else:
+                label = 'describe'
+            text = (stdout + ('\n' + stderr if stderr and not stdout else '')).strip()
+            if text:
+                parts.append(label + ': ' + text[-1200:])
+        return ' | '.join(parts)[-4000:]
 
     def stop(self, scratch_space_id, *, reason='stopped'):
         with self._space_lock(scratch_space_id):
