@@ -90,7 +90,7 @@ pub async fn start_conducted_handoff(
 			&task,
 			&document,
 			conductor::Handoff::Work(goal),
-			&format!("test-handoff:{thread}"),
+			&format!("test-handoff:{}", thread.id),
 		)
 		.await?;
 		let agent_task = handoff["task_id"]
