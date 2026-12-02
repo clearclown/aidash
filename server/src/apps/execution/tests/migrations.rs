@@ -511,6 +511,8 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0066_drive_index_state"),
 	("knowledge", "0067_drive_index_files"),
 	("knowledge", "0068_drive_index_files_state"),
+	// Its descendant also reverses before the Drive chain.
+	("knowledge", "0069_memory_request_scope"),
 ];
 
 async fn history_size() -> usize {
@@ -606,7 +608,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("registry"), ["0105_conductor_tools"]);
 	assert_eq!(head("identity"), ["0132_conductor_model"]);
 	assert_eq!(head("execution"), ["0207_reopen_judge"]);
-	assert_eq!(head("knowledge"), ["0068_drive_index_files_state"]);
+	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
 	assert_eq!(head("workspaces"), ["0076_thread_topology"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(

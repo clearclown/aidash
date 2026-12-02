@@ -1050,7 +1050,7 @@ async fn memory_scope_is_tenant_admin_only_and_revision_checked(
 		)
 		.await;
 	assert_eq!(status, 200, "{current}");
-	assert_eq!(current, json!({"scope":"thread","revision":0}));
+	assert_eq!(current, json!({"scope":"tenant_agent","revision":0}));
 	let update = json!({"scope":"tenant_agent","expected_revision":0});
 	let (status, denied) = team
 		.d
