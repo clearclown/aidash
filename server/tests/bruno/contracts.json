@@ -5234,7 +5234,8 @@
                 "items": {
                   "$ref": "#/components/schemas/PolicyWarning"
                 },
-                "type": "array"
+                "type": "array",
+                "description": "What the saved policy makes impossible, computed from the policy\nitself; empty when nothing is wrong (#1170)."
               }
             },
             "required": [
@@ -5255,11 +5256,13 @@
               }
             },
             "required": ["code", "message"],
-            "type": "object"
+            "type": "object",
+            "description": "A consequence of a saved policy that its writer may not have intended.\nThe policy is saved regardless."
           },
           "PolicyWarningCode": {
             "enum": ["no_administrator_group"],
-            "type": "string"
+            "type": "string",
+            "description": "`no_administrator_group`: no group gives its members every Tenant\nadministration action, so no approval can make anyone a Tenant\nAdministrator."
           },
           "ResourceSelector": {
             "additionalProperties": false,
@@ -5696,7 +5699,8 @@
                 "items": {
                   "$ref": "#/components/schemas/PolicyWarning"
                 },
-                "type": "array"
+                "type": "array",
+                "description": "What the saved policy makes impossible, computed from the policy\nitself; empty when nothing is wrong (#1170)."
               }
             },
             "required": [
@@ -5717,11 +5721,13 @@
               }
             },
             "required": ["code", "message"],
-            "type": "object"
+            "type": "object",
+            "description": "A consequence of a saved policy that its writer may not have intended.\nThe policy is saved regardless."
           },
           "PolicyWarningCode": {
             "enum": ["no_administrator_group"],
-            "type": "string"
+            "type": "string",
+            "description": "`no_administrator_group`: no group gives its members every Tenant\nadministration action, so no approval can make anyone a Tenant\nAdministrator."
           },
           "ResourceSelector": {
             "additionalProperties": false,
@@ -33005,6 +33011,20 @@
             "oneOf": [
               {
                 "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["memory_deletion_notice"],
+                    "type": "string"
+                  },
+                  "notice": {
+                    "$ref": "#/components/schemas/DeletionNotice"
+                  }
+                },
+                "required": ["kind", "notice"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "description": "Bounded cross-Run memory recalled from the Task at Run start.",
                 "properties": {
                   "kind": {
@@ -35276,6 +35296,10 @@
                   "$ref": "#/components/schemas/EgressWait"
                 },
                 "type": "array"
+              },
+              "memory_notice_received": {
+                "description": "A memory deletion notice reached the Run's Context Journal.",
+                "type": ["boolean", "null"]
               }
             },
             "required": [
@@ -37056,6 +37080,48 @@
             },
             "required": ["agent_id", "agent_version"],
             "type": "object"
+          },
+          "DeletionNotice": {
+            "additionalProperties": false,
+            "properties": {
+              "deleted_text": {
+                "type": "string"
+              },
+              "deleted_unit": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "marked_facts": {
+                "items": {
+                  "$ref": "#/components/schemas/MarkedFact"
+                },
+                "type": "array"
+              },
+              "read_deleted_unit": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "deleted_unit",
+              "deleted_text",
+              "read_deleted_unit",
+              "marked_facts"
+            ],
+            "type": "object"
+          },
+          "MarkedFact": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "text"],
+            "type": "object"
           }
         },
         "schema": {
@@ -38374,7 +38440,8 @@
                   }
                 },
                 "required": ["result", "value"],
-                "type": "object"
+                "type": "object",
+                "description": "The units a retain request stored, and how many extracted facts were\ndropped because they could not be admitted (#1163)."
               },
               {
                 "properties": {
@@ -38658,6 +38725,12 @@
               "updated_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "deletion_marks": {
+                "items": {
+                  "$ref": "#/components/schemas/DeletionMark"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -38722,6 +38795,40 @@
                 "description": "Automatically recorded with provenance, without an assertion of truth.",
                 "enum": ["recorded"],
                 "type": "string"
+              }
+            ]
+          },
+          "DeletionMark": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "deleted_bank": {
+                    "$ref": "#/components/schemas/Bank"
+                  },
+                  "deleted_text": {
+                    "type": "string"
+                  },
+                  "deleted_unit": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "note": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "enum": ["person_deleted"],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "reason",
+                  "deleted_unit",
+                  "deleted_bank",
+                  "deleted_text",
+                  "note"
+                ],
+                "type": "object"
               }
             ]
           }
@@ -39194,6 +39301,12 @@
               "updated_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "deletion_marks": {
+                "items": {
+                  "$ref": "#/components/schemas/DeletionMark"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -39219,6 +39332,40 @@
                 "description": "Automatically recorded with provenance, without an assertion of truth.",
                 "enum": ["recorded"],
                 "type": "string"
+              }
+            ]
+          },
+          "DeletionMark": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "deleted_bank": {
+                    "$ref": "#/components/schemas/Bank"
+                  },
+                  "deleted_text": {
+                    "type": "string"
+                  },
+                  "deleted_unit": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "note": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "enum": ["person_deleted"],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "reason",
+                  "deleted_unit",
+                  "deleted_bank",
+                  "deleted_text",
+                  "note"
+                ],
+                "type": "object"
               }
             ]
           }
@@ -39548,6 +39695,12 @@
               "updated_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "deletion_marks": {
+                "items": {
+                  "$ref": "#/components/schemas/DeletionMark"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -39589,6 +39742,40 @@
                 "description": "Automatically recorded with provenance, without an assertion of truth.",
                 "enum": ["recorded"],
                 "type": "string"
+              }
+            ]
+          },
+          "DeletionMark": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "deleted_bank": {
+                    "$ref": "#/components/schemas/Bank"
+                  },
+                  "deleted_text": {
+                    "type": "string"
+                  },
+                  "deleted_unit": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "note": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "enum": ["person_deleted"],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "reason",
+                  "deleted_unit",
+                  "deleted_bank",
+                  "deleted_text",
+                  "note"
+                ],
+                "type": "object"
               }
             ]
           }
@@ -39772,6 +39959,16 @@
                   "$ref": "#/components/schemas/MemoryAffectedRun"
                 },
                 "type": "array"
+              },
+              "person_deletion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MemoryDeletionImpact"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": ["id", "readable_revision", "runs", "derived"],
@@ -39792,6 +39989,23 @@
               "CANCELLED"
             ],
             "type": "string"
+          },
+          "MemoryDeletionImpact": {
+            "additionalProperties": false,
+            "properties": {
+              "facts_to_mark": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "runs_to_notify": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["facts_to_mark", "runs_to_notify"],
+            "type": "object"
           }
         },
         "schema": {
@@ -56072,6 +56286,7 @@
               "title",
               "mission",
               "procedure",
+              "goal",
               "agent",
               "task_model",
               "trigger",
@@ -56096,8 +56311,7 @@
               "may_edit",
               "may_manage",
               "may_resume",
-              "may_take_over",
-              "goal"
+              "may_take_over"
             ],
             "type": "object"
           },
@@ -56518,6 +56732,7 @@
               "title",
               "mission",
               "procedure",
+              "goal",
               "agent",
               "task_model",
               "trigger",
@@ -56542,8 +56757,7 @@
               "may_edit",
               "may_manage",
               "may_resume",
-              "may_take_over",
-              "goal"
+              "may_take_over"
             ],
             "type": "object"
           },
@@ -56961,6 +57175,7 @@
               "title",
               "mission",
               "procedure",
+              "goal",
               "agent",
               "task_model",
               "trigger",
@@ -56985,8 +57200,7 @@
               "may_edit",
               "may_manage",
               "may_resume",
-              "may_take_over",
-              "goal"
+              "may_take_over"
             ],
             "type": "object"
           },
@@ -57576,6 +57790,7 @@
               "title",
               "mission",
               "procedure",
+              "goal",
               "agent",
               "task_model",
               "trigger",
@@ -57600,8 +57815,7 @@
               "may_edit",
               "may_manage",
               "may_resume",
-              "may_take_over",
-              "goal"
+              "may_take_over"
             ],
             "type": "object"
           },
@@ -58147,6 +58361,7 @@
               "title",
               "mission",
               "procedure",
+              "goal",
               "agent",
               "task_model",
               "trigger",
@@ -58171,8 +58386,7 @@
               "may_edit",
               "may_manage",
               "may_resume",
-              "may_take_over",
-              "goal"
+              "may_take_over"
             ],
             "type": "object"
           },
@@ -58590,6 +58804,7 @@
               "title",
               "mission",
               "procedure",
+              "goal",
               "agent",
               "task_model",
               "trigger",
@@ -58614,8 +58829,7 @@
               "may_edit",
               "may_manage",
               "may_resume",
-              "may_take_over",
-              "goal"
+              "may_take_over"
             ],
             "type": "object"
           },
@@ -59033,6 +59247,7 @@
               "title",
               "mission",
               "procedure",
+              "goal",
               "agent",
               "task_model",
               "trigger",
@@ -59057,8 +59272,7 @@
               "may_edit",
               "may_manage",
               "may_resume",
-              "may_take_over",
-              "goal"
+              "may_take_over"
             ],
             "type": "object"
           },
@@ -59476,6 +59690,7 @@
               "title",
               "mission",
               "procedure",
+              "goal",
               "agent",
               "task_model",
               "trigger",
@@ -59500,8 +59715,7 @@
               "may_edit",
               "may_manage",
               "may_resume",
-              "may_take_over",
-              "goal"
+              "may_take_over"
             ],
             "type": "object"
           },
@@ -62051,6 +62265,7 @@
               "title",
               "mission",
               "procedure",
+              "goal",
               "agent",
               "task_model",
               "trigger",
@@ -62075,8 +62290,7 @@
               "may_edit",
               "may_manage",
               "may_resume",
-              "may_take_over",
-              "goal"
+              "may_take_over"
             ],
             "type": "object"
           },
@@ -62601,6 +62815,7 @@
               "title",
               "mission",
               "procedure",
+              "goal",
               "agent",
               "task_model",
               "trigger",
@@ -62625,8 +62840,7 @@
               "may_edit",
               "may_manage",
               "may_resume",
-              "may_take_over",
-              "goal"
+              "may_take_over"
             ],
             "type": "object"
           },
@@ -63086,6 +63300,7 @@
               "title",
               "mission",
               "procedure",
+              "goal",
               "agent",
               "task_model",
               "trigger",
@@ -63110,8 +63325,7 @@
               "may_edit",
               "may_manage",
               "may_resume",
-              "may_take_over",
-              "goal"
+              "may_take_over"
             ],
             "type": "object"
           },
