@@ -285,10 +285,14 @@ async fn ensure_started(state: &mut RunBrowser, run: Uuid) -> Result<()> {
 			}),
 		_ => None,
 	};
-	pod.runtime
-		.ensure(&pod.settings)
-		.await
-		.map_err(not_delivered)?;
+	pod.ensure().await.map_err(|error| match error {
+		ExecutionPodError::Transport(Error::Port(source))
+			if source.is::<crate::recovery::DependencyWait>() =>
+		{
+			Error::Port(source)
+		}
+		other => not_delivered(other),
+	})?;
 	let started = pod
 		.runtime
 		.browser_start(&BrowserStartRequest {

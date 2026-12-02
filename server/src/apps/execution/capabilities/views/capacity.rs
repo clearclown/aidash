@@ -19,6 +19,29 @@ pub async fn list(
 	crate::http::json(capacity_limits::list(&service.runtime.store, &actor).await)
 }
 
+#[get(
+	"/api/deployment/outages",
+	name = "deployment-outages",
+	auth = "protected"
+)]
+pub async fn outages(
+	#[inject] service: Depends<CapabilitiesManagement>,
+	#[inject] actor: Actor,
+) -> ViewResult<Response> {
+	if !matches!(actor, Actor::DeploymentAdministrator) {
+		return crate::http::json::<Vec<super::super::serializers::capacity::OutageRow>>(Err(
+			crate::Error::Forbidden,
+		));
+	}
+	crate::http::json(
+		crate::apps::execution::repositories::outages::list(
+			&service.runtime.store.pool,
+			aidash_application::tenancy::DeploymentScopeReason::DeploymentAdministratorList,
+		)
+		.await,
+	)
+}
+
 #[put(
 	"/api/capacity-limits/deployment",
 	name = "capacity-limits-deployment",

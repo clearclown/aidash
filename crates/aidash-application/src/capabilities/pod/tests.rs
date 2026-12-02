@@ -307,6 +307,7 @@ impl ExecutionPodRuntime for Runtime {
 
 pub(crate) fn context(runtime: Arc<Runtime>) -> PodContext {
 	PodContext {
+		admission: None,
 		runtime,
 		settings: ExecutionPodSettings {
 			command_slots: 8,

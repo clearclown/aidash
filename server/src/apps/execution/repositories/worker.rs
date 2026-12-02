@@ -200,7 +200,38 @@ impl WorkerStep for Step {
 			.await?;
 			self.tenant = Some(tenant.as_str().to_owned());
 		}
-		self.guard = Some(Guard::begin(&self.federation, &self.run).await?);
+		let store = &self.federation.store;
+		let remote = !self.run.is_local(store.deployment.as_str());
+		let guard = if let Some(tenant) = self.tenant.as_deref().filter(|_| remote) {
+			let gate = super::outages::Gate::new(
+				&store.pool,
+				tenant,
+				"Node",
+				&[&self.run.home_node],
+				self.run.id,
+			);
+			let ticket = gate.admit(chrono::Duration::minutes(2)).await?;
+			let result = Guard::begin(&self.federation, &self.run).await;
+			match &result {
+				Err(NativeError::NodeUnreachable {
+					node,
+					after_effect: false,
+				}) if node == &self.run.home_node => {
+					if let Some(wait) = gate
+						.failed(ticket, "unavailable", chrono::Duration::zero())
+						.await?
+					{
+						return Err(Error::Port(Box::new(wait)));
+					}
+				}
+				Ok(_) => gate.answered(ticket).await,
+				_ => gate.yield_retry(ticket).await,
+			}
+			result?
+		} else {
+			Guard::begin(&self.federation, &self.run).await?
+		};
+		self.guard = Some(guard);
 		Ok(())
 	}
 	async fn invoke(&mut self, token: Uuid) -> Result<()> {
@@ -410,6 +441,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			ExecutionFailure::ProjectionRetired(reason.clone())
 		}
 		NativeError::DeciderOutage => ExecutionFailure::DeciderOutage,
+		NativeError::DependencyWait(wait) => ExecutionFailure::DependencyWait(wait.clone()),
 		NativeError::PodOutage(_) => ExecutionFailure::ServiceOutage("Execution Pod".into()),
 		NativeError::RunnerTimeout(_) => ExecutionFailure::ServiceOutage("Runner".into()),
 		NativeError::MediaDecoderBusy | NativeError::MediaDecodeTimeout => {

@@ -397,7 +397,7 @@ pub fn tool_error(error: ExecutionPodError) -> Error {
 /// Start the Pod if needed. Never call this inside an authority transaction:
 /// a first start waits for the Pod to become ready.
 pub async fn ensure(context: &PodContext) -> std::result::Result<(), ExecutionPodError> {
-	context.runtime.ensure(&context.settings).await.map(|_| ())
+	context.ensure().await.map(|_| ())
 }
 
 async fn submit(

@@ -327,6 +327,52 @@ pub async fn recover(
 				authority.refusal(),
 			)
 			.await?;
+	} else if let ExecutionFailure::DependencyWait(ref wait) = failure {
+		if wait.service == DECIDER {
+			current.recovery.decider_retry = current.recovery.decider_retry.saturating_add(1);
+		}
+		let deadline = wait.started_at + aidash_domain::run_state::OUTAGE_BOUND;
+		if now >= deadline {
+			store
+				.pause(
+					&current,
+					token,
+					&wait.to_string(),
+					"execution.service_unavailable",
+					None,
+				)
+				.await?;
+			return Ok(false);
+		}
+		let at = wait.next_try.min(deadline);
+		current.error = Some(wait.to_string());
+		current.recovery.retry = None;
+		if let RunState::Waiting(existing) = &mut current.state {
+			if let WaitingState::Outage {
+				service,
+				started_at,
+				wake_at,
+				..
+			} = existing.as_mut()
+			{
+				service.clone_from(&wait.service);
+				*started_at = wait.started_at;
+				*wake_at = at;
+			} else {
+				current.recovery.retry = Some(RetryState { count: 0, at });
+			}
+		} else {
+			current.suspend(|resume| WaitingState::Outage {
+				service: wait.service.clone(),
+				started_at: wait.started_at,
+				wake_at: at,
+				resume,
+				cadence: OutageCadence::Service,
+			})?;
+		}
+		store
+			.save(&current, token, "execution.outage_waiting")
+			.await?;
 	} else if let ExecutionFailure::ServiceOutage(ref service) = failure {
 		// A service that will come back by itself: retry after 2, 4, 8, 16
 		// and 32 s, then wait it out (ADR 0129).

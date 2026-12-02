@@ -655,7 +655,7 @@ async fn prepare_start(
 			pod
 		}
 	};
-	pod.runtime.ensure(&pod.settings).await?;
+	pod.ensure().await?;
 	let restore = !state.restored.contains(&server.plugin);
 	let tree = state.host.plugin_files(&server.digest).await?;
 	// Without a saved version the live area stays as it is: a Run's area starts empty, and one

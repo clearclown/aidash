@@ -3406,6 +3406,11 @@ impl Store {
 			let (sql, values) = Query::update()
 				.table(Alias::new("task_executions"))
 				.value(Alias::new("control"), "PAUSED")
+				.value(Alias::new("control_source"), "system")
+				.value_expr(
+					Alias::new("control_revision"),
+					Expr::col("control_revision").add(Expr::value(1_i64)),
+				)
 				.and_where(Expr::col("id").eq(run.id))
 				.and_where(Expr::col("lease_owner").eq(worker))
 				.and_where(Expr::col("control").eq("ACTIVE"))

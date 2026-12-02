@@ -150,6 +150,7 @@ pub(crate) mod capabilities;
 pub(crate) mod withdrawal;
 
 pub(crate) mod operations;
+pub(crate) mod outages;
 
 pub(crate) mod outbound;
 

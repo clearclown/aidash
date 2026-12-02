@@ -1073,7 +1073,19 @@ impl Environment<'_> {
 			Arc::new(aidash_integrations::decision::ByteBudget),
 			DECIDER_TIMEOUT,
 		)?;
+		let tenant = authority.guard.tenant().await;
+		let recovery = super::outages::Gate::new(
+			&self.federation.store.pool,
+			&tenant,
+			"Decider",
+			&[
+				&decider.pin.configuration_digest,
+				&decider.config.provider_credential,
+			],
+			run.id,
+		);
 		Ok(aidash_application::ports::decision::DecisionPorts {
+			recovery: Some(Box::new(recovery)),
 			authority: Box::new(
 				crate::apps::execution::repositories::decisions::ApprovalAuthority {
 					config: decider.config.clone(),
@@ -1432,18 +1444,28 @@ impl ExecutionEnvironment for Environment<'_> {
 		// Carries this node's Cache Salt Keys for Native Runs.
 		// The Provider Credential pin is read in the step's own Tenant scope
 		// (#521); without an admitted authority no Tenant is usable.
-		crate::bootstrap::admitted_model_provider(
+		let tenant = step_tenant(
+			self.authority
+				.as_ref()
+				.map(|authority| authority.guard.tenancy()),
+		);
+		let inner = crate::bootstrap::admitted_model_provider(
 			&self.federation.store,
-			model,
+			model.clone(),
 			Some(self.step_run.id),
-			step_tenant(
-				self.authority
-					.as_ref()
-					.map(|authority| authority.guard.tenancy()),
-			),
+			tenant.clone(),
 			None,
-		)
-		.map_err(Into::into)
+		)?;
+		if tenant.is_empty() {
+			return Ok(inner);
+		}
+		Ok(Arc::new(super::outages::RunProvider {
+			store: self.federation.store.clone(),
+			run: self.step_run.id,
+			tenant,
+			config: model,
+			inner,
+		}))
 	}
 	async fn poll_operation(&self, run: &Run, operation: &str, input: Value) -> Result<Value> {
 		if run.id != self.step_run.id || !matches!(operation, "shell_poll" | "python_poll") {

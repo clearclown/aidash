@@ -9,10 +9,19 @@ use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[async_trait]
+pub trait PodAdmission: Send + Sync {
+	async fn ensure(
+		&self,
+		context: &PodContext,
+	) -> super::execution_pod::Result<super::execution_pod::PodReceipt>;
+}
+
 /// The Execution Pod a Run's tools reach, as its Scratch Space is now.
 #[derive(Clone)]
 pub struct PodContext {
 	pub runtime: Arc<dyn ExecutionPodRuntime>,
+	pub admission: Option<Arc<dyn PodAdmission>>,
 	/// Recomputed from the Scratch Space's current settings, never stored.
 	pub settings: ExecutionPodSettings,
 	/// The Run credential of ADR 0136. Recomputed for each request and never
@@ -23,6 +32,13 @@ pub struct PodContext {
 	pub browser_credential: String,
 }
 impl PodContext {
+	pub async fn ensure(&self) -> super::execution_pod::Result<super::execution_pod::PodReceipt> {
+		match &self.admission {
+			Some(admission) => admission.ensure(self).await,
+			None => self.runtime.ensure(&self.settings).await,
+		}
+	}
+
 	pub fn scratch_space_id(&self) -> &str {
 		&self.settings.scratch_space_id
 	}

@@ -485,7 +485,9 @@ fn bounded_tool_body(bytes: &[u8]) -> String {
 	decoded[..bounded_utf8_end(&decoded, 0, 4096)].to_owned()
 }
 
-fn tool_retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+pub(crate) fn tool_retry_after(
+	headers: &reqwest::header::HeaderMap,
+) -> Option<std::time::Duration> {
 	let value = headers
 		.get(reqwest::header::RETRY_AFTER)?
 		.to_str()

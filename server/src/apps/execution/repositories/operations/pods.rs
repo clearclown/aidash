@@ -81,14 +81,11 @@ fn context(
 	tenant: &str,
 	run: Uuid,
 ) -> NativeResult<PodContext> {
-	let image = &store
-		.capabilities
-		.0
-		.runner
-		.as_ref()
-		.ok_or_else(|| NativeError::Conflict("RUNTIME_UNAVAILABLE: no isolated runner".into()))?
-		.image;
-	let settings = pod_settings(space, tenant, policy, image)?;
+	let runner =
+		store.capabilities.0.runner.as_ref().ok_or_else(|| {
+			NativeError::Conflict("RUNTIME_UNAVAILABLE: no isolated runner".into())
+		})?;
+	let settings = pod_settings(space, tenant, policy, &runner.image)?;
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
 	let credential = authority.credential(tenant, space.id, run)?;
 	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod
@@ -98,7 +95,22 @@ fn context(
 		.unwrap_or_default();
 	let runtime: Arc<dyn ExecutionPodRuntime> =
 		Arc::new(crate::bootstrap::operation_runner(store)?);
+	use crate::apps::execution::repositories::outages::{Gate, PodGates};
+	let pod = Gate::new(
+		&store.pool,
+		tenant,
+		"Execution Pod",
+		&[
+			&runner.endpoint,
+			&settings.scratch_space_id,
+			&space.wipe_generation.to_string(),
+			&serde_json::to_string(&settings)?,
+		],
+		run,
+	);
+	let runner = Gate::new(&store.pool, tenant, "Runner", &[&runner.endpoint], run);
 	Ok(PodContext {
+		admission: Some(Arc::new(PodGates { pod, runner })),
 		runtime,
 		settings,
 		credential: Some(EgressCredential(credential)),

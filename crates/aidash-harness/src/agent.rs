@@ -165,10 +165,11 @@ impl<'a> Executor<'a> {
 				})
 			}
 			Err(Error::Port(source))
-				if source
-					.downcast_ref::<aidash_application::ports::capabilities::execution_pod::PodOutage>(
-					)
-					.is_some_and(|outage| !outage.may_have_run) =>
+				if source.is::<aidash_application::recovery::DependencyWait>()
+					|| source
+						.downcast_ref::<aidash_application::ports::capabilities::execution_pod::PodOutage>(
+						)
+						.is_some_and(|outage| !outage.may_have_run) =>
 			{
 				store.invocation_not_delivered(run, token, key).await?;
 				Err(Error::Port(source))

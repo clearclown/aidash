@@ -227,6 +227,7 @@ impl Host {
 impl BrowserHost for Host {
 	async fn pod(&self) -> Result<Option<PodContext>> {
 		Ok(Some(PodContext {
+			admission: None,
 			runtime: self.pod.clone(),
 			settings: ExecutionPodSettings {
 				command_slots: 8,

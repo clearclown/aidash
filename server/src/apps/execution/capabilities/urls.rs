@@ -95,6 +95,7 @@ pub fn url_patterns() -> UnifiedRouter {
 			.endpoint(super::views::live_previews::live_ticket)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(super::views::capacity::list)
+			.endpoint(super::views::capacity::outages)
 			.with_route_middleware(AccessBoundary::deployment_administrator())
 			.endpoint(super::views::capacity::set_deployment)
 			.with_route_middleware(AccessBoundary::deployment_administrator())

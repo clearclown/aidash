@@ -1,0 +1,24 @@
+// reinhardt-migration-source: 1
+use reinhardt::db::migrations::prelude::*;
+
+pub(super) fn migration() -> Migration {
+	Migration::new("0207_dependency_outages", "execution")
+		.add_dependency("execution", "0206_capacity_limits_state")
+		.atomic(true)
+		.add_operation(Operation::CreateTable {
+			name: "dependency_outages".into(),
+			columns: vec![
+				ColumnDefinition::new("id", FieldType::Text).with_primary_key(true).with_not_null(true),
+				ColumnDefinition::new("tenant", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("kind", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("state", FieldType::Jsonb).with_not_null(true),
+			],
+			constraints: vec![],
+			without_rowid: None, interleave_in_parent: None, partition: None,
+		})
+		// Reinhardt has no operation for PostgreSQL row-level security policies.
+		.add_operation(Operation::RunSQL {
+			sql: include_str!("sql/forward/0207_dependency_outages.sql").into(),
+			reverse_sql: Some("DROP POLICY tenant_isolation ON public.dependency_outages".into()),
+		})
+}

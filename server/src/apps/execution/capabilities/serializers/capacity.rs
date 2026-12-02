@@ -45,3 +45,16 @@ pub struct CapacityLimitsList {
 pub struct CapacityLimitsRemoved {
 	pub removed: bool,
 }
+
+/// A Deployment Administrator's view of one open dependency outage.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct OutageRow {
+	pub id: String,
+	pub tenant: String,
+	pub kind: String,
+	pub reason: String,
+	pub since: chrono::DateTime<chrono::Utc>,
+	pub next_try: chrono::DateTime<chrono::Utc>,
+	pub representative: uuid::Uuid,
+	pub waiting: usize,
+}

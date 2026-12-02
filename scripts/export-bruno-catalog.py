@@ -53,6 +53,7 @@ ADDITIONS = {
     ("POST", "/api/duties/{id}/template-update"): ("duty-template-update", "marketplace/duty_templates"),
     ("GET", "/api/execution-scopes"): ("execution_scope_list", EXECUTION_SCOPE_SOURCE),
     # Deployment Administrators' capacity limits (#1168).
+    ("GET", "/api/deployment/outages"): ("deployment-outages", CAPACITY_SOURCE),
     ("GET", "/api/capacity-limits"): ("capacity-limits", CAPACITY_SOURCE),
     ("PUT", "/api/capacity-limits/deployment"): ("capacity-limits-deployment", CAPACITY_SOURCE),
     ("PUT", "/api/capacity-limits/tenants/{tenant}"): ("capacity-limits-tenant", CAPACITY_SOURCE),
