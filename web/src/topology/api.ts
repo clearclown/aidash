@@ -3,14 +3,20 @@ import { apiFetch } from "../transport";
 import type { TaskModel } from "../generated/models";
 import type { Topology } from "./document";
 export type Activity = "awake" | "asleep" | "waiting_on_person" | "failed";
-export type MemberState = {
-  id: string;
-  state: Activity;
-  current_work: { id: string; title: string; status: string } | null;
-  cost_nanocredits: number | null;
-  open_questions?: number;
-  result?: string;
-};
+export type MemberState = { id: string; state: Activity } & (
+  | {
+      current_work: { id: string; title: string; status: string } | null;
+      cost_nanocredits: number | null;
+      open_questions?: number;
+      result?: never;
+    }
+  | {
+      result: string | null;
+      current_work?: never;
+      cost_nanocredits?: never;
+      open_questions?: never;
+    }
+);
 export type Snapshot = {
   conducted: boolean;
   conductor: {
