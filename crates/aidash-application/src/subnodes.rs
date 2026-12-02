@@ -47,12 +47,12 @@ pub async fn create(
 			}
 			_ => return Err(Error::Forbidden),
 		};
-		if !scope
+		if scope
 			.snapshot()
 			.bundle
 			.subjects
 			.get(requester)
-			.is_some_and(|s| s.kind == aidash_domain::policy::SubjectKind::User)
+			.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
 		{
 			return Err(Error::Forbidden);
 		}
