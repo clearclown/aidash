@@ -87,8 +87,12 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 	);
 	// The next invocation can use a registered version while the first keeps its team.
 	let reference = json!({"id":"ci-team","version":"1.0.0"});
-	let document = json!({"participants":[{"id":"reviewer","agent":"research@1.1.0","role":"Review CI","why":"Read CI results"}],
-		"shape":{"one":"reviewer","why":"One reviewer is enough"},"threads":[],"entry_points":["reviewer"],"exit_points":["reviewer"],"why_entry_exit":"Review CI changes"});
+	let entries = ["reviewer", "checker"];
+	let document = json!({
+		"participants":entries.map(|id| json!({"id":id,"agent":"research@1.1.0","role":"Review CI","why":"Read CI results"})),
+		"shape":{"parallel":entries.map(|id| json!({"one":id,"why":"Independent check"})),"why":"Compare independent results"},
+		"threads":[],"entry_points":entries,"exit_points":entries,"why_entry_exit":"Review CI changes"
+	});
 	let (status,registered) = request(&c.app,&c.token,"POST","/api/registry",json!({"id":"ci-team","version":"1.0.0","kind":"topology","name":{"en":"CI team"},"description":{"en":"Review CI"},"config":document})).await;
 	assert_eq!(status, 200, "{registered}");
 	let (status, approved) = request(
@@ -163,8 +167,29 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 		team["topology"]["document"]["entry_points"],
 		document["entry_points"]
 	);
-	let participant = execution(&c, second_root.recovery.handoff_task.unwrap()).await;
-	assert!(leased.contains(&participant), "{leased:?}");
+	assert_eq!(second_root.phase(), RunPhase::Waiting);
+	assert_eq!(second_root.step, 0);
+	assert!(second_root.recovery.team_wait);
+	assert_eq!(second_root.recovery.team_tasks.len(), 2);
+	let mut copies = Vec::new();
+	for task in &second_root.recovery.team_tasks {
+		let participant = execution(&c, *task).await;
+		assert!(leased.contains(&participant), "{leased:?}");
+		let inputs =
+			c.f.store
+				.run_inputs(&TEST_FIXTURE, participant)
+				.await
+				.unwrap();
+		let notices: Vec<_> = inputs
+			.iter()
+			.filter(|input| input.idempotency_key.starts_with("team-notice:"))
+			.collect();
+		assert_eq!(notices.len(), 1);
+		copies.push(notices[0].content.clone());
+	}
+	assert_eq!(copies[0], copies[1]);
+	assert!(copies[0].contains("Report what CI says."));
+	assert!(copies[0].contains("Goal: Read the latest CI result."));
 	let (status, board) = request(
 		&c.app,
 		&c.token,

@@ -57,6 +57,7 @@ async fn start_script(
 		duty,
 		(Utc::now(), ""),
 		(title, description.to_owned()),
+		Some(role),
 	)
 	.await?;
 	let run = crate::apps::execution::capabilities::services::endpoints::run_of_task(
@@ -540,6 +541,7 @@ async fn decide(
 					duty,
 					(Utc::now(), ""),
 					(duty.definition.title.clone(), description),
+					None,
 				)
 				.await?;
 				duty_repository::insert_tick(

@@ -605,7 +605,7 @@ async fn invoke(
 			} else {
 				let document =
 					approved_document(access, &serde_json::from_value(reference)?).await?;
-				handoff_document(access, f, run, &task, &document, goal, key).await?
+				handoff_document(access, f, run, &task, &document, Handoff::Work(goal), key).await?
 			};
 			output["goal"] = json!(detail.goal);
 			return Ok(output);
@@ -620,30 +620,57 @@ async fn invoke(
 	team_operation(access, f, run, &task, op, input, key).await
 }
 
+pub(crate) enum Handoff<'a> {
+	Work(&'a str),
+	Script(&'a str),
+}
+
 pub(crate) async fn handoff_document(
 	access: &mut Access,
 	f: &Federation,
 	run: &Run,
 	task: &aidash_domain::Task,
 	document: &Topology,
-	goal: &str,
+	handoff: Handoff<'_>,
 	key: &str,
 ) -> Result<Value> {
-	let apply_key = format!("{key}:apply");
 	let state = saved(access, run.thread_id).await?;
-	if let Some(state) = &state
-		&& serde_json::to_value(&state.document)? == serde_json::to_value(document)?
-	{
-		return handoff_goal(access, f, run, task, goal, key).await;
+	let matches = state
+		.as_ref()
+		.map(|state| serde_json::to_value(&state.document))
+		.transpose()?
+		== Some(serde_json::to_value(document)?);
+	if !matches {
+		let mut input = json!({"document":serde_json::to_string(document)?});
+		if let Some(state) = state {
+			input["revision"] = json!(state.revision);
+		}
+		let applied = team_operation(
+			access,
+			f,
+			run,
+			task,
+			"topology_apply",
+			input,
+			&format!("{key}:apply"),
+		)
+		.await?;
+		if applied.get("revision").is_none() {
+			return Err(Error::Refused(applied.to_string()));
+		}
 	}
-	let mut input = json!({"document":serde_json::to_string(document)?});
-	if let Some(state) = state {
-		input["revision"] = json!(state.revision);
-	}
-	let applied = team_operation(access, f, run, task, "topology_apply", input, &apply_key).await?;
-	if applied.get("revision").is_none() {
-		return Err(Error::Refused(applied.to_string()));
-	}
+	let goal = match handoff {
+		Handoff::Work(goal) => goal,
+		Handoff::Script(goal) => {
+			let state = saved(access, run.thread_id)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			if !state.runtime.members.is_empty() {
+				return teams::start_script(access, f, &state, run, &task.description, key).await;
+			}
+			goal
+		}
+	};
 	handoff_goal(access, f, run, task, goal, key).await
 }
 

@@ -752,7 +752,7 @@ async fn start(
 ) -> Result<Uuid> {
 	let description = duty.definition.mission.clone();
 	let title = duty.definition.title.clone();
-	start_with(f, lease, duty, key, (title, description)).await
+	start_with(f, lease, duty, key, (title, description), None).await
 }
 
 /// [`start`] with the Task title and description an event, a Router or a
@@ -763,6 +763,7 @@ pub(crate) async fn start_with(
 	duty: &Duty,
 	key: (DateTime<Utc>, &str),
 	(title, description): (String, String),
+	script: Option<aidash_domain::duties::scripts::Role>,
 ) -> Result<Uuid> {
 	use crate::authorization::{
 		catalog,
@@ -908,7 +909,11 @@ pub(crate) async fn start_with(
 		&run,
 		&task,
 		&document,
-		&goal,
+		if script.is_some() {
+			conductor::Handoff::Script(&goal)
+		} else {
+			conductor::Handoff::Work(&goal)
+		},
 		&thread.to_string(),
 	)
 	.await?;

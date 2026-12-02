@@ -547,6 +547,55 @@ async fn an_archived_card_refuses_a_message_before_the_judge(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_saved_parallel_team_receives_the_same_request_and_goal_at_both_entry_points(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut doc = document(&[]);
+	let mut second = doc["participants"][0].clone();
+	second["id"] = json!("reviewer");
+	doc["participants"].as_array_mut().unwrap().push(second);
+	doc["shape"] = json!({"parallel":[{"one":"worker","why":"independent review"},{"one":"reviewer","why":"independent review"}],"why":"Check in parallel"});
+	doc["entry_points"] = json!(["worker", "reviewer"]);
+	doc["exit_points"] = doc["entry_points"].clone();
+	let scenario = Scenario::open_with_topology(
+		&fixture,
+		false,
+		vec![call(
+			"goal_propose",
+			json!({"goal":"Identify every inconsistency."}),
+		)],
+		Some(SavedChoice::Requester(doc)),
+	)
+	.await;
+	let waiting = scenario.advance_until(|run| run.recovery.team_wait).await;
+	assert_eq!(scenario.attempts().await, 1);
+	assert_eq!(waiting.recovery.team_tasks.len(), 2);
+	let members = scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+	let mut copies = Vec::new();
+	for id in &waiting.recovery.team_tasks {
+		let member = members.iter().find(|run| run.task_id == *id).unwrap();
+		let inputs = scenario
+			.runtime
+			.store
+			.run_inputs(&TEST_FIXTURE, member.id)
+			.await
+			.unwrap();
+		let handoffs: Vec<_> = inputs
+			.iter()
+			.filter(|input| input.idempotency_key.starts_with("team-notice:"))
+			.collect();
+		assert_eq!(handoffs.len(), 1);
+		copies.push(handoffs[0].content.clone());
+	}
+	assert_eq!(copies[0], copies[1]);
+	assert!(copies[0].contains("Check the report."));
+	assert!(copies[0].contains("Identify every inconsistency."));
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
 	#[future(awt)]
 	#[from(common::native_application)]
