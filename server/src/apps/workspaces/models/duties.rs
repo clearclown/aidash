@@ -39,6 +39,8 @@ pub struct DutyRecord {
 	pub agent_version: String,
 	#[field(null = true)]
 	pub task_model: Option<Json<aidash_domain::TaskModel>>,
+	#[field(null = true)]
+	pub saved_topology: Option<Json<aidash_domain::registry::EntityRef>>,
 	/// The time trigger; None for a Duty that wakes only otherwise.
 	#[field(null = true)]
 	pub trigger: Option<Json<Value>>,

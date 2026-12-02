@@ -93,6 +93,8 @@ pub struct Page {
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "Kanban")]
 pub struct Board {
+	#[serde(default)]
+	pub duty_stacks: std::collections::BTreeMap<uuid::Uuid, Vec<Card>>,
 	pub planning: Page,
 	pub your_turn: Page,
 	pub doing: Page,

@@ -167,6 +167,8 @@ impl Halt {
 pub struct Definition {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub task_model: Option<crate::TaskModel>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub saved_topology: Option<EntityRef>,
 	pub title: String,
 	/// What the Duty is for; every Task it starts is asked this.
 	pub mission: String,
@@ -414,6 +416,8 @@ pub struct Patch {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub task_model: Option<crate::TaskModel>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub saved_topology: Option<EntityRef>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub title: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub mission: Option<String>,
@@ -508,6 +512,10 @@ impl Patch {
 		}
 		if let Some(agent) = &self.agent {
 			next.agent = agent.clone();
+			next.saved_topology = None;
+		}
+		if let Some(reference) = &self.saved_topology {
+			next.saved_topology = Some(reference.clone());
 		}
 		match &self.trigger {
 			Some(TriggerChoice::Set(trigger)) => next.trigger = Some(trigger.clone()),

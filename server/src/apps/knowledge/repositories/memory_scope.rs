@@ -135,18 +135,16 @@ impl Scope<'_, '_> {
 			.fetch_one(&mut **self.lease.tx())
 			.await?;
 			if reader.thread_id != bank.thread {
-				if super::sharing::get(&mut **self.lease.tx(), &bank.tenant)
-					.await?
-					.0 != SharingScope::TenantAgent
-				{
-					return Err(aidash_application::Error::Forbidden);
-				}
+				let owner =
+					super::sharing::foreign_owner(&mut **self.lease.tx(), &reader, &bank.tenant)
+						.await?
+						.ok_or(aidash_application::Error::Forbidden)?;
 				let mut allowed = Vec::new();
 				for unit in units {
-					if super::sharing::agent_unit(
+					if super::sharing::owned_unit(
 						self.lease,
 						&unit,
-						&reader.agent_id,
+						&owner,
 						self.models.policy.bounds.max_graph_visits,
 					)
 					.await?

@@ -679,6 +679,7 @@ mod duty_templates {
 
 	fn template() -> Template {
 		let duty = Definition {
+			saved_topology: None,
 			task_model: None,
 			title: "GitHub CI duty".into(),
 			mission: "Fix failing CI runs.".into(),

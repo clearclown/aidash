@@ -1,7 +1,7 @@
 //! Duty runs use the Node Scratch Space even while another Run is waiting.
 use super::*;
+use aidash_domain::{RunPhase, nodes::NodeAddress};
 use aidash_server::apps::workspaces::services::duties::pass;
-use aidash_server::domain::{ReadyState, RecoveryState, ResumeState, RunState, WaitingState};
 use chrono::{Duration as Span, Utc};
 
 /// The execution of `task`.
@@ -22,6 +22,10 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 	// Arrange: a Duty's tick started a Task, whose execution sleeps in
 	// `task_wait` (as the harness leaves it).
 	let c = capability_fixture.await;
+	let node = NodeAddress::derived(c.f.config.deployment.as_str(), "acme");
+	let mut policy = serde_json::from_value(c.policy.clone()).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &node);
+	common::replace_policy(&c.f.store, "acme", json!(policy)).await;
 	let origin =
 		c.f.store
 			.task(&TEST_FIXTURE, c.task)
@@ -36,6 +40,7 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 		json!({
 			"title": "CI watcher",
 			"mission": "Report what CI says.",
+			"procedure":"Read the latest CI result.",
 			"agent": {"id": "research", "version": "1.1.0"},
 			"trigger": {"kind": "interval", "every_seconds": 3600},
 		}),
@@ -55,19 +60,33 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 	let first = pass(&c.f, Utc::now()).await.unwrap();
 	assert_eq!(first.started.len(), 1, "{first:?}");
 	let asleep = execution(&c, first.started[0]).await;
-	let state = json!(RunState::Waiting(Box::new(WaitingState::TaskWait {
-		wake_at: Utc::now() + Span::days(7),
-		cursor: 0,
-		resume: ResumeState::Ready(ReadyState {}),
-	})));
-	sqlx::query("UPDATE task_executions SET phase = 'WAITING', pending = $2 WHERE id = $1")
-		.bind(asleep)
-		.bind(
-			json!({"state_version": 1, "data": state["data"], "recovery": RecoveryState::default()}),
-		)
-		.execute(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let root = c.f.store.run(&TEST_FIXTURE, asleep).await.unwrap();
+	assert_eq!(root.agent_id, aidash_domain::tool::conductor::ID);
+	assert_eq!(root.phase(), RunPhase::Waiting);
+	assert_eq!(root.step, 0);
+	assert_ne!(root.thread_id, origin);
+	let task =
+		c.f.store
+			.task(&TEST_FIXTURE, first.started[0])
+			.await
+			.unwrap();
+	assert_eq!(task.goal.as_deref(), Some("Read the latest CI result."));
+	let child = root
+		.recovery
+		.handoff_task
+		.expect("host handed the procedure to the Entry Point");
+	let child_run =
+		c.f.store
+			.run(&TEST_FIXTURE, execution(&c, child).await)
+			.await
+			.unwrap();
+	assert_eq!(child_run.agent_id, "research");
+	let delegated = c.f.store.task(&TEST_FIXTURE, child).await.unwrap();
+	assert!(
+		delegated
+			.description
+			.contains("Goal: Read the latest CI result.")
+	);
 	// Act: the Duty is run again while its Task sleeps.
 	let (status, second) = request(
 		&c.app,
@@ -105,7 +124,26 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 		};
 		leased.push(run.id);
 	}
-	assert!(leased.contains(&next), "{leased:?}");
-	assert!(!leased.contains(&asleep), "{leased:?}");
+	let second_root = c.f.store.run(&TEST_FIXTURE, next).await.unwrap();
+	assert_ne!(second_root.thread_id, root.thread_id);
+	let participant = execution(&c, second_root.recovery.handoff_task.unwrap()).await;
+	assert!(leased.contains(&participant), "{leased:?}");
+	let (status, board) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/nodes/{}/kanban", node.node),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	let stack = board["duty_stacks"][id.to_string()].as_array().unwrap();
+	assert_eq!(stack.len(), 2);
+	assert!(
+		stack
+			.iter()
+			.all(|c| c["conducted"] == true && c["column"] == "doing")
+	);
+	assert!(leased.contains(&child_run.id), "{leased:?}");
 	c.close().await;
 }

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 struct Candidate {
+	duty_id: Option<Uuid>,
 	id: Uuid,
 	title: String,
 	created_by: String,
@@ -19,6 +20,7 @@ struct Candidate {
 	has_team: bool,
 }
 crate::native_record!(Candidate {
+	duty_id,
 	id,
 	title,
 	created_by,
@@ -37,42 +39,11 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 		let page = board.page_mut(column);
 		let mut before = column.cursor(cursors);
 		'scan: loop {
-			let mut q = Query::select();
-			q.columns(
-				[
-					"id",
-					"title",
-					"created_by",
-					"card_number",
-					"created_at",
-					"closed_at",
-					"conducted",
-				]
-				.map(Alias::new),
-			)
-			.expr_as(root_has_team(), Alias::new("has_team"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
-			.and_where(Expr::col("node").eq(node.as_str()))
-			.and_where(Expr::col("deleted_at").is_null())
-			.and_where(Expr::col("archived_at").is_null())
-			.and_where(column_candidates(column))
-			.and_where(
-				Expr::col("conducted")
-					.eq(false)
-					.or(Expr::col("node_readable").eq(true))
-					.or(Expr::col("created_by").eq(access.identity.subject.as_str())),
-			)
-			.and_where(
-				Expr::col("id").not_in_subquery(
-					Query::select()
-						.column(Alias::new("thread_id"))
-						.from(Alias::new("subnodes"))
-						.to_owned(),
-				),
-			)
-			.order_by(Alias::new("card_number"), Order::Desc)
-			.limit(CARD_WINDOW as u64 + 1);
+			let mut q = candidates(access, &node);
+			q.and_where(card_duty().is_null())
+				.and_where(column_candidates(column))
+				.order_by(Alias::new("card_number"), Order::Desc)
+				.limit(CARD_WINDOW as u64 + 1);
 			if let Some(n) = before {
 				q.and_where(Expr::col("card_number").lt(Expr::value(n)));
 			}
@@ -100,7 +71,82 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 			}
 		}
 	}
+	let mut q = candidates(access, &node);
+	q.and_where(card_duty().is_not_null())
+		.order_by(Alias::new("closed_at"), Order::Desc)
+		.order_by(Alias::new("card_number"), Order::Desc);
+	let rows: Vec<Candidate> = native::query_as(&q.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let mut ended = BTreeMap::<Uuid, usize>::new();
+	for row in rows {
+		let Some(duty) = row.duty_id else { continue };
+		if row.closed_at.is_some() && ended.get(&duty) == Some(&5) {
+			continue;
+		}
+		if access.allowed(row.id, "thread.read").await?
+			&& let Some(card) = card(access, row, DateTime::<Utc>::MIN_UTC).await?
+		{
+			if card.column == Column::Ended {
+				*ended.entry(duty).or_default() += 1;
+			}
+			board.duty_stacks.entry(duty).or_default().push(card);
+		}
+	}
 	Ok(board)
+}
+
+fn card_duty() -> reinhardt::query::SimpleExpr {
+	Expr::subquery(
+		Query::select()
+			.column(Alias::new("duty_id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("thread_id").equals((Alias::new("threads"), Alias::new("id"))))
+			.and_where(Expr::col("parent_id").is_null())
+			.and_where(Expr::col((Alias::new("threads"), Alias::new("conducted"))).eq(true))
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.order_by(Alias::new("id"), Order::Desc)
+			.limit(1)
+			.to_owned(),
+	)
+}
+
+fn candidates(access: &Access, node: &NodeName) -> reinhardt::query::SelectStatement {
+	let mut q = Query::select();
+	q.columns(
+		[
+			"id",
+			"title",
+			"created_by",
+			"card_number",
+			"created_at",
+			"closed_at",
+			"conducted",
+		]
+		.map(Alias::new),
+	)
+	.expr_as(root_has_team(), Alias::new("has_team"))
+	.expr_as(card_duty(), Alias::new("duty_id"))
+	.from(Alias::new("threads"))
+	.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+	.and_where(Expr::col("node").eq(node.as_str()))
+	.and_where(Expr::col("deleted_at").is_null())
+	.and_where(Expr::col("archived_at").is_null())
+	.and_where(
+		Expr::col("conducted")
+			.eq(false)
+			.or(Expr::col("node_readable").eq(true))
+			.or(Expr::col("created_by").eq(access.identity.subject.as_str())),
+	)
+	.and_where(
+		Expr::col("id").not_in_subquery(
+			Query::select()
+				.column(Alias::new("thread_id"))
+				.from(Alias::new("subnodes"))
+				.to_owned(),
+		),
+	);
+	q
 }
 
 // The Conductor stage supplies the team for the latest Root Task here.

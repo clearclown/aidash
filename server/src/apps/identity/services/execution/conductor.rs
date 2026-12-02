@@ -258,7 +258,44 @@ async fn check(
 	Ok((violations, team))
 }
 
-async fn approved_document(access: &mut Access, reference: &EntityRef) -> Result<Topology> {
+/// Build the fixed one-Agent team from the caller's currently usable bindings.
+pub(crate) async fn agent_document(
+	access: &mut Access,
+	f: &Federation,
+	agent: &EntityRef,
+	selection: Option<&TaskModel>,
+	reason: &str,
+) -> Result<Topology> {
+	let entry = catalog::entry(access, agent, "agent.execute").await?;
+	if entry.kind != "agent" {
+		return Err(Error::Invalid("Expected an Agent.".into()));
+	}
+	let snapshot = bindings::snapshot_mode(
+		&mut access.tx,
+		&access.node_id,
+		&entry,
+		false,
+		false,
+		f.store.provider_credentials.is_some(),
+		None,
+	)
+	.await?;
+	let config = AgentConfig::from_snapshot(&snapshot)?;
+	let usable = usable_tool_bindings(access, &snapshot, &config).await?;
+	let allowance = binding_authority(&usable, &config)?;
+	let model = selection.map(|s| format!("{}@{}", s.model.id, s.model.version));
+	Ok(serde_json::from_value(json!({
+		"participants":[{"id":"worker","agent":format!("{}@{}",agent.id,agent.version),"role":reason,
+			"model":model,"tools":allowance.tools,"secrets":allowance.secrets,"why":reason}],
+		"shape":{"one":"worker","why":reason},"threads":[],
+		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":reason
+	}))?)
+}
+
+pub(crate) async fn approved_document(
+	access: &mut Access,
+	reference: &EntityRef,
+) -> Result<Topology> {
 	let entry = catalog::entry(access, reference, "registry.read").await?;
 	if entry.kind != "topology" {
 		return Err(Error::Invalid("Choose a saved Topology version.".into()));
@@ -420,32 +457,7 @@ async fn invoke(
 		if let Some(reference) = selected {
 			let reference = serde_json::from_value(reference)?;
 			let document = approved_document(access, &reference).await?;
-			let apply_key = format!("{key}:apply");
-			let handoff_key = format!("{key}:handoff");
-			let applied = team_operation(
-				access,
-				f,
-				run,
-				&task,
-				"topology_apply",
-				json!({"document":serde_json::to_string(&document)?}),
-				&apply_key,
-			)
-			.await?;
-			if applied.get("revision").is_none() {
-				return Err(Error::Refused(applied.to_string()));
-			}
-			let instruction = format!("{}\n\nGoal: {}", task.description, goal);
-			let mut output = team_operation(
-				access,
-				f,
-				run,
-				&task,
-				"work_handoff",
-				json!({"instruction":instruction}),
-				&handoff_key,
-			)
-			.await?;
+			let mut output = handoff_document(access, f, run, &task, &document, goal, key).await?;
 			output["goal"] = json!(detail.goal);
 			return Ok(output);
 		}
@@ -457,6 +469,44 @@ async fn invoke(
 		));
 	}
 	team_operation(access, f, run, &task, op, input, key).await
+}
+
+pub(crate) async fn handoff_document(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	task: &aidash_domain::Task,
+	document: &Topology,
+	goal: &str,
+	key: &str,
+) -> Result<Value> {
+	let apply_key = format!("{key}:apply");
+	let handoff_key = format!("{key}:handoff");
+	let applied = team_operation(
+		access,
+		f,
+		run,
+		task,
+		"topology_apply",
+		json!({"document":serde_json::to_string(&document)?}),
+		&apply_key,
+	)
+	.await?;
+	if applied.get("revision").is_none() {
+		return Err(Error::Refused(applied.to_string()));
+	}
+	let instruction = format!("{}\n\nGoal: {}", task.description, goal);
+	let output = team_operation(
+		access,
+		f,
+		run,
+		task,
+		"work_handoff",
+		json!({"instruction":instruction}),
+		&handoff_key,
+	)
+	.await?;
+	Ok(output)
 }
 
 async fn team_operation(

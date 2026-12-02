@@ -243,7 +243,7 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 		let Some(unit) = units::load(lease, read.try_get("unit_id")?, false).await? else {
 			if builtin {
 				if let Some(references) = references {
-					check_retained_bank(lease, &binding.bank, &references.bank).await?;
+					check_retained_bank(lease, &binding.bank, &references, &metadata).await?;
 					evidence
 						.entry(references.bank.thread)
 						.or_default()
@@ -321,16 +321,32 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 	Ok(())
 }
 
-async fn check_retained_bank(lease: &mut Lease<'_>, bound: &Bank, source: &Bank) -> Result<()> {
-	if bound.tenant != source.tenant
-		|| (source.thread != bound.thread
-			&& super::sharing::get(&mut **lease.tx(), &source.tenant)
-				.await?
-				.0 != aidash_domain::memory::SharingScope::TenantAgent)
-	{
+async fn check_retained_bank(
+	lease: &mut Lease<'_>,
+	bound: &Bank,
+	source: &ReadSources,
+	run: &RunMetadata,
+) -> Result<()> {
+	if bound.tenant != source.bank.tenant {
 		return Err(Error::Forbidden);
 	}
-	units::authorize(lease, source, "memory.read").await
+	if bound.thread != source.bank.thread {
+		let owner = super::sharing::foreign_owner(&mut **lease.tx(), run, &bound.tenant)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		if source.evidence.is_empty() {
+			return Err(Error::Forbidden);
+		}
+		for leaf in &source.evidence {
+			let Evidence::JournalRange { run_id, .. } = leaf else {
+				return Err(Error::Forbidden);
+			};
+			if !owner.owns_run(lease, *run_id).await? {
+				return Err(Error::Forbidden);
+			}
+		}
+	}
+	units::authorize(lease, &source.bank, "memory.read").await
 }
 
 /// Whether a built-in Run may still read a Unit from another Thread: the
@@ -343,11 +359,13 @@ async fn foreign_read_allowed(
 	tenant: &str,
 	max_visits: usize,
 ) -> Result<bool> {
-	Ok(unit.bank.tenant == tenant
-		&& super::sharing::get(&mut **lease.tx(), &unit.bank.tenant)
-			.await?
-			.0 == aidash_domain::memory::SharingScope::TenantAgent
-		&& super::sharing::agent_unit(lease, unit, &run.agent_id, max_visits).await?)
+	if unit.bank.tenant != tenant {
+		return Ok(false);
+	}
+	let Some(owner) = super::sharing::foreign_owner(&mut **lease.tx(), run, tenant).await? else {
+		return Ok(false);
+	};
+	super::sharing::owned_unit(lease, unit, &owner, max_visits).await
 }
 
 pub(crate) async fn visible(lease: &mut Lease<'_>, run_id: Uuid) -> Result<bool> {
@@ -497,7 +515,7 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 				if builtin {
 					if let Some(references) = references {
 						if let Err(error) =
-							check_retained_bank(lease, &binding.bank, &references.bank).await
+							check_retained_bank(lease, &binding.bank, &references, &run).await
 						{
 							return source(error);
 						}

@@ -720,9 +720,13 @@ pub(crate) async fn run_recall(
 	if !reflect
 		&& binding.provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
 		&& binding.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
-		&& super::super::repositories::sharing::get(&mut **lease.tx(), &binding.bank.tenant)
-			.await?
-			.0 == SharingScope::TenantAgent
+		&& super::super::repositories::sharing::foreign_owner(
+			&mut **lease.tx(),
+			&run.metadata(),
+			&binding.bank.tenant,
+		)
+		.await?
+		.is_some()
 	{
 		return run_shared_recall(store, lease, run, &query, key, None).await;
 	}
@@ -797,9 +801,13 @@ async fn run_shared_recall(
 	let binding = super::super::repositories::bindings::for_run(store, lease, run)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	let scope = super::super::repositories::sharing::get(&mut **lease.tx(), &binding.bank.tenant)
-		.await?
-		.0;
+	let metadata = run.metadata();
+	let owner = super::super::repositories::sharing::foreign_owner(
+		&mut **lease.tx(),
+		&metadata,
+		&binding.bank.tenant,
+	)
+	.await?;
 	let start_result_limit = if start_keywords.is_some() {
 		policy(lease, &binding.bank.tenant, &binding.provider)
 			.await?
@@ -810,37 +818,48 @@ async fn run_shared_recall(
 		0
 	};
 	let mut banks = vec![binding.bank.clone()];
-	if scope == SharingScope::TenantAgent {
-		let rows = native::query(
-			&Query::select()
-				.columns(
-					["home", "tenant", "thread_id", "participant_id"]
-						.map(|name| (Alias::new("b"), Alias::new(name))),
-				)
-				.from_as(Alias::new("memory_banks"), Alias::new("b"))
-				.inner_join(
-					Alias::new("memory_bank_settings"),
-					Expr::col(("memory_bank_settings", "bank_id")).equals(("b", "id")),
-				)
-				.and_where(Expr::col(("b", "tenant")).eq(binding.bank.tenant.as_str()))
-				.and_where(Expr::col(("b", "thread_id")).ne(Expr::value(run.thread_id)))
-				.and_where(
-					Expr::col(("memory_bank_settings", "provider_id"))
-						.eq(aidash_domain::registry::bindings::memory_defaults::MEMORY_ID),
-				)
-				.and_where(
-					Expr::col(("memory_bank_settings", "provider_version"))
-						.eq(aidash_domain::registry::bindings::memory_defaults::VERSION),
-				)
-				.order_by(
-					(Alias::new("b"), Alias::new("id")),
-					reinhardt::query::Order::Asc,
-				)
-				.limit(257)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(&mut **lease.tx())
-		.await?;
+	if let Some(owner) = owner {
+		let mut banks_query = Query::select();
+		banks_query
+			.columns(
+				["home", "tenant", "thread_id", "participant_id"]
+					.map(|name| (Alias::new("b"), Alias::new(name))),
+			)
+			.from_as(Alias::new("memory_banks"), Alias::new("b"))
+			.inner_join(
+				Alias::new("memory_bank_settings"),
+				Expr::col(("memory_bank_settings", "bank_id")).equals(("b", "id")),
+			)
+			.and_where(Expr::col(("b", "tenant")).eq(binding.bank.tenant.as_str()))
+			.and_where(Expr::col(("b", "thread_id")).ne(Expr::value(run.thread_id)))
+			.and_where(
+				Expr::col(("memory_bank_settings", "provider_id"))
+					.eq(aidash_domain::registry::bindings::memory_defaults::MEMORY_ID),
+			)
+			.and_where(
+				Expr::col(("memory_bank_settings", "provider_version"))
+					.eq(aidash_domain::registry::bindings::memory_defaults::VERSION),
+			)
+			.order_by(
+				(Alias::new("b"), Alias::new("id")),
+				reinhardt::query::Order::Asc,
+			)
+			.limit(257);
+		if let super::super::repositories::sharing::MemoryOwner::Duty(duty) = owner {
+			banks_query.and_where(
+				Expr::col(("b", "thread_id")).in_subquery(
+					Query::select()
+						.column(Alias::new("thread_id"))
+						.from(Alias::new("tasks"))
+						.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+						.and_where(Expr::col("tenant").eq(binding.bank.tenant.as_str()))
+						.to_owned(),
+				),
+			);
+		}
+		let rows = native::query(&banks_query.to_string(PostgresQueryBuilder))
+			.fetch_all(&mut **lease.tx())
+			.await?;
 		if rows.len() > 256 {
 			return Err(Error::Invalid(
 				"Tenant memory exceeds the 256-bank recall bound".into(),
@@ -996,29 +1015,35 @@ async fn hydrate_unit(
 		));
 	};
 	let foreign = bank != &binding.bank;
-	if foreign {
-		if bank.tenant != binding.bank.tenant
-			|| bank.thread == run.thread_id
-			|| super::super::repositories::sharing::get(&mut **lease.tx(), &bank.tenant)
-				.await?
-				.0 != SharingScope::TenantAgent
-		{
+	let metadata = run.metadata();
+	let owner = if foreign {
+		if bank.tenant != binding.bank.tenant || bank.thread == run.thread_id {
 			return Err(Error::Forbidden);
 		}
+		let owner = super::super::repositories::sharing::foreign_owner(
+			&mut **lease.tx(),
+			&metadata,
+			&bank.tenant,
+		)
+		.await?
+		.ok_or(Error::Forbidden)?;
 		scope(store, lease, bank, "memory.read").await?;
 		bank_provider(lease, bank, &binding.provider).await?;
-	}
+		Some(owner)
+	} else {
+		None
+	};
 	let unit = units::load(lease, *id, false)
 		.await?
 		.ok_or(Error::Forbidden)?;
 	if unit.bank != *bank || unit.revision != *revision || !unit.visible() {
 		return Err(Error::Conflict("initial memory changed".into()));
 	}
-	if foreign
-		&& !super::super::repositories::sharing::agent_unit(
+	if let Some(owner) = owner
+		&& !super::super::repositories::sharing::owned_unit(
 			lease,
 			&unit,
-			&run.agent_id,
+			&owner,
 			policy.bounds.max_graph_visits,
 		)
 		.await?

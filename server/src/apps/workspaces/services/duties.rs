@@ -190,6 +190,15 @@ impl DutyScope for Adapter<'_> {
 		}
 		Ok(true)
 	}
+	async fn require_topology(&mut self, reference: &EntityRef) -> aidash_application::Result<()> {
+		let document =
+			crate::authorization::execution::conductor::approved_document(self.access, reference)
+				.await?;
+		if document.participants.iter().any(|p| matches!(p, aidash_domain::topology::Participant::Agent {agent,..} if agent.rsplit_once('@').is_some_and(|(id,_)| aidash_domain::identity::tenant_administration::duty_agent_refusal("",Some(id)).is_some()))) {
+			return Err(aidash_application::Error::Invalid("The Tenant Configurator cannot staff a Duty.".into()));
+		}
+		Ok(())
+	}
 	async fn require_agent(
 		&mut self,
 		agent: &EntityRef,
@@ -740,7 +749,38 @@ pub(crate) async fn start_with(
 	key: (DateTime<Utc>, &str),
 	(title, description): (String, String),
 ) -> Result<Uuid> {
-	let thread = duty.thread_id;
+	use crate::authorization::{
+		catalog,
+		execution::{self, conductor},
+	};
+	use aidash_application::threads::mutations::{self, ConductedAdmission};
+	use aidash_domain::run_state::WaitingState;
+	let access = lease.access_mut();
+	access.require_thread(duty.thread_id, "thread.read").await?;
+	let place = Adapter {
+		access,
+		store: &f.store,
+		scratch_policy: &f.config.scratch_policy,
+		now: Utc::now(),
+	}
+	.thread_place(duty.thread_id)
+	.await?;
+	if place.deleted_at.is_some() {
+		return Err(Error::NotFound("Duty Thread".into()));
+	}
+	let node = aidash_domain::nodes::NodeName::parse(&place.node)?;
+	let mut scope = crate::bootstrap::thread_mutations(access, &f.store);
+	scope.scratch_policy = Some(&f.config.scratch_policy);
+	scope.requested_scratch = Some(place.scratch_space_id);
+	let card = mutations::create(
+		&mut scope,
+		tick_key(duty.id, key.0, key.1),
+		&title,
+		Some(&node),
+	)
+	.await?;
+	mutations::message(&mut scope, card.id, &description, Uuid::new_v4()).await?;
+	let thread = card.id;
 	let definition = &duty.definition;
 	// "Run now" is an ordinary Run of the person who clicked it, in their own
 	// mode; only a Task the Duty started carries the Duty's. The Duty's mode
@@ -766,26 +806,118 @@ pub(crate) async fn start_with(
 		)
 		.await?;
 	}
-	let (_, task) = crate::apps::execution::capabilities::services::endpoints::start_in_thread(
-		f,
-		lease.access_mut(),
-		(thread, definition.agent.id.clone()),
-		crate::apps::execution::capabilities::serializers::contracts::Enqueue {
-			idempotency_key: tick_key(duty.id, key.0, &format!("{}:run", key.1)),
-			task_model: definition.task_model.clone(),
-			agent_version: definition.agent.version.clone(),
-			title,
-			description,
-			read_pages: vec![],
-		},
-		Some(if scheduled {
-			DutyTaskStart::Automatic(duty.id)
-		} else {
-			DutyTaskStart::Manual(duty.id)
-		}),
+	let access = lease.access_mut();
+	let document = match &definition.saved_topology {
+		Some(reference) => conductor::approved_document(access, reference).await?,
+		None => {
+			conductor::agent_document(
+				access,
+				f,
+				&definition.agent,
+				definition.task_model.as_ref(),
+				"This Agent is registered to carry out the Duty.",
+			)
+			.await?
+		}
+	};
+	let model = crate::apps::identity::repositories::conductor_model::read(
+		&mut **access.tx,
+		&access.identity.tenant,
 	)
+	.await?
+	.or_else(|| definition.task_model.clone());
+	let model = if let Some(model) = model {
+		model
+	} else {
+		let agent = catalog::entry(access, &definition.agent, "agent.execute").await?;
+		let model = serde_json::from_value::<Option<EntityRef>>(agent.config["model"].clone())?
+			.ok_or(aidash_domain::TaskModelRefusal::TaskModelRequired)?;
+		aidash_domain::TaskModel {
+			model,
+			reasoning_effort: None,
+		}
+	};
+	// The procedure is retained in full in the request even when it exceeds the Goal limit.
+	let procedure = definition.procedure.trim();
+	let goal = definition
+		.goal
+		.as_deref()
+		.unwrap_or(if procedure.is_empty() {
+			&definition.mission
+		} else {
+			procedure
+		});
+	let goal = if goal.chars().count() > 4000 {
+		"Complete the Duty's mission and follow every step of its procedure."
+	} else {
+		goal
+	};
+	let task_request = format!("{}\n\nProcedure: {}", description, definition.procedure);
+	access.require_thread(thread, "task.create").await?;
+	let creator = access.identity.subject.clone();
+	let task = f
+		.store
+		.create_task_with_duty_in(
+			&mut access.tx,
+			thread,
+			&aidash_domain::NewTask {
+				task_model: Some(model),
+				title,
+				description: task_request,
+				goal: Some(goal.into()),
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: None,
+			},
+			&creator,
+			None,
+			Some(if scheduled {
+				DutyTaskStart::Automatic(duty.id)
+			} else {
+				DutyTaskStart::Manual(duty.id)
+			}),
+		)
+		.await?;
+	// Webhook text is event data. Only a person can ask for @Card references.
+	crate::bootstrap::thread_mutations(access, &f.store)
+		.seal_root(&card, "")
+		.await?;
+	let agent = EntityRef {
+		id: aidash_domain::tool::conductor::ID.into(),
+		version: aidash_domain::tool::conductor::VERSION.into(),
+	};
+	execution::delegate_in(f, access, task.id, &agent).await?;
+	let mut run =
+		crate::apps::execution::capabilities::services::endpoints::run_of_task(access, task.id)
+			.await?;
+	let handoff =
+		conductor::handoff_document(access, f, &run, &task, &document, goal, &thread.to_string())
+			.await?;
+	run.recovery.handoff_task = Some(serde_json::from_value(handoff["task_id"].clone())?);
+	run.suspend(|resume| WaitingState::TaskWait {
+		wake_at: Utc::now() + Duration::hours(1),
+		cursor: 0,
+		resume,
+	})?;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let changed = crate::database::native::query(
+		&Query::update()
+			.table(Alias::new("task_executions"))
+			.value(Alias::new("phase"), "WAITING")
+			.value(Alias::new("pending"), run.stored_pending()?)
+			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+			.and_where(Expr::col("id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("revision").eq(run.revision))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
 	.await?;
-	task.ok_or_else(|| Error::Conflict("this tick already started".into()))
+	if changed.rows_affected() != 1 {
+		return Err(Error::Conflict("Duty Run changed".into()));
+	}
+	Ok(task.id)
 }
 
 /// "Run now": an ordinary Run of the Duty as the person who clicked it,
@@ -820,7 +952,8 @@ async fn run_now(f: &Federation, identity: &SubjectIdentity, id: Uuid) -> Result
 			},
 		)
 		.await?;
-		Ok(json!({"task_id": task, "thread_id": duty.thread_id}))
+		let card = super::super::repositories::goals::task(&mut **lease.tx(), task, false).await?;
+		Ok(json!({"task_id":task,"thread_id":card.thread_id}))
 	}
 	.await;
 	let value = lease.finish(result).await?;
@@ -1515,6 +1648,7 @@ pub async fn agent_tool(
 					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
 				refuse_configurator_duty(&run.agent_id, input.agent.as_ref())?;
 				let definition = Definition {
+					saved_topology: input.saved_topology,
 					task_model: input.task_model,
 					title: input.title,
 					mission: input.mission,
@@ -1561,6 +1695,7 @@ pub async fn agent_tool(
 					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
 				own(&scope.load(input.duty_id).await?)?;
 				let patch = Patch {
+					saved_topology: input.saved_topology,
 					task_model: input.task_model,
 					title: input.title,
 					mission: input.mission,

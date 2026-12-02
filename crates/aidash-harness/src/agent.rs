@@ -3843,7 +3843,7 @@ connection: None,
 						let mut returned = None;
 						if let Some(child) = run.recovery.handoff_task {
 							let latest = events.last().map_or(cursor, |e| e.generation);
-							events.retain(|event| event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
+							events.retain(|event| event.duty_event.is_some() || event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
 							let person_input = inputs.iter().any(|msg| msg.seq > observed && !msg.is_data);
 							if !person_input && events.is_empty() {
 								if let ResumeState::ToolCall(state) = &mut resume {
@@ -3854,7 +3854,7 @@ connection: None,
 								store.save_run(run,token,"execution.waiting_for_handoff").await?;
 								return Ok(());
 							}
-							if !events.is_empty() {
+							if events.iter().any(|event| event.task_id == child && event.duty_event.is_none()) {
 								returned = home.handoff_answer(child).await?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
 							}
 							run.recovery.handoff_task = None;
@@ -3913,6 +3913,10 @@ connection: None,
 							// Tasks nobody will run, so the model can hand them over or let them go.
 							if !unassigned_tasks.is_empty() { result["unassigned_tasks"] = json!(unassigned_tasks); }
 							state.wait_result = Some(result);
+						} else if matches!(resume, ResumeState::Ready(_)) && !changes.is_empty() {
+							run.context.push(ContextEvent::Evidence {
+								items: vec![aidash_domain::context::EvidenceItem::new("thread_events", None, false, json!(changes))],
+							});
 						}
 						run.recovery.home_poll.observe(true);
 						resume.into_state()

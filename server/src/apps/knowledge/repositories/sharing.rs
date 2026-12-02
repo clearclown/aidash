@@ -103,12 +103,77 @@ pub(crate) async fn set(
 	Ok(revision)
 }
 
+/// The immutable Duty attribution on Tasks also covers participant Subnodes
+/// and Duties registered before conducted Threads existed.
+pub(crate) async fn task_duty(
+	tx: &mut dyn TransactionExecutor,
+	task: uuid::Uuid,
+) -> Result<Option<uuid::Uuid>> {
+	native::query_scalar(
+		&Query::select()
+			.column(Alias::new("duty_id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(tx)
+	.await
+}
+
+pub(crate) enum MemoryOwner<'a> {
+	Duty(uuid::Uuid),
+	Agent(&'a str),
+}
+
+pub(crate) async fn foreign_owner<'a>(
+	tx: &mut dyn TransactionExecutor,
+	run: &'a aidash_domain::RunMetadata,
+	tenant: &str,
+) -> Result<Option<MemoryOwner<'a>>> {
+	if let Some(duty) = task_duty(tx, run.task_id).await? {
+		return Ok(Some(MemoryOwner::Duty(duty)));
+	}
+	Ok((get(tx, tenant).await?.0 == SharingScope::TenantAgent)
+		.then_some(MemoryOwner::Agent(&run.agent_id)))
+}
+
+impl MemoryOwner<'_> {
+	pub(crate) async fn owns_run(
+		&self,
+		lease: &mut super::access::Lease<'_>,
+		run: uuid::Uuid,
+	) -> Result<bool> {
+		let row = native::query(
+			&Query::select()
+				.columns([
+					(Alias::new("task_executions"), Alias::new("agent_id")),
+					(Alias::new("tasks"), Alias::new("duty_id")),
+				])
+				.from(Alias::new("task_executions"))
+				.inner_join(
+					Alias::new("tasks"),
+					Expr::col(("task_executions", "task_id")).equals(("tasks", "id")),
+				)
+				.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **lease.tx())
+		.await?;
+		let Some(row) = row else { return Ok(false) };
+		let duty = row.try_get::<Option<uuid::Uuid>>("duty_id")?;
+		Ok(match self {
+			Self::Duty(id) => duty == Some(*id),
+			Self::Agent(agent) => duty.is_none() && row.try_get::<String>("agent_id")? == *agent,
+		})
+	}
+}
+
 /// A cross-Thread Unit belongs to an Agent only if every provenance leaf
 /// names one of its Runs. Derived observations inherit all source leaves.
-pub(crate) async fn agent_unit(
+pub(crate) async fn owned_unit(
 	lease: &mut super::access::Lease<'_>,
 	unit: &aidash_domain::memory::Unit,
-	agent: &str,
+	owner: &MemoryOwner<'_>,
 	bound: usize,
 ) -> Result<bool> {
 	use aidash_domain::memory::Evidence;
@@ -127,17 +192,7 @@ pub(crate) async fn agent_unit(
 		match source {
 			Evidence::JournalRange { run_id, .. } => {
 				has_run = true;
-				let owner: Option<String> = native::query_scalar(
-					&Query::select()
-						.column(Alias::new("agent_id"))
-						.from(Alias::new("task_executions"))
-						.and_where(Expr::col("id").eq(Expr::value(run_id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **lease.tx())
-				.await?;
-				if !SharingScope::TenantAgent.permits(true, false, owner.as_deref() == Some(agent))
-				{
+				if !owner.owns_run(lease, run_id).await? {
 					return Ok(false);
 				}
 			}
@@ -181,6 +236,7 @@ mod tests {
 		let database = database.await;
 		let (store, _, thread) = setup(&database, bounds).await;
 		let mut runs = Vec::new();
+		let mut tasks = Vec::new();
 		for agent in ["a", "other-agent"] {
 			let task = store
 				.create_task(
@@ -258,6 +314,7 @@ mod tests {
 			.unwrap();
 			tx.commit().await.unwrap();
 			runs.push(run);
+			tasks.push(task.id);
 		}
 		let bank = Bank {
 			home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
@@ -304,9 +361,13 @@ mod tests {
 				.unwrap(),
 			1
 		);
-		assert!(agent_unit(&mut lease, &unit, "a", 16).await.unwrap());
 		assert!(
-			!agent_unit(&mut lease, &unit, "other-agent", 16)
+			owned_unit(&mut lease, &unit, &MemoryOwner::Agent("a"), 16)
+				.await
+				.unwrap()
+		);
+		assert!(
+			!owned_unit(&mut lease, &unit, &MemoryOwner::Agent("other-agent"), 16)
 				.await
 				.unwrap()
 		);
@@ -315,7 +376,34 @@ mod tests {
 			from_seq: 1,
 			through_seq: 1,
 		});
-		assert!(!agent_unit(&mut lease, &unit, "a", 16).await.unwrap());
+		assert!(
+			!owned_unit(&mut lease, &unit, &MemoryOwner::Agent("a"), 16)
+				.await
+				.unwrap()
+		);
+		let duty = Uuid::new_v4();
+		for task in tasks {
+			native::query(
+				&Query::update()
+					.table(Alias::new("tasks"))
+					.value(Alias::new("duty_id"), duty)
+					.and_where(Expr::col("id").eq(Expr::value(task)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **lease.tx())
+			.await
+			.unwrap();
+		}
+		assert!(
+			owned_unit(&mut lease, &unit, &MemoryOwner::Duty(duty), 16)
+				.await
+				.unwrap()
+		);
+		assert!(
+			!owned_unit(&mut lease, &unit, &MemoryOwner::Duty(Uuid::new_v4()), 16)
+				.await
+				.unwrap()
+		);
 		lease.finish(Ok(())).await.unwrap();
 	}
 }

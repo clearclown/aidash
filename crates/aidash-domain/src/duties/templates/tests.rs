@@ -18,6 +18,7 @@ fn script(source: &str) -> Script {
 
 fn definition() -> Definition {
 	Definition {
+		saved_topology: None,
 		task_model: None,
 		title: "  GitHub CI duty ".into(),
 		mission: "Fix failing CI runs on main.\nKeep the build green.".into(),
