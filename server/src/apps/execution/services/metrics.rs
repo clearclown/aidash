@@ -153,6 +153,7 @@ async fn sample_outages(pool: Option<crate::database::native::Pool>) {
 				"transport",
 				"runner_disk_full",
 				"runner_unavailable",
+				"version_skew",
 				"startup_timeout",
 				"volume_attach_failed",
 				"volume_mount_failed",

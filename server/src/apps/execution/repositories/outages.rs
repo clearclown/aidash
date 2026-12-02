@@ -212,12 +212,19 @@ impl Gate {
 				});
 			}
 			let open = state.open.as_mut().expect("outage opened");
-			open.members.insert(self.run);
-			if open.attempt == 0
-				|| (ticket.generation == state.generation
-					&& ticket.lease.is_some()
-					&& ticket.lease == open.lease.map(|(id, _)| id))
+			let elected = ticket.generation == state.generation
+				&& ticket.lease.is_some()
+				&& ticket.lease == open.lease.map(|(id, _)| id);
+			// An in-flight first attempt may supply a later Retry-After for the
+			// outage it witnessed. A fenced probe cannot change its successor.
+			if !elected
+				&& (ticket.lease.is_some()
+					|| ticket.generation.checked_add(1) != Some(state.generation))
 			{
+				return None;
+			}
+			open.members.insert(self.run);
+			if open.attempt == 0 || elected {
 				open.attempt = open.attempt.saturating_add(1);
 				open.lease = None;
 				open.reason = reason.to_owned();
@@ -313,6 +320,10 @@ impl PodAdmission for PodGates {
 				code: Code::RunnerUnavailable,
 				..
 			}) => Some("runner_unavailable"),
+			Err(ExecutionPodError::Remote {
+				code: Code::RunnerProtocolMismatch,
+				..
+			}) => Some("version_skew"),
 			_ => None,
 		};
 		if let Some(reason) = runner_failure {
@@ -541,9 +552,6 @@ pub(crate) async fn list(
 	Ok(outages)
 }
 
-#[cfg(test)]
-mod tests;
-
 #[async_trait::async_trait]
 impl aidash_application::ports::decision::ApprovalRecovery for Gate {
 	async fn judge(
@@ -570,3 +578,65 @@ impl aidash_application::ports::decision::ApprovalRecovery for Gate {
 		result
 	}
 }
+
+/// Release a paused or cancelled Run in the same transaction as the control
+/// decision. Lock matching dependencies in stable order across cascades.
+pub(super) async fn detach(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: Uuid,
+) -> Result<()> {
+	use reinhardt::query::{Expr, LockType, Order, SimpleExpr};
+	let member = serde_json::json!([run]);
+	let sql = Query::select()
+		.columns(["id", "state"].map(Alias::new))
+		.from(Alias::new(DependencyOutage::table_name()))
+		.and_where(SimpleExpr::CustomWithExpr(
+			"((state->'open'->'members') @> ?::jsonb OR (state->'release'->2) @> ?::jsonb)".into(),
+			vec![
+				Expr::value(member.clone()).into(),
+				Expr::value(member).into(),
+			],
+		))
+		.order_by(Alias::new("id"), Order::Asc)
+		.lock(LockType::Update)
+		.to_string(PostgresQueryBuilder);
+	let rows: Vec<(String, serde_json::Value)> = crate::database::native::query_as(&sql)
+		.columns(&["id", "state"])
+		.fetch_all(&mut *tx)
+		.await?;
+	for (id, value) in rows {
+		let mut state: State = serde_json::from_value(value)?;
+		if let Some(open) = &mut state.open {
+			open.members.remove(&run);
+			if let Some(next) = open.members.first().copied() {
+				if open.representative == run {
+					open.representative = next;
+					open.lease = None;
+				}
+			} else {
+				state.open = None;
+				state.generation += 1;
+			}
+		}
+		if let Some((_, _, members)) = &mut state.release {
+			members.remove(&run);
+			if members.is_empty() {
+				state.release = None;
+			}
+		}
+		DependencyOutage::objects()
+			.filter(DependencyOutage::field_id().eq(id))
+			.update_fields_with_conn(
+				&mut *tx,
+				[(
+					DependencyOutage::field_state(),
+					Json(serde_json::to_value(state)?),
+				)],
+			)
+			.await?;
+	}
+	Ok(())
+}
+
+#[cfg(test)]
+mod tests;

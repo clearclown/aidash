@@ -3966,6 +3966,9 @@ impl Store {
 		.ok_or_else(|| {
 			Error::Conflict("run is terminal or cancellation is already requested".into())
 		})?;
+		if action != RunControlAction::Resume {
+			super::outages::detach(tx, id).await?;
+		}
 		if action == RunControlAction::Cancel {
 			HumanRequestRecord::close_for_run(tx, id).await?;
 			crate::apps::execution::repositories::live_previews::mark_stopped_for_run(
