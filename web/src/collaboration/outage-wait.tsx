@@ -2,7 +2,11 @@ import { Facts, Hint } from "../components/patterns";
 import type { Run } from "../types";
 import { useI18n } from "../ui";
 
-export function OutageWait({ run }: { run: Pick<Run, "control" | "state"> }) {
+export function OutageWait({
+  run,
+}: {
+  run: Pick<Run, "control" | "state" | "error">;
+}) {
   const { t } = useI18n();
   const state = run.state;
   if (
@@ -17,7 +21,7 @@ export function OutageWait({ run }: { run: Pick<Run, "control" | "state"> }) {
       <p className="text-xs font-medium text-foreground">
         {t("runOutageWait")}: {service}
       </p>
-      <Hint>{t("runOutageWaitHint")}</Hint>
+      <Hint>{run.error || t("runOutageWaitHint")}</Hint>
       <Facts
         items={[
           [t("runOutageWaitSince"), new Date(started_at).toLocaleString()],

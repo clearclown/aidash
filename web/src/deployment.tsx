@@ -9,7 +9,8 @@ import {
   TableRow,
 } from "./components/ui/table";
 import { useQuery } from "@tanstack/react-query";
-import { deploymentStatus } from "./generated/aidash";
+import { dashboardContext, transportGeneration } from "./transport";
+import { deploymentOutages, deploymentStatus } from "./generated/aidash";
 import { Alert, Notice } from "./components/patterns";
 import { Empty, Panel, useI18n, type StatusTone } from "./ui";
 
@@ -45,6 +46,61 @@ function Conditions({
   );
 }
 
+function Outages() {
+  const { t } = useI18n();
+  const query = useQuery({
+    queryKey: ["deployment-outages", dashboardContext(), transportGeneration()],
+    queryFn: ({ signal }) => deploymentOutages({ signal }),
+    refetchInterval: 15000,
+  });
+  return (
+    <Panel title={t("deploymentOutages")}>
+      {query.isError ? (
+        <Alert retry={() => void query.refetch()}>
+          {t("deploymentUnavailable")}
+        </Alert>
+      ) : !query.data ? (
+        <Skeleton className="h-8 w-full" />
+      ) : !query.data.length ? (
+        <Empty />
+      ) : (
+        <Table>
+          <TableHeader>
+            <TableRow>
+              {[
+                "tenant",
+                "deploymentDependency",
+                "deploymentWaitingRuns",
+                "deploymentRepresentative",
+                "runOutageWaitSince",
+                "runOutageWaitNextTry",
+              ].map((key) => (
+                <TableHead key={key}>{t(key)}</TableHead>
+              ))}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {query.data.map((row) => (
+              <TableRow key={row.id}>
+                <TableCell>{row.tenant}</TableCell>
+                <TableCell>
+                  {row.kind} · {row.reason}
+                </TableCell>
+                <TableCell>{row.waiting}</TableCell>
+                <TableCell className="font-mono">
+                  {row.representative}
+                </TableCell>
+                <TableCell>{new Date(row.since).toLocaleString()}</TableCell>
+                <TableCell>{new Date(row.next_try).toLocaleString()}</TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </Panel>
+  );
+}
+
 export function DeploymentPage() {
   const { t } = useI18n();
   const status = useQuery({
@@ -68,7 +124,13 @@ export function DeploymentPage() {
       </div>
     );
   const data = status.data;
-  if (!data.enabled) return <Notice>{t("deploymentDisabled")}</Notice>;
+  if (!data.enabled)
+    return (
+      <>
+        <Notice>{t("deploymentDisabled")}</Notice>
+        <Outages />
+      </>
+    );
   return (
     <div className="grid min-w-0 gap-6">
       <Notice>
@@ -78,6 +140,7 @@ export function DeploymentPage() {
         </span>
         . {t("deploymentReadOnly")}
       </Notice>
+      <Outages />
       <Panel title={t("deploymentReplicas")}>
         {!data.deployments.length ? (
           <Empty />

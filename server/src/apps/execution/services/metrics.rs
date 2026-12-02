@@ -109,7 +109,72 @@ async fn sample_runner(runner: Option<aidash_integrations::runner::RunnerHttp>) 
 	}
 }
 
+async fn sample_outages(pool: Option<crate::database::native::Pool>) {
+	use aidash_application::tenancy::DeploymentScopeReason;
+	use std::collections::BTreeMap;
+	let Some(pool) = pool else {
+		return std::future::pending::<()>().await;
+	};
+	let mut tick = tokio::time::interval(Duration::from_secs(15));
+	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+	loop {
+		tick.tick().await;
+		let Ok(rows) = crate::apps::execution::repositories::outages::list(
+			&pool,
+			DeploymentScopeReason::UsageSampling,
+		)
+		.await
+		else {
+			metrics::gauge!("aidash_outage_sample_available").set(0.0);
+			continue;
+		};
+		metrics::gauge!("aidash_outage_sample_available").set(1.0);
+		let now = chrono::Utc::now();
+		for kind in [
+			"Execution Pod",
+			"Provider",
+			"Runner",
+			"MCP endpoint",
+			"Node",
+			"Decider",
+		] {
+			let mut counts = BTreeMap::new();
+			let mut incidents = 0;
+			let mut oldest = 0;
+			for row in rows.iter().filter(|row| row.kind == kind) {
+				incidents += 1;
+				oldest = oldest.max((now - row.since).num_seconds());
+				*counts.entry(row.reason.as_str()).or_insert(0) += row.waiting;
+			}
+			metrics::gauge!("aidash_outages_open", "kind"=>kind).set(incidents as f64);
+			metrics::gauge!("aidash_outage_oldest_seconds", "kind"=>kind).set(oldest as f64);
+			for reason in [
+				"timeout",
+				"transport",
+				"runner_disk_full",
+				"runner_unavailable",
+				"startup_timeout",
+				"volume_attach_failed",
+				"volume_mount_failed",
+				"image_pull",
+				"crash_loop",
+				"node_lost",
+				"unschedulable",
+				"pod_updating",
+				"pod_unavailable",
+				"rate_limit",
+				"unavailable",
+				"plan_allowance",
+			] {
+				metrics::gauge!("aidash_outage_runs_waiting", "kind"=>kind, "reason"=>reason)
+					.set(*counts.get(reason).unwrap_or(&0) as f64);
+			}
+		}
+	}
+}
+
 pub async fn run(
+	outage_pool: Option<crate::database::native::Pool>,
 	runner: Option<aidash_integrations::runner::RunnerHttp>,
 	shutdown: ShutdownCoordinator,
 	pools: Vec<(&'static str, crate::database::native::Pool)>,
@@ -142,7 +207,8 @@ pub async fn run(
 			.map_err(|error| Error::External(format!("metrics listener: {error}")))
 	};
 	let sampling = sample_runner(runner);
-	tokio::pin!(listener, sampling);
+	let outages = sample_outages(outage_pool);
+	tokio::pin!(listener, sampling, outages);
 	let mut upkeep = tokio::time::interval(Duration::from_secs(30));
 	let mut sample = tokio::time::interval(POOL_SAMPLE);
 	sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -150,6 +216,7 @@ pub async fn run(
 		tokio::select! {
 			_ = upkeep.tick() => { handle.render(); }
 			_ = sample.tick() => sample_pools(&pools),
+			_ = &mut outages => return Ok(()),
 			_ = &mut sampling => return Ok(()),
 			result = &mut listener => return result,
 			_ = stopping.recv() => return Ok(()),

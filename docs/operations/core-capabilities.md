@@ -832,3 +832,16 @@ command cap, rounded down to at least one. It regains a slot every five
 OOM-free minutes. After three OOMs in one hour, review the Space's memory
 setting with its manager. With the Prometheus Operator installed, enable
 `executionAlerts.enabled` for startup and repeated-crash alerts.
+
+Deployment Administrators can open **Deployment → Outages** to see the Tenant,
+dependency, number of waiting Runs, representative and next retry. A normal
+dependency call elects the representative. If it stops responding, its lease
+expires and another Run can take over. Provider recovery admits five callers
+per second while parked Runs return. Each resumed step rechecks its authority.
+
+Use `aidash_outages_open{kind}`, `aidash_outage_runs_waiting{kind,reason}`
+and `aidash_outage_oldest_seconds{kind}` to monitor incidents. Check
+`aidash_outage_sample_available` for the freshness of the database sample.
+With `executionAlerts.enabled`, a shared Outage lasting thirty minutes
+also raises an alert. The metrics carry aggregate counts, and the
+administrator endpoint carries the per-incident details.

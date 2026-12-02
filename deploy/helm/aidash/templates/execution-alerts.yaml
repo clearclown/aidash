@@ -12,6 +12,10 @@ spec:
           expr: aidash_scratch_space_unavailable_seconds > 600 and on(instance, job) aidash_runner_capacity_sample_available == 1
           annotations:
             summary: A Scratch Space has been unavailable for over ten minutes.
+        - alert: AidashOutageOpen
+          expr: aidash_outage_oldest_seconds > 1800 and on(instance, job) aidash_outage_sample_available == 1
+          annotations:
+            summary: A shared dependency has been unavailable for over thirty minutes.
         - alert: AidashRepeatedPodCrashes
           expr: aidash_execution_pod_max_crashes_last_hour >= 3 and on(instance, job) aidash_runner_capacity_sample_available == 1
           annotations:
