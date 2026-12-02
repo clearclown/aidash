@@ -32,7 +32,8 @@ fn reverse(graph: &Graph) -> Graph {
 
 // Iterative Kosaraju: report every cyclic component, and do not blame the
 // acyclic Participants downstream of it. A long chain uses no call stack.
-fn cycles(graph: &Graph, doc: &Topology, c: &mut Check<'_>) {
+fn components(graph: &Graph) -> Vec<Vec<usize>> {
+	let mut groups = vec![];
 	let mut seen = vec![false; graph.len()];
 	let mut order = Vec::new();
 	for root in 0..graph.len() {
@@ -62,6 +63,14 @@ fn cycles(graph: &Graph, doc: &Topology, c: &mut Check<'_>) {
 				stack.extend(&back[v]);
 			}
 		}
+		groups.push(group);
+	}
+	groups
+}
+
+fn cycles(graph: &Graph, doc: &Topology, c: &mut Check<'_>) {
+	for group in components(graph) {
+		let root = group[0];
 		if group.len() > 1 || graph[root].contains(&root) {
 			let names: Vec<_> = group.iter().map(|&i| doc.participants[i].id()).collect();
 			c.error(
@@ -251,6 +260,73 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 		}
 		if carriers[i] && !can_return[i] {
 			c.error(Rule::Carriers,"stranded_carrier",format!("/participants/{i}"),"This carrier cannot return the hand-over. Make it an Exit Point or give it a pass path to one.");
+		}
+	}
+}
+
+/// Downstream vertices (0..n) follow work that must finish to answer an ask.
+/// Upstream vertices (n..2n) trace a held piece backwards along ordinary
+/// passes. A join waits for its upstream holders, and an asker holds its
+/// piece until its downstream work returns. A cycle crossing an ask is a
+/// circular wait, including a wait through intermediate asks or other joins.
+pub(super) fn ask_joins<'a>(
+	doc: &Topology,
+	pass: impl Iterator<Item = [&'a str; 2]>,
+	asks: impl Iterator<Item = ([&'a str; 2], &'a str)>,
+	c: &mut Check<'_>,
+) {
+	let n = doc.participants.len();
+	let ids: BTreeMap<_, _> = doc
+		.participants
+		.iter()
+		.enumerate()
+		.map(|(i, p)| (p.id(), i))
+		.collect();
+	let endpoints = |[x, y]: [&str; 2]| Some((*ids.get(x)?, *ids.get(y)?));
+	let pass: BTreeSet<_> = pass.filter_map(endpoints).collect();
+	let mut forward = vec![vec![]; n];
+	for (a, b) in pass {
+		forward[a].push(b);
+	}
+	let upstream = reverse(&forward);
+	if upstream.iter().all(|parents| parents.len() < 2) {
+		return;
+	}
+	let mut waits = vec![vec![]; 2 * n];
+	for (j, parents) in upstream.iter().enumerate() {
+		for &p in parents {
+			waits[p].push(j);
+			waits[n + j].push(n + p);
+			if parents.len() >= 2 {
+				waits[j].push(n + p);
+			}
+		}
+	}
+	let asks: BTreeSet<_> = asks
+		.filter_map(|(p, path)| endpoints(p).map(|(a, b)| (a, b, path)))
+		.collect();
+	for &(a, b, _) in &asks {
+		waits[a].push(b);
+		waits[n + a].push(b);
+	}
+	let mut component = vec![0; 2 * n];
+	for (i, group) in components(&waits).into_iter().enumerate() {
+		for node in group {
+			component[node] = i;
+		}
+	}
+	for (a, b, path) in asks {
+		if component[n + a] != component[b] {
+			continue;
+		}
+		let downstream = reached(&forward, forward[a].iter().copied());
+		for (j, parents) in upstream.iter().enumerate() {
+			if parents.len() >= 2 && downstream[j] && component[j] == component[b] {
+				let x = doc.participants[a].id();
+				let y = doc.participants[b].id();
+				let join = doc.participants[j].id();
+				c.error(Rule::Carriers,"ask_join_stall",path,format!("{x:?} asks {y:?} while join {join:?} depends on work held by {x:?}. Let {y:?} return its result to {x:?} itself before the join, or remove the ask pair."));
+			}
 		}
 	}
 }

@@ -1,3 +1,4 @@
+mod joins;
 mod shapes;
 mod simulator;
 

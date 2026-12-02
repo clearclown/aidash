@@ -211,7 +211,7 @@ proptest! {
 
 // Exercise decision 26 on relations a future composition can produce.
 // These are simulator fixtures, independent of the supported shape grammar.
-fn flow(
+pub(super) fn flow(
 	names: &[&str],
 	entries: &[&str],
 	exits: &[&str],

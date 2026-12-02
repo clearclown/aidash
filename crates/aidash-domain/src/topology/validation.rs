@@ -83,10 +83,10 @@ pub fn parse(input: &str, host: &Support<'_>) -> Result<Topology, Vec<Violation>
 	let doc = decode(input)?;
 	let mut check = form(&doc, host);
 	if check.errors.is_empty() {
-		compare(&doc, host, &mut check);
-	}
-	if check.errors.is_empty() {
-		structure(&doc, &mut check);
+		let expanded = compare(&doc, host, &mut check);
+		if check.errors.is_empty() {
+			structure(&doc, expanded.as_ref(), &mut check);
+		}
 	}
 	let errors = check.errors;
 	if errors.is_empty() {
@@ -251,8 +251,8 @@ impl Check<'_> {
 /// violations in different stages. Use `parse` for staged admission.
 pub fn validate(doc: &Topology, host: &Support<'_>) -> Vec<Violation> {
 	let mut c = form(doc, host);
-	compare(doc, host, &mut c);
-	structure(doc, &mut c);
+	let expanded = compare(doc, host, &mut c);
+	structure(doc, expanded.as_ref(), &mut c);
 	c.errors
 }
 
@@ -349,7 +349,7 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
 	}
 	c
 }
-fn structure(doc: &Topology, c: &mut Check<'_>) {
+fn structure(doc: &Topology, expanded: Option<&Expansion>, c: &mut Check<'_>) {
 	for (key, points) in [
 		("entry_points", &doc.entry_points),
 		("exit_points", &doc.exit_points),
@@ -374,14 +374,27 @@ fn structure(doc: &Topology, c: &mut Check<'_>) {
 			}
 		}
 	}
+	if let Some(expansion) = expanded {
+		relations::ask_joins(
+			doc,
+			expansion.links.iter().flat_map(|t| t.pass.iter().copied()),
+			expansion
+				.links
+				.iter()
+				.flat_map(|t| t.ask.iter().map(|&pair| (pair, "/shape"))),
+			c,
+		);
+	}
 	relations::check(doc, c);
 }
-fn compare(doc: &Topology, host: &Support<'_>, c: &mut Check<'_>) {
-	if let Some(expansion) = expand(&doc.shape, &c.kinds) {
+fn compare<'a>(doc: &'a Topology, host: &Support<'_>, c: &mut Check<'_>) -> Option<Expansion<'a>> {
+	if let Some(expansion) = expand(&doc.shape, c, "/shape") {
 		expansion.compare(doc, c);
+		return Some(expansion);
 	} else if host.operators.contains(&doc.shape.operator()) {
 		c.error(Rule::Expansion, "no_expansion", "/shape", "This validator cannot expand the named structure yet. Choose a shape with an implemented expansion.");
 	}
+	None
 }
 
 // IDs and explanations identify and describe a Thread; they do not change
@@ -424,7 +437,7 @@ struct Expansion<'a> {
 // Only ring, loop and overlay introduce rule 9 obligations. These base
 // shapes have no declared back pair. All their work pairs go through the
 // ordinary cycle check in rule 5.
-fn expand<'a>(shape: &'a Shape, kinds: &BTreeMap<&str, ParticipantKind>) -> Option<Expansion<'a>> {
+fn expand<'a>(shape: &'a Shape, c: &mut Check<'_>, path: &str) -> Option<Expansion<'a>> {
 	let link = |from: &'a String, to: &'a String| {
 		let members = BTreeSet::from([from, to]);
 		Link {
@@ -447,7 +460,7 @@ fn expand<'a>(shape: &'a Shape, kinds: &BTreeMap<&str, ParticipantKind>) -> Opti
 				.iter()
 				.map(|spoke| {
 					let mut thread = link(&star.hub, spoke);
-					if kinds.get(spoke.as_str()) != Some(&ParticipantKind::Person) {
+					if c.kinds.get(spoke.as_str()) != Some(&ParticipantKind::Person) {
 						thread.ask.insert([star.hub.as_str(), spoke.as_str()]);
 					}
 					thread
@@ -464,7 +477,7 @@ fn expand<'a>(shape: &'a Shape, kinds: &BTreeMap<&str, ParticipantKind>) -> Opti
 				.windows(2)
 				.map(|pair| {
 					let mut thread = link(&pair[0], &pair[1]);
-					if kinds.get(pair[1].as_str()) != Some(&ParticipantKind::Person) {
+					if c.kinds.get(pair[1].as_str()) != Some(&ParticipantKind::Person) {
 						thread.pass.insert([pair[0].as_str(), pair[1].as_str()]);
 					}
 					thread
@@ -476,10 +489,94 @@ fn expand<'a>(shape: &'a Shape, kinds: &BTreeMap<&str, ParticipantKind>) -> Opti
 				exits: chain.last().into_iter().collect(),
 			})
 		}
+		Shape::Series { series: parts, .. }
+		| Shape::Parallel {
+			parallel: parts, ..
+		} => {
+			let mut e = Expansion {
+				links: BTreeSet::new(),
+				entries: BTreeSet::new(),
+				exits: BTreeSet::new(),
+			};
+			let mut members = BTreeSet::new();
+			for (i, part) in parts.iter().enumerate() {
+				let child_path = format!("{path}/{}/{i}", shape.operator().name());
+				let child = expand(part, c, &child_path)?;
+				if matches!(shape, Shape::Series { .. }) {
+					if i == 0 {
+						e.entries = child.entries.clone();
+					}
+					if e.exits.len().saturating_mul(child.entries.len()) > MAX_DOCUMENT_BYTES / 7 {
+						c.error(
+							Rule::Form,
+							"expanded_document_size",
+							path,
+							"Reduce the series boundary so its explicit pass pairs fit in 256 KiB.",
+						);
+						return None;
+					}
+					for a in &e.exits {
+						for b in &child.entries {
+							let mut t = link(a, b);
+							if c.kinds.get(b.as_str()) != Some(&ParticipantKind::Person) {
+								t.pass.insert([a.as_str(), b.as_str()]);
+							}
+							e.links.insert(t);
+						}
+					}
+					e.exits = child.exits;
+				} else {
+					let ids = child.members();
+					if !members.is_disjoint(&ids) {
+						c.error(
+							Rule::Form,
+							"parallel_overlap",
+							child_path,
+							"Use disjoint Participants in parallel parts.",
+						);
+					}
+					members.extend(ids);
+					e.entries.extend(child.entries);
+					e.exits.extend(child.exits);
+				}
+				e.links.extend(child.links);
+			}
+			Some(e)
+		}
+		Shape::Overlay { overlay, .. } => {
+			let mut base = expand(&overlay[0], c, &format!("{path}/overlay/0"))?;
+			let top = expand(&overlay[1], c, &format!("{path}/overlay/1"))?;
+			if !top.members().is_subset(&base.members()) {
+				c.error(
+					Rule::SimplePassing,
+					"overlay_member",
+					path,
+					"Use only Participants of the base in an overlay.",
+				);
+			}
+			if top.links.iter().any(|t| !t.pass.is_empty()) {
+				c.error(
+					Rule::SimplePassing,
+					"overlay_pass",
+					path,
+					"Use only ask pairs and boards in the overlay.",
+				);
+			}
+			base.links.extend(top.links);
+			Some(base)
+		}
 		_ => None,
 	}
 }
-impl Expansion<'_> {
+impl<'a> Expansion<'a> {
+	fn members(&self) -> BTreeSet<&'a String> {
+		self.entries
+			.iter()
+			.chain(&self.exits)
+			.chain(self.links.iter().flat_map(|t| &t.members))
+			.copied()
+			.collect()
+	}
 	fn compare(&self, doc: &Topology, c: &mut Check<'_>) {
 		let links: BTreeSet<_> = doc.threads.iter().map(Link::from).collect();
 		for (i, t) in doc.threads.iter().enumerate() {
