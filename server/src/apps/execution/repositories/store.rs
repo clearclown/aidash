@@ -3052,9 +3052,19 @@ impl Store {
 			.and_where(Expr::col("creator_run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.to_owned();
+		let receiving_card = Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.and_where(Expr::col("incoming_admission").eq(Expr::value(run)))
+			.to_owned();
 		let valid: bool = crate::database::native::query_scalar(
 			&Query::select()
-				.expr(Expr::exists(own).or(Expr::exists(subnode)))
+				.expr(
+					Expr::exists(own)
+						.or(Expr::exists(subnode))
+						.or(Expr::exists(receiving_card)),
+				)
 				.to_string(PostgresQueryBuilder),
 		)
 		.scalar_one(&mut **tx)

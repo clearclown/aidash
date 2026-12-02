@@ -44,13 +44,21 @@ impl Scenario {
 		script: Vec<Value>,
 	) -> Self {
 		let (runtime, _, _) = fixture.runtime.parts();
-		Self::open_on(runtime, fixture.application.clone(), tenant_default, script).await
+		Self::open_on(
+			runtime,
+			fixture.application.clone(),
+			tenant_default,
+			false,
+			script,
+		)
+		.await
 	}
 
 	async fn open_on(
 		runtime: Federation,
 		app: common::TestApplication,
 		tenant_default: bool,
+		node_readable: bool,
 		script: Vec<Value>,
 	) -> Self {
 		let responses = Arc::new(Mutex::new(VecDeque::from(script)));
@@ -74,6 +82,17 @@ impl Scenario {
 		let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
 		aidash_application::registry::system::install_subjects(&mut bundle, &node);
 		common::replace_policy(&runtime.store, "acme", json!(bundle)).await;
+		if node_readable {
+			let (status, setting) = common::request(
+				&app,
+				&token,
+				"PUT",
+				&format!("/api/nodes/{}/thread-visibility", node.node),
+				json!({"node_readable":true}),
+			)
+			.await;
+			assert_eq!(status, 200, "{setting}");
+		}
 		let mut start = json!({"request":"Check the report.", "node":node.node});
 		let model = json!({"model":{"id":"model","version":"1.0.0"}});
 		if tenant_default {
@@ -690,6 +709,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		a.clone(),
 		aa.clone(),
 		false,
+		false,
 		vec![
 			call("goal_propose", json!({"goal":goal})),
 			call("topology_apply", json!({"document":doc(&bn).to_string()})),
@@ -870,4 +890,95 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		answered,
 		"the asking Participant answered the receiving Conductor"
 	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_workers_run(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (runtime, _, _) = fixture.runtime.parts();
+	let mut team = document(&["human_request"]);
+	team["participants"].as_array_mut().unwrap().push(json!({"id":"reviewer","person":"bob","role":"Review receipts.","why":"Bob can confirm the total."}));
+	team["shape"] = json!({"star":{"hub":"worker","spokes":["reviewer"]},"why":"The worker needs the reviewer."});
+	team["threads"] = json!([{"id":"review","participants":["worker","reviewer"],"writers":["worker","reviewer"],"ask":[],"pass":[],"why":"Confirm the total."}]);
+	let scenario = Scenario::open_on(
+		runtime,
+		fixture.application.clone(),
+		false,
+		true,
+		vec![
+			call("goal_propose", json!({"goal":"Check the total."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call(
+				"work_handoff",
+				json!({"instruction":"Ask the reviewer to confirm the total."}),
+			),
+			call(
+				"human_request",
+				json!({"participant":"reviewer","kind":"QUESTION","prompt":"Is the total twelve?"}),
+			),
+		],
+	)
+	.await;
+	let approval = scenario.until(RunPhase::Waiting).await;
+	let (id, _) = common::awaited_tool_call(&approval).unwrap();
+	let (status, decision) =
+		common::decide_tool_call(&scenario.app, &scenario.token, id, "allow_once").await;
+	assert_eq!(status, 200, "{decision}");
+	let bob = common::issued_credential(&scenario.runtime.store, "acme", "bob").await;
+	let token = bob["token"].as_str().unwrap();
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let mut pending = None;
+	for _ in 0..40 {
+		let (status, page) = common::get(&scenario.app, token, "/api/human-requests").await;
+		assert_eq!(status, 200, "{page}");
+		if let Some(req) = page["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|req| req["prompt"] == "Is the total twelve?")
+		{
+			pending = Some(req.clone());
+			break;
+		}
+		assert!(worker.worker_once().await.unwrap());
+	}
+	let req = pending.expect("the reviewer's inbox contains the worker's question");
+	assert_eq!(req["thread_id"], json!(scenario.thread));
+	assert_ne!(req["run_id"], json!(scenario.run));
+	let node = NodeAddress::derived(scenario.runtime.config.deployment.as_str(), "acme");
+	for (person, expected) in [(token, true), (scenario.token.as_str(), false)] {
+		let (status, board) = common::get(
+			&scenario.app,
+			person,
+			&format!("/api/nodes/{}/kanban", node.node),
+		)
+		.await;
+		assert_eq!(status, 200, "{board}");
+		assert_eq!(
+			board["your_turn"]["cards"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|c| c["thread_id"] == json!(scenario.thread)),
+			expected
+		);
+	}
+	let path = format!("/api/human-requests/{}/answer", req["id"].as_str().unwrap());
+	let (status, denied) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&path,
+		json!({"answer":"No"}),
+	)
+	.await;
+	assert_eq!(status, 403, "{denied}");
+	let (status, answer) = common::post(&scenario.app, token, &path, json!({"answer":"Yes"})).await;
+	assert_eq!(status, 200, "{answer}");
+	assert_eq!(answer["answered_by"], "bob");
 }

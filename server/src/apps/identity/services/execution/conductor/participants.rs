@@ -55,7 +55,20 @@ pub(super) async fn check(
 		))
 	};
 	match p {
-		Participant::Person { person, .. } => {
+		Participant::Person {
+			person,
+			model,
+			tools,
+			secrets,
+			..
+		} => {
+			if model.is_some() || !tools.is_empty() || !secrets.is_empty() {
+				issue(
+					"person",
+					"person_authority",
+					"People receive questions and approvals under their own authority.",
+				);
+			}
 			if !run.is_local(f.config.deployment.as_str()) {
 				issue(
 					"person",
