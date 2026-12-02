@@ -14,6 +14,8 @@ mod connections;
 mod knowledge_e2e;
 #[path = "scoped_remote_execution/native_memory.rs"]
 mod native_memory;
+#[path = "scoped_remote_execution/previews.rs"]
+mod previews;
 #[path = "scoped_remote_execution/receiver_material.rs"]
 mod receiver_material;
 #[path = "../../execution/tests/support/sender_schedule.rs"]
@@ -1769,7 +1771,7 @@ async fn configure_semantic(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn remote_file_preview_reports_a_host_without_a_preview_domain(
+async fn remote_live_preview_reports_a_host_without_a_preview_domain(
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
@@ -1785,16 +1787,15 @@ async fn remote_file_preview_reports_a_host_without_a_preview_domain(
 	.await;
 	assert_eq!(status, 200, "{inspection}");
 	assert_eq!(inspection["preview_available"], false);
-	assert!(inspection["area_id"].is_string(), "{inspection}");
+	assert_eq!(inspection["live_preview"], Value::Null, "{inspection}");
 	let (status, body) = request(
 		&p.aa,
 		&p.token,
 		"POST",
 		&format!("/api/executions/{}/preview-tickets", p.admission),
 		json!({
-			"kind": "file",
-			"area_id": Uuid::new_v4(),
-			"file_id": Uuid::new_v4(),
+			"kind": "live",
+			"live_preview_id": Uuid::new_v4(),
 		}),
 	)
 	.await;
@@ -1819,7 +1820,7 @@ async fn remote_file_preview_reports_a_host_without_a_preview_domain(
 	.await;
 	assert_eq!(
 		status, 403,
-		"a revoked source grant cannot inspect H's File versions"
+		"a revoked source grant cannot inspect H's Live preview"
 	);
 	p.close().await;
 }
@@ -5240,21 +5241,16 @@ async fn a_broken_chain_refuses_the_viewer_of_a_sleeping_remote_run(
 		&p.token,
 		"POST",
 		&format!("/api/executions/{}/preview-tickets", p.admission),
-		json!({"kind": "file", "area_id": Uuid::new_v4(), "file_id": Uuid::new_v4()}),
+		json!({"kind": "live", "live_preview_id": Uuid::new_v4()}),
 	)
 	.await;
 	assert_eq!(status, 403, "{body}");
 	p.close().await;
 }
 
-/// A message citing a File version of a sleeping remote Run asks its Node to
-/// retain it only while the grant's whole chain holds (#1013 review): with the
-/// chain intact the request reaches the receiving Node, which has no preview
-/// host here; once the requester may no longer delegate across Nodes it is
-/// refused before the message is written.
 #[rstest::rstest]
 #[tokio::test]
-async fn a_broken_chain_refuses_retaining_a_cited_file_version_of_a_sleeping_remote_run(
+async fn a_remote_working_area_citation_reports_the_retired_format(
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
@@ -5282,8 +5278,11 @@ async fn a_broken_chain_refuses_retaining_a_cited_file_version_of_a_sleeping_rem
 		.await
 	};
 	let (status, body) = cite().await;
-	assert_eq!(status, 409, "the receiving Node is asked: {body}");
-	assert!(body.to_string().contains("PREVIEW_UNAVAILABLE"), "{body}");
+	assert_eq!(status, 400, "{body}");
+	assert_eq!(
+		body["error"],
+		"Working Area file citations are retired; use attachments or Drive links"
+	);
 	let authorization = aidash_server::authorization::Authorization {
 		pool: p.a.store.pool.clone(),
 	};
@@ -5295,7 +5294,11 @@ async fn a_broken_chain_refuses_retaining_a_cited_file_version_of_a_sleeping_rem
 	}));
 	common::replace_policy(&p.a.store, "acme", bundle).await;
 	let (status, body) = cite().await;
-	assert_eq!(status, 403, "{body}");
+	assert_eq!(status, 400, "{body}");
+	assert_eq!(
+		body["error"],
+		"Working Area file citations are retired; use attachments or Drive links"
+	);
 	p.close().await;
 }
 

@@ -138,6 +138,8 @@ struct CoreFixture {
 	task: Uuid,
 	url: String,
 	schema: String,
+	/// The schema owner's URL, for fixture-only DDL.
+	owner_url: String,
 	root: std::path::PathBuf,
 }
 impl CoreFixture {
@@ -312,7 +314,7 @@ fn capability_fixture(
 	application: common::ApplicationFuture,
 	#[from(reinhardt::test::fixtures::http_client)] http_client: reqwest::Client,
 ) -> CoreFuture {
-	async move {let application=application.await;let (f,url,schema)=application.runtime.parts();let app=application.application;let root=storage.path().to_owned();let endpoint=endpoint.await;
+	async move {let application=application.await;let (f,url,schema)=application.runtime.parts();let owner_url=application.runtime.owner_url().to_owned();let app=application.application;let root=storage.path().to_owned();let endpoint=endpoint.await;
 let (mut policy, token, task) = bootstrap(&f, &app, &endpoint).await;
 	policy["subjects"]
 		[aidash_server::domain::qualified_agent(&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"), "research", "1.1.0")] =
@@ -419,6 +421,7 @@ http_client,
 		task,
 		url,
 		schema,
+		owner_url,
 		root,
 	}
 } .boxed().shared()

@@ -752,6 +752,7 @@ async fn command_cleanup_fixture(
 			task,
 			url,
 			schema,
+			owner_url: application.runtime.owner_url().to_owned(),
 			root,
 		},
 		area,
