@@ -1,9 +1,15 @@
 // reinhardt-migration-source: 1
+// Token reservation columns leave the physical schema and each model gains a
+// required provider output maximum (#1210). The new
+// `registry_model_output_spec` check and the config backfill belong to the
+// database alone; 0106 records the ORM state so `makemigrations` detects no
+// drift (see execution/0185/0186).
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0105_reply_room", "registry")
 		.add_dependency("registry", "0104_reference_document_text_state")
+		.database_only(true)
 		.add_operation(Operation::DropColumn {
 			table: "agent_test_limits".into(),
 			column: "max_output_tokens".into(),
@@ -20,6 +26,14 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("max_total_tokens", FieldType::Integer)
 					.with_not_null(true)
 					.with_default(Some("32768".into())),
+			),
+		})
+		// Existing models still carry the old administrator cap. Rewrite it into
+		// the required provider maximum before the check rejects their rows.
+		.add_operation(Operation::RunSQL {
+			sql: include_str!("sql/forward/0105_reply_room_model_config.sql").into(),
+			reverse_sql: Some(
+				include_str!("sql/backward/0105_reply_room_model_config.sql").into(),
 			),
 		})
 		.add_operation(Operation::AddConstraintDefinition {

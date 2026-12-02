@@ -638,7 +638,9 @@ test("Plan configuration disablement blocks model registration until enabled", a
   await dialog.getByLabel("名前").fill("Disabled Plan");
   await dialog.getByLabel("説明").fill("Registration must remain blocked");
   await dialog.getByLabel("コンテキスト上限").fill("128000");
-  await expect(dialog.getByLabel("最大出力トークン数")).toHaveValue("");
+  // The selected Plan model's provider maximum stays imported while Plan
+  // disablement clears the model selection and blocks registration (#1210).
+  await expect(dialog.getByLabel("最大出力トークン数")).toHaveValue("16384");
   await dialog
     .getByRole("button", { name: "エンティティを登録", exact: true })
     .click();
