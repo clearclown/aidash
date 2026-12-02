@@ -286,6 +286,14 @@ impl DeploymentSettings {
 	}
 }
 
+fn default_completion_attachment_files() -> u64 {
+	aidash_domain::capacity::DEFAULT_COMPLETION_ATTACHMENT_FILES
+}
+
+fn default_completion_attachment_bytes() -> u64 {
+	aidash_domain::capacity::DEFAULT_COMPLETION_ATTACHMENT_BYTES
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -385,12 +393,4 @@ mod tests {
 		assert!(problem(json!({"key": {}})).contains("must name a file or a kms"));
 		assert!(problem(json!({"key": {"file": "  "}})).contains("must not be blank"));
 	}
-}
-
-fn default_completion_attachment_files() -> u64 {
-	aidash_domain::capacity::DEFAULT_COMPLETION_ATTACHMENT_FILES
-}
-
-fn default_completion_attachment_bytes() -> u64 {
-	aidash_domain::capacity::DEFAULT_COMPLETION_ATTACHMENT_BYTES
 }
