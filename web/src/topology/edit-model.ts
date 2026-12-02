@@ -89,7 +89,7 @@ function walk(starts: string[], edges: Pair[]) {
   return seen;
 }
 function validShape(shape: unknown): boolean {
-  if (!record(shape)) return false;
+  if (!record(shape) || typeof shape.why !== "string") return false;
   const ops = Object.keys(shape).filter((k) => k !== "why");
   if (ops.length !== 1) return false;
   const op = ops[0],
@@ -205,6 +205,10 @@ export function editableDocument(text: string): Topology | null {
   } catch {
     return null;
   }
+}
+export function drawableDocument(text: string): Topology | null {
+  const doc = editableDocument(text);
+  return doc && validShape(doc.shape) ? doc : null;
 }
 export function checkDocument(text: string): string[] {
   const errors: string[] = [];

@@ -1,5 +1,5 @@
 import { TopologyPicture } from "../topology/picture";
-import { checkDocument } from "../topology/edit-model";
+import { drawableDocument } from "../topology/edit-model";
 import { Input } from "../components/ui/input";
 import { panelClass } from "./display";
 import {
@@ -66,16 +66,15 @@ function FactList({ rows }: { rows: readonly (readonly [string, string])[] }) {
 }
 
 function ProposedTopology({ args }: { args: string }) {
-  let document;
   try {
     const value = JSON.parse(args).document;
-    const text = typeof value === "string" ? value : JSON.stringify(value);
-    if (!text || checkDocument(text).length) return null;
-    document = JSON.parse(text);
+    const doc = drawableDocument(
+      typeof value === "string" ? value : JSON.stringify(value),
+    );
+    return doc ? <TopologyPicture doc={doc} /> : null;
   } catch {
     return null;
   }
-  return <TopologyPicture doc={document} />;
 }
 
 /** What an approver needs to decide one call of a Tenant's tool without the Run. */
