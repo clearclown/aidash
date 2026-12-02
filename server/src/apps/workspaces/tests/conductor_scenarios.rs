@@ -633,6 +633,42 @@ async fn graph_edit_is_a_request_and_history_starts_before_the_team(
 	edit["reason"] = json!("Use the reviewer.");
 	let (status, posted) = common::post(&scenario.app, &scenario.token, &path, edit).await;
 	assert_eq!(status, 200, "{posted}");
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let rows:Vec<(Uuid,String,Option<Uuid>)>=sqlx::query_as("SELECT id, content, run_id FROM messages WHERE thread_id=$1 AND content LIKE 'The person edited the team%'")
+        .bind(scenario.thread).fetch_all(&mut *tx).await.unwrap();
+	assert_eq!(rows.len(), 1);
+	assert_eq!(json!(rows[0].0), posted["message_id"]);
+	assert!(rows[0].2.is_none());
+	for expected in [
+		"Revision they started from: 0",
+		"What they changed:",
+		"Add review.",
+		"The structure they want:",
+		"Their reason: Use the reviewer.",
+		"What the editor's check found:",
+	] {
+		assert!(rows[0].1.contains(expected), "{expected}");
+	}
+	let inputs: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM run_inputs WHERE run_id=$1 AND message_id=$2")
+			.bind(scenario.run)
+			.bind(rows[0].0)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+	assert_eq!(inputs, 1);
+	tx.commit().await.unwrap();
 	assert!(scenario.card().await["topology"].is_null());
 	let (status, page) =
 		common::get(&scenario.app, &scenario.token, &format!("{base}/history")).await;
@@ -717,4 +753,125 @@ async fn composed_team_returns_to_the_conductor(
 	}
 	scenario.until(RunPhase::Completed).await;
 	assert!(scenario.responses.lock().unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair_are_refused(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let cases: Vec<Value> = serde_json::from_str(include_str!(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/../crates/aidash-domain/src/topology/tests/runtime_cases.json"
+	)))
+	.unwrap();
+	let doc = &cases.iter().find(|c| c["name"] == "tree").unwrap()["document"];
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":doc.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			call(
+				"ask",
+				json!({"thread":"link-ab","to":"c","content":"This pair is undeclared."}),
+			),
+			call(
+				"topology_request",
+				json!({"reason":"A single reviewer would suffice."}),
+			),
+		],
+	)
+	.await;
+	scenario.advance_until(|r| r.recovery.team_wait).await;
+	let before = scenario.attempts().await;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let mut request = None;
+	for _ in 0..60 {
+		let mut tx = scenario
+			.runtime
+			.store
+			.pool
+			.fixture_driver()
+			.begin()
+			.await
+			.unwrap();
+		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		request=sqlx::query_scalar::<_,Uuid>("SELECT (data->>'message_id')::uuid FROM events WHERE kind='topology.requested' AND thread_id IN (SELECT id FROM threads WHERE card_thread_id=$1)").bind(scenario.thread).fetch_optional(&mut *tx).await.unwrap();
+		tx.commit().await.unwrap();
+		if request.is_some() {
+			break;
+		}
+		assert_eq!(scenario.attempts().await, before);
+		assert!(worker.worker_once().await.unwrap());
+	}
+	let request = request.expect("Participant sent the Conductor its reason");
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let lead: Uuid = sqlx::query_scalar(
+		"SELECT (topology->'runtime'->'members'->'a'->>'run')::uuid FROM threads WHERE id=$1",
+	)
+	.bind(scenario.thread)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	let invalid_posts:i64=sqlx::query_scalar("SELECT count(*) FROM messages WHERE content=$1 AND thread_id IN (SELECT id FROM threads WHERE card_thread_id=$2)")
+        .bind("This pair is undeclared.").bind(scenario.thread).fetch_one(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(invalid_posts, 0);
+	// Keep the caller's work outstanding while the Conductor handles the request.
+	scenario
+		.runtime
+		.store
+		.control(&TEST_FIXTURE, lead, aidash_domain::RunControlAction::Pause)
+		.await
+		.unwrap();
+	let mut replacement = document(&[]);
+	replacement["shape"]["why"] = json!("The requester asked for one reviewer.");
+	replacement["why_entry_exit"] = json!("All checks would go to the new reviewer.");
+	scenario.responses.lock().unwrap().extend([
+		call(
+			"topology_apply",
+			json!({"document":replacement.to_string(),"revision":1,"request":request}),
+		),
+		call(
+			"human_request",
+			json!({"kind":"question","prompt":"The original Participant still holds work."}),
+		),
+	]);
+	for _ in 0..60 {
+		if scenario.requests.lock().unwrap().iter().any(|q| {
+			q["messages"]
+				.to_string()
+				.contains("unfinished work cannot be removed")
+		}) {
+			break;
+		}
+		assert!(worker.worker_once().await.unwrap());
+	}
+	assert!(scenario.attempts().await > before);
+	assert_eq!(scenario.card().await["topology"]["revision"], 1);
+	assert!(scenario.requests.lock().unwrap().iter().any(|q| {
+		q["messages"]
+			.to_string()
+			.contains("unfinished work cannot be removed")
+	}));
 }

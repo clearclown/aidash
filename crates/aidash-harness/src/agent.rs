@@ -3864,7 +3864,7 @@ connection: None,
 						if let Some(child) = run.recovery.handoff_task {
 							let latest = events.last().map_or(cursor, |e| e.generation);
 							events.retain(|event| event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
-							let person_input = inputs.iter().any(|msg| msg.seq > observed && !msg.is_data);
+							let person_input = inputs.iter().any(|msg| msg.seq > observed && (!msg.is_data || msg.idempotency_key.starts_with("team-notice:")));
 							if !person_input && events.is_empty() {
 								if let ResumeState::ToolCall(state) = &mut resume {
 									state.included_input_seq = inputs.last().map_or(observed,|last| last.seq.max(observed));

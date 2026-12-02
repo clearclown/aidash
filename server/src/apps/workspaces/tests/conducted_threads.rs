@@ -222,6 +222,18 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 		.open_conducted("Private", "Secret request", None, policy)
 		.await
 		.unwrap();
+	let (status, body) = request(
+		&app,
+		&bob,
+		"GET",
+		&format!("/api/threads/{}/topology/history", private.id),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 404, "{body}");
+	let (status,body)=request(&app,&bob,"POST",&format!("/api/threads/{}/topology/requests",private.id),
+        json!({"expected_revision":0,"document":{},"changes":[],"reason":"Edit","summary":"Change the team"})).await;
+	assert!(matches!(status, 403 | 404), "{body}");
 	let path = format!("/api/nodes/{}/kanban", private.node);
 	let (_, own) = request(&app, &token, "GET", &path, Value::Null).await;
 	let hidden = own["planning"]["cards"][0]["number"].as_i64().unwrap();

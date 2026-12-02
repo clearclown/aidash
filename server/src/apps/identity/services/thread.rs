@@ -410,55 +410,12 @@ impl Threads {
 	) -> Result<()> {
 		let nonce = key.unwrap_or_else(Uuid::new_v4);
 		let mut access = Access::begin(&self.store, &self.identity).await?;
-		let result = async {
-			if let Some(f) = runtime {
-				access.require_thread(id, "message.create").await?;
-				if let Some(root) =
-					crate::authorization::execution::conductor::teams::link_root(&mut access, id)
-						.await?
-				{
-					crate::apps::workspaces::repositories::conducted::require_open(
-						&mut access.tx,
-						id,
-					)
-					.await?;
-					let sender = access.identity.subject.clone();
-					let key = format!(
-						"thread-subject:{}:{}:{id}:{nonce}",
-						access.identity.tenant, sender
-					);
-					let (message, inserted) = self
-						.store
-						.message_in_with_attachments(
-							&mut access.tx,
-							id,
-							&sender,
-							content,
-							Some(&key),
-						)
-						.await?;
-					if inserted {
-						crate::authorization::execution::conductor::teams::requester_note(
-							&mut access,
-							f,
-							root,
-							&message,
-						)
-						.await?;
-					}
-					return Ok(());
-				}
-			}
-			aidash_application::threads::mutations::message(
-				&mut crate::bootstrap::thread_mutations(&mut access, &self.store),
-				id,
-				content,
-				nonce,
-			)
-			.await
-			.map_err(Into::into)
-		}
-		.await;
+		let mut scope = crate::bootstrap::thread_mutations(&mut access, &self.store);
+		scope.federation = runtime;
+		let result =
+			aidash_application::threads::mutations::message(&mut scope, id, content, nonce)
+				.await
+				.map_err(Into::into);
 		access.finish(result).await
 	}
 

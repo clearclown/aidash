@@ -11,10 +11,24 @@ use uuid::Uuid;
 #[serde(deny_unknown_fields)]
 pub(crate) struct EditChange {
 	path: String,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(
+		default,
+		deserialize_with = "present_value",
+		skip_serializing_if = "Option::is_none"
+	)]
 	before: Option<Value>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(
+		default,
+		deserialize_with = "present_value",
+		skip_serializing_if = "Option::is_none"
+	)]
 	after: Option<Value>,
+}
+
+fn present_value<'de, D: serde::Deserializer<'de>>(
+	source: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+	Value::deserialize(source).map(Some)
 }
 
 #[derive(Deserialize, JsonSchema)]

@@ -395,6 +395,21 @@ async fn invoke(
 			"Agree the Goal with the requester first.".into(),
 		));
 	}
+	if matches!(op, "topology_apply" | "work_handoff") {
+		let signature = crate::registry::digest(&json!([run.id, op, input]));
+		if let Some(result) =
+			crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
+				&mut **access.tx,
+				&access.identity.tenant,
+				run.id,
+				key,
+				&signature,
+			)
+			.await?
+		{
+			return Ok(result);
+		}
+	}
 	let saved = saved(access, run.thread_id).await?;
 	let doc = if op == "work_handoff" {
 		let state = saved
@@ -560,6 +575,7 @@ async fn invoke(
 			.await?
 			.id
 	};
+	let reasons = topology::team::change_reasons(saved.as_ref().map(|s| &s.document), &doc);
 	let value = Saved {
 		document: doc,
 		revision,
@@ -581,7 +597,7 @@ async fn invoke(
 			&mut management.access.tx,
 			Some(run.thread_id),
 			"topology.updated",
-			json!({"run_id":run.id, "revision":revision,"document":value.document,"request":input.get("request")}),
+			json!({"run_id":run.id, "revision":revision,"reasons":reasons,"document":value.document,"request":input.get("request")}),
 		)
 		.await?;
 	Ok(json!({"revision":revision,"violations":[]}))

@@ -1,7 +1,7 @@
 //! Replay pages use the event sequence as their cursor. Every Frame is
 //! projected under the current reader's lease, including historical members.
 use super::topology::{CardTopology, Conductor, Participant, State, TeamDocument};
-use crate::{Error, Result, authorization::access::Access, database::native};
+use crate::{Error, Result, authorization::access::Access};
 use aidash_domain::{Event, RunMetadata, Thread};
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
@@ -9,7 +9,6 @@ use reinhardt::query::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use uuid::Uuid;
 
 #[derive(Deserialize, JsonSchema)]
@@ -71,26 +70,38 @@ async fn frame(
 ) -> Result<CardTopology> {
 	let mut frame = initial(conducted);
 	if let Some(conductor) = &mut frame.conductor {
-		let root: Option<aidash_domain::Task> = crate::database::query_as(
-			&Query::select()
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("tasks"))
-				.and_where(Expr::col("thread_id").eq(Expr::value(id)))
-				.and_where(Expr::col("parent_id").is_null())
+		let mut roots = Query::select();
+		roots
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(id)))
+			.and_where(Expr::col("parent_id").is_null());
+		if sequence == 0 {
+			roots.order_by(Alias::new("created_at"), Order::Asc);
+		} else {
+			roots
 				.and_where(Expr::col("created_at").lte(at))
-				.order_by(Alias::new("created_at"), Order::Desc)
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **access.tx)
-		.await?;
+				.order_by(Alias::new("created_at"), Order::Desc);
+		}
+		let root: Option<aidash_domain::Task> =
+			crate::database::query_as(&roots.limit(1).to_string(PostgresQueryBuilder))
+				.fetch_optional(&mut **access.tx)
+				.await?;
 		if let Some(task) = root
 			&& access.task_visible(&task).await?
 		{
 			conductor.model = task.task_model.clone();
 			let mut goal = super::goals::detail(&mut **access.tx, &task).await?;
 			goal.edits.retain(|e| e.edited_at <= at);
-			goal.verdicts.retain(|v| v.judged_at <= at);
+			let readable = super::topology::runs(access, task.id).await?;
+			goal.verdicts
+				.retain(|v| v.judged_at <= at && readable.iter().any(|run| run.id == v.run_id));
+			conductor.cost_nanocredits = super::topology::cost_at(
+				access,
+				readable.into_iter().map(|r| r.id).collect(),
+				Some(at),
+			)
+			.await?;
 			goal.goal = goal.edits.last().and_then(|e| e.goal.clone());
 			conductor.goal = goal;
 			let event: Option<Event> = crate::database::query_as(
@@ -100,7 +111,11 @@ async fn frame(
 					.and_where(Expr::col("thread_id").eq(Expr::value(id)))
 					.and_where(Expr::col("sequence").lte(sequence))
 					.and_where(Expr::cust("data ->> 'task_id'").eq(task.id.to_string()))
-					.and_where(Expr::cust("data ->> 'phase'").is_not_null())
+					.and_where(
+						Expr::cust("data ->> 'phase'")
+							.is_not_null()
+							.or(Expr::col("kind").eq("human.requested")),
+					)
 					.order_by(Alias::new("sequence"), Order::Desc)
 					.limit(1)
 					.to_string(PostgresQueryBuilder),
@@ -114,9 +129,9 @@ async fn frame(
 			}
 		}
 	}
-	let update: Option<Value> = native::query_scalar(
+	let update: Option<Event> = crate::database::query_as(
 		&Query::select()
-			.column(Alias::new("data"))
+			.column(ColumnRef::Asterisk)
 			.from(Alias::new("events"))
 			.and_where(Expr::col("thread_id").eq(Expr::value(id)))
 			.and_where(Expr::col("kind").eq("topology.updated"))
@@ -125,11 +140,15 @@ async fn frame(
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **access.tx)
+	.fetch_optional(&mut **access.tx)
 	.await?;
 	let Some(update) = update else {
 		return Ok(frame);
 	};
+	if !access.event_visible(&update).await? {
+		return Ok(frame);
+	}
+	let update = update.data;
 	if let Some(links) = update["links"].as_object() {
 		for (name, value) in links {
 			if let Some(id) = value.as_str().and_then(|s| s.parse::<Uuid>().ok())
@@ -141,8 +160,40 @@ async fn frame(
 	}
 	let doc: aidash_domain::topology::Topology =
 		serde_json::from_value(update["document"].clone())?;
+	let children = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("card_thread_id").eq(Expr::value(id)))
+		.to_owned();
+	let activity: Option<Event> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("events"))
+			.and_where(
+				Expr::col("thread_id")
+					.eq(Expr::value(id))
+					.or(Expr::col("thread_id").in_subquery(children)),
+			)
+			.and_where(Expr::col("kind").eq("topology.work"))
+			.and_where(Expr::col("sequence").lte(sequence))
+			.and_where(Expr::cust("data ->> 'revision'").eq(update["revision"].to_string()))
+			.order_by(Alias::new("sequence"), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **access.tx)
+	.await?;
+	let held = if let Some(e) = activity
+		&& access.event_visible(&e).await?
+	{
+		serde_json::from_value::<Vec<String>>(e.data["held"].clone())?
+	} else {
+		Vec::new()
+	};
 	for person in &doc.participants {
 		let mut state = State::Asleep;
+		let mut current_work = None;
+		let mut cost = None;
 		if let Some(id) = update["runs"][person.id()]
 			.as_str()
 			.and_then(|s| s.parse::<Uuid>().ok())
@@ -159,6 +210,17 @@ async fn frame(
 			if let Some(run) = run
 				&& access.run_visible(&run).await?
 			{
+				cost = super::topology::cost_at(access, vec![id], Some(at)).await?;
+				if held.iter().any(|p| p == person.id()) {
+					let task = super::goals::task(&mut **access.tx, run.task_id, false).await?;
+					if access.task_visible(&task).await? {
+						current_work = Some(super::topology::Work {
+							id: task.id,
+							title: task.title,
+							status: aidash_domain::TaskStatus::Running,
+						});
+					}
+				}
 				let event: Option<Event> = crate::database::query_as(
 					&Query::select()
 						.column(ColumnRef::Asterisk)
@@ -166,7 +228,11 @@ async fn frame(
 						.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
 						.and_where(Expr::col("sequence").lte(sequence))
 						.and_where(Expr::cust("data ->> 'run_id'").eq(id.to_string()))
-						.and_where(Expr::cust("data ->> 'phase'").is_not_null())
+						.and_where(
+							Expr::cust("data ->> 'phase'")
+								.is_not_null()
+								.or(Expr::col("kind").eq("human.requested")),
+						)
 						.order_by(Alias::new("sequence"), Order::Desc)
 						.limit(1)
 						.to_string(PostgresQueryBuilder),
@@ -183,8 +249,8 @@ async fn frame(
 		frame.participants.push(Participant {
 			id: person.id().into(),
 			state,
-			current_work: None,
-			cost_nanocredits: None,
+			current_work,
+			cost_nanocredits: cost,
 		});
 	}
 	frame.topology = Some(TeamDocument {
@@ -238,6 +304,7 @@ pub(crate) async fn history(
 					"topology.updated",
 					"topology.requested",
 					"topology.verdict",
+					"topology.work",
 					"human.requested",
 				])
 				.or(Expr::col("kind")
@@ -303,20 +370,12 @@ pub(crate) async fn history(
 			_ => "participant_state",
 		};
 		let snapshot = frame(access, id, event.sequence, event.created_at, conducted).await?;
-		let reasons = if kind == "topology_update" {
-			snapshot
-				.topology
-				.iter()
-				.flat_map(|t| {
-					std::iter::once(t.document.shape.why().to_owned())
-						.chain(t.document.participants.iter().map(|p| p.why().to_owned()))
-						.chain(t.document.threads.iter().map(|l| l.why.clone()))
-						.chain(std::iter::once(t.document.why_entry_exit.clone()))
-				})
-				.collect()
-		} else {
-			vec![]
-		};
+		let reasons = event.data["reasons"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter_map(|v| v.as_str().map(str::to_owned))
+			.collect();
 		let request = if kind == "topology_update" {
 			if let Some(request_id) = event.data["request"]
 				.as_str()
@@ -336,6 +395,9 @@ pub(crate) async fn history(
 		let summary = event.data["summary"]
 			.as_str()
 			.or_else(|| event.data["prompt"].as_str())
+			.or_else(|| event.data["error"].as_str())
+			.or_else(|| event.data["delivery_error"].as_str())
+			.or_else(|| event.data["phase"].as_str())
 			.unwrap_or(&event.kind)
 			.to_owned();
 		marks.push(Mark {

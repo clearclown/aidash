@@ -213,6 +213,10 @@ fn assets() -> [(&'static str, String); 52] {
 			crate::apps::workspaces::services::duty_start_backfill::backward(),
 		),
 		(
+			"workspaces/sql/forward/0077_existing_card_links.sql",
+			crate::apps::workspaces::services::card_number_backfill::nest_existing_subnodes(),
+		),
+		(
 			"workspaces/sql/forward/0074_card_number_backfill.sql",
 			crate::apps::workspaces::services::card_number_backfill::forward(),
 		),

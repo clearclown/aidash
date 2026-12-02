@@ -469,3 +469,59 @@ fn routed_fixtures_deliver_every_copy_and_join_once() {
 		assert!(ready[0].recipient.is_none(), "{name}");
 	}
 }
+
+#[test]
+fn board_posts_wake_the_declared_readers() {
+	let cases: Vec<Value> = serde_json::from_str(include_str!("tests/runtime_cases.json")).unwrap();
+	let doc = &cases.iter().find(|c| c["name"] == "board").unwrap()["document"];
+	for (wake, from, named, expected) in [
+		(json!("named"), "a", vec!["c"], vec!["c"]),
+		(json!("all"), "a", vec![], vec!["b", "c"]),
+		(json!({"moderator":"b"}), "a", vec!["c"], vec!["b"]),
+		(json!({"moderator":"b"}), "b", vec!["c"], vec!["c"]),
+	] {
+		let mut doc = doc.clone();
+		doc["shape"]["board"]["wake"] = wake.clone();
+		doc["threads"][0]["wake"] = wake;
+		let doc = parse(&doc.to_string(), &STAGE_THREE).unwrap();
+		let named: Vec<String> = named.into_iter().map(str::to_owned).collect();
+		assert_eq!(
+			team::note_recipients(&doc.threads[0], from, &named).unwrap(),
+			expected
+		);
+		assert!(team::note_recipients(&doc.threads[0], "outside", &named).is_err());
+		assert!(team::note_recipients(&doc.threads[0], from, &["outside".into()]).is_err());
+	}
+}
+
+#[test]
+fn a_second_handoff_waits_for_the_other_handoffs_copies() {
+	let d = parse(&one().to_string(), &STAGE_THREE).unwrap();
+	let mut work = team::Work::default();
+	assert_eq!(work.handoff(&d, "first").unwrap().len(), 1);
+	assert_eq!(work.handoff(&d, "second").unwrap().len(), 1);
+	assert!(work.unfinished("a"));
+	let notices = work.answer(&d, "a", "both checked").unwrap();
+	assert_eq!(notices.len(), 1);
+	assert!(notices[0].recipient.is_none());
+	assert!(!work.unfinished("a"));
+}
+
+#[test]
+fn replacing_a_changed_role_needs_its_own_reason() {
+	let original = parse(&one().to_string(), &STAGE_THREE).unwrap();
+	let mut edited = one();
+	edited["participants"][0]["role"] = json!("Review this draft.");
+	let changed = parse(&edited.to_string(), &STAGE_THREE).unwrap();
+	assert_eq!(
+		team::stale_reason(&original, &changed).as_deref(),
+		Some("participants/a")
+	);
+	edited["participants"][0]["why"] = json!("The requester wants an independent review.");
+	let changed = parse(&edited.to_string(), &STAGE_THREE).unwrap();
+	assert!(team::stale_reason(&original, &changed).is_none());
+	assert_eq!(
+		team::change_reasons(Some(&original), &changed),
+		["participants/a: The requester wants an independent review."]
+	);
+}
