@@ -68,8 +68,8 @@ async fn wait_outage(
 	service: &str,
 	cadence: OutageCadence,
 	short_retries_exhausted: bool,
-	cause: Option<&str>,
-	asked: Option<&str>,
+	cause: Option<String>,
+	asked: Option<String>,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
 	let outage = track_outage(run, service, now);
@@ -94,8 +94,8 @@ async fn wait_outage(
 			*since = started_at;
 			*next = wake_at;
 			*every = cadence;
-			*current_cause = cause.map(str::to_owned);
-			*current_asked = asked.map(str::to_owned);
+			*current_cause = cause;
+			*current_asked = asked;
 		} else {
 			// Activation wakes a wait no earlier than its retry (`activation::due`).
 			run.recovery.retry = Some(RetryState {
@@ -110,8 +110,8 @@ async fn wait_outage(
 			wake_at,
 			resume,
 			cadence,
-			cause: cause.map(str::to_owned),
-			asked: asked.map(str::to_owned),
+			cause,
+			asked,
 		})?;
 	}
 	store.save(run, token, "execution.outage_waiting").await?;
@@ -223,7 +223,7 @@ pub async fn recover(
 				SEMANTIC_CONTEXT_OUTAGE,
 				OutageCadence::Service,
 				true,
-				Some("the semantic context service is unavailable"),
+				Some("the semantic context service is unavailable".to_owned()),
 				None,
 				now,
 			)
@@ -269,7 +269,7 @@ pub async fn recover(
 				DECIDER,
 				OutageCadence::Service,
 				false,
-				Some("every Decider Route is unavailable"),
+				Some("every Decider Route is unavailable".to_owned()),
 				None,
 				now,
 			)
@@ -304,7 +304,7 @@ pub async fn recover(
 			&service,
 			OutageCadence::Service,
 			false,
-			Some(&failure.message()),
+			Some(failure.message()),
 			None,
 			now,
 		)
@@ -414,7 +414,7 @@ pub async fn recover(
 			service,
 			OutageCadence::Service,
 			true,
-			Some(&failure.message()),
+			Some(failure.message()),
 			None,
 			now,
 		)
@@ -443,7 +443,7 @@ pub async fn recover(
 				BUDGET,
 				OutageCadence::Budget,
 				false,
-				Some(message),
+				Some(message.clone()),
 				None,
 				now,
 			)
@@ -464,7 +464,7 @@ pub async fn recover(
 			PLAN_ALLOWANCE,
 			OutageCadence::PlanAllowance,
 			false,
-			Some(message),
+			Some(message.clone()),
 			None,
 			now,
 		)
