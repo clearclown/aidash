@@ -34,14 +34,13 @@ async fn host_previews(p: &Pair, hold_days: i64) -> Federation {
 
 /// Publish one HTML File version in the hosting Node's receiving Working Area,
 /// as the Run's own patch would leave it.
-async fn publish_on_host(p: &Pair, area: Uuid) -> Uuid {
+async fn publish_on_host(p: &Pair, area: Uuid, file: Uuid) {
 	let pool = p.b.store.pool.fixture_driver();
 	let revision: i64 = sqlx::query_scalar("SELECT revision FROM core_areas WHERE id = $1")
 		.bind(area)
 		.fetch_one(pool)
 		.await
 		.unwrap();
-	let file = Uuid::new_v4();
 	let digest = seed_fixture_blob(&p.b, file).await;
 	let mut tx = pool.begin().await.unwrap();
 	sqlx::query(
@@ -76,7 +75,6 @@ async fn publish_on_host(p: &Pair, area: Uuid) -> Uuid {
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	file
 }
 
 async fn host_holds(
@@ -120,7 +118,8 @@ async fn a_cited_remote_file_version_is_held_on_its_node_until_the_home_thread_i
 	assert_eq!(status, 200, "{inspection}");
 	assert_eq!(inspection["preview_available"], true, "{inspection}");
 	let area: Uuid = serde_json::from_value(inspection["area_id"].clone()).unwrap();
-	let file = publish_on_host(&p, area).await;
+	let file = Uuid::new_v4();
+	publish_on_host(&p, area, file).await;
 	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
@@ -165,13 +164,18 @@ async fn a_cited_remote_file_version_is_held_on_its_node_until_the_home_thread_i
 		reference.ends_with(&format!(":{file}")) && reference.starts_with(&node_of(&p.a)),
 		"{reference}"
 	);
-	let days = (*expires_at - before).num_hours();
+	let hours = (*expires_at - before).num_hours();
 	assert!(
-		(30 * 24 - 1..=30 * 24 + 1).contains(&days),
+		(30 * 24 - 1..=30 * 24 + 1).contains(&hours),
 		"held for 30 days: {expires_at}"
 	);
 
-	// The Home's viewer opens the cited version on H's preview domain.
+	// Publish a new revision at the same path. The Home's citation must
+	// still resolve the held manifest and return the bytes of its old version.
+	// The fixture blobs contain the first four UUID bytes.
+	let mut replacement = *file.as_bytes();
+	replacement[0] ^= 1;
+	publish_on_host(&p, area, Uuid::from_bytes(replacement)).await;
 	open_on_host(&p, host, area, file).await;
 
 	// Deleting the Home's Thread notifies H, which releases the hold.
