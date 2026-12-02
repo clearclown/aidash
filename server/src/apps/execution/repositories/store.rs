@@ -2282,6 +2282,9 @@ impl Store {
 					verdict: details.verdict,
 					outcome: details.outcome,
 					outcome_reason: details.outcome_reason,
+					// The stored Task is already failed; the system reason is
+					// in the message text, which replay returns unchanged.
+					harness_failure: None,
 					attachments: details.attachments,
 					deliverable: details.deliverable,
 				},

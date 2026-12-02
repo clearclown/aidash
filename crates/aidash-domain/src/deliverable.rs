@@ -56,6 +56,10 @@ pub struct Completion {
 	pub outcome: Option<TaskOutcome>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub outcome_reason: Option<String>,
+	/// Why Aidash itself ended the Task as failed, when the Agent declared
+	/// nothing or `could_not`. The Agent's `outcome` is kept as declared.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub harness_failure: Option<String>,
 	/// Thread Attachment IDs owned by this message.
 	pub attachments: Vec<Uuid>,
 	pub deliverable: Deliverable,
@@ -63,7 +67,8 @@ pub struct Completion {
 
 impl Completion {
 	pub fn failed(&self) -> bool {
-		self.outcome == Some(TaskOutcome::CouldNot)
+		self.harness_failure.is_some()
+			|| self.outcome == Some(TaskOutcome::CouldNot)
 			|| self
 				.verdict
 				.as_ref()
@@ -81,6 +86,7 @@ impl Completion {
 			verdict,
 			outcome: None,
 			outcome_reason: None,
+			harness_failure: None,
 			attachments: Vec::new(),
 			deliverable: Deliverable::default(),
 		}

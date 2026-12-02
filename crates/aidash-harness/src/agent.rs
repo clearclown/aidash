@@ -3057,11 +3057,16 @@ connection: None,
 						let declaration = run.context.task_outcome.clone();
 						let could_not = declaration.as_ref().is_some_and(|value| value.outcome == aidash_domain::goal::TaskOutcome::CouldNot);
 						let evidence = Box::pin(self.environment.goal_evidence(run, judged_goal.as_deref(), &answer.attachments)).await?;
-						if (could_not || judged_goal.is_none())
-							&& let Some(reason) = evidence.unresolved_publish()
-						{
-							return Err(Error::Invalid(reason));
-						}
+						// The harness's own status comes first. A publish that failed
+						// and was never retried to the same destination ends the Task
+						// as failed, whether the Agent declared nothing or `could_not`.
+						// The declaration stays as the Agent left it; the reason below
+						// is Aidash's.
+						let harness_failure = if could_not || judged_goal.is_none() {
+							evidence.unresolved_publish()
+						} else {
+							None
+						};
 						let verdict = if could_not {
 							None
 						} else {
@@ -3083,6 +3088,13 @@ connection: None,
 							if could_not && let Some(reason) = &completion.outcome_reason {
 								completion.text = format!("The Agent could not complete the Task. {reason}\n\n{}", completion.text);
 							}
+						}
+						if let Some(reason) = harness_failure {
+							completion.harness_failure = Some(reason.clone());
+							completion.text = format!(
+								"Aidash ended the Task as failed: {reason}\n\n{}",
+								completion.text
+							);
 						}
 						self.environment.collect_deliverable(run, &mut completion, &answer.attachments).await?;
 						let impossible = completion.failed();

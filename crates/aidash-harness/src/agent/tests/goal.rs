@@ -223,3 +223,81 @@ async fn declared_could_not_publishes_failed_completion_without_judging() {
 			&& published[0].contains("The requested file is missing.")
 	);
 }
+
+fn failed_publish() -> aidash_domain::goal::evidence::PublishAttempt {
+	use aidash_domain::goal::evidence::{PublishAttempt, PublishFailure};
+	PublishAttempt {
+		destination: "reports/top.csv".into(),
+		at: chrono::Utc::now(),
+		failure: Some(PublishFailure {
+			code: "drive_publish_failed".into(),
+			message: "the Drive is read-only".into(),
+		}),
+	}
+}
+
+#[tokio::test]
+async fn unresolved_publish_fails_a_task_without_a_goal_instead_of_erroring() {
+	let mut fixture = fixture();
+	fixture.backend.0.task.lock().unwrap().status = TaskStatus::Running;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	fixture.run.context.publish_failures.push(failed_publish());
+	for _ in 0..2 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	assert_eq!(fixture.run.phase(), RunPhase::Failed);
+	let task = fixture.backend.task_value();
+	assert_eq!(task.status, TaskStatus::Failed);
+	assert_eq!(task.outcome, None);
+	let completion = fixture.run.context.final_completion.as_ref().unwrap();
+	assert!(
+		completion
+			.harness_failure
+			.as_deref()
+			.is_some_and(|reason| reason.contains("reports/top.csv"))
+	);
+	assert!(
+		completion.text.contains("Aidash ended the Task as failed")
+			&& completion.text.contains("reports/top.csv"),
+		"{}",
+		completion.text
+	);
+	// The Task had no Goal, so nothing was judged and no model call was spent.
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
+	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unresolved_publish_fails_a_could_not_task_and_keeps_the_declaration() {
+	use aidash_domain::goal::{OutcomeDeclaration, TaskOutcome};
+	let mut fixture = goal_fixture();
+	fixture.run.context.task_outcome = Some(OutcomeDeclaration {
+		outcome: TaskOutcome::CouldNot,
+		reason: Some("The requested file is missing.".into()),
+	});
+	fixture.run.context.publish_failures.push(failed_publish());
+	for _ in 0..2 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	assert_eq!(fixture.run.phase(), RunPhase::Failed);
+	let task = fixture.backend.task_value();
+	assert_eq!(task.status, TaskStatus::Failed);
+	// The Agent's declaration survives; the failure is the harness's.
+	assert_eq!(task.outcome, Some(TaskOutcome::CouldNot));
+	assert_eq!(
+		task.outcome_reason.as_deref(),
+		Some("The requested file is missing.")
+	);
+	let completion = fixture.run.context.final_completion.as_ref().unwrap();
+	assert!(completion.harness_failure.is_some());
+	assert!(
+		completion.text.contains("Aidash ended the Task as failed")
+			&& completion
+				.text
+				.contains("The Agent could not complete the Task. The requested file is missing."),
+		"{}",
+		completion.text
+	);
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
+	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
+}
