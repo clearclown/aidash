@@ -703,6 +703,8 @@
   "runDegradedContextHint": "Thread semantic context was unavailable or incomplete in these steps. The model received a marker saying so, with the ready part of the index when it was still being built.",
   "runOutageWait": "Outage Wait",
   "deploymentRepresentative": "Representative Run",
+  "scratchResetSystem": "Reset system files",
+  "scratchResetSystemConfirm": "Replace the system tree with the configured image? Installed packages and system edits will be removed. Files under /scratch are preserved.",
   "deploymentAllocations": "Execution Pod allocations",
   "deploymentPod": "Pod UID",
   "deploymentThreads": "Threads",

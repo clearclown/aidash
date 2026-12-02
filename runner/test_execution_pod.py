@@ -418,6 +418,19 @@ class StartupStorageRegressionTest(unittest.TestCase):
             self.assertFalse(initialize_system_root(image, store))
             self.assertFalse(stale.exists())
 
+    def test_reopening_a_completed_system_reset_preserves_later_edits(self):
+        import tempfile
+        from pathlib import Path
+        from pod_base import initialize_system_root
+        with tempfile.TemporaryDirectory() as directory:
+            image, store = Path(directory) / 'image', Path(directory) / 'store'
+            image.mkdir()
+            self.assertTrue(initialize_system_root(image, store, reset=True, image_identity='digest', reset_request='failed-uid'))
+            edit = store / 'rootfs' / 'edit'
+            edit.write_text('after reset')
+            self.assertFalse(initialize_system_root(image, store, reset=True, image_identity='digest', reset_request='failed-uid'))
+            self.assertEqual(edit.read_text(), 'after reset')
+
     def test_v2_uses_node_share_for_process_limits(self):
         from execution_pod import execution_manifests, verified_guest_limit, ExecutionPodError
         from node_guard import derived_task_limits
@@ -557,6 +570,13 @@ class PodManifestTest(unittest.TestCase):
         config['allow_docker'] = True
         with self.assertRaisesRegex(ValueError, 'node guard'):
             execution_manifests(settings, config)
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController
+        backend = Mock()
+        controller = ExecutionPodController(backend, config, admitted=True)
+        with self.assertRaisesRegex(ValueError, 'node guard'):
+            controller.ensure(settings)
+        backend.kube.assert_not_called()
         config['node_guard_enabled'] = True
         _, pod = execution_manifests(settings, config)
         caps = pod['spec']['containers'][0]['securityContext']['capabilities']['add']
@@ -921,6 +941,35 @@ class ScratchCapacityTest(unittest.TestCase):
             self.assertEqual(caught.exception.code, 'volume_mount_failed')
             self.assertEqual('operator' in caught.exception.message, asked)
         self.assertEqual(issued, [{'preconditions': {'uid': 'first'}}])
+
+    def test_lost_node_requires_a_portable_claim_and_guard_proof(self):
+        import json
+        from unittest.mock import Mock
+        from control import save
+        backend = Mock()
+        controller = self._controller(backend)
+        controller.touch_space('s')
+        name = scratch_resource_name('s')
+        state = {'scratch_space_id': 's', 'volume': {'name': 'pv', 'uid': 'volume'},
+                 'guard': {'pod_uid': 'old', 'cluster_node': 'n'}}
+        path = controller.backend.root / 'execution-v2-spaces' / (name + '.json')
+        save(path, state)
+        pod = {'metadata': {'uid': 'old'}, 'spec': {'nodeName': 'n'}}
+        pv = {'metadata': {'uid': 'volume'}, 'spec': {'claimRef': {'uid': 'claim'}, 'csi': {'driver': 'local'}}}
+        claim = {'metadata': {'uid': 'claim'}, 'spec': {'volumeName': 'pv'}}
+        controller._get = lambda kind, name: claim if kind == 'pvc' else pv
+        guard = controller.backend.terminate_execution_pod = Mock(return_value={'termination_confirmed': False})
+        controller._interrupt_space_commands = Mock()
+        controller._retire_lost_node('s', name, pod, state)
+        guard.assert_not_called()
+        pv['spec']['csi']['driver'] = 'pd.csi.storage.gke.io'
+        controller._retire_lost_node('s', name, pod, state)
+        backend.assert_not_called()
+        guard.return_value = {'termination_confirmed': True}
+        controller._retire_lost_node('s', name, pod, state)
+        self.assertEqual(backend.call_args.args[0][:2], ['delete', '--raw'])
+        self.assertEqual(json.loads(backend.call_args.args[1]), {'preconditions': {'uid': 'old'}})
+        controller._interrupt_space_commands.assert_called_once_with('s', 'pod_lost', confirmed=True)
 
     def test_repeated_image_root_failure_retires_only_the_failed_uid(self):
         import json

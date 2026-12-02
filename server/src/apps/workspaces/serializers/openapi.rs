@@ -115,6 +115,14 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
+	contracts.path(document, views::scratch::reset_system, &["Uuid"])?;
+	contracts.request::<_, super::scratch::SystemReset>(document, views::scratch::reset_system)?;
+	contracts.response::<_, SentResponse>(
+		document,
+		views::scratch::reset_system,
+		200,
+		"application/json",
+	)?;
 	contracts.path(document, views::scratch::allocation, &["Uuid"])?;
 	contracts.query::<_, super::scratch::AllocationQuery>(document, views::scratch::allocation)?;
 	contracts

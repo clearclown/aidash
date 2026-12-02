@@ -121,6 +121,13 @@ pub(crate) struct AllocationQuery {
 	pub(crate) generation: i64,
 }
 
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SystemReset {
+	pub generation: i64,
+	pub pod_uid: Uuid,
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

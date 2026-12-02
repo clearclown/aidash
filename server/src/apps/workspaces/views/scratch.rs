@@ -74,6 +74,21 @@ pub async fn allocation(
 		super::super::services::scratch::allocation(&runtime, actor, id, query.generation).await,
 	)
 }
+#[post(
+	"/api/scratch-spaces/{id}/system-reset",
+	name = "scratch-system-reset",
+	auth = "protected"
+)]
+pub async fn reset_system(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	Json(input): Json<super::super::serializers::scratch::SystemReset>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		super::super::services::scratch::reset_system(&runtime, actor, id, input).await,
+	)
+}
 #[put(
 	"/api/scratch-spaces/{id}/settings",
 	name = "scratch-settings",

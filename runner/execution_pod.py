@@ -696,6 +696,10 @@ class ExecutionPodController:
             state['admitted_pod_uid'] = uid
             if image:
                 state['last_good_image'] = image
+            if state.get('system_reset_uid'):
+                state.pop('system_reset_uid')
+                if state.get('crash_action', {}).get('cause') == 'broken_system':
+                    state.pop('crash_action')
             state.pop('startup_problem', None)
             save(path, state)
 
@@ -769,7 +773,7 @@ class ExecutionPodController:
                     state['oom_capacity'] = capacity
                 state.update(last_crashed_uid=uid, pod_crashes=history)
                 if reason in ('disk_full', 'broken_system') or sum(e['cause'] == reason for e in history) >= 3:
-                    state['crash_action'] = {'cause': reason, 'asked': 'manager' if reason in ('oom', 'disk_full', 'broken_system') else 'operator',
+                    state['crash_action'] = {'uid': uid, 'cause': reason, 'asked': 'manager' if reason in ('oom', 'disk_full', 'broken_system') else 'operator',
                                              'at': now}
                 save(path, state)
             if capacity and capacity['slots'] + int(max(0, now - capacity['at']) // 300) < slots:
@@ -785,7 +789,8 @@ class ExecutionPodController:
             state = json.loads(path.read_bytes()) if path.exists() else {}
             uid = state.get('admitted_pod_uid')
             problem = state.get('startup_problem') or state.get('image_fallback') or {}
-            if not problem and state.get('crash_action', {}).get('at', 0) > time.time() - 3600:
+            if not problem and (state.get('crash_action', {}).get('cause') == 'broken_system'
+                                or state.get('crash_action', {}).get('at', 0) > time.time() - 3600):
                 problem = state['crash_action']
             result = dict(scratch_space_id=scratch, pod_uid=uid or problem.get('uid'), cause=problem.get('cause'),
                           asked=problem.get('asked'), detail=problem.get('detail'))
@@ -795,6 +800,20 @@ class ExecutionPodController:
                 result.update({key: sample[key] for key in ('memory_bytes', 'memory_limit', 'threads', 'process_limit')})
                 result['commands'] = self.foreground_jobs.get(scratch, 0)
             return result
+
+    def request_system_reset(self, scratch, failed_uid):
+        """A manager authorizes replacing the system tree of this failed allocation only."""
+        import json
+        from control import save, scratch_resource_name
+        path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch) + '.json')
+        with self.lock:
+            state = json.loads(path.read_bytes()) if path.exists() else {}
+            action = state.get('crash_action') or {}
+            if not failed_uid or action.get('uid') != failed_uid or action.get('cause') != 'broken_system':
+                raise ExecutionPodError('settings_mismatch', 'The failed allocation changed; refresh its status')
+            state['system_reset_uid'] = failed_uid
+            save(path, state)
+        return {'sent': True}
 
     def allocation_list(self):
         import json
@@ -840,6 +859,51 @@ class ExecutionPodController:
         return dict(unavailable=unavailable, oldest_seconds=oldest, crashes_last_hour=crashes,
                     max_crashes_last_hour=worst, sampled=len(samples),
                     over_memory=sum(s['memory_bytes'] * 100 >= 80 * s['memory_limit'] for s in samples))
+
+    def _retire_lost_node(self, scratch, name, pod, state):
+        """Only move a CSI disk after the guard proves the original writer stopped."""
+        import json
+        from control import save
+        uid = pod['metadata']['uid']
+        guard = state.get('guard') or {}
+        if guard.get('pod_uid') != uid or guard.get('cluster_node') != pod.get('spec', {}).get('nodeName'):
+            return
+        claim = self._get('pvc', name)
+        volume = state.get('volume') or {}
+        if not volume.get('uid') or (claim or {}).get('spec', {}).get('volumeName') != volume.get('name'):
+            return
+        pv = self._get('pv', volume['name']) or {}
+        spec = pv.get('spec', {})
+        if (pv.get('metadata', {}).get('uid') != volume['uid'] or
+                spec.get('csi', {}).get('driver') not in ('pd.csi.storage.gke.io', 'ebs.csi.aws.com', 'disk.csi.azure.com')
+                or spec.get('claimRef', {}).get('uid') != claim['metadata'].get('uid')):
+            return
+        affinity = spec.get('nodeAffinity', {}).get('required', {}).get('nodeSelectorTerms', [])
+        if affinity and all(any(expr.get('key') in ('kubernetes.io/hostname', 'metadata.name')
+                                for expr in term.get('matchExpressions', []) + term.get('matchFields', []))
+                            for term in affinity):
+            return
+        if not guard.get('terminated'):
+            try:
+                proof = self.backend.terminate_execution_pod(guard)
+            except (OSError, RuntimeError, ValueError, TimeoutError):
+                return
+            if proof.get('termination_confirmed') is not True:
+                return
+            with self.lock:
+                path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
+                latest = json.loads(path.read_bytes())
+                if (latest.get('guard') or {}).get('pod_uid') != uid:
+                    return
+                latest['guard']['terminated'] = True
+                latest.setdefault('terminated_pods', []).append(uid)
+                latest.pop('admitted_pod_uid', None)
+                save(path, latest)
+            self._interrupt_space_commands(scratch, 'pod_lost', confirmed=True)
+        if not pod['metadata'].get('deletionTimestamp'):
+            endpoint = '/api/v1/namespaces/' + self.config['namespace'] + '/pods/' + name
+            self.backend.kube(['delete', '--raw', endpoint, '-f', '-'],
+                              json.dumps({'preconditions': {'uid': uid}}).encode())
 
     def _scheduling_sizes(self, pod, events, settings):
         """Only an autoscaler decision that a Pod cannot fit calls for resizing."""
@@ -917,6 +981,8 @@ class ExecutionPodController:
                 problem['recreate_uid'] = uid
             state['startup_problem'] = problem
             save(path, state)
+        if cause == 'node_lost' and now >= since + 300:
+            self._retire_lost_node(scratch, name, pod, state)
         if rollback and state.get('guard'):
             self._terminate_recorded_pod(scratch, expected_uid=uid)
         if recreate or rollback:
@@ -1267,6 +1333,11 @@ print(json.dumps(r))'''
         with self.lock:
             from control import save
             state = json.loads(state_path.read_bytes()) if state_path.exists() else {}
+            reset_uid = state.get('system_reset_uid')
+            if reset_uid:
+                settings = dict(settings, _reset_system=True)
+                claim, pod = execution_manifests(settings, self.config)
+                pod['spec']['initContainers'][1]['env'].append({'name': 'AIDASH_RESET_REQUEST', 'value': reset_uid})
             fallback = state.get('image_fallback')
             if fallback and (fallback['requested'] != requested_image or settings.get('_reset_system')
                              or fallback['image'] not in settings.get('fallback_images', [])):
@@ -1279,7 +1350,9 @@ print(json.dumps(r))'''
         # Attach an immutable digest of the desired manifest. Existing Pods
         # with different settings must never be silently reused.
         fingerprint_spec = json.loads(json.dumps(pod['spec']))
-        for item in fingerprint_spec['initContainers'][1]['env']:
+        initial_env = fingerprint_spec['initContainers'][1]['env']
+        initial_env[:] = [item for item in initial_env if item['name'] != 'AIDASH_RESET_REQUEST']
+        for item in initial_env:
             if item['name'] == 'AIDASH_RESET_SYSTEM':
                 item['value'] = 'false'
         fingerprint = hashlib.sha256(json.dumps(fingerprint_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
@@ -1316,6 +1389,11 @@ print(json.dumps(r))'''
             int(pod['metadata']['annotations']['aidash.run/command-slots'])))
         if existing_pod:
             status = existing_pod.get('status', {})
+            with self.lock:
+                crash = (json.loads(state_path.read_bytes()).get('crash_action', {}) if state_path.exists() else {})
+            if (crash.get('cause') == 'broken_system' and crash.get('uid') == existing_pod['metadata'].get('uid')
+                    and reset_uid != crash.get('uid') and not settings.get('_reset_system')):
+                raise PodStartupWait('crash_loop', 'The persisted system tree failed to start; manager action required')
             if status.get('reason') == 'NodeLost' or any(c.get('reason') == 'NodeStatusUnknown'
                                                         for c in status.get('conditions', [])):
                 self._check_startup_problem(name, existing_pod, settings)
@@ -1805,6 +1883,8 @@ print(json.dumps(r))'''
         path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch_space_id) + '.json')
         if path.exists():
             state = json.loads(path.read_bytes())
+            for key in ('last_good_image', 'image_fallback', 'crash_action', 'system_reset_uid', 'startup_problem', 'pod_crashes', 'oom_capacity'):
+                state.pop(key, None)
             state.update(purged=True, volume=None)
             save(path, state)
 

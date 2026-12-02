@@ -230,3 +230,51 @@ pub(crate) async fn allocation(
 	authorize_generation(f, &identity, id, generation).await?;
 	Ok(serde_json::from_value(value?)?)
 }
+
+/// Queue consent for one failed Pod, under the same manager lock as a clear.
+/// The Runner journals the request immediately; the next admission rebuilds the system tree.
+pub(crate) async fn reset_system(
+	f: &Federation,
+	actor: Actor,
+	id: Uuid,
+	input: super::super::serializers::scratch::SystemReset,
+) -> Result<Value> {
+	use aidash_application::ports::capabilities::runner::RunnerTransport;
+	let Actor::Subject(identity) = actor else {
+		return Err(Error::Forbidden);
+	};
+	let mut access = Access::begin(&f.store, &identity).await?;
+	let mut services = NativeScratchServices {
+		policy: &f.config.scratch_policy,
+	};
+	let result = async {
+		let mut scope = ScratchAdapter {
+			access: &mut access,
+			services: &mut services,
+			person_override: None,
+		};
+		let space = app::require_clear(&mut scope, id).await?;
+		if space.wipe_pending()
+			|| space.wipe_generation != input.generation
+			|| space.state != ScratchState::Active
+		{
+			return Err(Error::Conflict(
+				"Scratch Space changed; refresh its status".into(),
+			));
+		}
+		let runner = crate::bootstrap::operation_runner(&f.store)?;
+		let receipt = runner
+			.request(
+				"POST",
+				"/v2/pods/request-system-reset",
+				Some(&json!({"scratch_space_id": id, "pod_uid": input.pod_uid})),
+			)
+			.await?;
+		if receipt["sent"] != true {
+			return Err(Error::Conflict("System reset was not acknowledged".into()));
+		}
+		Ok(json!({"sent":true}))
+	}
+	.await;
+	access.finish(result).await
+}

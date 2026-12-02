@@ -54,6 +54,7 @@ ADDITIONS = {
     ("GET", "/api/execution-scopes"): ("execution_scope_list", EXECUTION_SCOPE_SOURCE),
     # Deployment Administrators' capacity limits (#1168).
     ("GET", "/api/deployment/allocations"): ("deployment-allocations", CAPACITY_SOURCE),
+    ("POST", "/api/scratch-spaces/{id}/system-reset"): ("scratch-system-reset", "workspaces/scratch"),
     ("GET", "/api/scratch-spaces/{id}/allocation"): ("scratch-allocation", "workspaces/scratch"),
     ("GET", "/api/deployment/outages"): ("deployment-outages", CAPACITY_SOURCE),
     ("GET", "/api/capacity-limits"): ("capacity-limits", CAPACITY_SOURCE),

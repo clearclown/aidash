@@ -351,7 +351,7 @@ def configure_guest_apt(root):
         os.close(directory)
 
 
-def initialize_system_root(image_root, store, *, reset=False, image_identity=None):
+def initialize_system_root(image_root, store, *, reset=False, image_identity=None, reset_request=None):
     """Copy image contents once, or replace them after the caller stops the Pod.
 
     The caller serializes startup and reset and must stop all user processes
@@ -374,6 +374,14 @@ def initialize_system_root(image_root, store, *, reset=False, image_identity=Non
         raise ValueError('system root must not be a symlink')
     if not root.exists() and backup.exists():
         os.replace(backup, root)
+    if reset and reset_request and root.exists():
+        import json
+        try:
+            previous = json.loads((store / 'image-identity.json').read_bytes())
+        except (ValueError, FileNotFoundError):
+            previous = {}
+        if previous.get('reset_request') == reset_request:
+            reset = False
     if root.exists() and not reset:
         configure_guest_apt(root)
         return False
@@ -438,7 +446,7 @@ def initialize_system_root(image_root, store, *, reset=False, image_identity=Non
             marker_tmp = store / ('image-identity.' + uuid.uuid4().hex + '.new')
             try:
                 with marker_tmp.open('x', encoding='utf-8') as file:
-                    json.dump({'image': image_identity}, file)
+                    json.dump(dict(image=image_identity, **({'reset_request': reset_request} if reset_request else {})), file)
                     file.flush()
                     os.fsync(file.fileno())
                 os.replace(marker_tmp, store / 'image-identity.json')
@@ -465,7 +473,7 @@ if __name__ == '__main__':
     elif sys.argv[1:] == ['init']:
         copied = initialize_system_root('/', '/scratch-image',
                                         reset=os.environ.get('AIDASH_RESET_SYSTEM') == 'true',
-                                        image_identity=os.environ['AIDASH_IMAGE_ID'])
+                                        image_identity=os.environ['AIDASH_IMAGE_ID'], reset_request=os.environ.get('AIDASH_RESET_REQUEST'))
         if copied or not (Path('/scratch-image') / 'environment.json').exists():
             save_image_environment('/scratch-image', os.environ)
     elif len(sys.argv) >= 6 and sys.argv[1] == 'chroot' and sys.argv[2] in ('docker', 'normal'):

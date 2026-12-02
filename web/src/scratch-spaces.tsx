@@ -20,6 +20,7 @@ import {
   scratchRead,
   scratchSystemChanges,
   scratchAllocation,
+  scratchSystemReset,
   scratchSettings,
   scratchMemberAdd,
   scratchMemberRemove,
@@ -254,6 +255,31 @@ function Edit({
           {[health.cause, health.detail, health.asked]
             .filter(Boolean)
             .join(" · ")}
+          {health.cause === "broken_system" &&
+            health.asked === "manager" &&
+            health.pod_uid && (
+              <Button
+                type="button"
+                disabled={saving}
+                onClick={() => {
+                  const pod_uid = health.pod_uid;
+                  if (
+                    pod_uid &&
+                    window.confirm(t("scratchResetSystemConfirm"))
+                  ) {
+                    void act(async () => {
+                      await scratchSystemReset(space.id, {
+                        generation: space.wipe_generation,
+                        pod_uid,
+                      });
+                      await allocation.refetch();
+                    });
+                  }
+                }}
+              >
+                {t("scratchResetSystem")}
+              </Button>
+            )}
           {fixField && (
             <Button
               type="button"

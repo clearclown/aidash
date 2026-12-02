@@ -703,6 +703,8 @@
   "runDegradedContextHint": "これらのステップではThreadのセマンティックコンテキストを取得できないか、不完全でした。モデルにはその旨を示すマーカーが渡され、インデックスの作成中だった場合は作成済みの部分も渡されました。",
   "runOutageWait": "障害待ち（Outage Wait）",
   "deploymentRepresentative": "代表 Run",
+  "scratchResetSystem": "システムファイルをリセット",
+  "scratchResetSystemConfirm": "設定したイメージでシステム領域を置き換えますか？ インストールしたパッケージとシステムの変更は削除されます。/scratch 内のファイルは保持されます。",
   "deploymentAllocations": "Execution Pod の割り当て",
   "deploymentPod": "Pod UID",
   "deploymentThreads": "スレッド",
