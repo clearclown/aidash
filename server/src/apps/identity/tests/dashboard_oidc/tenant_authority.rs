@@ -2158,8 +2158,9 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 	let entry: aidash_server::registry::Entry = serde_json::from_value(json!({
 		"id":"configurator-test-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Test model"},"description":{"en":"Worker fixture"},
-		"config":{"provider":"openrouter","model_id":"fixture","endpoint":endpoint,
-			"context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}
+		// #1275: the Configurator's tools no longer fit a 128k window.
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,
+			"context_window":262144,"max_output_tokens":4096,"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
 	let model = json!({"id":entry.id,"version":entry.version});
@@ -2227,9 +2228,12 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		),
 		(
 			"apply_patch",
-			json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"verified.txt":null},"patch":"*** Begin Patch\n*** Add File: verified.txt\n+verified\n*** End Patch"}),
-			"/changed_paths/0",
-			json!("verified.txt"),
+			json!({"idempotency_key":Uuid::new_v4(),"patch":"*** Begin Patch\n*** Add File: verified.txt\n+verified\n*** End Patch"}),
+			// apply_patch 1.1.0 patches the Scratch Space in an Execution Pod
+			// (#1176), which this Deployment does not run; the bound call is
+			// still dispatched and answered.
+			"/error/code",
+			json!("RUNTIME_UNAVAILABLE"),
 		),
 		(
 			"aidash_api_catalog",
@@ -2752,12 +2756,12 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 		(
 			"model",
 			"reporter-model",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",
 			"reporter",
-			json!({"schema_version":1,"model":{"id":"reporter-model","version":"1.0.0"},"instructions":"Report","bindings":[]}),
+			json!({"model":{"id":"reporter-model","version":"1.0.0"},"instructions":"Report","bindings":[]}),
 		),
 	] {
 		tools["registry_create"].invoke(&context,json!({"id":name,"kind":kind,"version":"1.0.0","name":{"en":name},"description":{"en":"Duty fixture"},"config":config}),name).await.unwrap();
@@ -2826,7 +2830,7 @@ async fn configurator_approval_covers_agent_and_tool(
 	let agent = entry(
 		"agent",
 		"review-agent",
-		json!({"schema_version":1,"instructions":"Use the review tool.","bindings":[{"kind":"tool","target":{"registry_deployment":node,"id":"review-tool","version":"1.0.0"},"alias":"review_tool"}]}),
+		json!({"instructions":"Use the review tool.","bindings":[{"kind":"tool","target":{"registry_deployment":node,"id":"review-tool","version":"1.0.0"},"alias":"review_tool"}]}),
 	);
 	for definition in [tool, agent] {
 		tools["registry_create"]

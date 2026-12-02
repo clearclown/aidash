@@ -29,16 +29,16 @@ pub fn describe_scratch_paths(
 			}
 			"In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
 		}
-		("aidash.file_read", "1.0.1") => {
+		("aidash.file_read", "1.0.1" | "1.1.0" | "1.2.0") => {
 			"For Scratch Space text, give a path relative to /scratch (also mounted at /work)."
 		}
-		("aidash.file_search", "1.0.1") => {
+		("aidash.file_search", "1.0.1" | "1.1.0" | "1.2.0") => {
 			"With scope=scratch, use paths relative to /scratch (also mounted at /work)."
 		}
 		("aidash.file_copy", "1.0.0") => {
 			"A destination is relative to /scratch (also mounted at /work)."
 		}
-		("aidash.apply_patch", "1.0.0") => {
+		("aidash.apply_patch", "1.0.0" | "1.1.0") => {
 			"In an Execution Pod, patch paths are relative to /scratch (also mounted at /work)."
 		}
 		_ => return,

@@ -230,7 +230,8 @@ mod tests {
 		assert!(reader.reads("image/png", None));
 		assert!(reader.reads("application/pdf", None));
 		assert!(reader.reads("audio/ogg", Some(1000)));
-		assert!(!reader.reads("audio/ogg", Some(300_000)));
+		let too_long = i64::try_from(aidash_integrations::media::MAX_AUDIO_MILLIS).unwrap() + 1;
+		assert!(!reader.reads("audio/ogg", Some(too_long)));
 		assert!(!reader.reads("audio/ogg", None));
 		let mut expired = definitions.clone();
 		expired
