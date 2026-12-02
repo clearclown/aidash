@@ -401,6 +401,13 @@ The guard measures writable package trees, reclaims unused Spaces' package
 trees in least-recently-used order, then reclaims unused images and base
 versions. If all remaining entries are pinned and the budget is exhausted,
 new placements wait with the reason `node cache full`. Running Pods retain their mounts.
+To find a waiting placement, run this in the sandbox namespace:
+
+```sh
+kubectl get pods -l aidash.run/task-layer -o 'custom-columns=POD:.metadata.name,WAITING:.metadata.annotations.aidash\.run/waiting-reason'
+```
+
+The Runner clears the annotation after the node has space.
 
 Each Task and warm Pod mounts its Space's writable `packages/<space-id>/data`
 at `/var/cache/aidash-packages` inside the guest. pip, uv, npm, Yarn, pnpm and
