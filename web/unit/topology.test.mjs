@@ -17,3 +17,38 @@ test("nested regions contain each Participant once, including shared overlay mem
   assert.equal(backRounds(shape, "c", "a"), 3);
   assert.equal(backRounds(shape, "a", "c"), undefined);
 });
+import { checkDocument, reapply } from "../src/topology/edit-model.ts";
+const one = {
+  participants: [
+    { id: "a", agent: "worker@1", role: "Review", why: "standard" },
+  ],
+  threads: [],
+  shape: { one: "a", why: "standard" },
+  entry_points: ["a"],
+  exit_points: ["a"],
+  why_entry_exit: "standard",
+};
+test("cheap checks agree with one-agent shape and diagnose an unknown exit and empty reason", () => {
+  assert.deepEqual(checkDocument(JSON.stringify(one)), []);
+  assert.match(
+    checkDocument(
+      JSON.stringify({ ...one, why_entry_exit: " ", exit_points: ["b"] }),
+    ).join(" "),
+    /Invalid work Participant b/,
+  );
+  assert.match(
+    checkDocument(JSON.stringify({ ...one, why_entry_exit: " " })).join(" "),
+    /reason/,
+  );
+});
+test("reapplying retains concurrent Participants and edits to untouched fields", () => {
+  const edited = structuredClone(one);
+  edited.participants[0].role = "Writer";
+  const latest = structuredClone(one);
+  latest.participants[0].why = "Peer edit";
+  latest.participants.push({ id: "b" });
+  const merged = reapply(one, edited, latest);
+  assert.equal(merged.participants[0].role, "Writer");
+  assert.equal(merged.participants[0].why, "Peer edit");
+  assert.equal(merged.participants[1].id, "b");
+});

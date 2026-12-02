@@ -113,3 +113,44 @@ test("replay steps from before the team and drops frames when access changes", a
   denied = true;
   await expect(page.getByText("Bring in a reviewer")).toHaveCount(0);
 });
+test("editor reapplies onto a newer revision before sending one reasoned message", async ({
+  page,
+}) => {
+  await open(page);
+  await page.getByRole("button", { name: "Edit topology" }).click();
+  const field = page.getByLabel("Topology document");
+  const edited = JSON.parse(await field.inputValue());
+  edited.participants[0].role = "Coordinate delivery";
+  await field.fill(JSON.stringify(edited));
+  const send = page.getByRole("button", { name: "Send Topology Request" });
+  await expect(send).toBeDisabled();
+  await page
+    .getByLabel("Reason for the request")
+    .fill("Coordinate the deadline");
+  const latest = structuredClone(snapshot);
+  latest.topology.revision = 2;
+  latest.topology.document.participants[1].why = "New review requirement";
+  await page.route("**/api/threads/thread-one/topology", (r) =>
+    r.fulfill({ json: latest }),
+  );
+  const posts: Record<string, unknown>[] = [];
+  await page.route("**/api/threads/thread-one/topology/requests", (r) => {
+    posts.push(r.request().postDataJSON());
+    return r.fulfill({ json: {} });
+  });
+  await send.click();
+  await expect(
+    page.getByRole("alert").filter({ hasText: "latest revision" }),
+  ).toBeVisible();
+  expect(posts).toHaveLength(0);
+  expect(JSON.parse(await field.inputValue()).participants[1].why).toBe(
+    "New review requirement",
+  );
+  await send.click();
+  await expect(field).toHaveCount(0);
+  expect(posts).toHaveLength(1);
+  expect(posts[0]).toMatchObject({
+    expected_revision: 2,
+    reason: "Coordinate the deadline",
+  });
+});

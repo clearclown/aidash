@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ThreadEditor } from "./editor";
 import { ThreadReplay } from "./replay";
 import { useQuery } from "@tanstack/react-query";
 import { useI18n } from "../ui";
@@ -14,6 +15,7 @@ export function ThreadTopology({
 }) {
   const { t } = useI18n();
   const [replay, setReplay] = useState(false);
+  const [editing, setEditing] = useState(false);
   const live = useQuery({
     queryKey: ["thread-topology", transportGeneration(), id],
     queryFn: ({ signal }) => readTopology(id, signal),
@@ -30,6 +32,21 @@ export function ThreadTopology({
       >
         {t(replay ? "topLive" : "topReplay")}
       </button>
+      {!replay && live.data.can_write && (
+        <button
+          className="rounded border px-2"
+          onClick={() => setEditing(!editing)}
+        >
+          {t("topEdit")}
+        </button>
+      )}
+      {editing && !replay && live.data.can_write && (
+        <ThreadEditor
+          id={id}
+          snapshot={live.data}
+          done={() => setEditing(false)}
+        />
+      )}
       {replay ? (
         <ThreadReplay id={id} exchange={exchange} />
       ) : (

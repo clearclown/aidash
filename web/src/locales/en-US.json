@@ -1,4 +1,12 @@
 {
+  "topEdit": "Edit topology",
+  "topDocument": "Topology document",
+  "topSend": "Send Topology Request",
+  "topReason": "Reason for the request",
+  "topReapplied": "The team changed. Review your edits on the latest revision before sending.",
+  "topChecks": "Static checks",
+  "topNoChanges": "No changes to send.",
+  "topReadOnly": "Write access is required.",
   "topReplay": "Replay",
   "topLive": "Return to live",
   "topPrevious": "Previous event",

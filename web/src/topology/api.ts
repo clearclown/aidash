@@ -72,3 +72,15 @@ export async function readReplay(
     ),
   };
 }
+export type EditRequest = {
+  expected_revision: number;
+  document: unknown;
+  reason: string;
+  summary: string;
+  changes: import("./edit-model").Change[];
+};
+export const sendRequest = (id: string, request: EditRequest) =>
+  apiFetch<unknown>(base(id) + "/requests", {
+    method: "POST",
+    body: JSON.stringify(request),
+  });

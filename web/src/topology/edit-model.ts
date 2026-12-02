@@ -1,0 +1,262 @@
+import { region } from "./layout.ts";
+import { memberKind, type Topology, type Pair } from "./document.ts";
+export const emptyDocument: Topology = {
+  participants: [],
+  threads: [],
+  shape: { one: "", why: "" },
+  entry_points: [],
+  exit_points: [],
+  why_entry_exit: "",
+};
+const same = (a: unknown, b: unknown) =>
+  JSON.stringify(a) === JSON.stringify(b);
+const record = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const keyed = (list: unknown[]): list is { id: string }[] =>
+  list.every((el) => record(el) && typeof el.id === "string");
+export type Change = { path: string; before?: unknown; after?: unknown };
+// Apply only fields the editor touched. Keyed collections follow Participant/Thread identity.
+export function reapply(
+  base: unknown,
+  edit: unknown,
+  latest: unknown,
+  path = "",
+  changes: Change[] = [],
+): unknown {
+  if (same(base, edit)) return latest;
+  if (record(base) && record(edit) && record(latest)) {
+    const result = { ...latest };
+    for (const key of new Set([...Object.keys(base), ...Object.keys(edit)])) {
+      const v = reapply(
+        base[key],
+        edit[key],
+        latest[key],
+        path + "/" + key,
+        changes,
+      );
+      if (v === undefined) delete result[key];
+      else result[key] = v;
+    }
+    return result;
+  }
+  if (
+    Array.isArray(base) &&
+    Array.isArray(edit) &&
+    Array.isArray(latest) &&
+    ["/participants", "/threads"].includes(path) &&
+    keyed(base) &&
+    keyed(edit) &&
+    keyed(latest)
+  ) {
+    const ids = new Set([...latest, ...edit].map((el) => el.id));
+    return Array.from(ids, (id) =>
+      reapply(
+        base.find((e) => e.id === id),
+        edit.find((e) => e.id === id),
+        latest.find((e) => e.id === id),
+        path + "/" + id,
+        changes,
+      ),
+    ).filter((el) => el !== undefined);
+  }
+  changes.push({ path, before: base, after: edit });
+  return edit;
+}
+export function changesTo(base: unknown, edit: unknown) {
+  const changes: Change[] = [];
+  reapply(base, edit, base, "", changes);
+  return changes;
+}
+const strings = (v: unknown): v is string[] =>
+  Array.isArray(v) && v.every((s) => typeof s === "string");
+const pairs = (v: unknown): v is Pair[] =>
+  Array.isArray(v) && v.every((p) => strings(p) && p.length === 2);
+function walk(starts: string[], edges: Pair[]) {
+  const seen = new Set(starts),
+    queue = [...starts],
+    out = new Map<string, string[]>();
+  for (const [a, b] of edges) {
+    const list = out.get(a) ?? [];
+    list.push(b);
+    out.set(a, list);
+  }
+  for (let i = 0; i < queue.length; i++)
+    for (const next of out.get(queue[i]) ?? [])
+      if (!seen.has(next)) {
+        seen.add(next);
+        queue.push(next);
+      }
+  return seen;
+}
+export function checkDocument(text: string): string[] {
+  const errors: string[] = [];
+  const reason = (s: unknown, path: string) => {
+    if (typeof s !== "string" || !s.trim() || [...s].length > 500)
+      errors.push(path + ": Give a reason of 1–500 characters.");
+  };
+  try {
+    if (new TextEncoder().encode(text).length > 256 * 1024)
+      return ["Document exceeds 256 KiB."];
+    const d: Topology = JSON.parse(text);
+    if (
+      !record(d) ||
+      !Array.isArray(d.participants) ||
+      !Array.isArray(d.threads) ||
+      !record(d.shape) ||
+      !strings(d.entry_points) ||
+      !strings(d.exit_points)
+    )
+      return [
+        "Expected participants, threads, shape, entry_points and exit_points.",
+      ];
+    const ids = new Set<string>(),
+      kinds = new Map<string, string>();
+    for (const p of d.participants) {
+      if (
+        !record(p) ||
+        typeof p.id !== "string" ||
+        typeof p.role !== "string" ||
+        ["agent", "draft", "node", "person"].filter((k) => k in p).length !== 1
+      )
+        return ["Invalid Participant fields."];
+      if (ids.has(p.id)) errors.push(p.id + ": Duplicate ID.");
+      ids.add(p.id);
+      kinds.set(p.id, memberKind(p));
+      reason(p.why, p.id);
+      if ([...p.role].length > 2000)
+        errors.push(p.id + ": Role exceeds 2,000 characters.");
+      if ((p.tools && !strings(p.tools)) || (p.secrets && !strings(p.secrets)))
+        errors.push(p.id + ": Expected a list of names.");
+    }
+    reason(d.why_entry_exit, "why_entry_exit");
+    for (const [key, values] of [
+      ["entry_points", d.entry_points],
+      ["exit_points", d.exit_points],
+    ] as const) {
+      if (!values.length)
+        errors.push(key + ": Choose at least one work Participant.");
+      for (const id of values)
+        if (!ids.has(id) || kinds.get(id) === "person")
+          errors.push(key + ": Invalid work Participant " + id);
+    }
+    const asks: Pair[] = [],
+      passes: Pair[] = [],
+      notes: Pair[] = [];
+    for (const l of d.threads) {
+      if (
+        !record(l) ||
+        typeof l.id !== "string" ||
+        !strings(l.participants) ||
+        !strings(l.writers) ||
+        !pairs(l.ask) ||
+        !pairs(l.pass)
+      )
+        return [...errors, "Invalid Thread fields."];
+      if (ids.has(l.id)) errors.push(l.id + ": Duplicate ID.");
+      ids.add(l.id);
+      reason(l.why, l.id);
+      const members = new Set(l.participants);
+      if (
+        members.size < 2 &&
+        !(
+          members.size === 1 &&
+          !l.ask.length &&
+          l.pass.length &&
+          l.pass.every(([a, b]) => a === b && members.has(a))
+        )
+      )
+        errors.push(l.id + ": Choose two distinct Participants.");
+      if (l.participants.some((p) => !kinds.has(p)))
+        errors.push(l.id + ": Unknown Participant.");
+      if (
+        [...l.writers, ...l.ask.flat(), ...l.pass.flat()].some(
+          (id) => !members.has(id),
+        )
+      )
+        errors.push(l.id + ": Writers and pairs must belong to the Thread.");
+      if (
+        (members.size >= 3 || l.wake) &&
+        (members.size < 3 ||
+          !l.writers.length ||
+          !l.wake ||
+          (l.wake === "all" && members.size > 8) ||
+          (typeof l.wake === "object" && !l.writers.includes(l.wake.moderator)))
+      )
+        errors.push(l.id + ": Check board size, writers and wake mode.");
+      asks.push(...l.ask);
+      passes.push(...l.pass);
+      for (const id of l.writers) notes.push([id, l.id]);
+      for (const id of members) notes.push([l.id, id]);
+    }
+    const root = region(d.shape);
+    function inspect(r: typeof root) {
+      reason(r.why, r.name);
+      if (
+        ![
+          "one",
+          "chain",
+          "star",
+          "tree",
+          "mesh",
+          "ring",
+          "board",
+          "series",
+          "parallel",
+          "substitute",
+          "loop",
+          "overlay",
+        ].includes(r.name)
+      )
+        errors.push("Unknown shape.");
+      if (
+        r.rounds !== undefined &&
+        (!Number.isSafeInteger(r.rounds) || r.rounds < 1)
+      )
+        errors.push(r.name + ": Invalid rounds.");
+      r.children.forEach(inspect);
+    }
+    inspect(root);
+    const work = walk(d.entry_points, [...asks, ...passes]),
+      notified = walk(
+        [...work].filter((id) =>
+          ["agent", "draft"].includes(kinds.get(id) ?? ""),
+        ),
+        notes,
+      );
+    for (const [id, k] of kinds)
+      if (!(k === "person" ? notified : work).has(id))
+        errors.push(id + ": Unreachable from Entry Points.");
+    if (["one", "star", "chain"].includes(root.name)) {
+      const expectedAsk: Pair[] =
+        "star" in d.shape
+          ? d.shape.star.spokes.map((p) => [root.ids[0], p])
+          : [];
+      const expectedPass: Pair[] =
+        "chain" in d.shape
+          ? d.shape.chain.slice(1).map((p, i) => [root.ids[i], p])
+          : [];
+      const matches = (actual: Pair[], expected: Pair[]) =>
+        same(
+          [...new Set(actual.map((p) => JSON.stringify(p)))].sort(),
+          [...new Set(expected.map((p) => JSON.stringify(p)))].sort(),
+        );
+      if (
+        !matches(asks, expectedAsk) ||
+        !matches(passes, expectedPass) ||
+        !root.ids.length ||
+        root.ids.some((id) => !kinds.has(id)) ||
+        kinds.size !== root.ids.length ||
+        !same(d.entry_points, [root.ids[0]]) ||
+        !same(d.exit_points, [
+          root.name === "chain" ? root.ids.at(-1) : root.ids[0],
+        ])
+      )
+        errors.push(
+          "Shape: Participants, work pairs or endpoints differ from the expansion.",
+        );
+    }
+  } catch (e) {
+    errors.push(e instanceof Error ? e.message : "Invalid Topology document.");
+  }
+  return errors;
+}

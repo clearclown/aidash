@@ -1,4 +1,12 @@
 {
+  "topEdit": "トポロジーを編集",
+  "topDocument": "トポロジー文書",
+  "topSend": "トポロジー変更を依頼",
+  "topReason": "変更を依頼する理由",
+  "topReapplied": "チームが変更されました。最新版に反映した編集内容を送信前に確認してください。",
+  "topChecks": "静的検査",
+  "topNoChanges": "送信する変更がありません。",
+  "topReadOnly": "書き込み権限が必要です。",
   "topReplay": "リプレイ",
   "topLive": "ライブに戻る",
   "topPrevious": "前のイベント",
