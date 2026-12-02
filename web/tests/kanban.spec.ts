@@ -9,3 +9,85 @@ test("a saved Graph View link opens the Node Kanban", async ({ page }) => {
     page.getByRole("heading", { name: "Kanban", exact: true }),
   ).toBeVisible();
 });
+
+const card = (
+  number: number,
+  title: string,
+  column: string,
+  ending: string | null = null,
+) => ({
+  thread_id: `thread-${number}`,
+  number,
+  title,
+  column,
+  ending,
+  conducted: false,
+  requester: "Alice",
+  open_questions: 2,
+  open_approvals: 1,
+  tasks_by_status: { RUNNING: 3 },
+  last_changed_at: "2026-09-22T10:00:00Z",
+  closed_at: null,
+});
+
+test("five named columns show Card facts and page independently", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  const requests: string[] = [];
+  await page.route("**/api/nodes/default-node/kanban*", (route) => {
+    const { search, searchParams } = new URL(route.request().url());
+    requests.push(search);
+    return route.fulfill({
+      json: {
+        planning: { cards: [], next_cursor: null },
+        your_turn: { cards: [], next_cursor: null },
+        doing: searchParams.has("doing")
+          ? { cards: [card(5, "Second page", "doing")], next_cursor: null }
+          : { cards: [card(12, "First page", "doing")], next_cursor: 12 },
+        stuck: { cards: [], next_cursor: null },
+        ended: searchParams.has("ended")
+          ? {
+              cards: [card(2, "Deferred", "ended", "abandoned")],
+              next_cursor: null,
+            }
+          : {
+              cards: [
+                card(16, "Released", "ended", "completed"),
+                card(13, "Stopped", "ended", "cancelled"),
+              ],
+              next_cursor: 13,
+            },
+      },
+    });
+  });
+  await page.goto("/kanban");
+  for (const name of ["Planning", "Your turn", "Doing", "Stuck", "Ended"]) {
+    const region = page.getByRole("region", { name, exact: true });
+    await region.focus();
+    await expect(region).toBeFocused();
+  }
+  const doing = page.getByRole("region", { name: "Doing" });
+  for (const text of [
+    "T-12",
+    "Requester · Alice",
+    "Open questions · 2",
+    "Open approvals · 1",
+    "Running 3",
+  ])
+    await expect(doing).toContainText(text);
+  await expect(doing.locator("time")).toHaveAttribute(
+    "datetime",
+    "2026-09-22T10:00:00Z",
+  );
+  const ended = page.getByRole("region", { name: "Ended" });
+  await expect(ended.getByText("Completed", { exact: true })).toBeVisible();
+  await expect(ended.getByText("Cancelled", { exact: true })).toBeVisible();
+  await doing.getByRole("button", { name: "Load more cards" }).click();
+  await expect(doing).toContainText("Second page");
+  await ended.getByRole("button", { name: "Load more cards" }).click();
+  await expect(ended.getByText("Abandoned", { exact: true })).toBeVisible();
+  await expect(doing).toContainText("First page");
+  await expect(doing).toContainText("Second page");
+  expect(requests).toEqual(["", "?doing=12", "?ended=13"]);
+});

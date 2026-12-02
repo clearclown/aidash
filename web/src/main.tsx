@@ -44,6 +44,7 @@ import {
 import { ConnectionGate } from "./connection-gate";
 import { LocaleContext, useI18n, type Locale } from "./ui";
 import { TENANT_CONFIGURATOR } from "./tenant-administration";
+import { Kanban } from "./collaboration/kanban";
 import { Channel } from "./collaboration/channel";
 import { ThreadDashboard } from "./collaboration/request/dashboard";
 import { Workbench } from "./workbench";
@@ -1316,7 +1317,7 @@ function Dashboard({
             chooseNode: (name) => {
               nodes.select(name);
               // The open Thread belongs to the Node being left.
-              if (thread && thread.node !== name)
+              if (route.section !== "kanban" && thread && thread.node !== name)
                 go("collaboration", { channel: "" });
             },
             setLocale,
@@ -1418,7 +1419,12 @@ function Dashboard({
                   />
                 ))}
               {!administratorContext && route.section === "kanban" && (
-                <h1 className="p-4">{t("kanban")}</h1>
+                <Kanban
+                  node={current?.name ?? ""}
+                  open={(card) =>
+                    go("collaboration", { channel: card.thread_id })
+                  }
+                />
               )}
               {!administratorContext &&
                 (route.section === "creator" || route.section === "trust") && (
