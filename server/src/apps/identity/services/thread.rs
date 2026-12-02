@@ -664,3 +664,28 @@ impl Threads {
 		access.finish(result).await
 	}
 }
+
+impl Threads {
+	pub(crate) async fn topology(
+		&self,
+		id: Uuid,
+	) -> Result<crate::apps::workspaces::repositories::topology::CardTopology> {
+		let mut access = Access::begin(&self.store, &self.identity).await?;
+		let result = crate::apps::workspaces::repositories::topology::read(&mut access, id).await;
+		access.finish(result).await
+	}
+	pub(crate) async fn card_detail(
+		&self,
+		id: Uuid,
+		events_before: Option<i64>,
+	) -> Result<crate::apps::workspaces::repositories::topology::ThreadDetail> {
+		let mut access = Access::begin(&self.store, &self.identity).await?;
+		access.lists = true;
+		let result = async {
+			let snapshot = access.thread_snapshot_before(id, events_before).await?;
+			crate::apps::workspaces::repositories::topology::detail(&mut access, snapshot).await
+		}
+		.await;
+		access.finish(result).await
+	}
+}

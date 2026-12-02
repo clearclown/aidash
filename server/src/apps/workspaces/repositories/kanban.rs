@@ -105,7 +105,7 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 
 // The Conductor stage supplies the team for the latest Root Task here.
 fn root_has_team() -> reinhardt::query::SimpleExpr {
-	Expr::value(false).into()
+	Expr::col("topology").is_not_null()
 }
 
 // Narrow each independent cursor to possible matches before applying the
@@ -285,6 +285,8 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 		number: row.card_number,
 		title: row.title,
 		conducted: row.conducted,
+		shape: row.has_team.then(|| "one".into()),
+		participant_count: row.has_team.then_some(1),
 		requester: row.created_by,
 		column,
 		ending,

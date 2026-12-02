@@ -1,4 +1,4 @@
-//! Exercise conducted admission before targetless HTTP admission is enabled.
+//! Conducted admission, lifecycle and Card reads.
 use crate::{
 	channel_fixtures::request,
 	endpoint::{EndpointFixture, endpoint, replace_policy, subject_credential, tenant_token},
@@ -225,6 +225,13 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 	let path = format!("/api/nodes/{}/kanban", private.node);
 	let (_, own) = request(&app, &token, "GET", &path, Value::Null).await;
 	let hidden = own["planning"]["cards"][0]["number"].as_i64().unwrap();
+	let path_topology = format!("/api/threads/{}/topology", private.id);
+	let (status, topology) = request(&app, &token, "GET", &path_topology, Value::Null).await;
+	assert_eq!(status, 200, "{topology}");
+	assert_eq!(topology["conducted"], true);
+	assert!(topology["topology"].is_null() && topology["participants"] == json!([]));
+	let (status, _) = request(&app, &bob, "GET", &path_topology, Value::Null).await;
+	assert_eq!(status, 404);
 	for path in ["/api/threads", "/api/tasks", "/api/events?after=0", &path] {
 		let (status, body) = request(&app, &bob, "GET", path, Value::Null).await;
 		assert_eq!(status, 200, "{path}: {body}");
@@ -612,6 +619,29 @@ async fn a_node_target_opened_over_http_is_a_direct_card(#[future] endpoint: End
 	assert_eq!(status, 200, "{board}");
 	let card = &board["doing"]["cards"][0];
 	assert_eq!(card["thread_id"], opened["id"]);
+	let id = opened["id"].as_str().unwrap();
+	let (status, view) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/threads/{id}/topology"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{view}");
+	assert_eq!(view["conducted"], false);
+	assert!(view["conductor"].is_null());
+	let (status, detail) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/threads/{id}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(detail["card_number"], card["number"]);
+	assert_eq!(detail["conducted"], false);
 	assert_eq!(card["conducted"], false);
 }
 
@@ -663,4 +693,23 @@ async fn planning_cursor_continues_after_fifty_readable_cards(#[future] endpoint
 	assert_eq!(page["cards"].as_array().unwrap().len(), 1);
 	assert_eq!(page["cards"][0]["thread_id"], json!(oldest.id));
 	assert!(page["next_cursor"].is_null());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_request_only_start_needs_a_task_model_before_creating_a_card(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let token = node_owner(&app).await;
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/threads",
+		json!({"request":"Read the request and settle a goal."}),
+	)
+	.await;
+	assert!((400..500).contains(&status), "{body}");
+	assert!(body.to_string().contains("task_model_required"), "{body}");
 }

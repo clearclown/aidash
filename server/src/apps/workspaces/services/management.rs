@@ -138,17 +138,27 @@ impl CollaborationManagement {
 			)),
 		}
 	}
+	pub(crate) async fn topology(
+		&self,
+		actor: Actor,
+		id: Uuid,
+	) -> Result<crate::apps::workspaces::repositories::topology::CardTopology> {
+		scoped(&self.runtime, actor)
+			.ok_or_else(|| Error::NotFound("Thread".into()))?
+			.topology(id)
+			.await
+	}
 	pub(crate) async fn thread_get(
 		&self,
 		actor: Actor,
 		id: Uuid,
 		events_before: Option<i64>,
-	) -> Result<ThreadSnapshot> {
+	) -> Result<crate::apps::workspaces::repositories::topology::ThreadDetail> {
 		let f = self.runtime.clone();
 		let Some(scope) = scoped(&f, actor) else {
 			return Err(Error::Forbidden);
 		};
-		scope.snapshot_before(id, events_before).await
+		scope.card_detail(id, events_before).await
 	}
 	pub(crate) async fn thread_update(
 		&self,

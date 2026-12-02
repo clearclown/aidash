@@ -1,0 +1,267 @@
+//! Card reads share one authorization transaction with the Thread snapshot.
+use crate::{
+	Error, Result,
+	authorization::{access::Access, execution::conductor::saved},
+	database::native,
+};
+use aidash_domain::{
+	RunControl, RunMetadata, RunPhase, Task, TaskModel, TaskStatus, ThreadSnapshot,
+};
+use reinhardt::query::{
+	Alias, ColumnRef, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder,
+};
+use schemars::JsonSchema;
+use serde::Serialize;
+use uuid::Uuid;
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct ThreadDetail {
+	#[serde(flatten)]
+	pub snapshot: ThreadSnapshot,
+	pub card_number: i64,
+	pub conducted: bool,
+}
+
+pub(crate) async fn detail(access: &mut Access, snapshot: ThreadSnapshot) -> Result<ThreadDetail> {
+	let row = native::query(
+		&Query::select()
+			.columns(["card_number", "conducted"].map(Alias::new))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(snapshot.thread.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut **access.tx)
+	.await?;
+	Ok(ThreadDetail {
+		snapshot,
+		card_number: row.try_get("card_number")?,
+		conducted: row.try_get("conducted")?,
+	})
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum State {
+	Awake,
+	Asleep,
+	WaitingOnPerson,
+	Failed,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct Conductor {
+	pub model: Option<TaskModel>,
+	pub state: State,
+	pub cost_nanocredits: Option<i64>,
+	pub goal: super::goals::Detail,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct Work {
+	pub id: Uuid,
+	pub title: String,
+	pub status: TaskStatus,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct Participant {
+	pub id: String,
+	pub state: State,
+	pub current_work: Option<Work>,
+	pub cost_nanocredits: Option<i64>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct TeamDocument {
+	pub revision: i64,
+	pub document: aidash_domain::topology::Topology,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct CardTopology {
+	pub conducted: bool,
+	pub conductor: Option<Conductor>,
+	pub topology: Option<TeamDocument>,
+	pub participants: Vec<Participant>,
+}
+
+async fn runs(access: &mut Access, task: Uuid) -> Result<Vec<RunMetadata>> {
+	let sql = Query::select()
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("task_id").eq(Expr::value(task)))
+		.order_by(Alias::new("created_at"), Order::Desc)
+		.order_by(Alias::new("id"), Order::Desc)
+		.to_string(PostgresQueryBuilder);
+	let mut readable = Vec::new();
+	for run in crate::database::query_as::<RunMetadata>(&sql)
+		.fetch_all(&mut **access.tx)
+		.await?
+	{
+		if access.run_visible(&run).await? {
+			readable.push(run);
+		}
+	}
+	Ok(readable)
+}
+
+async fn state(access: &mut Access, run: Option<&RunMetadata>) -> Result<State> {
+	let Some(run) = run else {
+		return Ok(State::Asleep);
+	};
+	Ok(match run.phase {
+		RunPhase::Failed | RunPhase::Cancelled => State::Failed,
+		RunPhase::Waiting => {
+			let pending: Option<Uuid> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("pending_human_request_id"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(run.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut **access.tx)
+			.await?;
+			if pending.is_some() {
+				State::WaitingOnPerson
+			} else {
+				State::Asleep
+			}
+		}
+		RunPhase::Completed => State::Asleep,
+		_ if run.control == RunControl::Active => State::Awake,
+		_ => State::Asleep,
+	})
+}
+
+async fn cost(access: &mut Access, ids: Vec<Uuid>) -> Result<Option<i64>> {
+	if ids.is_empty() {
+		return Ok(Some(0));
+	}
+	let row = native::query(
+		&Query::select()
+			.expr_as(
+				Func::count(Expr::col("attempt_id").into()),
+				Alias::new("calls"),
+			)
+			.expr_as(
+				Func::count(Expr::col("cost_nanocredits").into()),
+				Alias::new("priced"),
+			)
+			.expr_as(
+				Func::sum(Expr::col("cost_nanocredits").into()).cast_as("int8"),
+				Alias::new("cost"),
+			)
+			.from(Alias::new("inference_usage"))
+			.and_where(Expr::col("run_id").is_in(ids.into_iter().map(Expr::value)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut **access.tx)
+	.await?;
+	let calls: i64 = row.try_get("calls")?;
+	if calls == 0 {
+		Ok(Some(0))
+	} else if calls == row.try_get::<i64>("priced")? {
+		Ok(row.try_get("cost")?)
+	} else {
+		Ok(None)
+	}
+}
+
+pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> {
+	let missing = || Error::NotFound("Thread".into());
+	if !access
+		.allowed(id, "thread.read")
+		.await
+		.map_err(|e| match e {
+			Error::Forbidden => missing(),
+			other => other,
+		})? {
+		return Err(missing());
+	}
+	let conducted: bool = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("conducted"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("deleted_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?
+	.ok_or_else(missing)?;
+	let mut card = CardTopology {
+		conducted,
+		conductor: None,
+		topology: None,
+		participants: vec![],
+	};
+	if !conducted {
+		return Ok(card);
+	}
+	let task = super::conducted::latest_root(access, id)
+		.await?
+		.ok_or_else(missing)?;
+	if !access.task_visible(&task).await? {
+		return Err(missing());
+	}
+	let root_runs = runs(access, task.id).await?;
+	card.conductor = Some(Conductor {
+		model: task.task_model.clone(),
+		goal: super::goals::detail(&mut **access.tx, &task).await?,
+		state: state(access, root_runs.first()).await?,
+		cost_nanocredits: cost(access, root_runs.iter().map(|r| r.id).collect()).await?,
+	});
+	if let Some(saved) = saved(access, id).await? {
+		let team_thread: Uuid = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("thread_id"))
+				.from(Alias::new("subnodes"))
+				.and_where(Expr::col("id").eq(Expr::value(saved.subnode.0)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **access.tx)
+		.await?;
+		let tasks: Vec<Task> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("thread_id").eq(Expr::value(team_thread)))
+				.order_by(Alias::new("created_at"), Order::Desc)
+				.order_by(Alias::new("id"), Order::Desc)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		let mut current = None;
+		let mut latest_state = State::Asleep;
+		let mut ids = Vec::new();
+		for task in tasks {
+			if access.task_visible(&task).await? {
+				let work = runs(access, task.id).await?;
+				if current.is_none() {
+					latest_state = state(access, work.first()).await?;
+					current = Some(Work {
+						id: task.id,
+						title: task.title,
+						status: task.status,
+					});
+				}
+				ids.extend(work.into_iter().map(|r| r.id));
+			}
+		}
+		if let Some(person) = saved.document.participants.first() {
+			card.participants.push(Participant {
+				id: person.id().into(),
+				state: latest_state,
+				current_work: current,
+				cost_nanocredits: cost(access, ids).await?,
+			});
+		}
+		card.topology = Some(TeamDocument {
+			revision: saved.revision,
+			document: saved.document,
+		});
+	}
+	Ok(card)
+}
