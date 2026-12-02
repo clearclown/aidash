@@ -3038,10 +3038,26 @@ connection: None,
 								let instruction = format!(
 									"The final answer was not published: {error}. Answer again with a valid attachment list."
 								);
-								let repeated = matches!(
-									run.context.events().next_back(),
-									Some(ContextEvent::GoalFeedback { instruction: last }) if *last == instruction
-								);
+								// StepState and Evidence wrap the instruction for the
+								// next request; only the last answer or Goal feedback
+								// says whether the model was already told this.
+								let repeated = run
+									.context
+									.events()
+									.rev()
+									.find(|event| {
+										matches!(
+											event,
+											ContextEvent::Assistant { .. }
+												| ContextEvent::GoalFeedback { .. }
+										)
+									})
+									.is_some_and(|event| {
+										matches!(
+											event,
+											ContextEvent::GoalFeedback { instruction: last } if *last == instruction
+										)
+									});
 								if repeated {
 									return Err(error.into());
 								}
