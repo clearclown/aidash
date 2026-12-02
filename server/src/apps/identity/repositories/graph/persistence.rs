@@ -102,6 +102,7 @@ pub(crate) async fn candidates(
 	if kind == 5 {
 		return catalog::candidates(authority, options, offset).await;
 	}
+	let subject = authority.0.identity.subject.clone();
 	let conn = authority.connection();
 	let table = match kind {
 		0 => "threads",
@@ -111,26 +112,9 @@ pub(crate) async fn candidates(
 		_ => unreachable!(),
 	};
 	let join_column = if kind == 0 { "id" } else { "thread_id" };
-	let mut query = Query::select();
+	let mut query = tenant_resources(table, join_column, &tenant, &subject);
 	query
 		.column(reinhardt::query::ColumnRef::table_asterisk("r"))
-		.from_as(Alias::new(table), Alias::new("r"))
-		.join(
-			JoinType::InnerJoin,
-			reinhardt::query::TableRef::table_alias(
-				Alias::new("authorization_threads"),
-				Alias::new("a"),
-			),
-			reinhardt::query::SimpleExpr::from(Expr::col((
-				Alias::new("r"),
-				Alias::new(join_column),
-			)))
-			.eq(Expr::col((Alias::new("a"), Alias::new("thread_id")))),
-		)
-		.and_where(
-			reinhardt::query::SimpleExpr::from(Expr::col((Alias::new("a"), Alias::new("tenant"))))
-				.eq(Expr::value(&tenant)),
-		)
 		.order_by((Alias::new("r"), Alias::new("id")), Order::Asc)
 		.limit(CANDIDATE_BATCH)
 		.offset(offset);
@@ -177,7 +161,7 @@ pub(crate) async fn linked_thread(
 	id: Uuid,
 ) -> Result<Option<Candidate>> {
 	let tenant = authority.tenant().to_owned();
-	let sql = tenant_resources("threads", "id", &tenant)
+	let sql = tenant_resources("threads", "id", &tenant, &authority.0.identity.subject)
 		.expr(Expr::cust("r.*"))
 		.and_where(Expr::col((Alias::new("r"), Alias::new("id"))).eq(Expr::value(id)))
 		.limit(1)
@@ -193,7 +177,7 @@ pub(crate) async fn linked_task(
 	id: Uuid,
 ) -> Result<Option<Candidate>> {
 	let tenant = authority.tenant().to_owned();
-	let sql = tenant_resources("tasks", "thread_id", &tenant)
+	let sql = tenant_resources("tasks", "thread_id", &tenant, &authority.0.identity.subject)
 		.expr(Expr::cust("r.*"))
 		.and_where(Expr::col((Alias::new("r"), Alias::new("id"))).eq(Expr::value(id)))
 		.limit(1)
@@ -296,9 +280,10 @@ async fn aggregate_revision(
 	column: &str,
 	join_column: &str,
 	tenant: &str,
+	subject: &str,
 ) -> Result<(Option<i64>, i64)> {
 	crate::database::native::query_as(
-		&tenant_resources(table, join_column, tenant)
+		&tenant_resources(table, join_column, tenant, subject)
 			.expr(
 				reinhardt::query::Func::sum(
 					Expr::col((Alias::new("r"), Alias::new(column))).into(),
@@ -319,6 +304,7 @@ fn tenant_resources(
 	table: &str,
 	join_column: &str,
 	tenant: &str,
+	subject: &str,
 ) -> reinhardt::query::SelectStatement {
 	Query::select()
 		.from_as(Alias::new(table), Alias::new("r"))
@@ -335,6 +321,13 @@ fn tenant_resources(
 			.eq(Expr::col((Alias::new("a"), Alias::new("thread_id")))),
 		)
 		.and_where(Expr::col((Alias::new("a"), Alias::new("tenant"))).eq(Expr::value(tenant)))
+		.and_where(
+			crate::apps::identity::repositories::nodes::live_thread_condition(
+				Expr::col((Alias::new("r"), Alias::new(join_column))).into(),
+				Expr::value(tenant).into(),
+				Some(subject),
+			),
+		)
 		.to_owned()
 }
 
@@ -367,19 +360,30 @@ pub(crate) async fn graph_generation(
 			"authority":authority_revision,"catalog":catalog,"scope":scope,
 		})));
 	}
+	let subject = authority.0.identity.subject.clone();
 	let conn = authority.connection();
-	let threads = aggregate_revision(&mut *conn, "threads", "revision", "id", &tenant).await?;
-	let tasks = aggregate_revision(&mut *conn, "tasks", "revision", "thread_id", &tenant).await?;
+	let threads =
+		aggregate_revision(&mut *conn, "threads", "revision", "id", &tenant, &subject).await?;
+	let tasks = aggregate_revision(
+		&mut *conn,
+		"tasks",
+		"revision",
+		"thread_id",
+		&tenant,
+		&subject,
+	)
+	.await?;
 	let runs = aggregate_revision(
 		&mut *conn,
 		"task_executions",
 		"revision",
 		"thread_id",
 		&tenant,
+		&subject,
 	)
 	.await?;
 	let conversations: (Option<DateTime<Utc>>, i64) = crate::database::native::query_as(
-		&tenant_resources("conversations", "thread_id", &tenant)
+		&tenant_resources("conversations", "thread_id", &tenant, &subject)
 			.expr(reinhardt::query::Func::max(
 				Expr::col((Alias::new("r"), Alias::new("created_at"))).into(),
 			))
@@ -392,7 +396,7 @@ pub(crate) async fn graph_generation(
 	.fetch_one(&mut *conn)
 	.await?;
 	let events: Option<i64> = crate::database::native::query_scalar(
-		&tenant_resources("events", "thread_id", &tenant)
+		&tenant_resources("events", "thread_id", &tenant, &subject)
 			.expr(reinhardt::query::Func::max(
 				Expr::col((Alias::new("r"), Alias::new("sequence"))).into(),
 			))
@@ -472,6 +476,13 @@ pub(crate) async fn project_activity(
 		)
 		.and_where(
 			Expr::col((Alias::new("a"), Alias::new("tenant"))).eq(Expr::value(tenant.clone())),
+		)
+		.and_where(
+			crate::apps::identity::repositories::nodes::live_thread_condition(
+				Expr::col((Alias::new("e"), Alias::new("thread_id"))).into(),
+				Expr::value(&tenant).into(),
+				Some(&authority.0.identity.subject),
+			),
 		)
 		.and_where(Expr::col((Alias::new("e"), Alias::new("created_at"))).lte(Expr::value(end)))
 		.and_where(

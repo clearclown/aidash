@@ -1,5 +1,15 @@
 # Aidash native migration history
 
+For #1272, `identity/0131_thread_card_defaults` stores the Node counter and
+readership default, and the Tenant's archive retention. In
+`workspaces/0074_conducted_threads`, Reinhardt Query ranks historical Threads
+by creation time and UUID within each Node. A temporary table with a primary
+key holds these ranks during the backfill. PostgreSQL's temporary
+`CREATE TABLE AS ... ON COMMIT DROP` and row triggers require SQL assets.
+The insert trigger allocates a Card number under the Node row lock. Task
+triggers serialize conducted writes and close the Thread when its Root Task
+ends. `workspaces/0075_thread_card_number_index` enforces uniqueness.
+
 `knowledge/0062_thread_index_fallback` (after `knowledge/0061_keyless_openai_compatible`)
 adds `thread_index_fallback` to `memory_model_attempts` (#1132). The first
 required model attempt at each ordinal records whether optional Thread index

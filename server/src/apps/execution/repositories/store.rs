@@ -1188,6 +1188,7 @@ impl Store {
 							Expr::value(query_bind_2.to_owned()).into(),
 						],
 					))
+					.and_where(Expr::col("closed_at").is_null())
 					// Rechecked on the row a concurrent deletion wrote, so a
 					// deleted Thread is never renamed (#1008).
 					.and_where(Expr::col(Alias::new("deleted_at")).is_null())
@@ -1268,8 +1269,14 @@ impl Store {
 		}
 		let _: Search = serde_json::from_value(input.requirements.clone())
 			.map_err(|e| Error::Invalid(e.to_string()))?;
-		// No Task commits into a Thread being deleted (#1008).
-		crate::apps::workspaces::models::Thread::lock_live(&mut **tx, thread).await?;
+		// Conducted admission seals the Thread after inserting its sole Root Task.
+		if crate::apps::workspaces::models::Thread::lock_for_task(&mut **tx, thread).await?
+			&& input.parent_id.is_none()
+		{
+			return Err(Error::Conflict(
+				"a conducted Thread already has its Root Task".into(),
+			));
+		}
 		for dep in input.dependencies.iter().chain(input.parent_id.iter()) {
 			let valid: bool = {
 				let query_bind_1 = dep;

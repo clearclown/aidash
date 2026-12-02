@@ -44,23 +44,31 @@ impl StateReads<'_> {
 			.order_by(Alias::new(order), Order::Desc)
 			.order_by(Alias::new("id"), Order::Desc)
 			.limit(50);
-		// A deleted Thread is listed nowhere (#1008).
-		if table == "threads" {
-			q.and_where(Expr::col(Alias::new("deleted_at")).is_null());
-		}
+		// Apply the creator-only rule before windowing: cursors of related
+		// resources must not carry ids from a private Thread either.
+		let thread_column = if table == "threads" {
+			"id"
+		} else {
+			"thread_id"
+		};
+		q.and_where(
+			crate::apps::identity::repositories::nodes::live_thread_condition(
+				Expr::col((Alias::new(table), Alias::new(thread_column))).into(),
+				Expr::value(&self.access.identity.tenant).into(),
+				Some(&self.access.identity.subject),
+			),
+		);
 		if let Some(node) = node {
 			if table == "threads" {
-				q.and_where(Expr::col(Alias::new("node")).eq(Expr::value(node.to_owned())));
+				q.and_where(Expr::col("node").eq(node));
 			} else {
-				let mut ids = Query::select();
-				ids.column(Alias::new("id"))
+				let ids = Query::select()
+					.column(Alias::new("id"))
 					.from(Alias::new("threads"))
-					.and_where(
-						Expr::col(Alias::new("tenant"))
-							.eq(Expr::value(self.access.identity.tenant.clone())),
-					)
-					.and_where(Expr::col(Alias::new("node")).eq(Expr::value(node.to_owned())));
-				q.and_where(Expr::col(Alias::new("thread_id")).in_subquery(ids.to_owned()));
+					.and_where(Expr::col("tenant").eq(self.access.identity.tenant.as_str()))
+					.and_where(Expr::col("node").eq(node))
+					.to_owned();
+				q.and_where(Expr::col("thread_id").in_subquery(ids));
 			}
 		}
 		q

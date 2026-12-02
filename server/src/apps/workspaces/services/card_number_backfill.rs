@@ -1,6 +1,6 @@
 //! Materialize creation-order ranks once, then look up each Thread by its id.
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	types::{OrderExpr, WindowStatement},
 };
 
