@@ -245,6 +245,7 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 			.response(answered.then(|| json!({"answer":"yes"}).into()))
 			.request_key(format!("worker-lease-fixture-{request_id}"))
 			.answered_by(None)
+			.participant_recipient(None)
 			.finish();
 		HumanRequest::objects()
 			.create_with_conn(&mut db, &request)

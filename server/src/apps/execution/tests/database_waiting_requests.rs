@@ -180,6 +180,7 @@ async fn waiting_requests_enforce_identity_ownership_and_reverse_references(
 			.response(None)
 			.request_key(format!("waiting-relation-{}", owner.id))
 			.answered_by(None)
+			.participant_recipient(None)
 			.finish();
 		requests.push(
 			HumanRequest::objects()

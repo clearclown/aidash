@@ -1798,6 +1798,7 @@ fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
 		.card_thread_id(None)
 		.closed_at(None)
 		.archived_at(None)
+		.incoming_admission(None)
 		.topology(None)
 		.reference_snapshots(None)
 		.finish()
