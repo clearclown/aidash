@@ -183,6 +183,11 @@ async fn deployment_key_cli_generates_offline_and_persists_rollover_across_invoc
 		);
 		std::fs::write(path, toml::to_string(&settings).unwrap()).unwrap();
 		command.env("AIDASH_DEPLOYMENT_ID", deployment);
+		// The command runs in an isolated deployment directory. Instrumented CI
+		// must write its child profiles alongside the integration test profiles.
+		if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+			command.env("LLVM_PROFILE_FILE", profile);
+		}
 		command.arg("deployment-key");
 		command
 	}
@@ -203,14 +208,22 @@ async fn deployment_key_cli_generates_offline_and_persists_rollover_across_invoc
 	let app = endpoint.await;
 	let dir = tempfile::tempdir().unwrap();
 	let deployment = app.runtime.config.deployment.to_string();
-	let generated = report(
-		output(command("postgres://127.0.0.1:1/offline", dir.path(), &deployment).arg("generate"))
-			.await,
-	);
+	let offline = "postgres://127.0.0.1:1/offline";
+	let generated = report(output(command(offline, dir.path(), &deployment).arg("generate")).await);
 	let id = generated
 		.lines()
 		.find_map(|line| line.strip_prefix("Key ID: "))
 		.unwrap();
+	let public = report(output(command(offline, dir.path(), &deployment).arg("show")).await);
+	assert!(public.contains(&format!("Key ID: {id}\n-----BEGIN PUBLIC KEY-----")));
+	assert!(!public.contains("PRIVATE KEY"));
+	let refused = output(command(offline, dir.path(), &deployment).arg("generate")).await;
+	assert!(!refused.status.success());
+	assert!(String::from_utf8_lossy(&refused.stderr).contains("already exists"));
+	assert_eq!(
+		report(output(command(offline, dir.path(), &deployment).arg("show")).await),
+		public
+	);
 	let next_path = dir.path().join("next.pem");
 	let next = FileDeploymentKey::generate(&next_path, false).unwrap();
 	let url = &app.runtime.config.database_url;
@@ -226,6 +239,20 @@ async fn deployment_key_cli_generates_offline_and_persists_rollover_across_invoc
 	let initial = report(output(command(url, dir.path(), &deployment).arg("status")).await);
 	assert!(initial.contains(id));
 	assert!(!initial.contains("Activates at:"));
+	let stale = output(command(url, dir.path(), &deployment).args([
+		"rollover",
+		"--expected-current",
+		next.key_id().as_str(),
+		"--file",
+		"next.pem",
+	]))
+	.await;
+	assert!(!stale.status.success());
+	assert!(String::from_utf8_lossy(&stale.stderr).contains("current Deployment Key changed"));
+	assert_eq!(
+		report(output(command(url, dir.path(), &deployment).arg("status")).await),
+		initial
+	);
 	let published = report(
 		output(command(url, dir.path(), &deployment).args([
 			"rollover",
