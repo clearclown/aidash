@@ -925,7 +925,7 @@ mod tests {
 
 #[cfg(test)]
 mod egress_credential_tests {
-	use super::EgressCredential;
+	use super::{EgressCredential, ExecutionPodErrorCode};
 
 	#[test]
 	fn it_reaches_the_runner_but_not_a_debug_line() {
@@ -975,19 +975,18 @@ mod egress_credential_tests {
 			),
 		];
 		let pattern = regex::Regex::new(r"ExecutionPodError\(\s*'([a-z_]+)'").unwrap();
-		let missing: Vec<_> = sources
-			.iter()
-			.flat_map(|(name, source)| {
-				pattern.captures_iter(source).filter_map(|capture| {
-					let code = &capture[1];
-					matches!(
-						ExecutionPodErrorCode::from(code),
-						ExecutionPodErrorCode::Unknown(_)
-					)
-					.then(|| format!("{name}: {code}"))
-				})
-			})
-			.collect();
+		let mut missing = Vec::new();
+		for (name, source) in sources {
+			for capture in pattern.captures_iter(source) {
+				let code = &capture[1];
+				if matches!(
+					ExecutionPodErrorCode::from(code),
+					ExecutionPodErrorCode::Unknown(_)
+				) {
+					missing.push(format!("{name}: {code}"));
+				}
+			}
+		}
 		assert!(
 			missing.is_empty(),
 			"Runner error codes missing from ExecutionPodErrorCode: {missing:?}"
