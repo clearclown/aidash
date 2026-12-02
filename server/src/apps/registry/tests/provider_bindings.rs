@@ -305,6 +305,11 @@ async fn system_seed_is_discoverable_idempotent_and_rejects_owner_mutation(
 		"aidash://node",
 	)
 	.unwrap()
+	.len() + aidash_application::registry::system::legacy_fixed_goal_entries(
+		&validation,
+		"aidash://node",
+	)
+	.unwrap()
 	.len() + aidash_application::registry::system::pre_scratch_entries(
 		&validation,
 		"aidash://node",
