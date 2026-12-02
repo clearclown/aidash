@@ -76,7 +76,10 @@ impl CollaborationManagement {
 				request,
 				input.node.as_ref(),
 				input.task_model,
-				input.saved_topology.as_ref(),
+				input.saved_topology.as_ref().map_or(
+					interaction::StartTopology::Design,
+					interaction::StartTopology::Saved,
+				),
 			)
 			.await;
 		}

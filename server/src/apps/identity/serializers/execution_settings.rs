@@ -51,3 +51,12 @@ pub struct GoalJudgeModel {
 pub struct ConductorModel {
 	pub task_model: Option<aidash_domain::TaskModel>,
 }
+
+/// The settings page picks the model and Node. The host owns the team.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfiguratorThread {
+	pub request: String,
+	pub task_model: Option<aidash_domain::TaskModel>,
+	pub node: Option<aidash_domain::nodes::NodeName>,
+}

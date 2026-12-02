@@ -3,7 +3,7 @@ use super::super::{
 	services::tenant_administration::TenantAdministrations,
 };
 use crate::{authorization::identity::Actor, http::json::Json};
-use reinhardt::{Depends, Path, Response, get, http::ViewResult, put};
+use reinhardt::{Depends, Path, Response, get, http::ViewResult, post, put};
 
 #[get(
 	"/api/tenants/{tenant}/execution-settings",
@@ -103,6 +103,25 @@ pub async fn conductor_update(
 	crate::http::json(
 		service
 			.conductor_model(actor, origin, tenant, Some(update))
+			.await,
+	)
+}
+
+#[post(
+	"/api/tenants/{tenant}/configurator/threads",
+	name = "tenant-configurator-thread",
+	auth = "protected"
+)]
+pub async fn configurator_thread(
+	#[inject] service: Depends<TenantAdministrations>,
+	#[inject] actor: Actor,
+	#[inject] origin: Option<BrowserOrigin>,
+	Path(tenant): Path<String>,
+	Json(input): Json<super::super::serializers::execution_settings::ConfiguratorThread>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		service
+			.configurator_thread(actor, origin, tenant, input)
 			.await,
 	)
 }

@@ -565,3 +565,38 @@ async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
 	.await;
 	assert_eq!(status, 403, "{hidden}");
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administrator(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	let path = "/api/tenants/acme/configurator/threads";
+	let input = json!({"request":"Help configure the Tenant.", "task_model":{"model":{"id":"model","version":"1.0.0"}}});
+	let (status, denied) = common::post(&scenario.app, &scenario.token, path, input.clone()).await;
+	assert_eq!(status, 403, "{denied}");
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let (status, opened) = admin.send("POST", path, input).await;
+	assert_eq!(status, 200, "{opened}");
+	assert_eq!(
+		opened["delegation"]["agent_id"],
+		aidash_domain::tool::conductor::ID
+	);
+	let card = format!("/api/threads/{}/topology", opened["id"].as_str().unwrap());
+	let (status, team) = admin.send("GET", &card, Value::Null).await;
+	assert_eq!(status, 200, "{team}");
+	let doc = &team["topology"]["document"];
+	let configurator = format!(
+		"{}@{}",
+		aidash_application::registry::system::configurator::ID,
+		aidash_application::registry::system::configurator::VERSION
+	);
+	assert_eq!(doc["participants"].as_array().unwrap().len(), 1);
+	assert_eq!(doc["participants"][0]["agent"], configurator);
+	assert_eq!(doc["entry_points"], doc["exit_points"]);
+	assert_eq!(doc["shape"]["one"], doc["participants"][0]["id"]);
+	assert!(team["participants"][0]["current_work"].is_null());
+}

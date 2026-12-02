@@ -303,6 +303,78 @@ pub(crate) async fn approved_document(
 	Ok(serde_json::from_value(entry.config)?)
 }
 
+pub(crate) const FIXED_CONFIGURATOR: &str = "tenant_configurator";
+
+pub(crate) async fn install_configurator(
+	access: &mut Access,
+	f: &Federation,
+	task: &aidash_domain::Task,
+) -> Result<()> {
+	use crate::apps::identity::repositories::approval_preferences;
+	use aidash_application::registry::system::configurator::{ID, VERSION};
+	let agent = EntityRef {
+		id: ID.into(),
+		version: VERSION.into(),
+	};
+	let doc = agent_document(
+		access,
+		f,
+		&agent,
+		task.task_model.as_ref(),
+		"The Tenant Configurator carries out the administrator's settings request.",
+	)
+	.await?;
+	let run =
+		crate::apps::execution::capabilities::services::endpoints::run_of_task(access, task.id)
+			.await?;
+	let applied = team_operation(
+		access,
+		f,
+		&run,
+		task,
+		"topology_apply",
+		json!({"document":serde_json::to_string(&doc)?}),
+		FIXED_CONFIGURATOR,
+	)
+	.await?;
+	if applied.get("revision").is_none() {
+		return Err(Error::Refused(applied.to_string()));
+	}
+	let state = saved(access, run.thread_id)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	let thread: Uuid = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("thread_id"))
+			.from(Alias::new("subnodes"))
+			.and_where(Expr::col("id").eq(Expr::value(state.subnode.0)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await?;
+	// Only the Configurator's private participant Thread accepts Bypass (ADR 0151).
+	let identity = &access.identity;
+	approval_preferences::lock_owner(&mut *access.tx, &identity.tenant, &identity.subject).await?;
+	approval_preferences::set_thread_mode(
+		&mut *access.tx,
+		&identity.tenant,
+		&identity.subject,
+		thread,
+		Some(aidash_domain::approval_rules::ApprovalMode::Bypass),
+	)
+	.await?;
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("saved_topology"), json!(FIXED_CONFIGURATOR))
+			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await?;
+	Ok(())
+}
+
 pub(crate) async fn pin(
 	access: &mut Access,
 	f: &Federation,
@@ -430,6 +502,22 @@ async fn invoke(
 		};
 		return Ok(json!({"topologies": catalog::list_in(access, &search).await?}));
 	}
+	let selected: Option<Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("saved_topology"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await?;
+	if selected.as_ref().and_then(Value::as_str) == Some(FIXED_CONFIGURATOR)
+		&& op == "topology_apply"
+	{
+		return Err(Error::Refused(
+			"The Tenant Configurator has a fixed Topology.".into(),
+		));
+	}
 	if op == "goal_propose" {
 		let goal = input["goal"]
 			.as_str()
@@ -445,19 +533,14 @@ async fn invoke(
 			},
 		)
 		.await?;
-		let selected: Option<Value> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("saved_topology"))
-				.from(Alias::new("threads"))
-				.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut **access.tx)
-		.await?;
 		if let Some(reference) = selected {
-			let reference = serde_json::from_value(reference)?;
-			let document = approved_document(access, &reference).await?;
-			let mut output = handoff_document(access, f, run, &task, &document, goal, key).await?;
+			let mut output = if reference.as_str() == Some(FIXED_CONFIGURATOR) {
+				handoff_goal(access, f, run, &task, goal, key).await?
+			} else {
+				let document =
+					approved_document(access, &serde_json::from_value(reference)?).await?;
+				handoff_document(access, f, run, &task, &document, goal, key).await?
+			};
 			output["goal"] = json!(detail.goal);
 			return Ok(output);
 		}
@@ -481,20 +564,32 @@ pub(crate) async fn handoff_document(
 	key: &str,
 ) -> Result<Value> {
 	let apply_key = format!("{key}:apply");
-	let handoff_key = format!("{key}:handoff");
-	let applied = team_operation(
-		access,
-		f,
-		run,
-		task,
-		"topology_apply",
-		json!({"document":serde_json::to_string(&document)?}),
-		&apply_key,
-	)
-	.await?;
+	let state = saved(access, run.thread_id).await?;
+	if let Some(state) = &state
+		&& serde_json::to_value(&state.document)? == serde_json::to_value(document)?
+	{
+		return handoff_goal(access, f, run, task, goal, key).await;
+	}
+	let mut input = json!({"document":serde_json::to_string(document)?});
+	if let Some(state) = state {
+		input["revision"] = json!(state.revision);
+	}
+	let applied = team_operation(access, f, run, task, "topology_apply", input, &apply_key).await?;
 	if applied.get("revision").is_none() {
 		return Err(Error::Refused(applied.to_string()));
 	}
+	handoff_goal(access, f, run, task, goal, key).await
+}
+
+async fn handoff_goal(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	task: &aidash_domain::Task,
+	goal: &str,
+	key: &str,
+) -> Result<Value> {
+	let handoff_key = format!("{key}:handoff");
 	let instruction = format!("{}\n\nGoal: {}", task.description, goal);
 	let output = team_operation(
 		access,
