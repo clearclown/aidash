@@ -425,6 +425,12 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		use crate::apps::execution::capabilities::serializers::capacity::{
 			CapacityLimitsInput, CapacityLimitsList, CapacityLimitsRemoved, CapacityLimitsRow,
 		};
+		contracts.response::<_, Vec<super::capacity::AllocationHealth>>(
+			document,
+			views::capacity::allocations,
+			200,
+			"application/json",
+		)?;
 		contracts.response::<_, Vec<super::capacity::OutageRow>>(
 			document,
 			views::capacity::outages,

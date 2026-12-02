@@ -275,6 +275,9 @@ pub type Result<T> = std::result::Result<T, ExecutionPodError>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExecutionPodSettings {
+	/// Images the Deployment currently authorizes for this Tenant, including its default.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub fallback_images: Vec<String>,
 	pub command_slots: u32,
 	pub scratch_space_id: String,
 	pub image: String,

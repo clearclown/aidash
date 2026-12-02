@@ -170,33 +170,63 @@ pub(crate) async fn changes(
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
-	let authorize = || async {
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let mut services = NativeScratchServices {
-			policy: &f.config.scratch_policy,
-		};
-		let mut scope = ScratchAdapter {
-			access: &mut access,
-			services: &mut services,
-			person_override: None,
-		};
-		let result = app::read(&mut scope, id, Utc::now())
-			.await
-			.map_err(Error::from);
-		let space = access.finish(result).await?;
-		if space.wipe_pending() || space.wipe_generation != page.generation {
-			return Err(Error::Conflict(
-				"Scratch Space contents changed; refresh the list".into(),
-			));
-		}
-		Ok(())
-	};
-	authorize().await?;
+
+	authorize_generation(f, &identity, id, page.generation).await?;
 	let runner = crate::bootstrap::operation_runner(&f.store)?;
 	let chunk = runner.change_log(&id.to_string(), page.offset, 65536).await;
-	authorize().await?;
+	authorize_generation(f, &identity, id, page.generation).await?;
 	let chunk = chunk.map_err(|_| {
 		Error::Conflict("System Changes are unavailable while the Execution Pod is offline".into())
 	})?;
 	Ok(serde_json::to_value(chunk)?)
+}
+
+async fn authorize_generation(
+	f: &Federation,
+	identity: &crate::apps::identity::services::identity::SubjectIdentity,
+	id: Uuid,
+	generation: i64,
+) -> Result<()> {
+	let mut access = Access::begin(&f.store, identity).await?;
+	let mut services = NativeScratchServices {
+		policy: &f.config.scratch_policy,
+	};
+	let mut scope = ScratchAdapter {
+		access: &mut access,
+		services: &mut services,
+		person_override: None,
+	};
+	let result = app::read(&mut scope, id, Utc::now())
+		.await
+		.map_err(Error::from);
+	let space = access.finish(result).await?;
+	if space.wipe_pending() || space.wipe_generation != generation {
+		return Err(Error::Conflict(
+			"Scratch Space contents changed; refresh the list".into(),
+		));
+	}
+	Ok(())
+}
+
+pub(crate) async fn allocation(
+	f: &Federation,
+	actor: Actor,
+	id: Uuid,
+	generation: i64,
+) -> Result<crate::apps::execution::capabilities::serializers::capacity::AllocationHealth> {
+	use aidash_application::ports::capabilities::runner::RunnerTransport;
+	let Actor::Subject(identity) = actor else {
+		return Err(Error::Forbidden);
+	};
+	authorize_generation(f, &identity, id, generation).await?;
+	let runner = crate::bootstrap::operation_runner(&f.store)?;
+	let value = runner
+		.request(
+			"POST",
+			"/v2/pods/health",
+			Some(&json!({"scratch_space_id": id})),
+		)
+		.await;
+	authorize_generation(f, &identity, id, generation).await?;
+	Ok(serde_json::from_value(value?)?)
 }

@@ -115,6 +115,15 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
+	contracts.path(document, views::scratch::allocation, &["Uuid"])?;
+	contracts.query::<_, super::scratch::AllocationQuery>(document, views::scratch::allocation)?;
+	contracts
+		.response::<_, crate::apps::execution::capabilities::serializers::capacity::AllocationHealth>(
+			document,
+			views::scratch::allocation,
+			200,
+			"application/json",
+		)?;
 	contracts.path(document, views::scratch::changes, &["Uuid"])?;
 	contracts.query::<_, super::scratch::ChangePage>(document, views::scratch::changes)?;
 	contracts

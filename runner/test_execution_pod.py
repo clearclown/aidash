@@ -763,7 +763,7 @@ class ExecutionPodControllerTest(unittest.TestCase):
         pod['status'] = {'phase': 'Pending'}
         waits = [args for args in backend.calls if args[0] == 'wait']
         self.assertEqual(len(waits), 4)
-        self.assertIn('--timeout=1800s', waits[0])
+        self.assertTrue(all('--timeout=5s' in args for args in waits))
         controller.stop('id')
         self.assertIn(('pvc', resource['claim']), backend.objects)
         self.assertNotIn(('pod', resource['pod']), backend.objects)
@@ -921,6 +921,37 @@ class ScratchCapacityTest(unittest.TestCase):
             self.assertEqual(caught.exception.code, 'volume_mount_failed')
             self.assertEqual('operator' in caught.exception.message, asked)
         self.assertEqual(issued, [{'preconditions': {'uid': 'first'}}])
+
+    def test_repeated_image_root_failure_retires_only_the_failed_uid(self):
+        import json
+        from types import SimpleNamespace
+        from execution_pod import PodStartupWait
+        image = self.SETTINGS['image']
+        pod = dict(metadata={'uid': 'pending'}, spec={'initContainers': [dict(name='image-root', image=image)]},
+                   status={'initContainerStatuses': [dict(name='image-root', state={'waiting': {'reason': 'ErrImagePull'}})]})
+        event = dict(type='Warning', involvedObject={'uid': 'pending', 'fieldPath': 'spec.initContainers{image-root}'},
+                     reason='Failed', message='manifest unknown', count=1)
+        deletions = []
+        def kube(args, data=None, **kwargs):
+            if args[0] == 'get':
+                return SimpleNamespace(returncode=0, stdout=json.dumps({'items': [event]}).encode())
+            deletions.append(json.loads(data))
+        controller = self._controller(kube)
+        controller.touch_space('s')
+        good = 'image@sha256:' + 'c' * 64
+        controller._set_admitted_uid('s', 'previous', good)
+        controller._clear_admitted_uid('s')
+        name = scratch_resource_name('s')
+        for count in (1, 2):
+            event['count'] = count
+            with self.assertRaises(PodStartupWait):
+                controller._check_startup_problem(name, pod, dict(self.SETTINGS, fallback_images=[good]))
+            self.assertEqual(len(deletions), count - 1)
+        self.assertEqual(deletions, [{'preconditions': {'uid': 'pending'}}])
+        state = json.loads((controller.backend.root / 'execution-v2-spaces' / (name + '.json')).read_text())
+        self.assertEqual(state['image_fallback']['image'], good)
+        self.assertEqual(state['image_fallback']['requested'], image)
+        self.assertEqual(state['image_fallback']['asked'], 'manager')
 
     def test_oom_recovery_halves_the_live_cap_once_per_allocation(self):
         from unittest.mock import patch

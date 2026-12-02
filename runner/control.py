@@ -1756,11 +1756,13 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if self.command == 'GET' and path == '/v2/capacity-metrics':
             return runner.execution_pods.capacity_metrics()
+        if self.command == 'GET' and path == '/v2/allocations':
+            return runner.execution_pods.allocation_list()
         if self.command == 'GET' and path == '/v2/health':
             return {'protocol': 'aidash-runner/2', 'verified': runner.execution_pods.admitted,
                     'error': getattr(runner.execution_pods, 'admission_error', None)}
         if self.command == 'POST' and path in (
-                '/v2/pods/ensure', '/v2/pods/stop', '/v2/pods/delete', '/v2/pods/reset',
+                '/v2/pods/health', '/v2/pods/ensure', '/v2/pods/stop', '/v2/pods/delete', '/v2/pods/reset',
                 '/v2/commands/submit', '/v2/commands/result', '/v2/commands/refuse', '/v2/commands/stop',
                 '/v2/runs/cancel', '/v2/runs/stop', '/v2/runs/stop_sessions',
                 '/v2/background/ended', '/v2/background/list', '/v2/background/stop', '/v2/background/log', '/v2/changes', '/v2/viewers/heartbeat',
@@ -1775,6 +1777,8 @@ class Handler(BaseHTTPRequestHandler):
             request = json.loads(self.rfile.read(size))
             if not isinstance(request, dict):
                 raise ValueError('object required')
+            if path == '/v2/pods/health':
+                return runner.execution_pods.allocation_health(request['scratch_space_id'])
             if path == '/v2/pods/ensure':
                 return runner.execution_pods.ensure(request)
             if path == '/v2/pods/stop':

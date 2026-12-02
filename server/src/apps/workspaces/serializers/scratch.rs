@@ -116,6 +116,11 @@ impl ScratchView {
 	}
 }
 
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct AllocationQuery {
+	pub(crate) generation: i64,
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

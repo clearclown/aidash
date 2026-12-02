@@ -97,6 +97,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.endpoint(super::views::capacity::list)
 			.endpoint(super::views::capacity::outages)
 			.with_route_middleware(AccessBoundary::deployment_administrator())
+			.endpoint(super::views::capacity::allocations)
+			.with_route_middleware(AccessBoundary::deployment_administrator())
 			.endpoint(super::views::capacity::set_deployment)
 			.with_route_middleware(AccessBoundary::deployment_administrator())
 			.endpoint(super::views::capacity::set_tenant)

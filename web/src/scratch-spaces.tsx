@@ -19,6 +19,7 @@ import {
   scratchLimits,
   scratchRead,
   scratchSystemChanges,
+  scratchAllocation,
   scratchSettings,
   scratchMemberAdd,
   scratchMemberRemove,
@@ -189,6 +190,32 @@ function Edit({
   refresh: () => void;
 }) {
   const { t } = useI18n();
+  const allocation = useQuery({
+    queryKey: [
+      "scratch-allocation",
+      dashboardContext(),
+      transportGeneration(),
+      space.id,
+      space.wipe_generation,
+    ],
+    queryFn: ({ signal }) =>
+      scratchAllocation(
+        space.id,
+        { generation: space.wipe_generation },
+        { signal },
+      ),
+    refetchInterval: 15000,
+    retry: false,
+  });
+  const health = allocation.data;
+  const fields: Record<string, string> = {
+    image_missing: "scratchImage",
+    oom: "scratchMemory",
+    unschedulable: "scratchCpu",
+    disk_full: "scratchCapacity",
+  };
+  const fixField =
+    health?.asked === "manager" ? fields[health.cause ?? ""] : undefined;
   const [settings, setSettings] = useState(space.settings);
   const [revision, setRevision] = useState(space.revision);
   const [hosts, setHosts] = useState(
@@ -222,9 +249,27 @@ function Edit({
   };
   return (
     <div className="grid gap-3">
+      {health?.cause && (
+        <Notice role="status">
+          {[health.cause, health.detail, health.asked]
+            .filter(Boolean)
+            .join(" · ")}
+          {fixField && (
+            <Button
+              type="button"
+              onClick={() =>
+                document.getElementById(space.id + fixField)?.focus()
+              }
+            >
+              {t(fixField)}
+            </Button>
+          )}
+        </Notice>
+      )}
       <SystemChanges key={space.wipe_generation} space={space} />
       <Field label={t("scratchCapacity")}>
         <Input
+          id={space.id + "scratchCapacity"}
           type="number"
           min={1}
           // No ceiling is unset (#1168): the cluster's storage bounds a volume.
@@ -268,6 +313,7 @@ function Edit({
       )}
       <Field label={t("scratchImage")}>
         <Input
+          id={space.id + "scratchImage"}
           value={settings.execution_image ?? ""}
           placeholder={t("scratchImageDefault")}
           onChange={(e) => change("execution_image", e.target.value || null)}
@@ -292,6 +338,7 @@ function Edit({
         ))}
       <Field label={t("scratchCpu")}>
         <Input
+          id={space.id + "scratchCpu"}
           type="number"
           min={0.001}
           max={limits.ceilings.cpu_millis / 1000}
@@ -304,6 +351,7 @@ function Edit({
       </Field>
       <Field label={t("scratchMemory")}>
         <Input
+          id={space.id + "scratchMemory"}
           type="number"
           min={1}
           max={limits.ceilings.memory_bytes / gib}

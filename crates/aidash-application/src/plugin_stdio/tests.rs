@@ -331,6 +331,7 @@ impl StdioPluginHost for Host {
 		Ok(Some(StdioPod {
 			runtime: self.pod.clone(),
 			settings: ExecutionPodSettings {
+				fallback_images: Vec::new(),
 				command_slots: 8,
 				scratch_space_id: "space".into(),
 				image: "image".into(),

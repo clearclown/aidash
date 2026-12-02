@@ -58,3 +58,17 @@ pub struct OutageRow {
 	pub representative: uuid::Uuid,
 	pub waiting: usize,
 }
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AllocationHealth {
+	pub scratch_space_id: String,
+	pub pod_uid: Option<String>,
+	pub cause: Option<String>,
+	pub asked: Option<String>,
+	pub detail: Option<String>,
+	pub memory_bytes: Option<u64>,
+	pub memory_limit: Option<u64>,
+	pub threads: Option<u64>,
+	pub process_limit: Option<u64>,
+	pub commands: Option<u64>,
+}

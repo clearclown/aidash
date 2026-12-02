@@ -103,7 +103,13 @@ async fn sample_runner(runner: Option<aidash_integrations::runner::RunnerHttp>) 
 			metrics::gauge!("aidash_scratch_space_unavailable_seconds","reason"=>reason)
 				.set(*sample.oldest_seconds.get(reason).unwrap_or(&0.0));
 		}
-		for cause in ["oom", "container_exit"] {
+		for cause in [
+			"oom",
+			"container_exit",
+			"disk_full",
+			"broken_system",
+			"host_task_limit",
+		] {
 			metrics::gauge!("aidash_execution_pod_crashes_last_hour","cause"=>cause)
 				.set(*sample.crashes_last_hour.get(cause).unwrap_or(&0) as f64);
 		}

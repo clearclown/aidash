@@ -42,6 +42,35 @@ pub async fn outages(
 	)
 }
 
+#[get(
+	"/api/deployment/allocations",
+	name = "deployment-allocations",
+	auth = "protected"
+)]
+pub async fn allocations(
+	#[inject] service: Depends<CapabilitiesManagement>,
+	#[inject] actor: Actor,
+) -> ViewResult<Response> {
+	use super::super::serializers::capacity::AllocationHealth;
+	use aidash_application::ports::capabilities::runner::RunnerTransport;
+	crate::http::json::<Vec<AllocationHealth>>(
+		async {
+			if !matches!(actor, Actor::DeploymentAdministrator) {
+				return Err(crate::Error::Forbidden);
+			}
+			let store = &service.runtime.store;
+			if store.capabilities.0.runner.is_none() {
+				return Ok(Vec::new());
+			}
+			let runner = crate::bootstrap::operation_runner(store)?;
+			Ok(serde_json::from_value(
+				runner.request("GET", "/v2/allocations", None).await?,
+			)?)
+		}
+		.await,
+	)
+}
+
 #[put(
 	"/api/capacity-limits/deployment",
 	name = "capacity-limits-deployment",

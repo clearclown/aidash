@@ -310,6 +310,7 @@ pub(crate) fn context(runtime: Arc<Runtime>) -> PodContext {
 		admission: None,
 		runtime,
 		settings: ExecutionPodSettings {
+			fallback_images: Vec::new(),
 			command_slots: 8,
 			scratch_space_id: "space".into(),
 			image: "image".into(),

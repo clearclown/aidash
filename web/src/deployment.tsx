@@ -10,7 +10,11 @@ import {
 } from "./components/ui/table";
 import { useQuery } from "@tanstack/react-query";
 import { dashboardContext, transportGeneration } from "./transport";
-import { deploymentOutages, deploymentStatus } from "./generated/aidash";
+import {
+  deploymentAllocations,
+  deploymentOutages,
+  deploymentStatus,
+} from "./generated/aidash";
 import { Alert, Notice } from "./components/patterns";
 import { Empty, Panel, useI18n, type StatusTone } from "./ui";
 
@@ -43,6 +47,73 @@ function Conditions({
         </li>
       ))}
     </ul>
+  );
+}
+
+function Allocations() {
+  const { t } = useI18n();
+  const query = useQuery({
+    queryKey: [
+      "deployment-allocations",
+      dashboardContext(),
+      transportGeneration(),
+    ],
+    queryFn: ({ signal }) => deploymentAllocations({ signal }),
+    refetchInterval: 15000,
+  });
+  return (
+    <Panel title={t("deploymentAllocations")}>
+      {query.isError ? (
+        <Alert retry={() => void query.refetch()}>
+          {t("deploymentUnavailable")}
+        </Alert>
+      ) : !query.data ? (
+        <Skeleton className="h-8 w-full" />
+      ) : !query.data.length ? (
+        <Empty />
+      ) : (
+        <Table>
+          <TableHeader>
+            <TableRow>
+              {[
+                "scratchSpace",
+                "deploymentPod",
+                "scratchMemory",
+                "deploymentThreads",
+                "deploymentCommands",
+                "status",
+              ].map((key) => (
+                <TableHead key={key}>{t(key)}</TableHead>
+              ))}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {query.data.map((row) => (
+              <TableRow key={row.scratch_space_id}>
+                <TableCell>{row.scratch_space_id}</TableCell>
+                <TableCell>{row.pod_uid ?? "—"}</TableCell>
+                <TableCell>
+                  {row.memory_bytes != null && row.memory_limit != null
+                    ? `${Math.round(row.memory_bytes / 1048576)} / ${Math.round(row.memory_limit / 1048576)} MiB`
+                    : "—"}
+                </TableCell>
+                <TableCell>
+                  {row.threads != null
+                    ? `${row.threads} / ${row.process_limit}`
+                    : "—"}
+                </TableCell>
+                <TableCell>{row.commands ?? "—"}</TableCell>
+                <TableCell>
+                  {[row.cause, row.detail, row.asked]
+                    .filter(Boolean)
+                    .join(" · ") || "—"}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </Panel>
   );
 }
 
@@ -129,6 +200,7 @@ export function DeploymentPage() {
       <>
         <Notice>{t("deploymentDisabled")}</Notice>
         <Outages />
+        <Allocations />
       </>
     );
   return (
@@ -141,6 +213,7 @@ export function DeploymentPage() {
         . {t("deploymentReadOnly")}
       </Notice>
       <Outages />
+      <Allocations />
       <Panel title={t("deploymentReplicas")}>
         {!data.deployments.length ? (
           <Empty />

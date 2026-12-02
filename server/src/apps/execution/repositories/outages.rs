@@ -349,6 +349,8 @@ impl PodAdmission for PodGates {
 						| Code::VolumeAttachFailed
 						| Code::VolumeMountFailed
 						| Code::ImagePull
+						| Code::ImageMissing
+						| Code::ImageUnauthorized
 						| Code::CrashLoop
 						| Code::NodeLost
 						| Code::Unschedulable
