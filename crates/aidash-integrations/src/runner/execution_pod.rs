@@ -551,36 +551,6 @@ impl ExecutionPodRuntime for RunnerHttp {
 	}
 }
 
-#[cfg(test)]
-mod timeout_tests {
-	use super::*;
-
-	#[test]
-	fn each_pod_route_uses_its_required_wait_limit() {
-		for (path, body, seconds) in [
-			("/v2/previews/start", json!({}), 75),
-			("/v2/mcp/start", json!({}), 315),
-			("/v2/mcp/call", json!({"timeout_seconds": 42}), 57),
-			("/v2/mcp/call", json!({"timeout_seconds": 0}), 15),
-			("/v2/runs/stop", json!({}), 75),
-			("/v2/mcp/stop_run", json!({}), 75),
-			("/v2/runs/stop_sessions", json!({}), 75),
-			("/v2/python/start", json!({}), 60),
-			("/v2/python/cell", json!({}), 60),
-			("/v2/python/stop", json!({}), 75),
-			("/v2/commands/submit", json!({}), 60),
-			("/v2/commands/refuse", json!({}), 60),
-			("/v2/pods/ensure", json!({}), 1900),
-		] {
-			assert_eq!(
-				pod_timeout(path, &body),
-				Duration::from_secs(seconds),
-				"{path}"
-			);
-		}
-	}
-}
-
 impl RunnerHttp {
 	async fn stage_base(&self) -> Result<()> {
 		let Some(bound) = &self.placement else {
@@ -825,5 +795,35 @@ impl RunnerHttp {
 			.into());
 		}
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod timeout_tests {
+	use super::*;
+
+	#[test]
+	fn each_pod_route_uses_its_required_wait_limit() {
+		for (path, body, seconds) in [
+			("/v2/previews/start", json!({}), 75),
+			("/v2/mcp/start", json!({}), 315),
+			("/v2/mcp/call", json!({"timeout_seconds": 42}), 57),
+			("/v2/mcp/call", json!({"timeout_seconds": 0}), 15),
+			("/v2/runs/stop", json!({}), 75),
+			("/v2/mcp/stop_run", json!({}), 75),
+			("/v2/runs/stop_sessions", json!({}), 75),
+			("/v2/python/start", json!({}), 60),
+			("/v2/python/cell", json!({}), 60),
+			("/v2/python/stop", json!({}), 75),
+			("/v2/commands/submit", json!({}), 60),
+			("/v2/commands/refuse", json!({}), 60),
+			("/v2/pods/ensure", json!({}), 1900),
+		] {
+			assert_eq!(
+				pod_timeout(path, &body),
+				Duration::from_secs(seconds),
+				"{path}"
+			);
+		}
 	}
 }

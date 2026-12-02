@@ -20,6 +20,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("created_at", FieldType::TimestampTz).with_not_null(true),
 			],
 			constraints: vec![
+				Constraint::ForeignKey { name: "execution_space_base_versions_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::ForeignKey {
 					name: "execution_space_base_versions_space_fk".into(),
 					columns: vec!["tenant".into(), "scratch_space_id".into()],
@@ -58,6 +59,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("digest", FieldType::Text).with_not_null(true),
 			],
 			constraints: vec![
+				Constraint::ForeignKey { name: "execution_space_base_blobs_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::ForeignKey {
 					name: "execution_space_base_blobs_space_fk".into(),
 					columns: vec!["tenant".into(), "scratch_space_id".into()],
@@ -105,6 +107,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("last_active_at", FieldType::TimestampTz).with_not_null(true),
 			],
 			constraints: vec![
+				Constraint::ForeignKey { name: "execution_task_layers_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::ForeignKey {
 					name: "execution_task_layers_space_fk".into(),
 					columns: vec!["tenant".into(), "scratch_space_id".into()],
@@ -169,6 +172,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("last_active_at", FieldType::TimestampTz).with_not_null(true),
 			],
 			constraints: vec![
+				Constraint::ForeignKey { name: "execution_task_pods_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::ForeignKey {
 					name: "execution_task_pods_space_fk".into(),
 					columns: vec!["tenant".into(), "scratch_space_id".into()],
@@ -236,6 +240,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("digest", FieldType::Text).with_not_null(false),
 			],
 			constraints: vec![
+				Constraint::ForeignKey { name: "execution_layer_checkpoints_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::ForeignKey {
 					name: "execution_layer_checkpoints_layer_id_fk".into(),
 					columns: vec!["layer_id".into()],
@@ -265,10 +270,15 @@ pub(super) fn migration() -> Migration {
 			interleave_in_parent: None,
 			partition: None,
 		})
-		// Forced RLS and transactional Stint triggers require PostgreSQL DDL.
+		// Forced RLS requires PostgreSQL DDL.
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0225_task_execution_pods.sql").into(),
 			reverse_sql: Some(include_str!("sql/backward/0225_task_execution_pods.sql").into()),
+		})
+		// The Stint-end trigger is PostgreSQL DDL that Reinhardt Query cannot express.
+		.add_operation(Operation::RunSQL {
+			sql: include_str!("sql/forward/0225_layer_checkpoint_trigger.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0225_layer_checkpoint_trigger.sql").into()),
 		})
 		.add_operation(Operation::CreateIndex {
 			table: "execution_space_base_versions".into(),

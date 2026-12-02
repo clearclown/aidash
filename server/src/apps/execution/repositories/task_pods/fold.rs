@@ -185,6 +185,7 @@ enum Change {
 	Stored(Digest, u64),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn publish(
 	store: &Store,
 	tx: &mut Transaction,

@@ -20,6 +20,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("members", FieldType::Jsonb).with_not_null(true),
 			],
 			constraints: vec![
+				Constraint::ForeignKey { name: "drive_read_dependencies_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::Unique { name: "drive_read_dependencies_key".into(), columns: vec!["tenant".into(), "run_id".into(), "observation_hash".into()] },
 				Constraint::ForeignKey { name: "drive_read_dependencies_run_id_fk".into(), columns: vec!["tenant".into(), "run_id".into()], referenced_table: "task_executions".into(), referenced_columns: vec!["tenant".into(), "id".into()], on_delete: ForeignKeyAction::Cascade, on_update: ForeignKeyAction::NoAction, deferrable: None },
 			],
@@ -37,6 +38,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("version", FieldType::BigInteger).with_not_null(true),
 			],
 			constraints: vec![
+				Constraint::ForeignKey { name: "drive_snapshot_pins_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::Unique { name: "drive_snapshot_pins_key".into(), columns: vec!["tenant".into(), "run_id".into(), "drive_id".into()] },
 				Constraint::ForeignKey { name: "drive_snapshot_pins_drive_id_fk".into(), columns: vec!["tenant".into(), "drive_id".into()], referenced_table: "drives".into(), referenced_columns: vec!["tenant".into(), "id".into()], on_delete: ForeignKeyAction::Cascade, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::ForeignKey { name: "drive_snapshot_pins_run_id_fk".into(), columns: vec!["tenant".into(), "run_id".into()], referenced_table: "task_executions".into(), referenced_columns: vec!["tenant".into(), "id".into()], on_delete: ForeignKeyAction::Cascade, on_update: ForeignKeyAction::NoAction, deferrable: None },
@@ -55,6 +57,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("key_column", FieldType::Text).with_not_null(true),
 			],
 			constraints: vec![
+				Constraint::ForeignKey { name: "drive_csv_keys_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::Unique { name: "drive_csv_keys_key".into(), columns: vec!["tenant".into(), "drive_id".into(), "path".into()] },
 				Constraint::ForeignKey { name: "drive_csv_keys_drive_id_fk".into(), columns: vec!["tenant".into(), "drive_id".into()], referenced_table: "drives".into(), referenced_columns: vec!["tenant".into(), "id".into()], on_delete: ForeignKeyAction::Cascade, on_update: ForeignKeyAction::NoAction, deferrable: None },
 			],

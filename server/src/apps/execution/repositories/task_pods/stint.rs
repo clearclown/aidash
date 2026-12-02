@@ -116,6 +116,7 @@ pub(super) async fn pending(
 	Ok(result.into_iter().map(|(_, layer)| layer).collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile(
 	store: &Store,
 	tx: &mut Transaction,

@@ -143,7 +143,7 @@ impl Step {
 				crate::database::native::query(&insert)
 					.execute(&mut *tx)
 					.await?;
-				Ok(crate::database::native::query_scalar::<Uuid>(
+				crate::database::native::query_scalar::<Uuid>(
 					&Query::select()
 						.column("id")
 						.from("stints")
@@ -152,7 +152,7 @@ impl Step {
 						.to_string(PostgresQueryBuilder),
 				)
 				.scalar_optional(&mut *tx)
-				.await?)
+				.await
 			})
 			.await?;
 		if let (Some(stint), Some(tenant), Some(guard)) =

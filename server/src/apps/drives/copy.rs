@@ -260,7 +260,8 @@ async fn admit(store: &Store, access: &mut Access, run: &Run, input: &Copy) -> R
 		}
 		return Err(Error::NotFound("Drive file not found".into()));
 	};
-	let pod = pods::settle_file_context(store, access, &metadata)
+	// A copy can be the Task's first Pod use, so it places the Task Pod.
+	let pod = pods::tool_context(store, access, &metadata)
 		.await?
 		.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
 	let space_id = Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Forbidden)?;

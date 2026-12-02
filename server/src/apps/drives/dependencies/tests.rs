@@ -10,6 +10,8 @@ use aidash_domain::drive::{BaseVersion, NewFile, PublishBase};
 use reinhardt::db::orm::Model;
 use serde_json::{Value as Json, json};
 
+// The execution store tests load the same fixtures privately.
+#[allow(clippy::duplicate_mod)]
 #[path = "../../execution/tests/run_fixtures.rs"]
 mod run_fixtures;
 

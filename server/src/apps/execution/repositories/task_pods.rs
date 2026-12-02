@@ -913,6 +913,7 @@ async fn current_deadline(store: &Store, fence: ExecutionFence, cleanup: bool) -
 	Ok(deadline.timestamp())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn new_layer(
 	id: Uuid,
 	tenant: &str,

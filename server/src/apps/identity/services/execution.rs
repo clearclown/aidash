@@ -957,7 +957,8 @@ impl WorkerAuthority {
 				let record = access
 					.tool_thread_record(run.thread_id, run.thread_id, "attachment", attachment_id)
 					.await?;
-				let pod = pods::settle_file_context(store, access, &metadata)
+				// A copy can be the Task's first Pod use, so it places the Task Pod.
+				let pod = pods::tool_context(store, access, &metadata)
 					.await?
 					.ok_or_else(|| {
 						Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into())
