@@ -69,6 +69,7 @@ pub struct ExternalServiceLine {
 	pub description: String,
 }
 pub struct InvocationOutcome {
+	pub agent_refusal: bool,
 	pub status: String,
 	pub result: Option<Value>,
 	pub uncertain_reason: Option<String>,
@@ -328,6 +329,18 @@ pub trait ExecutionStore: Send + Sync {
 		token: Uuid,
 		key: &str,
 		output: &Value,
+	) -> Result<Value> {
+		self.finish_tool_result(run, token, key, output, false)
+			.await
+	}
+	/// Atomically record the worker's refusal classification beside the tool result.
+	async fn finish_tool_result(
+		&self,
+		run: &Run,
+		token: Uuid,
+		key: &str,
+		output: &Value,
+		agent_refusal: bool,
 	) -> Result<Value>;
 	async fn reconciliation_request(
 		&self,

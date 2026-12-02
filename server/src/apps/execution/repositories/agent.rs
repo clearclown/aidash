@@ -289,7 +289,7 @@ impl ExecutionStore for RunStore {
 		attempt: InferenceAttemptId,
 	) -> Result<Value> {
 		self.store
-			.finish_invocation(&self.scope, run, token, key, result, Some(attempt))
+			.finish_invocation(&self.scope, run, token, key, result, Some(attempt), false)
 			.await
 			.map_err(Into::into)
 	}
@@ -398,6 +398,7 @@ impl ExecutionStore for RunStore {
 		Ok(InvocationOutcome {
 			status: result.status,
 			result: result.result,
+			agent_refusal: result.agent_refusal,
 			uncertain_reason: result.uncertain_reason,
 			retrying: result.delivery_pending,
 			unexecuted: false,
@@ -481,6 +482,7 @@ impl ExecutionStore for RunStore {
 				.map(|(invocation, unexecuted)| InvocationOutcome {
 					status: invocation.status,
 					result: invocation.result,
+					agent_refusal: invocation.agent_refusal,
 					uncertain_reason: invocation.uncertain_reason,
 					retrying: invocation.delivery_pending,
 					unexecuted,
@@ -494,14 +496,16 @@ impl ExecutionStore for RunStore {
 			.await
 			.map_err(Into::into)
 	}
-	async fn invocation_finish(
+	async fn finish_tool_result(
 		&self,
 		run: &Run,
 		token: Uuid,
 		key: &str,
 		output: &Value,
+		agent_refusal: bool,
 	) -> Result<Value> {
-		Store::invocation_finish(&self.store, &self.scope, run, token, key, output)
+		self.store
+			.finish_invocation(&self.scope, run, token, key, output, None, agent_refusal)
 			.await
 			.map_err(Into::into)
 	}

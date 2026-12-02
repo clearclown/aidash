@@ -371,7 +371,7 @@ impl<'a> Executor<'a> {
 		if let Some(key) = unfinished_key {
 			self.environment
 				.store()
-				.invocation_finish(run, token, key, &json!({"error":message}))
+				.finish_tool_result(run, token, key, &json!({"error":message}), fixable)
 				.await?;
 		}
 		self.record_refusal(run, token, call, cursor, message, fixable)
@@ -488,6 +488,9 @@ impl<'a> Executor<'a> {
 			let denial = denied[offset].take();
 			match outcome.status.as_str() {
 				"COMPLETED" => {
+					if denial.is_none() {
+						fixable[offset] = outcome.agent_refusal;
+					}
 					let result = outcome.result.clone().ok_or_else(|| {
 						Error::Conflict("completed invocation has no result".into())
 					})?;
@@ -586,7 +589,7 @@ impl<'a> Executor<'a> {
 						}
 					};
 					let output = store
-						.invocation_finish(admitted, token, key, &output)
+						.finish_tool_result(admitted, token, key, &output, rejected)
 						.await?;
 					Ok((offset, output, rejected))
 				});
@@ -3543,7 +3546,7 @@ connection: None,
 					}
 				}
 				let invocation = if let Some(refused) = run.state.tool()?.connection.as_ref().and_then(|state|state.refused.clone()) {
-                    InvocationOutcome { status:"COMPLETED".into(), result:Some(refused), uncertain_reason: None, retrying: false, unexecuted: false }
+                    InvocationOutcome { agent_refusal: false, status:"COMPLETED".into(), result:Some(refused), uncertain_reason: None, retrying: false, unexecuted: false }
                 } else if tool.mcp_rounds() {
                     let Some(guard) = guard else { return self.tool_error(run, token, call, cursor, "MCP inputs require local authority".into()).await; };
                     let output = match self.mcp_call(run, token, mcp::Call { tool: tool.as_ref(), call, key: &key, agent: &agent, guard, visibility }).await {
@@ -3551,7 +3554,7 @@ connection: None,
                         Err(Error::Connection(_))=>run.state.tool()?.connection.as_ref().and_then(|state|state.refused.clone()).ok_or_else(||Error::Conflict("typed MCP refusal was not checkpointed".into()))?,
                         Err(error)=>return Err(error),
                     };
-                    InvocationOutcome { status: "COMPLETED".into(), result: Some(output), uncertain_reason: None, retrying: false, unexecuted: false }
+                    InvocationOutcome { agent_refusal: false, status: "COMPLETED".into(), result: Some(output), uncertain_reason: None, retrying: false, unexecuted: false }
                 } else {
                     store
 					.invocation_start(
@@ -3583,7 +3586,7 @@ connection: None,
 				let unfinished_key = (invocation.status != "COMPLETED").then_some(key.as_str());
 				let waited_output = run.state.tool_mut()?.wait_result.take();
 				let resumed_operation = waited_output.is_some();
-				let mut fixable = false;
+				let mut fixable = invocation.agent_refusal;
 				let mut output = if let Some(output) = waited_output {
 					output
 				} else if invocation.status == "COMPLETED" {
@@ -3670,7 +3673,7 @@ connection: None,
 						)
 					});
                 let output = if !reraised && invocation.status != "COMPLETED" && run.state.tool()?.connection.as_ref().is_none_or(|state|state.cause.is_none()) {
-                    store.invocation_finish(run, token, &key, &output).await?
+                    store.finish_tool_result(run, token, &key, &output, fixable).await?
                 } else { output };
                 let Some(output) = tool_step!(*call, self.connection_result(
 					run, token, connections::RefusedCall { call, tool: tool.as_ref(), guard, key: &key }, output,

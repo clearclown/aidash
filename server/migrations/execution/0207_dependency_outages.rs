@@ -5,6 +5,13 @@ pub(super) fn migration() -> Migration {
 	Migration::new("0207_dependency_outages", "execution")
 		.add_dependency("execution", "0206_capacity_limits_state")
 		.atomic(true)
+		.add_operation(Operation::AddColumn {
+			table: "invocations".into(),
+			column: ColumnDefinition::new("agent_refusal", FieldType::Boolean)
+				.with_not_null(true)
+				.with_default(Some("false".into())),
+			mysql_options: None,
+		})
 		.add_operation(Operation::CreateTable {
 			name: "dependency_outages".into(),
 			columns: vec![

@@ -266,6 +266,7 @@ struct Invocation {
 	replay_safe: bool,
 	delivery_failures: u32,
 	delivery_pending: bool,
+	agent_refusal: bool,
 	uncertain_reason: Option<String>,
 }
 
@@ -351,6 +352,7 @@ impl Bench {
 				replay_safe: true,
 				delivery_failures: 0,
 				delivery_pending: false,
+				agent_refusal: false,
 				uncertain_reason: None,
 			},
 		);
@@ -613,6 +615,7 @@ impl ExecutionStore for Bench {
 			return Ok(InvocationOutcome {
 				status: status.into(),
 				result: existing.result.clone(),
+				agent_refusal: existing.agent_refusal,
 				uncertain_reason: existing.uncertain_reason.clone(),
 				retrying,
 				unexecuted: false,
@@ -627,12 +630,14 @@ impl ExecutionStore for Bench {
 				replay_safe,
 				delivery_failures: 0,
 				delivery_pending: false,
+				agent_refusal: false,
 				uncertain_reason: None,
 			},
 		);
 		Ok(InvocationOutcome {
 			status: "STARTED".into(),
 			result: None,
+			agent_refusal: false,
 			uncertain_reason: None,
 			retrying: false,
 			unexecuted: true,
@@ -721,6 +726,7 @@ impl ExecutionStore for Bench {
 					replay_safe: true,
 					delivery_failures: 0,
 					delivery_pending: false,
+					agent_refusal: false,
 					uncertain_reason: None,
 				});
 				assert_eq!(invocation.name, call.name);
@@ -731,6 +737,7 @@ impl ExecutionStore for Bench {
 				InvocationOutcome {
 					status: invocation.status.into(),
 					result: invocation.result.clone(),
+					agent_refusal: invocation.agent_refusal,
 					uncertain_reason: invocation.uncertain_reason.clone(),
 					retrying: std::mem::take(&mut invocation.delivery_pending),
 					unexecuted,
@@ -738,12 +745,13 @@ impl ExecutionStore for Bench {
 			})
 			.collect())
 	}
-	async fn invocation_finish(
+	async fn finish_tool_result(
 		&self,
 		_run: &Run,
 		token: Uuid,
 		key: &str,
 		output: &Value,
+		agent_refusal: bool,
 	) -> Result<Value> {
 		assert_eq!(token, self.0.token);
 		let mut flight = Flight::enter(&self.0.lab);
@@ -758,6 +766,7 @@ impl ExecutionStore for Bench {
 				assert_eq!(invocation.status, "STARTED");
 				invocation.status = "COMPLETED";
 				invocation.result = Some(output.clone());
+				invocation.agent_refusal = agent_refusal;
 				self.0
 					.finishes
 					.lock()

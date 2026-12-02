@@ -4784,7 +4784,7 @@ impl Store {
 		key: &str,
 		result: &Value,
 	) -> Result<Value> {
-		self.finish_invocation(scope, run, worker, key, result, None)
+		self.finish_invocation(scope, run, worker, key, result, None, false)
 			.await
 	}
 	#[allow(clippy::too_many_arguments)]
@@ -4796,6 +4796,7 @@ impl Store {
 		key: &str,
 		result: &Value,
 		sampling: Option<aidash_domain::provider::progress::InferenceAttemptId>,
+		agent_refusal: bool,
 	) -> Result<Value> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
 		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
@@ -4804,7 +4805,7 @@ impl Store {
 			));
 		}
 		let journal_query = result["contract"] == "aidash.journal.query/1";
-		if InvocationRecord::complete(tx.as_mut(), run.id, key, result).await? {
+		if InvocationRecord::complete(tx.as_mut(), run.id, key, result, agent_refusal).await? {
 			event_records::append_run(
 				tx.as_mut(),
 				run.id,
@@ -5846,6 +5847,7 @@ pub(crate) fn invocation_summary(alias: Option<&str>) -> reinhardt::query::Selec
 		"delivery_failures",
 		"delivery_pending",
 		"uncertain_reason",
+		"agent_refusal",
 		"created_at",
 	] {
 		if let Some(table) = alias {

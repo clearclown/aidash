@@ -218,6 +218,7 @@ struct State {
 	tools_by_alias: BTreeMap<String, Arc<dyn ExecutionTool>>,
 	/// Journaled invocations by key: status and result.
 	invocations: Mutex<BTreeMap<String, (String, Option<Value>)>>,
+	agent_refusals: Mutex<std::collections::BTreeSet<String>>,
 	invocation_reasons: Mutex<BTreeMap<String, String>>,
 	invocation_delivery_counts: Mutex<BTreeMap<String, u32>>,
 	invocation_delivery_pending: Mutex<std::collections::BTreeSet<String>>,
@@ -611,6 +612,7 @@ impl ExecutionStore for Backend {
 			.or_insert_with(|| ("STARTED".into(), None))
 			.clone();
 		Ok(InvocationOutcome {
+			agent_refusal: self.0.agent_refusals.lock().unwrap().contains(key),
 			status,
 			result,
 			uncertain_reason: self.0.invocation_reasons.lock().unwrap().get(key).cloned(),
@@ -685,13 +687,17 @@ impl ExecutionStore for Backend {
 		self.save_run(run, token, "execution.connection_refused")
 			.await
 	}
-	async fn invocation_finish(
+	async fn finish_tool_result(
 		&self,
 		run: &Run,
 		token: Uuid,
 		key: &str,
 		output: &Value,
+		agent_refusal: bool,
 	) -> Result<Value> {
+		if agent_refusal {
+			self.0.agent_refusals.lock().unwrap().insert(key.into());
+		}
 		let _ = run;
 		assert_eq!(token, self.0.token);
 		self.record("invocation.finish");
@@ -1941,6 +1947,7 @@ fn fixture() -> Fixture {
 		custom: BTreeMap::new(),
 		tools_by_alias: BTreeMap::new(),
 		invocations: Mutex::new(BTreeMap::new()),
+		agent_refusals: Mutex::default(),
 		invocation_reasons: Mutex::new(BTreeMap::new()),
 		invocation_delivery_counts: Mutex::new(BTreeMap::new()),
 		invocation_delivery_pending: Mutex::new(Default::default()),
