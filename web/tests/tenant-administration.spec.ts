@@ -1383,7 +1383,7 @@ for (const role of ["administrator", "member", "node administrator"] as const) {
       await dialog
         .getByRole("textbox", { name: "Request", exact: true })
         .fill("Set the retention policy");
-      await dialog.getByRole("button", { name: "New request" }).click();
+      await dialog.getByRole("button", { name: "Send request" }).click();
       await expect
         .poll(() => payload)
         .toMatchObject({ request: "Set the retention policy" });

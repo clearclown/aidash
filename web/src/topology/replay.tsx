@@ -68,6 +68,38 @@ export function ThreadReplay({
   if (!data) return <p role="status">{t("loading")}</p>;
   const mark = events[i],
     snap = mark?.snapshot ?? data.initial;
+  function laneHistory(id: string) {
+    const span = Math.max(1, end - start);
+    const position = (at: number) => (100 * (at - start)) / span + "%";
+    return (
+      <div
+        className="relative mt-1 h-5 border-y"
+        aria-label={t("topTime") + " · " + id}
+      >
+        {events.map((event, index) => {
+          const member = event.snapshot.participants.find((p) => p.id === id);
+          const last = (
+            events[index - 1]?.snapshot ?? data!.initial
+          ).participants.find((p) => p.id === id);
+          if (JSON.stringify(member) === JSON.stringify(last)) return null;
+          return (
+            <button
+              key={event.id}
+              className="absolute h-full w-2 -translate-x-1/2 bg-muted-foreground"
+              style={{ left: position(Date.parse(event.at)) }}
+              title={event.summary}
+              aria-label={event.summary + " · " + id}
+              onClick={() => step(index)}
+            />
+          );
+        })}
+        <span
+          className="pointer-events-none absolute inset-y-0 border-l-2 border-primary"
+          style={{ left: position(time) }}
+        />
+      </div>
+    );
+  }
   function step(index: number) {
     play(false);
     seek({ at: index < 0 ? start : Date.parse(events[index].at), index });
@@ -141,6 +173,7 @@ export function ThreadReplay({
       )}
       <TopologyFrame
         snapshot={snap}
+        laneHistory={laneHistory}
         exchange={exchange}
         changed={
           mark?.kind === "topology_update"

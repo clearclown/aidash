@@ -1,3 +1,4 @@
+import { SavedVersionEditor } from "./topology/saved";
 import { TopologyPicture } from "./topology/picture";
 import type { Topology } from "./topology/document";
 import { DocumentExtraction } from "./agent-documents";
@@ -114,6 +115,13 @@ export function EntityDetails({
           </span>
         </div>
         <ModelSource entry={current} />
+        {current.kind === "topology" && (
+          <SavedVersionEditor
+            key={current.id + "@" + current.version}
+            entry={current}
+            access={data.access}
+          />
+        )}
         {String(current.kind) === "topology" && (
           <TopologyPicture doc={current.config as unknown as Topology} />
         )}

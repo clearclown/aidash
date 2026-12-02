@@ -180,3 +180,102 @@ test("save the current revision as a Registry draft", async ({ page }) => {
     description: "For reports",
   });
 });
+test("an empty conducted Thread allows a writer to design the first team", async ({
+  page,
+}) => {
+  await open(page);
+  await page.route("**/api/threads/thread-one/topology", (r) =>
+    r.fulfill({ json: { ...snapshot, topology: null, participants: [] } }),
+  );
+  await expect(
+    page.getByRole("list", { name: "Participant lanes" }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "Edit topology" }).click();
+  await page.getByLabel("Topology document").fill(JSON.stringify(doc));
+  await page
+    .getByLabel("Reason for the request")
+    .fill("Two reviewers requested");
+  let request: unknown;
+  await page.route("**/api/threads/thread-one/topology/requests", (r) => {
+    request = r.request().postDataJSON();
+    return r.fulfill({ json: {} });
+  });
+  await page.getByRole("button", { name: "Send Topology Request" }).click();
+  await expect
+    .poll(() => request)
+    .toMatchObject({ expected_revision: 0, document: doc });
+});
+test("a missing Conductor model links to the editable Tenant default", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    locale: "en-US",
+    tenantActions: ["tenant.update"],
+  });
+  await page.route("**/api/threads", (r) =>
+    r.request().method() === "POST"
+      ? r.fulfill({ status: 422, json: { code: "task_model_required" } })
+      : r.fallback(),
+  );
+  let stored: unknown = null;
+  await page.route("**/api/tenants/*/conductor-model", (r) => {
+    if (r.request().method() === "PUT")
+      stored = r.request().postDataJSON().task_model;
+    return r.fulfill({ json: { task_model: stored } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "New request", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByRole("textbox", { name: "Request", exact: true })
+    .fill("Review this report");
+  await dialog
+    .getByRole("button", { name: "Send request", exact: true })
+    .click();
+  await dialog
+    .getByRole("link", { name: "Default Conductor model in Tenant settings" })
+    .click();
+  await page.getByLabel("Conductor model ID", { exact: true }).fill("analyst");
+  await page.getByLabel("Conductor model version").fill("1.0.0");
+  await page
+    .locator("#conductor-model")
+    .getByRole("button", { name: "Save", exact: true })
+    .click();
+  await expect
+    .poll(() => stored)
+    .toEqual({
+      model: { id: "analyst", version: "1.0.0" },
+      reasoning_effort: null,
+    });
+});
+test("Registry authoring previews a saved topology and registers the document for approval", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.goto("/settings?view=registry");
+  await page
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("topology");
+  await dialog.getByLabel("Topology document").fill(JSON.stringify(doc));
+  await expect(
+    dialog.getByRole("list", { name: "Participant lanes" }),
+  ).toContainText("reviewer");
+  await dialog
+    .getByLabel("Description", { exact: true })
+    .fill("Review reports");
+  let body: unknown;
+  await page.route("**/api/registry", (r) => {
+    if (r.request().method() !== "POST") return r.fallback();
+    body = r.request().postDataJSON();
+    return r.fulfill({ json: { id: "review", version: "1.0.0" } });
+  });
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  await expect
+    .poll(() => body)
+    .toMatchObject({ kind: "topology", config: doc });
+});

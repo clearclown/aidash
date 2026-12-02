@@ -10,9 +10,11 @@ import { TopologyFrame } from "./picture";
 export function ThreadTopology({
   id,
   exchange,
+  canSave,
 }: {
   id: string;
   exchange: () => void;
+  canSave: boolean;
 }) {
   const { t } = useI18n();
   const [replay, setReplay] = useState(false);
@@ -48,7 +50,7 @@ export function ThreadTopology({
           done={() => setEditing(false)}
         />
       )}
-      {!replay && live.data.can_write && live.data.topology && (
+      {!replay && canSave && live.data.topology && (
         <SaveDraft id={id} revision={live.data.topology.revision} />
       )}
       {replay ? (

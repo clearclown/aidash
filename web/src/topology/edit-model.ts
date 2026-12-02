@@ -88,6 +88,76 @@ function walk(starts: string[], edges: Pair[]) {
       }
   return seen;
 }
+function validShape(shape: unknown): boolean {
+  if (!record(shape)) return false;
+  const ops = Object.keys(shape).filter((k) => k !== "why");
+  if (ops.length !== 1) return false;
+  const op = ops[0],
+    args = shape[op];
+  switch (op) {
+    case "one":
+      return typeof args === "string";
+    case "chain":
+      return strings(args) && args.length > 0;
+    case "series":
+    case "parallel":
+    case "overlay":
+      return (
+        Array.isArray(args) &&
+        args.length >= 2 &&
+        (op !== "overlay" || args.length === 2) &&
+        args.every(validShape)
+      );
+    case "star":
+      return (
+        record(args) && typeof args.hub === "string" && strings(args.spokes)
+      );
+    case "ring":
+      return (
+        record(args) && strings(args.order) && Number.isSafeInteger(args.rounds)
+      );
+    case "tree":
+      return (
+        record(args) &&
+        typeof args.root === "string" &&
+        record(args.children) &&
+        Object.values(args.children).every(strings)
+      );
+    case "loop":
+      return (
+        record(args) &&
+        validShape(args.body) &&
+        Number.isSafeInteger(args.rounds)
+      );
+    case "substitute":
+      return (
+        record(args) &&
+        validShape(args.in) &&
+        validShape(args.with) &&
+        typeof args.replace === "string"
+      );
+    case "board":
+    case "mesh":
+      return (
+        record(args) &&
+        strings(args.members) &&
+        (args.entry_points === undefined || strings(args.entry_points)) &&
+        (args.exit_points === undefined || strings(args.exit_points)) &&
+        (op === "mesh"
+          ? args.pairs == null || pairs(args.pairs)
+          : validWake(args.wake))
+      );
+    default:
+      return false;
+  }
+}
+function validWake(w: unknown) {
+  return (
+    w === "all" ||
+    w === "named" ||
+    (record(w) && typeof w.moderator === "string")
+  );
+}
 export function checkDocument(text: string): string[] {
   const errors: string[] = [];
   const reason = (s: unknown, path: string) => {
@@ -119,6 +189,17 @@ export function checkDocument(text: string): string[] {
         ["agent", "draft", "node", "person"].filter((k) => k in p).length !== 1
       )
         return ["Invalid Participant fields."];
+      const source = p[memberKind(p) as keyof typeof p] as unknown;
+      if (
+        "draft" in p
+          ? !record(source) ||
+            typeof source.policy !== "string" ||
+            typeof source.instructions !== "string"
+          : typeof source !== "string"
+      )
+        return ["Invalid Participant reference."];
+      if (p.model != null && typeof p.model !== "string")
+        return ["Invalid model reference."];
       if (ids.has(p.id)) errors.push(p.id + ": Duplicate ID.");
       ids.add(p.id);
       kinds.set(p.id, memberKind(p));
@@ -141,6 +222,7 @@ export function checkDocument(text: string): string[] {
     }
     const asks: Pair[] = [],
       passes: Pair[] = [],
+      boardEdges: Pair[] = [],
       notes: Pair[] = [];
     for (const l of d.threads) {
       if (
@@ -152,6 +234,8 @@ export function checkDocument(text: string): string[] {
         !pairs(l.pass)
       )
         return [...errors, "Invalid Thread fields."];
+      if (l.wake != null && !validWake(l.wake))
+        errors.push(l.id + ": Invalid wake mode.");
       if (ids.has(l.id)) errors.push(l.id + ": Duplicate ID.");
       ids.add(l.id);
       reason(l.why, l.id);
@@ -185,9 +269,15 @@ export function checkDocument(text: string): string[] {
         errors.push(l.id + ": Check board size, writers and wake mode.");
       asks.push(...l.ask);
       passes.push(...l.pass);
-      for (const id of l.writers) notes.push([id, l.id]);
-      for (const id of members) notes.push([l.id, id]);
+      const notifications: Pair[] = [
+        ...l.writers.map((id): Pair => [id, l.id]),
+        ...Array.from(members, (id): Pair => [l.id, id]),
+      ];
+      notes.push(...notifications);
+      if (members.size >= 3 || l.wake) boardEdges.push(...notifications);
     }
+    if (!validShape(d.shape))
+      return [...errors, "Invalid shape operator or arguments."];
     const root = region(d.shape);
     function inspect(r: typeof root) {
       reason(r.why, r.name);
@@ -216,7 +306,7 @@ export function checkDocument(text: string): string[] {
       r.children.forEach(inspect);
     }
     inspect(root);
-    const work = walk(d.entry_points, [...asks, ...passes]),
+    const work = walk(d.entry_points, [...asks, ...passes, ...boardEdges]),
       notified = walk(
         [...work].filter((id) =>
           ["agent", "draft"].includes(kinds.get(id) ?? ""),

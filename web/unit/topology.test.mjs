@@ -75,3 +75,30 @@ test("only identical parallel components above eighty members collapse", () => {
   members[80].role = "Review";
   assert.equal(draw(81).positions.size, 2);
 });
+test("board notes make a non-carrier reachable from an entering writer", () => {
+  const doc = {
+    ...one,
+    participants: ["a", "b", "c"].map((id) => ({ ...one.participants[0], id })),
+    shape: {
+      board: { members: ["a", "b", "c"], wake: "named" },
+      why: "standard",
+    },
+    threads: [
+      {
+        id: "room",
+        participants: ["a", "b", "c"],
+        writers: ["a"],
+        ask: [],
+        pass: [],
+        wake: "named",
+        why: "standard",
+      },
+    ],
+  };
+  assert.deepEqual(checkDocument(JSON.stringify(doc)), []);
+  assert.ok(
+    checkDocument(
+      JSON.stringify({ ...doc, threads: [{ ...doc.threads[0], writers: [] }] }),
+    ).some((v) => v.includes("Unreachable")),
+  );
+});

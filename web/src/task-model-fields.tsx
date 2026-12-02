@@ -229,6 +229,7 @@ export function useTaskModel(
   };
   const fields = picker && (
     <TaskModelPicker
+      required={required}
       key={identity + generation}
       tenant={tenant}
       entries={data.registry}

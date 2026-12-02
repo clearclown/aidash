@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { useId, useState } from "react";
 import { Bot, Boxes, NotebookPen, UserRound } from "lucide-react";
 import { useI18n } from "../ui";
@@ -46,6 +47,7 @@ type Props = {
   doc: Topology;
   states?: MemberState[];
   threadIds?: Record<string, string>;
+  laneHistory?: (id: string) => ReactNode;
   changed?: string[];
 };
 export function TopologyPicture({
@@ -53,6 +55,7 @@ export function TopologyPicture({
   states = [],
   threadIds = {},
   changed = [],
+  laneHistory,
 }: Props) {
   const { t } = useI18n();
   const marker = useId().replace(/:/g, "");
@@ -123,7 +126,7 @@ export function TopologyPicture({
               const points = l.participants
                 .map((id) => drawn.positions.get(id))
                 .filter((v): v is Point => !!v);
-              if (points.length < 2) return null;
+              if (!points.length) return null;
               const center = {
                 x: points.reduce((sum, p) => sum + p.x, 0) / points.length,
                 y:
@@ -156,19 +159,45 @@ export function TopologyPicture({
                       const dx = end.x - start.x,
                         dy = end.y - start.y,
                         len = Math.hypot(dx, dy) || 1;
-                      const mx = center.x + (dy / len) * (15 + k * 10),
-                        my = center.y - (dx / len) * (15 + k * 10);
+                      const inset = Math.min(
+                        0.45,
+                        1 / Math.max(Math.abs(dx) / 68, Math.abs(dy) / 32),
+                      );
+                      const cx =
+                          (start.x + end.x) / 2 +
+                          (dy / len) * (k === 0 ? 32 : 56),
+                        cy =
+                          (start.y + end.y) / 2 -
+                          (dx / len) * (k === 0 ? 32 : 56);
+                      const labelX = (start.x + end.x + 2 * cx) / 4,
+                        labelY = (start.y + end.y + 2 * cy) / 4;
+                      const rounds = backRounds(doc.shape, a, b);
                       return (
-                        <path
-                          key={kind + j}
-                          d={`M${start.x},${start.y} Q${mx},${my} ${end.x - (dx / len) * 50},${end.y - (dy / len) * 30}`}
-                          strokeDasharray={k ? undefined : "4 3"}
-                          markerEnd={`url(#${marker})`}
-                        >
-                          <title>
-                            {kind} {a} → {b}
-                          </title>
-                        </path>
+                        <g key={kind + j}>
+                          <path
+                            d={
+                              a === b
+                                ? `M${start.x - 48},${start.y - 12} c-65,-64 65,-64 100,-8`
+                                : `M${start.x},${start.y} Q${cx},${cy} ${end.x - dx * inset},${end.y - dy * inset}`
+                            }
+                            strokeDasharray={k ? undefined : "4 3"}
+                            markerEnd={`url(#${marker})`}
+                          >
+                            <title>
+                              {kind} {a} → {b}
+                            </title>
+                          </path>
+                          <text
+                            x={a === b ? start.x : labelX}
+                            y={a === b ? start.y - 54 : labelY}
+                            textAnchor="middle"
+                            className="fill-foreground text-[10px]"
+                            stroke="none"
+                          >
+                            {kind}
+                            {rounds ? " ×" + rounds : ""}
+                          </text>
+                        </g>
                       );
                     }),
                   )}
@@ -332,6 +361,7 @@ export function TopologyPicture({
               {m.id}
             </button>{" "}
             · {t(memberKind(m))} · <Facts p={m} state={state.get(m.id)} />
+            {laneHistory?.(m.id)}
           </li>
         ))}
       </ul>
@@ -342,9 +372,11 @@ export function TopologyFrame({
   snapshot,
   exchange,
   changed,
+  laneHistory,
 }: {
   snapshot: Snapshot;
   exchange: () => void;
+  laneHistory?: (id: string) => ReactNode;
   changed?: string[];
 }) {
   const { t } = useI18n();
@@ -366,6 +398,7 @@ export function TopologyFrame({
           states={snapshot.participants}
           threadIds={snapshot.thread_ids}
           changed={changed}
+          laneHistory={laneHistory}
         />
       )}
     </>

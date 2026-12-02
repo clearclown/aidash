@@ -1,3 +1,4 @@
+import { useTenantActions } from "../tenant-administration";
 import type { KanbanCard } from "./kanban-api";
 import { useWindowPages } from "../use-window-pages";
 import { ThreadCapabilities } from "../capabilities/thread";
@@ -289,10 +290,12 @@ export function Channel({
     : detail?.card_number != null && detail.conducted != null
       ? { number: detail.card_number, conducted: detail.conducted }
       : initialCard;
+  const { can } = useTenantActions(data.access);
   const graphNote = card?.conducted ? (
     <ThreadTopology
       key={thread.id}
       id={thread.id}
+      canSave={can("registry.create")}
       exchange={() => {
         setDockOpen(true);
         setTab("conversation");
