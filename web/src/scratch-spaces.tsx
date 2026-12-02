@@ -186,7 +186,6 @@ function Edit({
       transportGeneration(),
       space.id,
       space.wipe_generation,
-      run.trim(),
     ],
     queryFn: ({ signal }) =>
       scratchAllocation(
