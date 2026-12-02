@@ -51003,6 +51003,10 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "shared_pod": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -51012,7 +51016,8 @@
               "external_services",
               "cpu_millis",
               "memory_bytes",
-              "docker_enabled"
+              "docker_enabled",
+              "shared_pod"
             ],
             "type": "object"
           },
@@ -51039,6 +51044,10 @@
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "is_default": {
+                "description": "Access follows Node policy for the default space.",
+                "type": "boolean"
               },
               "last_used_at": {
                 "format": "date-time",
@@ -51071,10 +51080,6 @@
                 "description": "Monotonic wipe request observed by the Execution Pod runtime.",
                 "format": "int64",
                 "type": "integer"
-              },
-              "is_default": {
-                "description": "Access follows Node policy for the default space.",
-                "type": "boolean"
               }
             },
             "required": [
@@ -51234,6 +51239,19 @@
               {
                 "properties": {
                   "kind": {
+                    "enum": ["shared_pod_unavailable"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "$ref": "#/components/schemas/SharedPodRefusal"
+                  }
+                },
+                "required": ["kind", "reason"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
                     "enum": ["docker_not_allowed"],
                     "type": "string"
                   }
@@ -51252,6 +51270,15 @@
                 "type": "object"
               }
             ]
+          },
+          "SharedPodRefusal": {
+            "description": "Deployment policy and isolation qualification are independent requirements.",
+            "enum": [
+              "deployment_disabled",
+              "isolation_unverified",
+              "docker_mode"
+            ],
+            "type": "string"
           }
         },
         "schema": {
@@ -51368,6 +51395,10 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "shared_pod": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -51377,7 +51408,8 @@
               "external_services",
               "cpu_millis",
               "memory_bytes",
-              "docker_enabled"
+              "docker_enabled",
+              "shared_pod"
             ],
             "type": "object"
           },
@@ -51546,6 +51578,9 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "shared_pod_refusal": {
+                "$ref": "#/components/schemas/SharedPodRefusal"
               }
             },
             "required": [
@@ -51555,6 +51590,7 @@
               "daily_sent_bytes",
               "daily_received_bytes",
               "docker_allowed",
+              "shared_pod_refusal",
               "all_hosts_allowed"
             ],
             "type": "object"
@@ -51570,6 +51606,15 @@
             },
             "required": ["ceilings", "tenant_hosts"],
             "type": "object"
+          },
+          "SharedPodRefusal": {
+            "description": "Deployment policy and isolation qualification are independent requirements.",
+            "enum": [
+              "deployment_disabled",
+              "isolation_unverified",
+              "docker_mode"
+            ],
+            "type": "string"
           }
         },
         "schema": {
@@ -51686,6 +51731,10 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "shared_pod": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -51695,7 +51744,8 @@
               "external_services",
               "cpu_millis",
               "memory_bytes",
-              "docker_enabled"
+              "docker_enabled",
+              "shared_pod"
             ],
             "type": "object"
           },
@@ -51944,6 +51994,19 @@
               {
                 "properties": {
                   "kind": {
+                    "enum": ["shared_pod_unavailable"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "$ref": "#/components/schemas/SharedPodRefusal"
+                  }
+                },
+                "required": ["kind", "reason"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
                     "enum": ["docker_not_allowed"],
                     "type": "string"
                   }
@@ -51962,6 +52025,15 @@
                 "type": "object"
               }
             ]
+          },
+          "SharedPodRefusal": {
+            "description": "Deployment policy and isolation qualification are independent requirements.",
+            "enum": [
+              "deployment_disabled",
+              "isolation_unverified",
+              "docker_mode"
+            ],
+            "type": "string"
           }
         },
         "schema": {
