@@ -796,6 +796,42 @@ async fn graph_edit_is_a_request_and_history_starts_before_the_team(
 }
 
 #[rstest::rstest]
+#[case::exact_document(false)]
+#[case::different_grants(true)]
+#[tokio::test]
+async fn requester_confirms_only_the_exact_graph_edit(
+	#[case] alter: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	let mut doc = document(&["thread_read"]);
+	let (status, posted) = common::post(&scenario.app, &scenario.token,
+        &format!("/api/threads/{}/topology/requests", scenario.thread),
+        json!({"expected_revision":0, "document":doc, "changes":[], "reason":"Read the report.", "summary":"Give the reviewer Thread read access."})).await;
+	assert_eq!(status, 200, "{posted}");
+	if alter {
+		doc["participants"][0]["tools"] = json!(["thread_read", "human_request"]);
+	}
+	scenario.responses.lock().unwrap().extend([
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call(
+			"topology_apply",
+			json!({"document":doc.to_string(),"revision":0,"request":posted["message_id"]}),
+		),
+		call("work_handoff", json!({"instruction":"Check the report."})),
+	]);
+	let waiting = scenario
+		.advance_until(|r| {
+			common::awaited_tool_call(r).is_some() || r.recovery.handoff_task.is_some()
+		})
+		.await;
+	assert_eq!(common::awaited_tool_call(&waiting).is_some(), alter);
+	assert_eq!(scenario.card().await["topology"].is_null(), alter);
+}
+
+#[rstest::rstest]
 #[case::tree("tree")]
 #[case::ring("ring")]
 #[case::mesh("mesh")]

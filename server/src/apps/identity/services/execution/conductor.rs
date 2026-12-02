@@ -529,7 +529,7 @@ async fn invoke(
 			}
 			state.revision + 1
 		}
-		None if input.get("revision").is_none() => 1,
+		None if input.get("revision").is_none() || input["revision"].as_i64() == Some(0) => 1,
 		_ => {
 			return Err(Error::Conflict(
 				"The Topology revision changed; read it before applying.".into(),
@@ -580,7 +580,7 @@ async fn invoke(
 			&mut management.access.tx,
 			Some(run.thread_id),
 			"topology.updated",
-			json!({"run_id":run.id, "revision":revision,"reasons":reasons,"document":value.document,"request":input.get("request")}),
+			json!({"run_id":run.id, "subnode":value.subnode, "revision":revision,"reasons":reasons,"document":value.document,"request":input.get("request")}),
 		)
 		.await?;
 	Ok(json!({"revision":revision,"violations":[]}))

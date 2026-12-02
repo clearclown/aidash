@@ -4,7 +4,7 @@ use super::topology::{
 	CardTopology, Conductor, Participant, ParticipantActivity, State, TeamDocument,
 };
 use crate::{Error, Result, authorization::access::Access};
-use aidash_domain::{Event, RunMetadata, Thread};
+use aidash_domain::{Event, RunMetadata};
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -33,6 +33,10 @@ struct Mark {
 	kind: String,
 	summary: String,
 	request: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	proposed_document: Option<serde_json::Value>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	changes: Option<serde_json::Value>,
 	reasons: Vec<String>,
 	snapshot: CardTopology,
 }
@@ -59,7 +63,7 @@ fn initial(conducted: bool) -> CardTopology {
 fn member_state(phase: &str, kind: &str) -> State {
 	match phase {
 		"FAILED" | "CANCELLED" => State::Failed,
-		_ if kind.contains("human") || kind.contains("approval") => State::WaitingOnPerson,
+		_ if kind == "human.requested" || kind.contains("approval") => State::WaitingOnPerson,
 		"WAITING" | "COMPLETED" => State::Asleep,
 		_ => State::Awake,
 	}
@@ -118,7 +122,7 @@ async fn frame(
 					.and_where(
 						Expr::cust("data ->> 'phase'")
 							.is_not_null()
-							.or(Expr::col("kind").eq("human.requested")),
+							.or(Expr::col("kind").is_in(["human.requested", "human.answered"])),
 					)
 					.order_by(Alias::new("sequence"), Order::Desc)
 					.limit(1)
@@ -153,6 +157,7 @@ async fn frame(
 		return Ok(frame);
 	}
 	let update = update.data;
+	frame.thread_ids = Some(Default::default());
 	if let Some(links) = update["links"].as_object() {
 		for (name, value) in links {
 			if let Some(id) = value.as_str().and_then(|s| s.parse::<Uuid>().ok())
@@ -202,22 +207,44 @@ async fn frame(
 		let mut current_work = None;
 		let mut cost = None;
 		let mut open_questions = 0;
-		if let Some(id) = update["runs"][person.id()]
+		let mapped = update["runs"][person.id()]
 			.as_str()
-			.and_then(|s| s.parse::<Uuid>().ok())
-		{
-			let run: Option<RunMetadata> = crate::database::query_as(
-				&Query::select()
-					.column(ColumnRef::Asterisk)
-					.from(Alias::new("task_executions"))
-					.and_where(Expr::col("id").eq(Expr::value(id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_optional(&mut **access.tx)
-			.await?;
+			.and_then(|s| s.parse::<Uuid>().ok());
+		let single = update["subnode"]
+			.as_str()
+			.and_then(|s| s.parse::<Uuid>().ok());
+		let mut query = Query::select();
+		query
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("task_executions"));
+		let member_run = if let Some(id) = mapped {
+			query.and_where(Expr::col("id").eq(Expr::value(id)));
+			true
+		} else if let Some(subnode) = single {
+			// The original one-Agent Subnode starts a fresh Run at each handoff.
+			let nested = Query::select()
+				.column(Alias::new("thread_id"))
+				.from(Alias::new("subnodes"))
+				.and_where(Expr::col("id").eq(Expr::value(subnode)))
+				.to_owned();
+			query
+				.and_where(Expr::col("thread_id").in_subquery(nested))
+				.and_where(Expr::col("created_at").lte(at))
+				.order_by(Alias::new("created_at"), Order::Desc)
+				.order_by(Alias::new("id"), Order::Desc);
+			true
+		} else {
+			false
+		};
+		if member_run {
+			let run: Option<RunMetadata> =
+				crate::database::query_as(&query.limit(1).to_string(PostgresQueryBuilder))
+					.fetch_optional(&mut **access.tx)
+					.await?;
 			if let Some(run) = run
 				&& access.run_visible(&run).await?
 			{
+				let id = run.id;
 				cost = super::topology::cost_at(access, vec![id], Some(at)).await?;
 				let last_question: Option<Event> = crate::database::query_as(
 					&Query::select()
@@ -245,7 +272,7 @@ async fn frame(
 					}
 				}
 
-				if held.iter().any(|p| p == person.id()) {
+				if single.is_some() || held.iter().any(|p| p == person.id()) {
 					let task = super::goals::task(&mut **access.tx, run.task_id, false).await?;
 					if access.task_visible(&task).await? {
 						current_work = Some(super::topology::Work {
@@ -265,7 +292,7 @@ async fn frame(
 						.and_where(
 							Expr::cust("data ->> 'phase'")
 								.is_not_null()
-								.or(Expr::col("kind").eq("human.requested")),
+								.or(Expr::col("kind").is_in(["human.requested", "human.answered"])),
 						)
 						.order_by(Alias::new("sequence"), Order::Desc)
 						.limit(1)
@@ -276,9 +303,16 @@ async fn frame(
 				if let Some(event) = event
 					&& access.event_visible(&event).await?
 				{
-					state = member_state(event.data["phase"].as_str().unwrap_or(""), &event.kind);
+					let phase = event.data["phase"].as_str().unwrap_or("");
+					if single.is_some() && matches!(phase, "FAILED" | "COMPLETED" | "CANCELLED") {
+						current_work = None;
+					}
+					state = member_state(phase, &event.kind);
 				}
 			}
+		}
+		if open_questions > 0 && matches!(state, State::Asleep) {
+			state = State::WaitingOnPerson;
 		}
 		frame
 			.participants
@@ -311,16 +345,19 @@ pub(crate) async fn history(
 	if !access.allowed(id, "thread.read").await? {
 		return Err(Error::NotFound("Thread".into()));
 	}
-	let thread: Thread = crate::database::query_as(
+	let thread = crate::database::native::query(
 		&Query::select()
-			.column(ColumnRef::Asterisk)
+			.columns(["created_at", "conducted"].map(Alias::new))
 			.from(Alias::new("threads"))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("deleted_at").is_null())
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut **access.tx)
-	.await?;
-	let conducted = access.thread(id).await?.attributes["conducted"] == true;
+	.fetch_optional(&mut **access.tx)
+	.await?
+	.ok_or_else(|| Error::NotFound("Thread".into()))?;
+	let conducted = thread.try_get::<bool>("conducted")?;
+	let started_at = thread.try_get::<DateTime<Utc>>("created_at")?;
 	if let Some(task) = super::conducted::latest_root(access, id).await?
 		&& !access.task_visible(&task).await?
 	{
@@ -443,6 +480,8 @@ pub(crate) async fn history(
 			.unwrap_or(&event.kind)
 			.to_owned();
 		marks.push(Mark {
+			proposed_document: person_edit.then(|| event.data["document"].clone()),
+			changes: person_edit.then(|| event.data["changes"].clone()),
 			id: event.id,
 			at: event.created_at,
 			kind: kind.into(),
@@ -453,8 +492,8 @@ pub(crate) async fn history(
 		});
 	}
 	Ok(HistoryPage {
-		started_at: thread.created_at,
-		initial: frame(access, id, 0, thread.created_at, conducted).await?,
+		started_at,
+		initial: frame(access, id, 0, started_at, conducted).await?,
 		events: marks,
 		next_cursor,
 	})
