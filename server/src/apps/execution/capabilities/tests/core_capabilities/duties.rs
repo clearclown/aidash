@@ -3004,6 +3004,9 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 			.await
 			.unwrap();
 	assert_eq!(json!(task.task_model), selected);
+	let participant = entry_run(&c, task.id).await.task_id;
+	let assigned = c.f.store.task(&TEST_FIXTURE, participant).await.unwrap();
+	assert_eq!(json!(assigned.task_model), selected);
 	finish_task(&c, task.id).await;
 	let edited = json!({"model":original,"reasoning_effort":"low"});
 	let (status, changed) = request(
@@ -3036,5 +3039,8 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 		),
 		edited
 	);
+	let participant = entry_run(&c, manual).await.task_id;
+	let assigned = c.f.store.task(&TEST_FIXTURE, participant).await.unwrap();
+	assert_eq!(json!(assigned.task_model), edited);
 	c.close().await;
 }

@@ -339,7 +339,7 @@ pub(crate) async fn install_configurator(
 		f,
 		&run,
 		task,
-		"topology_apply",
+		TeamCall::Tool("topology_apply"),
 		json!({"document":serde_json::to_string(&doc)?}),
 		FIXED_CONFIGURATOR,
 	)
@@ -601,7 +601,7 @@ async fn invoke(
 		.await?;
 		if let Some(reference) = selected {
 			let mut output = if reference.as_str() == Some(FIXED_CONFIGURATOR) {
-				handoff_goal(access, f, run, &task, goal, key).await?
+				handoff_goal(access, f, run, &task, goal, key, task.task_model.as_ref()).await?
 			} else {
 				let document =
 					approved_document(access, &serde_json::from_value(reference)?).await?;
@@ -617,12 +617,16 @@ async fn invoke(
 			"Agree the Goal with the requester first.".into(),
 		));
 	}
-	team_operation(access, f, run, &task, op, input, key).await
+	team_operation(access, f, run, &task, TeamCall::Tool(op), input, key).await
 }
 
 pub(crate) enum Handoff<'a> {
 	Work(&'a str),
-	Script(&'a str),
+	Duty {
+		goal: &'a str,
+		script: Option<aidash_domain::duties::scripts::Role>,
+		agent_model: Option<&'a TaskModel>,
+	},
 }
 
 pub(crate) async fn handoff_document(
@@ -650,7 +654,7 @@ pub(crate) async fn handoff_document(
 			f,
 			run,
 			task,
-			"topology_apply",
+			TeamCall::Tool("topology_apply"),
 			input,
 			&format!("{key}:apply"),
 		)
@@ -659,19 +663,28 @@ pub(crate) async fn handoff_document(
 			return Err(Error::Refused(applied.to_string()));
 		}
 	}
-	let goal = match handoff {
-		Handoff::Work(goal) => goal,
-		Handoff::Script(goal) => {
+	let (goal, agent_model) = match handoff {
+		Handoff::Work(goal) => (goal, None),
+		Handoff::Duty {
+			goal,
+			script: None,
+			agent_model,
+		} => (goal, agent_model),
+		Handoff::Duty {
+			goal,
+			script: Some(_),
+			agent_model,
+		} => {
 			let state = saved(access, run.thread_id)
 				.await?
 				.ok_or(Error::Forbidden)?;
 			if !state.runtime.members.is_empty() {
 				return teams::start_script(access, f, &state, run, &task.description, key).await;
 			}
-			goal
+			(goal, agent_model)
 		}
 	};
-	handoff_goal(access, f, run, task, goal, key).await
+	handoff_goal(access, f, run, task, goal, key, agent_model).await
 }
 
 async fn handoff_goal(
@@ -681,20 +694,25 @@ async fn handoff_goal(
 	task: &aidash_domain::Task,
 	goal: &str,
 	key: &str,
+	agent_model: Option<&TaskModel>,
 ) -> Result<Value> {
 	let handoff_key = format!("{key}:handoff");
 	let instruction = format!("{}\n\nGoal: {}", task.description, goal);
-	let output = team_operation(
+	team_operation(
 		access,
 		f,
 		run,
 		task,
-		"work_handoff",
+		TeamCall::Handoff(agent_model),
 		json!({"instruction":instruction}),
 		&handoff_key,
 	)
-	.await?;
-	Ok(output)
+	.await
+}
+
+enum TeamCall<'a> {
+	Tool(&'a str),
+	Handoff(Option<&'a TaskModel>),
 }
 
 async fn team_operation(
@@ -702,10 +720,14 @@ async fn team_operation(
 	f: &Federation,
 	run: &Run,
 	task: &aidash_domain::Task,
-	op: &str,
+	call: TeamCall<'_>,
 	input: Value,
 	key: &str,
 ) -> Result<Value> {
+	let (op, agent_model) = match call {
+		TeamCall::Tool(op) => (op, None),
+		TeamCall::Handoff(model) => ("work_handoff", model),
+	};
 	let saved = saved(access, run.thread_id).await?;
 	let doc = if op == "work_handoff" {
 		let state = saved
@@ -778,7 +800,7 @@ async fn team_operation(
 			&task.title,
 			&request,
 			None,
-			team.model,
+			agent_model.cloned().or(team.model),
 		)
 		.await?;
 		return Ok(json!({"task_id":child,"wait_seconds":3600}));

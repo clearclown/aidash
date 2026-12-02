@@ -909,10 +909,13 @@ pub(crate) async fn start_with(
 		&run,
 		&task,
 		&document,
-		if script.is_some() {
-			conductor::Handoff::Script(&goal)
-		} else {
-			conductor::Handoff::Work(&goal)
+		conductor::Handoff::Duty {
+			goal: &goal,
+			script,
+			agent_model: definition
+				.agent
+				.as_ref()
+				.and(definition.task_model.as_ref()),
 		},
 		&thread.to_string(),
 	)
