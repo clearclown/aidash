@@ -1,3 +1,4 @@
+import { StructureFields } from "./fields";
 import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useI18n } from "../ui";
@@ -8,7 +9,7 @@ import { registryCreate, registryGet } from "../generated/aidash";
 import { transportGeneration } from "../transport";
 import { saveDraft } from "./api";
 import type { Topology } from "./document";
-import { checkDocument, emptyDocument } from "./edit-model";
+import { checkDocument, emptyDocument, editableDocument } from "./edit-model";
 import { TopologyPicture } from "./picture";
 export function DocumentField({
   text,
@@ -19,8 +20,15 @@ export function DocumentField({
 }) {
   const { t } = useI18n();
   const issues = checkDocument(text);
+  const doc = editableDocument(text);
   return (
     <>
+      {doc && (
+        <StructureFields
+          doc={doc}
+          change={(value) => change(JSON.stringify(value, null, 2))}
+        />
+      )}
       <label className="block">
         {t("topDocument")}
         <textarea

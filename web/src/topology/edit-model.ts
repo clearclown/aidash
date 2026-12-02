@@ -158,6 +158,54 @@ function validWake(w: unknown) {
     (record(w) && typeof w.moderator === "string")
   );
 }
+export function editableDocument(text: string): Topology | null {
+  try {
+    const d = JSON.parse(text);
+    if (
+      !record(d) ||
+      !record(d.shape) ||
+      !strings(d.entry_points) ||
+      !strings(d.exit_points) ||
+      typeof d.why_entry_exit !== "string"
+    )
+      return null;
+    if (
+      !Array.isArray(d.participants) ||
+      !d.participants.every(
+        (p) =>
+          record(p) &&
+          typeof p.id === "string" &&
+          typeof p.role === "string" &&
+          typeof p.why === "string" &&
+          (!p.tools || strings(p.tools)) &&
+          (!p.model || typeof p.model === "string") &&
+          (["agent", "person", "node"].some((k) => typeof p[k] === "string") ||
+            (record(p.draft) &&
+              typeof p.draft.instructions === "string" &&
+              typeof p.draft.policy === "string")),
+      )
+    )
+      return null;
+    if (
+      !Array.isArray(d.threads) ||
+      !d.threads.every(
+        (l) =>
+          record(l) &&
+          typeof l.id === "string" &&
+          typeof l.why === "string" &&
+          strings(l.participants) &&
+          strings(l.writers) &&
+          pairs(l.ask) &&
+          pairs(l.pass) &&
+          (l.wake === undefined || validWake(l.wake)),
+      )
+    )
+      return null;
+    return d as Topology;
+  } catch {
+    return null;
+  }
+}
 export function checkDocument(text: string): string[] {
   const errors: string[] = [];
   const reason = (s: unknown, path: string) => {

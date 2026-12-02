@@ -119,9 +119,14 @@ test("editor reapplies onto a newer revision before sending one reasoned message
   await open(page);
   await page.getByRole("button", { name: "Edit topology" }).click();
   const field = page.getByLabel("Topology document");
-  const edited = JSON.parse(await field.inputValue());
-  edited.participants[0].role = "Coordinate delivery";
-  await field.fill(JSON.stringify(edited));
+  await page.getByText("Participants and Threads", { exact: true }).click();
+  await page.getByLabel("Edit item").selectOption("p/writer");
+  const role = page.getByLabel("Participant role");
+  await role.fill("Coordinate delivery");
+  await role.press("Tab");
+  expect(JSON.parse(await field.inputValue()).participants[0].role).toBe(
+    "Coordinate delivery",
+  );
   const send = page.getByRole("button", { name: "Send Topology Request" });
   await expect(send).toBeDisabled();
   await page
