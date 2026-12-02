@@ -678,6 +678,24 @@ impl RuntimeTasks {
 				},
 			)),
 		);
+		let reopening = recovery_runtime.clone();
+		tasks.spawn_service(
+			"thread-reopening",
+			runtime_task(watched_loop::run(
+				"thread-reopening",
+				Duration::from_secs(10),
+				move |_| {
+					let runtime = reopening.clone();
+					async move {
+						if let Err(error) =
+							crate::apps::workspaces::services::reopening::sweep(&runtime).await
+						{
+							tracing::warn!(%error, "Thread reopening sweep failed");
+						}
+					}
+				},
+			)),
+		);
 		let retention = recovery_runtime.store.clone();
 		let audit_retention_days = federation.config.tenancy.audit_retention_days;
 		let serving = event_streams.is_some();

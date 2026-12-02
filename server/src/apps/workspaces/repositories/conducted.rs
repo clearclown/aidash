@@ -229,6 +229,16 @@ pub(crate) async fn decide_reopen(
 	if !access.allowed(thread, "thread.update").await? {
 		return Err(Error::Forbidden);
 	}
+	settle_pending(store, access, thread, message, decline).await
+}
+
+pub(crate) async fn settle_pending(
+	store: &crate::store::Store,
+	access: &mut Access,
+	thread: Uuid,
+	message: Uuid,
+	decline: Option<&str>,
+) -> Result<()> {
 	if !closed(&mut access.tx, thread).await? {
 		return Err(Error::Conflict("thread is open".into()));
 	}
