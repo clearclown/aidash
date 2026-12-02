@@ -4,7 +4,6 @@ use crate::topology::{
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 
 const HOST: Support = Support {
 	operators: &[
@@ -81,10 +80,7 @@ fn join_refusal_and_both_repairs_match_live_pieces() {
 }
 
 fn check_flow(doc: &Topology) -> bool {
-	let mut check = Check {
-		kinds: BTreeMap::new(),
-		errors: vec![],
-	};
+	let mut check = Check::default();
 	let pass = doc
 		.threads
 		.iter()
@@ -95,7 +91,7 @@ fn check_flow(doc: &Topology) -> bool {
 		.iter()
 		.flat_map(|t| &t.ask)
 		.map(|[a, b]| ([a.as_str(), b.as_str()], "/shape"));
-	relations::ask_joins(doc, pass, asks, &mut check);
+	relations::ask_joins(doc, pass, std::iter::empty(), asks, &mut check);
 	check.errors.is_empty()
 }
 
@@ -179,5 +175,119 @@ fn every_four_vertex_forward_wiring_agrees_in_both_directions() {
 				"ask {asks:?}, pass {pass:?}"
 			);
 		}
+	}
+}
+
+// The same forward pass/ask masks as the join enumeration. Give each
+// wiring one declared last-to-first pass with a one-traversal budget.
+// This isolates the relation clauses independently of Rule 6.
+#[test]
+fn enumerate_four_and_five_vertex_wirings_with_a_bounded_return() {
+	use crate::topology::validation::expansion::Expansion;
+	use std::collections::BTreeMap;
+	for ids in [&["a", "b", "c", "d"][..], &["a", "b", "c", "d", "e"][..]] {
+		let last = *ids.last().unwrap();
+		let edges: Vec<_> = ids
+			.iter()
+			.enumerate()
+			.flat_map(|(i, &a)| ids[i + 1..].iter().map(move |&b| (a, b)))
+			.collect();
+		let limit = 1usize << edges.len();
+		let masks: Vec<Vec<_>> = (0..limit)
+			.map(|m| {
+				edges
+					.iter()
+					.enumerate()
+					.filter_map(|(i, &e)| (m & (1 << i) != 0).then_some(e))
+					.collect()
+			})
+			.collect();
+		let back = (last, ids[0]);
+		let pass_threads = flow(ids, &[], &[], &[], &edges).threads;
+		let ask_threads = flow(ids, &[], &[], &edges, &[]).threads;
+		let back_thread = flow(ids, &[], &[], &[], &[back]).threads.pop().unwrap();
+		let mut doc = flow(ids, &[], &[], &[], &[]);
+		doc.shape = serde_json::from_value(op(
+			"loop",
+			json!({"body":op("chain",json!([ids[0],last])),"rounds":1}),
+		))
+		.unwrap();
+		let indices: BTreeMap<_, _> = ids.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+		let (mut total, mut accepted_stalled, mut refused_completed) = (0, 0, 0);
+		for (pm, pass) in masks.iter().enumerate() {
+			if !ids
+				.iter()
+				.any(|v| pass.iter().filter(|(_, b)| b == v).count() >= 2)
+			{
+				continue;
+			}
+			doc.exit_points = ids
+				.iter()
+				.filter(|v| !pass.iter().any(|(a, _)| a == *v))
+				.map(|v| v.to_string())
+				.collect();
+			for (am, ask) in masks.iter().enumerate() {
+				if ids.len() == 5 && ask.len() > 2 {
+					continue;
+				}
+				doc.entry_points = ids
+					.iter()
+					.filter(|v| !pass.iter().chain(ask).any(|(_, b)| b == *v))
+					.map(|v| v.to_string())
+					.collect();
+				doc.threads = pass_threads
+					.iter()
+					.enumerate()
+					.filter(|(i, _)| pm & (1 << i) != 0)
+					.chain(
+						ask_threads
+							.iter()
+							.enumerate()
+							.filter(|(i, _)| am & (1 << i) != 0),
+					)
+					.map(|(_, t)| t.clone())
+					.chain(std::iter::once(back_thread.clone()))
+					.collect();
+				let mut c = Check::default();
+				relations::ask_joins(
+					&doc,
+					pass.iter().map(|&(a, b)| [a, b]),
+					std::iter::once([back.0, back.1]),
+					ask.iter().map(|&(a, b)| ([a, b], "/shape")),
+					&mut c,
+				);
+				relations::ask_returns(
+					&doc,
+					&Expansion::from_threads(&doc.threads, Some([back.0, back.1])),
+					&indices,
+					&mut c,
+				);
+				let outcome = super::simulator::run(&doc, 1, 1);
+				let complete = outcome.all_returned && outcome.waiting.is_empty();
+				let accepted = c.errors.is_empty();
+				total += 1;
+				if accepted != complete {
+					accepted_stalled += usize::from(accepted);
+					refused_completed += usize::from(!accepted);
+					eprintln!(
+						"ROUND_COMPARISON {} {} {} {}",
+						ids.len(),
+						pm,
+						am,
+						if accepted {
+							"accepted_stalled"
+						} else {
+							"refused_complete"
+						}
+					);
+				}
+			}
+		}
+		eprintln!(
+			"Round enumeration n={} total={total} accepted_stalled={accepted_stalled} refused_complete={refused_completed}",
+			ids.len()
+		);
+		assert_eq!((accepted_stalled, refused_completed), (0, 0));
+		assert_eq!(total, if ids.len() == 4 { 2560 } else { 50624 });
 	}
 }

@@ -1,4 +1,6 @@
+pub(super) mod expansion;
 use super::{document::*, relations};
+use expansion::Expansion;
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +22,29 @@ pub const STAGE_ONE: Support<'static> = Support {
 pub const STAGE_TWO: Support<'static> = Support {
 	operators: &[Operator::One, Operator::Star, Operator::Chain],
 	..STAGE_ONE
+};
+
+pub const STAGE_THREE: Support<'static> = Support {
+	operators: &[
+		Operator::One,
+		Operator::Chain,
+		Operator::Star,
+		Operator::Tree,
+		Operator::Ring,
+		Operator::Mesh,
+		Operator::Board,
+		Operator::Series,
+		Operator::Parallel,
+		Operator::Substitute,
+		Operator::Loop,
+		Operator::Overlay,
+	],
+	participants: &[
+		ParticipantKind::Agent,
+		ParticipantKind::Draft,
+		ParticipantKind::Person,
+		ParticipantKind::Node,
+	],
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -82,12 +107,19 @@ pub fn decode(input: &str) -> Result<Topology, Vec<Violation>> {
 pub fn parse(input: &str, host: &Support<'_>) -> Result<Topology, Vec<Violation>> {
 	let doc = decode(input)?;
 	let mut check = form(&doc, host);
-	if check.errors.is_empty() {
-		let expanded = compare(&doc, host, &mut check);
-		if check.errors.is_empty() {
-			structure(&doc, expanded.as_ref(), &mut check);
+	if !check.errors.is_empty() {
+		return Err(check.errors);
+	}
+	let expanded = compare(&doc, &mut check);
+	// Some form and whole-structure checks need the recursive expansion
+	// (for example disjoint parallel parts and the number of back pairs).
+	for stage in [Rule::Form, Rule::Expansion] {
+		if check.errors.iter().any(|v| v.rule == stage) {
+			check.errors.retain(|v| v.rule == stage);
+			return Err(check.errors);
 		}
 	}
+	structure(&doc, &expanded, &mut check);
 	let errors = check.errors;
 	if errors.is_empty() {
 		Ok(doc)
@@ -96,12 +128,14 @@ pub fn parse(input: &str, host: &Support<'_>) -> Result<Topology, Vec<Violation>
 	}
 }
 
+#[derive(Default)]
 pub(super) struct Check<'a> {
 	pub kinds: BTreeMap<&'a str, ParticipantKind>,
+	pub(super) slots: BTreeSet<&'a str>,
 	pub errors: Vec<Violation>,
 }
 
-impl Check<'_> {
+impl<'a> Check<'a> {
 	pub fn error(
 		&mut self,
 		rule: Rule,
@@ -131,7 +165,7 @@ impl Check<'_> {
 		}
 	}
 	fn reference(&mut self, name: &str, path: String) {
-		if !self.kinds.contains_key(name) {
+		if !self.kinds.contains_key(name) && !self.slots.contains(name) {
 			self.error(
 				Rule::Form,
 				"unknown_participant",
@@ -165,7 +199,7 @@ impl Check<'_> {
 			self.reference(id, format!("{path}/moderator"));
 		}
 	}
-	fn shape(&mut self, shape: &Shape, path: &str, host: &Support<'_>) {
+	fn shape(&mut self, shape: &'a Shape, path: &str, host: &Support<'_>) {
 		self.why(shape.why(), format!("{path}/why"));
 		let op = shape.operator();
 		if !host.operators.contains(&op) {
@@ -204,12 +238,28 @@ impl Check<'_> {
 			}
 			Shape::Mesh { mesh, .. } => {
 				self.names(&mesh.members, &format!("{path}/mesh/members"));
+				for (key, points) in [
+					("entry_points", &mesh.entry_points),
+					("exit_points", &mesh.exit_points),
+				] {
+					if let Some(points) = points {
+						self.names(points, &format!("{path}/mesh/{key}"));
+					}
+				}
 				if let Some(pairs) = &mesh.pairs {
 					self.pairs(pairs, &format!("{path}/mesh/pairs"));
 				}
 			}
 			Shape::Board { board, .. } => {
 				self.names(&board.members, &format!("{path}/board/members"));
+				for (key, points) in [
+					("entry_points", &board.entry_points),
+					("exit_points", &board.exit_points),
+				] {
+					if let Some(points) = points {
+						self.names(points, &format!("{path}/board/{key}"));
+					}
+				}
 				self.wake(&board.wake, &format!("{path}/board/wake"));
 			}
 			Shape::Series { series, .. }
@@ -235,8 +285,11 @@ impl Check<'_> {
 				}
 			}
 			Shape::Substitute { substitute, .. } => {
+				let introduced = self.slots.insert(&substitute.replace);
 				self.shape(&substitute.r#in, &format!("{path}/substitute/in"), host);
-				self.reference(&substitute.replace, format!("{path}/substitute/replace"));
+				if introduced {
+					self.slots.remove(substitute.replace.as_str());
+				}
 				self.shape(&substitute.with, &format!("{path}/substitute/with"), host);
 			}
 			Shape::Loop { r#loop: body, .. } => {
@@ -251,16 +304,13 @@ impl Check<'_> {
 /// violations in different stages. Use `parse` for staged admission.
 pub fn validate(doc: &Topology, host: &Support<'_>) -> Vec<Violation> {
 	let mut c = form(doc, host);
-	let expanded = compare(doc, host, &mut c);
-	structure(doc, expanded.as_ref(), &mut c);
+	let expanded = compare(doc, &mut c);
+	structure(doc, &expanded, &mut c);
 	c.errors
 }
 
 fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
-	let mut c = Check {
-		kinds: BTreeMap::new(),
-		errors: vec![],
-	};
+	let mut c = Check::default();
 	let mut ids = BTreeSet::new();
 	for (i, p) in doc.participants.iter().enumerate() {
 		let path = format!("/participants/{i}");
@@ -305,7 +355,13 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
 			);
 		}
 		let members: BTreeSet<_> = t.participants.iter().collect();
-		if members.len() < 2 && t.wake.is_none() {
+		if members.len() < 2
+			&& t.wake.is_none()
+			&& !(members.len() == 1
+				&& t.ask.is_empty()
+				&& !t.pass.is_empty()
+				&& t.pass.iter().all(|[a, b]| a == b && members.contains(a)))
+		{
 			c.error(
 				Rule::Form,
 				"thread_size",
@@ -349,7 +405,7 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
 	}
 	c
 }
-fn structure(doc: &Topology, expanded: Option<&Expansion>, c: &mut Check<'_>) {
+fn structure(doc: &Topology, expanded: &Expansion, c: &mut Check<'_>) {
 	for (key, points) in [
 		("entry_points", &doc.entry_points),
 		("exit_points", &doc.exit_points),
@@ -374,241 +430,12 @@ fn structure(doc: &Topology, expanded: Option<&Expansion>, c: &mut Check<'_>) {
 			}
 		}
 	}
-	if let Some(expansion) = expanded {
-		relations::ask_joins(
-			doc,
-			expansion.links.iter().flat_map(|t| t.pass.iter().copied()),
-			expansion
-				.links
-				.iter()
-				.flat_map(|t| t.ask.iter().map(|&pair| (pair, "/shape"))),
-			c,
-		);
-	}
-	relations::check(doc, c);
+	relations::check(doc, expanded, c);
 }
-fn compare<'a>(doc: &'a Topology, host: &Support<'_>, c: &mut Check<'_>) -> Option<Expansion<'a>> {
-	if let Some(expansion) = expand(&doc.shape, c, "/shape") {
-		expansion.compare(doc, c);
-		return Some(expansion);
-	} else if host.operators.contains(&doc.shape.operator()) {
-		c.error(Rule::Expansion, "no_expansion", "/shape", "This validator cannot expand the named structure yet. Choose a shape with an implemented expansion.");
-	}
-	None
-}
-
-// IDs and explanations identify and describe a Thread; they do not change
-// what work can flow over it.
-#[derive(Eq, PartialEq, Ord, PartialOrd, Serialize)]
-struct Link<'a> {
-	#[serde(rename = "participants")]
-	members: BTreeSet<&'a String>,
-	writers: BTreeSet<&'a String>,
-	ask: BTreeSet<[&'a str; 2]>,
-	pass: BTreeSet<[&'a str; 2]>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	wake: Option<&'a Wake>,
-}
-impl<'a> From<&'a Thread> for Link<'a> {
-	fn from(t: &'a Thread) -> Self {
-		Self {
-			members: t.participants.iter().collect(),
-			writers: t.writers.iter().collect(),
-			ask: t
-				.ask
-				.iter()
-				.map(|[a, b]| [a.as_str(), b.as_str()])
-				.collect(),
-			pass: t
-				.pass
-				.iter()
-				.map(|[a, b]| [a.as_str(), b.as_str()])
-				.collect(),
-			wake: t.wake.as_ref(),
-		}
-	}
-}
-struct Expansion<'a> {
-	links: BTreeSet<Link<'a>>,
-	entries: BTreeSet<&'a String>,
-	exits: BTreeSet<&'a String>,
-}
-
-// Only ring, loop and overlay introduce rule 9 obligations. These base
-// shapes have no declared back pair. All their work pairs go through the
-// ordinary cycle check in rule 5.
-fn expand<'a>(shape: &'a Shape, c: &mut Check<'_>, path: &str) -> Option<Expansion<'a>> {
-	let link = |from: &'a String, to: &'a String| {
-		let members = BTreeSet::from([from, to]);
-		Link {
-			writers: members.clone(),
-			members,
-			ask: BTreeSet::new(),
-			pass: BTreeSet::new(),
-			wake: None,
-		}
-	};
-	match shape {
-		Shape::One { one, .. } => Some(Expansion {
-			links: BTreeSet::new(),
-			entries: [one].into(),
-			exits: [one].into(),
-		}),
-		Shape::Star { star, .. } => {
-			let links = star
-				.spokes
-				.iter()
-				.map(|spoke| {
-					let mut thread = link(&star.hub, spoke);
-					if c.kinds.get(spoke.as_str()) != Some(&ParticipantKind::Person) {
-						thread.ask.insert([star.hub.as_str(), spoke.as_str()]);
-					}
-					thread
-				})
-				.collect();
-			Some(Expansion {
-				links,
-				entries: [&star.hub].into(),
-				exits: [&star.hub].into(),
-			})
-		}
-		Shape::Chain { chain, .. } => {
-			let links = chain
-				.windows(2)
-				.map(|pair| {
-					let mut thread = link(&pair[0], &pair[1]);
-					if c.kinds.get(pair[1].as_str()) != Some(&ParticipantKind::Person) {
-						thread.pass.insert([pair[0].as_str(), pair[1].as_str()]);
-					}
-					thread
-				})
-				.collect();
-			Some(Expansion {
-				links,
-				entries: chain.first().into_iter().collect(),
-				exits: chain.last().into_iter().collect(),
-			})
-		}
-		Shape::Series { series: parts, .. }
-		| Shape::Parallel {
-			parallel: parts, ..
-		} => {
-			let mut e = Expansion {
-				links: BTreeSet::new(),
-				entries: BTreeSet::new(),
-				exits: BTreeSet::new(),
-			};
-			let mut members = BTreeSet::new();
-			for (i, part) in parts.iter().enumerate() {
-				let child_path = format!("{path}/{}/{i}", shape.operator().name());
-				let child = expand(part, c, &child_path)?;
-				if matches!(shape, Shape::Series { .. }) {
-					if i == 0 {
-						e.entries = child.entries.clone();
-					}
-					if e.exits.len().saturating_mul(child.entries.len()) > MAX_DOCUMENT_BYTES / 7 {
-						c.error(
-							Rule::Form,
-							"expanded_document_size",
-							path,
-							"Reduce the series boundary so its explicit pass pairs fit in 256 KiB.",
-						);
-						return None;
-					}
-					for a in &e.exits {
-						for b in &child.entries {
-							let mut t = link(a, b);
-							if c.kinds.get(b.as_str()) != Some(&ParticipantKind::Person) {
-								t.pass.insert([a.as_str(), b.as_str()]);
-							}
-							e.links.insert(t);
-						}
-					}
-					e.exits = child.exits;
-				} else {
-					let ids = child.members();
-					if !members.is_disjoint(&ids) {
-						c.error(
-							Rule::Form,
-							"parallel_overlap",
-							child_path,
-							"Use disjoint Participants in parallel parts.",
-						);
-					}
-					members.extend(ids);
-					e.entries.extend(child.entries);
-					e.exits.extend(child.exits);
-				}
-				e.links.extend(child.links);
-			}
-			Some(e)
-		}
-		Shape::Overlay { overlay, .. } => {
-			let mut base = expand(&overlay[0], c, &format!("{path}/overlay/0"))?;
-			let top = expand(&overlay[1], c, &format!("{path}/overlay/1"))?;
-			if !top.members().is_subset(&base.members()) {
-				c.error(
-					Rule::SimplePassing,
-					"overlay_member",
-					path,
-					"Use only Participants of the base in an overlay.",
-				);
-			}
-			if top.links.iter().any(|t| !t.pass.is_empty()) {
-				c.error(
-					Rule::SimplePassing,
-					"overlay_pass",
-					path,
-					"Use only ask pairs and boards in the overlay.",
-				);
-			}
-			base.links.extend(top.links);
-			Some(base)
-		}
-		_ => None,
-	}
-}
-impl<'a> Expansion<'a> {
-	fn members(&self) -> BTreeSet<&'a String> {
-		self.entries
-			.iter()
-			.chain(&self.exits)
-			.chain(self.links.iter().flat_map(|t| &t.members))
-			.copied()
-			.collect()
-	}
-	fn compare(&self, doc: &Topology, c: &mut Check<'_>) {
-		let links: BTreeSet<_> = doc.threads.iter().map(Link::from).collect();
-		for (i, t) in doc.threads.iter().enumerate() {
-			if !self.links.contains(&Link::from(t)) {
-				c.error(Rule::Expansion,"unexpected_thread",format!("/threads/{i}"),format!("Thread {:?} is absent from this shape's expansion. Remove it or choose the shape that includes it.",t.id));
-			}
-		}
-		for missing in self.links.difference(&links) {
-			let fields = serde_json::to_string(missing).expect("Thread fields serialize as JSON");
-			c.error(
-				Rule::Expansion,
-				"missing_thread",
-				"/threads",
-				format!(
-					"Add a Thread with a unique id, a why, and these fields (omit wake when absent): {fields}"
-				),
-			);
-		}
-		for (key, points, expected) in [
-			("entry_points", &doc.entry_points, &self.entries),
-			("exit_points", &doc.exit_points, &self.exits),
-		] {
-			if points.iter().collect::<BTreeSet<_>>() != *expected {
-				c.error(
-					Rule::Expansion,
-					"different_points",
-					format!("/{key}"),
-					format!("Set {key} to the shape's Participants {expected:?}."),
-				);
-			}
-		}
-	}
+fn compare<'a>(doc: &'a Topology, c: &mut Check<'_>) -> Expansion<'a> {
+	let expanded = expansion::expand(doc, c);
+	expanded.compare(doc, c);
+	expanded
 }
 
 #[cfg(test)]
@@ -620,16 +447,8 @@ fn every_missing_thread_has_its_own_complete_repair() {
         {"id":"a-b","participants":["a","b"],"writers":["b","a"],"ask":[["a","b"]],"pass":[],"why":"x"},
         {"id":"board","participants":["b","c","d"],"writers":["b"],"ask":[],"pass":[["b","d"]],"wake":{"moderator":"b"},"why":"x"}
     ])).unwrap();
-	let links = threads.iter().map(Link::from).collect();
-	let expected = Expansion {
-		links,
-		entries: BTreeSet::new(),
-		exits: BTreeSet::new(),
-	};
-	let mut check = Check {
-		kinds: BTreeMap::new(),
-		errors: vec![],
-	};
+	let expected = Expansion::from_threads(&threads, None);
+	let mut check = Check::default();
 	expected.compare(&doc, &mut check);
 	let repairs: Vec<Value> = check
 		.errors

@@ -1,3 +1,4 @@
+mod compositions;
 mod joins;
 mod shapes;
 mod simulator;
@@ -320,17 +321,14 @@ fn duplicate_ids_and_thread_local_references_are_reported_at_their_use() {
 }
 
 #[test]
-fn a_host_cannot_admit_an_operator_before_its_expansion_exists() {
+fn a_wider_host_can_admit_a_root_only_tree() {
 	let mut doc = one();
 	doc["shape"] = json!({"tree":{"root":"a","children":{}},"why":"standard"});
-	let host = Support {
-		operators: &[Operator::Tree],
-		..STAGE_ONE
-	};
+	assert!(parse(&doc.to_string(), &STAGE_THREE).is_ok());
 	has(
-		&parse(&doc.to_string(), &host).unwrap_err(),
-		Rule::Expansion,
-		"no_expansion",
+		&parse(&doc.to_string(), &STAGE_TWO).unwrap_err(),
+		Rule::Form,
+		"not_supported_yet",
 		"/shape",
 	);
 }

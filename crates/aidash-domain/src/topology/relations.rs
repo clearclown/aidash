@@ -2,9 +2,12 @@
 //! intermediate vertex so a large Thread never builds a quadratic edge list.
 use super::{
 	document::*,
-	validation::{Check, Rule},
+	validation::{
+		Check, Rule,
+		expansion::{Class, Expansion, Traffic},
+	},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 type Graph = Vec<Vec<usize>>;
 
@@ -85,21 +88,7 @@ fn cycles(graph: &Graph, doc: &Topology, c: &mut Check<'_>) {
 	}
 }
 
-fn needs_cycle_expansion(s: &Shape) -> bool {
-	match s {
-		Shape::Ring { .. } | Shape::Loop { .. } | Shape::Mesh { .. } | Shape::Board { .. } => true,
-		Shape::Parallel { parallel: p, .. } | Shape::Series { series: p, .. } => {
-			p.iter().any(needs_cycle_expansion)
-		}
-		Shape::Overlay { overlay: p, .. } => p.iter().any(|x| needs_cycle_expansion(x)),
-		Shape::Substitute { substitute: s, .. } => {
-			needs_cycle_expansion(&s.r#in) || needs_cycle_expansion(&s.with)
-		}
-		_ => false,
-	}
-}
-
-pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
+pub(super) fn check(doc: &Topology, expanded: &Expansion, c: &mut Check<'_>) {
 	let n = doc.participants.len();
 	let ids: BTreeMap<_, _> = doc
 		.participants
@@ -112,6 +101,18 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 	let entries: Vec<_> = doc.entry_points.iter().filter_map(lookup).collect();
 	let mut pass = vec![vec![]; n];
 	let mut work = vec![vec![]; n];
+	let mut ordinary = BTreeMap::new();
+	for e in expanded.edges() {
+		let included = matches!(
+			e.class,
+			Class::Ordinary | Class::RingStart(_) | Class::Back(0)
+		);
+		ordinary
+			.entry((e.traffic, e.pair))
+			.and_modify(|keep| *keep |= included)
+			.or_insert(included);
+	}
+	let mut acyclic = vec![vec![]; n];
 	let mut notes = vec![vec![]; n + doc.threads.len()];
 	let mut board_edges = Vec::new();
 	for (i, t) in doc.threads.iter().enumerate() {
@@ -218,14 +219,41 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 							);
 						}
 					}
+					let traffic = if key == "pass" {
+						Traffic::Pass
+					} else {
+						Traffic::Ask
+					};
+					if ordinary
+						.get(&(traffic, [from.as_str(), to.as_str()]))
+						.copied()
+						.unwrap_or(true)
+					{
+						acyclic[a].push(b);
+					}
 					work[a].push(b);
 				}
 			}
 		}
 	}
-	if !needs_cycle_expansion(&doc.shape) {
-		cycles(&work, doc, c);
-	}
+	cycles(&acyclic, doc, c);
+	ask_returns(doc, expanded, &ids, c);
+	ask_joins(
+		doc,
+		expanded
+			.edges()
+			.filter(|e| e.traffic == Traffic::Pass && !matches!(e.class, Class::Back(_)))
+			.map(|e| e.pair),
+		expanded
+			.edges()
+			.filter(|e| matches!(e.class, Class::Back(_)))
+			.map(|e| e.pair),
+		expanded
+			.edges()
+			.filter(|e| e.traffic == Traffic::Ask)
+			.map(|e| (e.pair, e.source.as_ref())),
+		c,
+	);
 	work.resize_with(notes.len(), Vec::new);
 	for (a, b) in board_edges {
 		work[a].push(b);
@@ -245,7 +273,9 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 	let can_return = reached(&reverse(&pass), exits);
 	for (i, p) in doc.participants.iter().enumerate() {
 		let person = p.kind() == ParticipantKind::Person;
-		if !(if person { notified[i] } else { working[i] }) {
+		if !expanded.replaced_slots.contains(p.id())
+			&& !(if person { notified[i] } else { working[i] })
+		{
 			let repair = if person {
 				"Connect this person by notes from a reachable Agent."
 			} else {
@@ -264,6 +294,123 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 	}
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Hop {
+	Pass,
+	Back,
+	Ask,
+}
+type Steps = Vec<BTreeSet<(usize, Hop)>>;
+
+struct Paths {
+	start: usize,
+	parents: Vec<Option<(usize, Hop)>>,
+}
+impl Paths {
+	/// Breadth-first predecessors for nonempty paths, including paths
+	/// back to the starting vertex. Each receiver needs only one search.
+	fn from(start: usize, graph: &Steps) -> Self {
+		let mut parents = vec![None; graph.len()];
+		let mut todo = VecDeque::from([start]);
+		while let Some(at) = todo.pop_front() {
+			for &(next, kind) in &graph[at] {
+				if parents[next].is_none() {
+					parents[next] = Some((at, kind));
+					if next != start {
+						todo.push_back(next);
+					}
+				}
+			}
+		}
+		Self { start, parents }
+	}
+	fn path(&self, mut to: usize) -> Option<Vec<(usize, Hop, usize)>> {
+		let mut steps = Vec::new();
+		loop {
+			let (from, kind) = self.parents[to]?;
+			steps.push((from, kind, to));
+			if from == self.start {
+				break;
+			}
+			to = from;
+		}
+		steps.reverse();
+		Some(steps)
+	}
+}
+
+/// Each ask starts a fresh ticket with its own round allowances. A ticket
+/// may neither pass to its asker nor start a repeatable series of ordinary
+/// asks through a declared back pair.
+pub(super) fn ask_returns(
+	doc: &Topology,
+	expanded: &Expansion<'_>,
+	ids: &BTreeMap<&str, usize>,
+	c: &mut Check<'_>,
+) {
+	let mut passes = vec![BTreeSet::new(); doc.participants.len()];
+	let mut ordinary = passes.clone();
+	let mut asks = BTreeMap::<usize, BTreeSet<(usize, &str, bool)>>::new();
+	let mut has_back = false;
+	for e in expanded.edges() {
+		let [from, to] = e.pair;
+		let (Some(&a), Some(&b)) = (ids.get(from), ids.get(to)) else {
+			continue;
+		};
+		match e.traffic {
+			Traffic::Pass => {
+				let kind = if matches!(e.class, Class::Back(_)) {
+					has_back = true;
+					Hop::Back
+				} else {
+					Hop::Pass
+				};
+				passes[a].insert((b, kind));
+				ordinary[a].insert((b, kind));
+			}
+			Traffic::Ask => {
+				let repeatable = e.class != Class::Peer;
+				asks.entry(b)
+					.or_default()
+					.insert((a, &e.source, repeatable));
+				if repeatable {
+					ordinary[a].insert((b, Hop::Ask));
+				}
+			}
+		}
+	}
+	for (y, askers) in asks {
+		let pass_paths = (!passes[y].is_empty()).then(|| Paths::from(y, &passes));
+		let mixed = (has_back && !ordinary[y].is_empty() && askers.iter().any(|a| a.2))
+			.then(|| Paths::from(y, &ordinary));
+		let asked = doc.participants[y].id();
+		for (x, source, repeatable) in askers {
+			let asker = doc.participants[x].id();
+			if let Some(steps) = pass_paths.as_ref().and_then(|p| p.path(x)) {
+				let route = std::iter::once(asked)
+					.chain(steps.iter().map(|&(_, _, to)| doc.participants[to].id()))
+					.collect::<Vec<_>>()
+					.join(" → ");
+				c.error(Rule::Carriers,"ask_passes_to_asker",source,format!("{asker:?} asks {asked:?}, whose piece can pass back along {route}. Remove the ask pair or take {asked:?} off the pass path back to {asker:?}."));
+			} else if repeatable
+				&& let Some(steps) = mixed.as_ref().and_then(|p| p.path(x))
+				&& steps.iter().any(|s| s.1 == Hop::Back)
+			{
+				let mut route = asked.to_owned();
+				for (_, kind, to) in steps {
+					route.push_str(match kind {
+						Hop::Ask => " asks ",
+						Hop::Pass => " passes to ",
+						Hop::Back => " passes back to ",
+					});
+					route.push_str(doc.participants[to].id());
+				}
+				c.error(Rule::Carriers,"recursive_round_ask",source,format!("{asker:?} asks {asked:?}; {route}, which can repeat the outstanding ask with fresh rounds. Remove the ask or break this route before it returns to {asker:?}."));
+			}
+		}
+	}
+}
+
 /// Downstream vertices (0..n) follow work that must finish to answer an ask.
 /// Upstream vertices (n..2n) trace a held piece backwards along ordinary
 /// passes. A join waits for its upstream holders, and an asker holds its
@@ -272,6 +419,7 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 pub(super) fn ask_joins<'a>(
 	doc: &Topology,
 	pass: impl Iterator<Item = [&'a str; 2]>,
+	backs: impl Iterator<Item = [&'a str; 2]>,
 	asks: impl Iterator<Item = ([&'a str; 2], &'a str)>,
 	c: &mut Check<'_>,
 ) {
@@ -309,23 +457,45 @@ pub(super) fn ask_joins<'a>(
 		waits[a].push(b);
 		waits[n + a].push(b);
 	}
-	let mut component = vec![0; 2 * n];
-	for (i, group) in components(&waits).into_iter().enumerate() {
-		for node in group {
-			component[node] = i;
+	let mut reported = BTreeSet::new();
+	let backs: BTreeSet<_> = backs.filter_map(endpoints).collect();
+	// Preserve the existing no-back clause and diagnostics. A newly asked
+	// ticket can also travel downstream through a back pair to a blocked
+	// join. The join still waits only for live *forward* predecessors.
+	for include_backs in [false, true] {
+		let (code, qualifier) = if include_backs {
+			if backs.is_empty() {
+				break;
+			}
+			for &(a, b) in &backs {
+				waits[a].push(b);
+			}
+			("ask_round_join_stall", "round-enabled work at ")
+		} else {
+			("ask_join_stall", "")
+		};
+		let mut component = vec![0; 2 * n];
+		for (i, group) in components(&waits).into_iter().enumerate() {
+			for node in group {
+				component[node] = i;
+			}
 		}
-	}
-	for (a, b, path) in asks {
-		if component[n + a] != component[b] {
-			continue;
-		}
-		let downstream = reached(&forward, forward[a].iter().copied());
-		for (j, parents) in upstream.iter().enumerate() {
-			if parents.len() >= 2 && downstream[j] && component[j] == component[b] {
-				let x = doc.participants[a].id();
-				let y = doc.participants[b].id();
-				let join = doc.participants[j].id();
-				c.error(Rule::Carriers,"ask_join_stall",path,format!("{x:?} asks {y:?} while join {join:?} depends on work held by {x:?}. Let {y:?} return its result to {x:?} itself before the join, or remove the ask pair."));
+		for &(a, b, path) in &asks {
+			if component[n + a] != component[b] {
+				continue;
+			}
+			let downstream = reached(&forward, forward[a].iter().copied());
+			for (j, parents) in upstream.iter().enumerate() {
+				if parents.len() >= 2
+					&& downstream[j]
+					&& component[j] == component[b]
+					&& reported.insert((a, b, path, j))
+				{
+					let x = doc.participants[a].id();
+					let y = doc.participants[b].id();
+					let join = doc.participants[j].id();
+					c.error(Rule::Carriers,code,path,format!("{x:?} asks {y:?} while {qualifier}join {join:?} depends on work held by {x:?}. Let {y:?} return its result to {x:?} itself before the join, or remove the ask pair."));
+				}
 			}
 		}
 	}
