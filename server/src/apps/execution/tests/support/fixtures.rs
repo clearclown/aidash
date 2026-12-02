@@ -953,6 +953,15 @@ async fn bootstrap_environment(
 			.await
 			.unwrap()
 			.unwrap_or(0);
+	// The conducted path runs the built-in Conductor, whose subject the policy
+	// must install before its delegation can be admitted.
+	let mut bundle: aidash_domain::policy::PolicyBundle =
+		serde_json::from_value(policy.clone()).unwrap();
+	aidash_application::registry::system::install_subjects(
+		&mut bundle,
+		&tenant_roots::fixture_node(f.config.deployment.as_str(), "acme"),
+	);
+	let policy = serde_json::to_value(bundle).unwrap();
 	let (status, snapshot) = request(
 		app,
 		deployment_administrator,
@@ -1275,7 +1284,7 @@ pub async fn bootstrap_conducted(
 			None,
 		)
 		.await
-		.unwrap();
+		.unwrap_or_else(|error| panic!("conducted handoff failed: {error:?}"));
 	(policy, token, handoff)
 }
 

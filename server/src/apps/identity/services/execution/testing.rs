@@ -124,21 +124,25 @@ pub async fn start_conducted_handoff(
 		)
 		.execute(&mut **access.tx)
 		.await?;
-		let agent_run = f
-			.store
-			.runs(&scope)
-			.await?
-			.into_iter()
-			.find(|run| run.task_id == agent_task)
-			.ok_or_else(|| Error::NotFound("Agent Run".into()))?;
-		Ok(ConductedHandoff {
-			thread,
-			root: task,
-			conductor_run: run,
-			agent_task,
-			agent_run,
-		})
+		Ok((thread, task, run, agent_task))
 	}
 	.await;
-	access.finish(result).await
+	let (thread, task, run, agent_task) = access.finish(result).await?;
+	// The delegation ran inside the transaction just committed, so read the
+	// Agent's Run in a fresh transaction.
+	let scope = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
+	let agent_run = f
+		.store
+		.runs(&scope)
+		.await?
+		.into_iter()
+		.find(|candidate| candidate.task_id == agent_task)
+		.ok_or_else(|| Error::NotFound("Agent Run".into()))?;
+	Ok(ConductedHandoff {
+		thread,
+		root: task,
+		conductor_run: run,
+		agent_task,
+		agent_run,
+	})
 }
