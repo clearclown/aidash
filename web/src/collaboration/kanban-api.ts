@@ -29,7 +29,7 @@ export type KanbanCard = {
 type Board = Record<
   Column,
   { cards: KanbanCard[]; next_cursor: number | null }
->;
+> & { duty_stacks?: Record<string, KanbanCard[]> };
 
 export function readKanban(
   node: string,

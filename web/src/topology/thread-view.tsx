@@ -1,3 +1,4 @@
+import { SaveDraft } from "./saved";
 import { useState } from "react";
 import { ThreadEditor } from "./editor";
 import { ThreadReplay } from "./replay";
@@ -46,6 +47,9 @@ export function ThreadTopology({
           snapshot={live.data}
           done={() => setEditing(false)}
         />
+      )}
+      {!replay && live.data.can_write && live.data.topology && (
+        <SaveDraft id={id} revision={live.data.topology.revision} />
       )}
       {replay ? (
         <ThreadReplay id={id} exchange={exchange} />

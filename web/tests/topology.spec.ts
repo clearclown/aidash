@@ -154,3 +154,29 @@ test("editor reapplies onto a newer revision before sending one reasoned message
     reason: "Coordinate the deadline",
   });
 });
+test("save the current revision as a Registry draft", async ({ page }) => {
+  await open(page);
+  let payload: unknown;
+  await page.route("**/api/threads/thread-one/topology/drafts", (r) => {
+    payload = r.request().postDataJSON();
+    return r.fulfill({ json: { id: "independent-review", version: "1.0.0" } });
+  });
+  await page
+    .getByText("Save topology as draft", { exact: true })
+    .first()
+    .click();
+  const form = page.locator("form").filter({
+    has: page.getByRole("button", { name: "Save topology as draft" }),
+  });
+  await form.getByLabel("Name", { exact: true }).fill("Independent review");
+  await form.getByLabel("Description").fill("For reports");
+  await form.getByRole("button").click();
+  await expect(form.getByRole("status")).toContainText(
+    "independent-review@1.0.0",
+  );
+  expect(payload).toEqual({
+    revision: 1,
+    name: "Independent review",
+    description: "For reports",
+  });
+});

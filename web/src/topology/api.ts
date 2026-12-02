@@ -108,3 +108,13 @@ export const writeDefault = (tenant: string, model: TaskModel | null) =>
     method: "PUT",
     body: JSON.stringify({ task_model: model }),
   });
+export const saveDraft = (
+  id: string,
+  revision: number,
+  name: string,
+  description: string,
+) =>
+  apiFetch<{ id: string; version: string }>(base(id) + "/drafts", {
+    method: "POST",
+    body: JSON.stringify({ revision, name, description }),
+  });

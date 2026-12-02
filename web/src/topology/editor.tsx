@@ -1,7 +1,8 @@
+import { DocumentField } from "./saved";
 import { useState } from "react";
 import { ApiError } from "../transport";
 import { useI18n } from "../ui";
-import { checkDocument, changesTo, emptyDocument, reapply } from "./edit-model";
+import { changesTo, emptyDocument, reapply } from "./edit-model";
 import { readTopology, sendRequest, type Snapshot } from "./api";
 const pretty = (v: unknown) => JSON.stringify(v, null, 2);
 export function ThreadEditor({
@@ -21,7 +22,7 @@ export function ThreadEditor({
   const [reason, setReason] = useState(""),
     [notice, setNotice] = useState(""),
     [busy, setBusy] = useState(false);
-  const issues = checkDocument(text);
+
   async function send() {
     if (busy || !reason.trim()) return;
     setBusy(true);
@@ -74,20 +75,7 @@ export function ThreadEditor({
   }
   return (
     <section className="space-y-2">
-      <label className="block">
-        {t("topDocument")}
-        <textarea
-          rows={18}
-          className="w-full rounded border p-2 font-mono text-xs"
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-        />
-      </label>
-      <ul aria-label={t("topChecks")}>
-        {issues.map((s, i) => (
-          <li key={i}>{s}</li>
-        ))}
-      </ul>
+      <DocumentField text={text} change={setText} />
       <label className="block">
         {t("topReason")}
         <textarea

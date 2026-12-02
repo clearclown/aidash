@@ -93,7 +93,11 @@ export function TopologyPicture({
                   : "border-border bg-muted/20")
               }
             >
-              <strong>{r.shape.name}</strong> · {r.shape.why}
+              <strong>
+                {r.shape.name}
+                {r.shape.copies ? " ×" + r.shape.copies : ""}
+              </strong>{" "}
+              · {r.shape.why}
             </div>
           ))}
           <svg

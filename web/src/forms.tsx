@@ -1,3 +1,4 @@
+import { SavedFields, SavedPreview } from "./topology/saved";
 import { startThread } from "./topology/api";
 import {
   useTaskModel,
@@ -201,6 +202,7 @@ export function RequestForm({
           </NativeSelect>
         </Field>
       )}
+      {saved && <SavedPreview reference={ref(saved)} />}
       <details open={missing || undefined}>
         <summary>{t("topModel")}</summary>
         {taskModel.fields}
@@ -562,6 +564,7 @@ export function EntityForm({
               "source",
               "bundle",
               "embedding",
+              "topology",
             ].map((k) => (
               <option key={k}>{k}</option>
             ))}
@@ -846,6 +849,8 @@ export function EntityForm({
               {ja ? "画像入力に対応" : "Accept image input"}
             </Check>
           </>
+        ) : kind === "topology" ? (
+          <SavedFields />
         ) : (
           <EntityConfiguration kind={kind} data={data} />
         )}

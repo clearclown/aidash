@@ -1,4 +1,6 @@
 {
+  "topSaveDraft": "Save topology as draft",
+  "topology": "Topology",
   "topSaved": "Saved topology",
   "topDesign": "Let the Conductor design the team",
   "topModel": "Conductor model (optional)",

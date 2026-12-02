@@ -1,4 +1,6 @@
 {
+  "topSaveDraft": "トポロジーをドラフトとして保存",
+  "topology": "トポロジー",
   "topSaved": "保存済みトポロジー",
   "topDesign": "コンダクターに設計を任せる",
   "topModel": "コンダクターのモデル（任意）",

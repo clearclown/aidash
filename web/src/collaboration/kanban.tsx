@@ -1,4 +1,8 @@
-import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useQuery,
+  useInfiniteQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { Button } from "../components/ui/button";
 import { Alert } from "../components/patterns";
 import { useI18n } from "../ui";
@@ -18,11 +22,19 @@ export function Kanban({ node, open }: Props) {
     <div className="flex min-h-0 flex-1 flex-col overflow-auto px-4 py-5 md:px-6">
       <h1 className="mb-4 text-xl font-semibold">{t("kanban")}</h1>
       {node ? (
-        <div className="grid gap-3 md:grid-cols-[repeat(5,minmax(13rem,1fr))]">
-          {columns.map((column) => (
-            <CardColumn key={column} node={node} column={column} open={open} />
-          ))}
-        </div>
+        <>
+          <DutyStacks node={node} open={open} />
+          <div className="grid gap-3 md:grid-cols-[repeat(5,minmax(13rem,1fr))]">
+            {columns.map((column) => (
+              <CardColumn
+                key={column}
+                node={node}
+                column={column}
+                open={open}
+              />
+            ))}
+          </div>
+        </>
       ) : (
         <p role="status">{t("nodeUnavailable")}</p>
       )}
@@ -157,5 +169,36 @@ function CardColumn({ node, column, open }: Props & { column: Column }) {
         </Button>
       )}
     </section>
+  );
+}
+
+function DutyStacks({ node, open }: Props) {
+  const { t } = useI18n();
+  const q = useQuery({
+    queryKey: ["kanban-first-page", transportGeneration(), node],
+    queryFn: ({ signal }) => readKanban(node, signal),
+    retry: false,
+  });
+  if (q.isError || !q.data?.duty_stacks) return null;
+  return (
+    <div>
+      {Object.entries(q.data.duty_stacks).map(([duty, cards]) => (
+        <details key={duty} className="mb-3 rounded border p-2">
+          <summary>
+            {t("duty")} · {duty} ({cards.length})
+          </summary>
+          <ul>
+            {cards.map((card) => (
+              <li key={card.thread_id}>
+                <button className="underline" onClick={() => open(card)}>
+                  T-{card.number} {card.title}
+                </button>{" "}
+                · {t("kanban_" + card.column)}
+              </li>
+            ))}
+          </ul>
+        </details>
+      ))}
+    </div>
   );
 }

@@ -5,6 +5,8 @@ export type Region = {
   ids: string[];
   children: Region[];
   rounds?: number;
+  copies?: number;
+  source: Shape;
 };
 export function region(shape: Shape): Region {
   const children =
@@ -40,6 +42,7 @@ export function region(shape: Shape): Region {
                   ? shape.mesh.members
                   : [];
   return {
+    source: shape,
     name: shapeName(shape),
     why: shape.why,
     ids: [...new Set(ids)],
@@ -65,6 +68,50 @@ export function layout(doc: Topology) {
   }[] = [];
   const members = new Set(doc.participants.map((p) => p.id));
   const root = region(doc.shape);
+  if (members.size > 80) {
+    const definitions = new Map(doc.participants.map((m) => [m.id, m]));
+    function memberIds(r: Region): string[] {
+      return [...r.ids, ...r.children.flatMap(memberIds)];
+    }
+    function signature(r: Region) {
+      const ids = [...new Set(memberIds(r))],
+        index = new Map(ids.map((id, i) => [id, i]));
+      function names(value: unknown): unknown {
+        if (typeof value === "string")
+          return index.has(value) ? { slot: index.get(value) } : value;
+        if (Array.isArray(value)) return value.map(names);
+        if (value && typeof value === "object")
+          return Object.fromEntries(
+            Object.entries(value).map(([key, val]) => [
+              index.has(key) ? "slot:" + index.get(key) : key,
+              key === "why" ? val : names(val),
+            ]),
+          );
+        return value;
+      }
+      return JSON.stringify([
+        names(r.source),
+        ids.map((id) => ({ ...definitions.get(id), id: undefined })),
+        doc.threads
+          .filter((l) => l.participants.every((id) => index.has(id)))
+          .map((l) => names({ ...l, id: undefined })),
+      ]);
+    }
+    function stack(r: Region) {
+      if (r.name === "parallel") {
+        const groups = new Map<string, Region>();
+        for (const child of r.children) {
+          const key = signature(child),
+            existing = groups.get(key);
+          if (existing) existing.copies = (existing.copies ?? 1) + 1;
+          else groups.set(key, child);
+        }
+        r.children = [...groups.values()];
+      }
+      r.children.forEach(stack);
+    }
+    stack(root);
+  }
   function place(
     r: Region,
     x: number,

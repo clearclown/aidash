@@ -52,3 +52,26 @@ test("reapplying retains concurrent Participants and edits to untouched fields",
   assert.equal(merged.participants[0].why, "Peer edit");
   assert.equal(merged.participants[1].id, "b");
 });
+test("only identical parallel components above eighty members collapse", () => {
+  const members = Array.from({ length: 81 }, (_, i) => ({
+    ...one.participants[0],
+    id: "a" + i,
+  }));
+  const draw = (n) =>
+    layout({
+      ...one,
+      participants: members.slice(0, n),
+      shape: {
+        parallel: members
+          .slice(0, n)
+          .map((m) => ({ one: m.id, why: "Independent scan" })),
+        why: "Fan out",
+      },
+    });
+  assert.equal(draw(80).positions.size, 80);
+  const stacked = draw(81);
+  assert.equal(stacked.positions.size, 1);
+  assert.equal(stacked.regions[1].shape.copies, 81);
+  members[80].role = "Review";
+  assert.equal(draw(81).positions.size, 2);
+});
