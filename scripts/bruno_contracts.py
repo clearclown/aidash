@@ -34,7 +34,7 @@ ADMIN_ADMITTED = {
     "tenant-invitations-issue", "tenant-invitations", "tenant-invitations-revoke",
     "tenants-label", "tenants-delete", "tenants-list", "tenants-purge",
     "openrouter-models",
-    "deployment-status", "marketplace-administration",
+    "deployment-status", "deployment-allocations", "deployment-outages", "marketplace-administration",
     "capacity-limits", "capacity-limits-deployment", "capacity-limits-tenant",
     "capacity-limits-tenant-remove",
     "sessions-admin-approve", "sessions-admin-disable-mapping",
@@ -1016,6 +1016,21 @@ def render():
                 add(endpoint, "Mutation requires its typed Drive input", 422, path=uri,
                     headers=SUBJECT, body="{}")
             continue
+        if route["name"] in {"scratch-allocation", "scratch-system-changes", "scratch-system-reset"}:
+            uri = path
+            body = None
+            if method == "GET":
+                uri += "?generation=0"
+                if route["name"] == "scratch-system-changes":
+                    uri += "&offset=0"
+            else:
+                body = json.dumps({"generation": 0, "pod_uid": MISSING})
+            add(endpoint, "Anonymous request is rejected", 401, path=uri, body=body)
+            add(endpoint, "Deployment Administrator has no Scratch Space authority", 403,
+                path=uri, body=body, headers=DEPLOYMENT_ADMINISTRATOR)
+            add(endpoint, "Unknown Scratch Space cannot reach the Runner", 404,
+                path=uri, body=body, headers=SUBJECT)
+            continue
         if path.startswith("/api/uploads"):
             # Resumable uploads speak tus 1.0 (ADR 0168): every request but
             # OPTIONS names the version, and an upload is its starter's alone.
@@ -1101,6 +1116,11 @@ def render():
                 headers=SUBJECT, immutable=True)
             add(endpoint, "Only a deleted Tenant can be purged", 409,
                 headers=DEPLOYMENT_ADMINISTRATOR, immutable=True)
+            continue
+        if route["name"] in {"deployment-outages", "deployment-allocations"}:
+            add(endpoint, "Subject Credential cannot inspect Deployment-wide recovery", 403, headers=SUBJECT)
+            add(endpoint, "Deployment Administrator reads recovery observations", 200,
+                headers=DEPLOYMENT_ADMINISTRATOR, checks='expect(res.getBody()).to.be.an("array");')
             continue
         if route["source"] == "server/src/apps/execution/capabilities/views/capacity.rs":
             # Only a Deployment Administrator reads or sets capacity limits (#1168 decision 1).
