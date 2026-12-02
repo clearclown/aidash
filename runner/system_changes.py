@@ -164,8 +164,10 @@ def publish_usage(state):
         except (FileNotFoundError, ProcessLookupError):
             continue
     total, available = (int(memory[k].split()[0])*1024 for k in ('MemTotal', 'MemAvailable'))
+    import resource
+    process_limit = resource.getrlimit(resource.RLIMIT_NPROC)[0]
     temp = state / 'pod-usage.new'
-    temp.write_text(json.dumps(dict(memory_bytes=total-available, memory_limit=total, threads=threads,
+    temp.write_text(json.dumps(dict(memory_bytes=total-available, memory_limit=total, threads=threads, process_limit=process_limit,
                                     sampled_at=time.time(), pod_uid=os.environ['AIDASH_POD_UID'])))
     os.replace(temp, state / 'pod-usage.json')
 

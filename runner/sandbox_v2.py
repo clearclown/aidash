@@ -931,6 +931,14 @@ if __name__ == '__main__':
         Path(OPERATION_DIRECTORY, sys.argv[2] + '.stop').touch(mode=0o600, exist_ok=True)
         stop_operation(sys.argv[2])
         raise SystemExit(0)
+    if len(sys.argv) == 3 and sys.argv[1] == 'room':
+        import json
+        import time
+        sample = json.loads(Path('/scratch-system/pod-usage.json').read_bytes())
+        if sample['pod_uid'] != sys.argv[2] or not 0 <= time.time() - sample['sampled_at'] <= 3:
+            raise ValueError('no current sample for this allocation')
+        print(json.dumps(sample))
+        raise SystemExit(0)
     if len(sys.argv) == 4 and sys.argv[1] == 'changes':
         import json
         print(json.dumps(log_chunk('/scratch-system/changes.jsonl', int(sys.argv[2]), int(sys.argv[3]))))

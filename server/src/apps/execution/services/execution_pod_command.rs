@@ -134,7 +134,10 @@ pub(crate) fn pod_settings(
 		));
 	}
 	Ok(ExecutionPodSettings {
-		command_slots: if space.is_default { 32 } else { 8 },
+		command_slots: cpu
+			.saturating_mul(2)
+			.min(u32::try_from(settings.memory_bytes / (512 << 20)).unwrap_or(u32::MAX))
+			.clamp(1, 32),
 		scratch_space_id: space.id.to_string(),
 		image: settings
 			.execution_image

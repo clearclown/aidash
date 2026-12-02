@@ -3223,6 +3223,52 @@ class LongRunningBackgroundTest(unittest.TestCase):
             self.controller.stop_idle(now=now)
             return {item['operation_id']: item for item in self.controller.background_processes('space')['processes']}
 
+    def test_admission_uses_current_allocation_room_before_creating_the_operation(self):
+        import json
+        import uuid
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from execution_pod import ExecutionPodError
+        from helper_protocol import HELPER_PROTOCOL
+
+        request = {'operation_id': str(uuid.UUID(int=1)), 'scratch_space_id': 'space',
+                   'run_id': 'run', 'code': 'true', 'timeout_seconds': 30}
+        metadata = self.pod['metadata']
+        metadata['name'] = 'pod'
+        metadata['annotations'] = {'aidash.run/helper-protocol': HELPER_PROTOCOL,
+                                   'aidash.run/command-slots': '2', 'aidash.run/command-admission': '1'}
+        sample = dict(pod_uid='original', memory_bytes=79, memory_limit=100, threads=79, process_limit=100)
+        def kube(args, *more, **kwargs):
+            if 'room' in args:
+                return SimpleNamespace(stdout=json.dumps(sample).encode())
+            return self.kube(args, *more, **kwargs)
+
+        with patch.object(self.controller, 'backend', wraps=self) as backend, \
+             patch.object(self.controller, '_admitted_uid', return_value='original'), \
+             patch.object(self.controller, '_start_background', side_effect=lambda record: record):
+            backend.root = self.root
+            backend.kube.side_effect = kube
+            self.controller.foreground_jobs['space'] = 2
+            for field, value, expected in ((None, None, 'queue_full'), ('memory_bytes', 80, 'queue_full'),
+                                           ('threads', 80, 'queue_full'), ('pod_uid', 'old', 'admission_unverified')):
+                with self.subTest(field=field):
+                    self.controller.room_samples.clear()
+                    if field:
+                        sample[field] = value
+                    with self.assertRaises(ExecutionPodError) as refused:
+                        self.controller.submit_command(dict(request, background=field is not None))
+                    self.assertEqual(refused.exception.code, expected)
+                    self.assertFalse(self.controller._command_path(request['operation_id']).exists())
+                    sample.update(memory_bytes=79, threads=79, pod_uid='original')
+            # Background commands use actual resource use, independent of the foreground count.
+            self.controller.room_samples.clear()
+            background = dict(request, background=True)
+            first = self.controller.submit_command(background)
+            self.assertEqual(first['status'], 'running')
+            sample['memory_bytes'] = 100
+            self.controller.room_samples.clear()
+            self.assertEqual(self.controller.submit_command(background)['operation_id'], first['operation_id'])
+
     def test_timed_command_preserves_the_node_space_helper_protocol(self):
         import uuid
         from unittest.mock import Mock, patch

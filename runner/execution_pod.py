@@ -353,9 +353,9 @@ def execution_manifests(settings, config):
             continue
         if type(ceiling) is not int or ceiling <= 0 or settings[key] > ceiling:
             raise ValueError(key + ' exceeds the Deployment ceiling')
-    command_slots = settings.get('command_slots', 8)
-    if type(command_slots) is not int or not 1 <= command_slots <= config.get('max_command_slots', 32):
-        raise ValueError('command_slots exceeds the Deployment ceiling')
+    for slots in (settings.get('command_slots', 32), config.get('max_command_slots', 32)):
+        if type(slots) is not int or slots < 1:
+            raise ValueError('command_slots must be a positive integer')
     processes = v2_process_limit(settings, config)
     if type(processes) is not int or processes < 32:
         raise ValueError('processes must be an integer of at least 32')
@@ -520,6 +520,7 @@ class ExecutionPodController:
         self.background_watches = {}
         self.live_output = {}
         self.foreground_jobs = {}
+        self.room_samples = {}
         self.viewers = {}
         self.admit_locks = {}
         self.lifecycle_locks = {}
@@ -1010,7 +1011,9 @@ print(json.dumps(r))'''
         pod['metadata']['annotations'] = {
             'aidash.run/spec-digest': fingerprint,
             'aidash.run/helper-protocol': HELPER_PROTOCOL,
-            'aidash.run/command-slots': str(settings.get('command_slots', 8)),
+            'aidash.run/command-admission': '1',
+            'aidash.run/command-slots': str(max(1, min(2 * settings['cpu'], settings['memory_bytes'] // (512 << 20),
+                                                       settings.get('command_slots', 32), self.config.get('max_command_slots', 32)))),
         }
         self._require_space_termination_confirmed(settings['scratch_space_id'])
         existing_claim = self._get('pvc', name)
@@ -1200,6 +1203,7 @@ print(json.dumps(r))'''
         self._clear_space_unconfirmed(scratch_space_id)
         self._interrupt_space_commands(scratch_space_id, reason, confirmed=True)
         with self.lock:
+            self.room_samples.pop(scratch_space_id, None)
             queue = self.queues.pop(scratch_space_id, None)
             self.viewers.pop(scratch_space_id, None)
         if queue:
@@ -1686,6 +1690,38 @@ print(json.dumps(r))'''
                                                   client_digest=client_digest, session_replaced=session_replaced)
         return self._start_background(result) if launch else result
 
+    def _check_command_room(self, scratch_id, pod, foreground):
+        """The caller holds this allocation's lifecycle lock only until submit returns."""
+        import json
+        import time
+        from subprocess import TimeoutExpired
+        metadata = pod['metadata']
+        uid = metadata['uid']
+        annotations = metadata['annotations']
+        cached = self.room_samples.get(scratch_id)
+        if cached and cached[0] == uid and time.monotonic() < cached[1]:
+            sample = cached[2]
+        else:
+            try:
+                response = self.backend.kube(['exec', metadata['name'], '-c', 'execution', '--'] +
+                                             helper_command('room', uid), timeout=5)
+                sample = json.loads(response.stdout)
+                if (sample['pod_uid'] != uid or
+                        any(type(sample.get(k)) is not int for k in ('memory_bytes', 'memory_limit', 'threads', 'process_limit')) or
+                        min(sample['memory_limit'], sample['process_limit']) <= 0 or
+                        min(sample['memory_bytes'], sample['threads']) < 0):
+                    raise ValueError('invalid room sample')
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, TimeoutExpired) as error:
+                raise ExecutionPodError('admission_unverified', 'Waiting for a current Execution Pod usage sample') from error
+            self.room_samples[scratch_id] = uid, time.monotonic() + 1, sample
+        limit = int(annotations['aidash.run/command-slots'])
+        running = self.foreground_jobs.get(scratch_id, 0)
+        memory = 100 * sample['memory_bytes'] // sample['memory_limit']
+        threads = 100 * sample['threads'] // sample['process_limit']
+        if (foreground and running >= limit) or memory >= 80 or threads >= 80:
+            raise ExecutionPodError('queue_full', f'Scratch Space busy: {running}/{limit} commands, '
+                                   f'memory {memory}%, threads {threads}%')
+
     def _submit_command(self, request, *, kind='shell', session_operation_id=None, client_digest=None, session_replaced=False):
         import hashlib
         import json
@@ -1758,6 +1794,10 @@ print(json.dumps(r))'''
         if self._pod_update_due(scratch_id, pod, time.time()):
             self.helper_checks.add(scratch_id)
             raise ExecutionPodError('pod_updating', 'Execution Pod is updating; retry shortly')
+        if (pod and pod.get('status', {}).get('phase') == 'Running'
+                and pod.get('metadata', {}).get('annotations', {}).get('aidash.run/command-admission') == '1'
+                and pod['metadata'].get('uid') == self._admitted_uid(scratch_id)):
+            self._check_command_room(scratch_id, pod, not background)
         with self.lock:
             # Different Spaces use different lifecycle locks, so another Space
             # may have claimed this operation while the Pod lookup was running.
