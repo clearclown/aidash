@@ -185,9 +185,12 @@ impl PlanConnection {
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "PlanConnectionUnavailable")]
 pub enum Unavailable {
-	#[error("needs_postgres_secret_store")]
+	#[error(
+		"Plan Connections need the PostgreSQL Secret Store on this Deployment; \
+		 ask whoever runs it to configure one"
+	)]
 	NeedsPostgresSecretStore,
-	#[error("forbidden_by_deployment")]
+	#[error("This Deployment forbids Plan Connections")]
 	ForbiddenByDeployment,
 }
 
