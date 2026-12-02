@@ -13,8 +13,14 @@ pub trait Definitions: Send + Sync {
 		run: &RunMetadata,
 	) -> Result<aidash_domain::registry::bindings::BindingSnapshot>;
 	async fn definition(&self, run: &RunMetadata, id: &str, version: &str) -> Result<Entry>;
-	/// Return only the requested private Source's flat document array.
-	async fn documents(&self, run: &RunMetadata, agent: &Entry) -> Result<Value>;
+	/// The `reference_documents` value of these private Sources under
+	/// `budget`: their documents, or their table of contents (#624).
+	async fn documents(
+		&self,
+		run: &RunMetadata,
+		sources: &[Entry],
+		budget: &aidash_domain::registry::knowledge::delivery::Budget,
+	) -> Result<Value>;
 	/// Resolve the current capability profile after definition and knowledge reads.
 	fn validation(&self) -> DefinitionValidation;
 	async fn pinned_headroom(&self, run: Uuid) -> Result<usize>;

@@ -64,17 +64,14 @@ pub async fn configure(
 	Ok(result)
 }
 
-/// Attachment declarations do not bypass current reference authority or aggregate bounds.
+/// Attachment declarations do not bypass current reference authority. A
+/// Reference set has no count, size or text cap: the Tenant's storage bounds
+/// its files (#1168 decision 5).
 async fn validate_references(
 	scope: &mut dyn ConfigurationScope,
 	config: &AgentConfig,
 ) -> Result<()> {
-	let limits = scope.limits();
-	if config.reference_attachments.len() > limits.files {
-		return Err(Error::Invalid("REFERENCE_SET_LIMIT".into()));
-	}
 	let mut seen = std::collections::BTreeSet::new();
-	let mut text_bytes = 0u64;
 	for attachment in &config.reference_attachments {
 		if !seen.insert(attachment.reference_id) {
 			return Err(Error::Invalid("DUPLICATE_REFERENCE".into()));
@@ -88,17 +85,6 @@ async fn validate_references(
 		if original.digest != attachment.digest {
 			return Err(Error::Conflict("REFERENCE_CHANGED".into()));
 		}
-		if original.size > limits.bytes {
-			return Err(Error::Invalid("REFERENCE_SET_LIMIT".into()));
-		}
-		text_bytes = text_bytes
-			.checked_add(
-				aidash_domain::capabilities::references::lifecycle::text_bytes(&reference.data),
-			)
-			.ok_or_else(|| Error::Invalid("REFERENCE_SET_LIMIT".into()))?;
-	}
-	if text_bytes > limits.text_bytes as u64 {
-		return Err(Error::Invalid("REFERENCE_SET_LIMIT".into()));
 	}
 	Ok(())
 }

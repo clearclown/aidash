@@ -1,4 +1,4 @@
-//! Dispatch ports preserve admission CAS, durable decisions and visibility leases.
+//! Dispatch ports preserve admission CAS, durable decisions and Visibility Epochs.
 use crate::Result;
 use aidash_domain::generation::{
 	dispatch::{FinalizeInput, Input, Record},
@@ -17,7 +17,7 @@ pub trait DispatchPreparation: Send {
 	async fn commit(self: Box<Self>) -> Result<()>;
 }
 
-/// Keep node-wide visibility protected until explicitly suspended or dropped.
+/// Dispatch operations under one Visibility Epoch.
 #[async_trait]
 pub trait DispatchVisibility: Send {
 	async fn terminal_record(&mut self, attempt: Uuid) -> Result<Option<Record>>;
@@ -26,7 +26,6 @@ pub trait DispatchVisibility: Send {
 	async fn abort_stale_preparations(&mut self) -> Result<()>;
 	/// Return at most 16 terminal, unacknowledged attempts, ordered by creation.
 	async fn pending(&mut self) -> Result<Vec<Uuid>>;
-	async fn suspend(&mut self) -> Result<()>;
 }
 
 #[async_trait]

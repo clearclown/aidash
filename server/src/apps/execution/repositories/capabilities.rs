@@ -56,6 +56,9 @@ impl From<FileEntry> for MountedFile {
 					aidash_domain::capabilities::operations::FileScope::References
 				}
 				FileScope::Received => aidash_domain::capabilities::operations::FileScope::Received,
+				FileScope::ReferenceDocuments => {
+					aidash_domain::capabilities::operations::FileScope::ReferenceDocuments
+				}
 			},
 			provenance: file.provenance,
 		}
@@ -75,6 +78,9 @@ impl From<MountedFile> for FileEntry {
 					FileScope::References
 				}
 				aidash_domain::capabilities::operations::FileScope::Received => FileScope::Received,
+				aidash_domain::capabilities::operations::FileScope::ReferenceDocuments => {
+					FileScope::ReferenceDocuments
+				}
 			},
 			provenance: file.provenance,
 		}
@@ -87,7 +93,6 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 		AdmissionLimits {
 			admission: p.admission,
 			working_bytes: p.working_bytes,
-			command_bytes: p.limits.command_bytes,
 			operation_seconds: p.operation_seconds,
 			maximum_seconds: p.maximum_seconds,
 		}
@@ -174,7 +179,7 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			.map_err(Into::into)
 	}
 	async fn request_files(&mut self, run: Uuid) -> Result<Vec<MountedFile>> {
-		operations::request_files(self.access, run, self.area)
+		operations::request_files(self.access, run)
 			.await
 			.map(|files| files.into_iter().map(Into::into).collect())
 			.map_err(Into::into)

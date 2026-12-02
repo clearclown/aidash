@@ -28,6 +28,10 @@ pub trait UseRecheckScope: Send {
 	) -> Result<Entry>;
 	/// Read exact metadata under current `registry.read`, independently of invocation approval.
 	async fn metadata(&mut self, reference: &EntityRef) -> Result<Entry>;
+	/// Read an optional Configurator sandbox descriptor without granting use.
+	async fn sandbox_metadata(&mut self, reference: &EntityRef) -> Result<Entry> {
+		self.catalog(reference, "registry.read").await
+	}
 	async fn binding_snapshot(
 		&mut self,
 		_: &RunMetadata,
@@ -41,7 +45,6 @@ pub trait UseRecheckScope: Send {
 pub trait RunGuardScope: UseRecheckScope {
 	fn bundle(&self) -> &PolicyBundle;
 	async fn run_visible(&mut self, run: &RunMetadata) -> Result<bool>;
-	async fn cluster_targets(&mut self, thread: Uuid) -> Result<Vec<String>>;
 	async fn task_read(&mut self, task: Uuid) -> Result<Task>;
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource>;
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;

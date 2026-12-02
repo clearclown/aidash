@@ -18,13 +18,13 @@ fn reference(key: &str) -> EntityRef {
 fn agent() -> AgentConfig {
 	let mut config: AgentConfig =
 		serde_json::from_value(crate::test_support::agent("fixture").config).unwrap();
-	config.model = reference("model");
+	config.model = Some(reference("model"));
 	config.core_capabilities = Default::default();
 	config.core_capabilities.files = true;
 	config.skills = vec![reference("first"), reference("second")];
 	config.conversation_memory = true;
 	config.memory = Some(reference("memory"));
-	config.allow_cross_conversation_memory = Some(true);
+	config.operations.insert("memory_recall".into());
 	config
 }
 

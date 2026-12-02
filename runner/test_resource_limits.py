@@ -21,10 +21,13 @@ class ResourceLimitsTest(unittest.TestCase):
                              runtime_class='fixture-runtime')
         # These nonaligned read-only inputs failed real gVisor admission when
         # the macOS controller rounded to 16 KiB and the Linux node used 4 KiB.
+        # Received files share the memory-backed working allowance; Reference
+        # files are staged on disk and do not (#1168).
         for mounted in (0, 24637, 130000, 6299709, (1 << 30) - 1):
             with self.subTest(mounted=mounted):
                 record = dict(operation_id='fixture', area_id='fixture-area', epoch=1,
                               wire_digest='fixture-digest', request=dict(kind='shell', files=[
+                                  dict(scope='received', size=mounted),
                                   dict(scope='references', size=mounted),
                                   dict(scope='working', size=1024)]))
                 with patch('control.os.sysconf', side_effect=AssertionError('host page size')):
@@ -33,6 +36,9 @@ class ResourceLimitsTest(unittest.TestCase):
                 logical = (1 << 30) - mounted
                 volume = next(item for item in manifest['spec']['volumes'] if item['name'] == 'work')
                 self.assertEqual(volume['emptyDir']['sizeLimit'], str(logical))
+                references = next(item for item in manifest['spec']['volumes'] if item['name'] == 'references')
+                self.assertNotIn('medium', references['emptyDir'])
+                self.assertGreaterEqual(int(references['emptyDir']['sizeLimit']), mounted)
                 self.assertEqual(limits['working_bytes'], logical)
                 observed = filesystem_capacity(logical, 4096)
                 self.assertGreaterEqual(observed, logical)
@@ -108,7 +114,7 @@ class ResourceLimitsTest(unittest.TestCase):
                              temporary_bytes=256 << 20, working_bytes=4096)
         for size in (4096, 4097):
             with self.subTest(size=size):
-                record = dict(request=dict(files=[dict(scope='references', size=size)]))
+                record = dict(request=dict(files=[dict(scope='received', size=size)]))
                 with self.assertRaises(Rejected) as failure:
                     runner.execution_limits(record)
                 self.assertEqual(failure.exception.code, 413)

@@ -1,4 +1,5 @@
 //! Native application startup and background task supervision.
+use crate::database::runtime::ProcessPools;
 use crate::{
 	Error, Result,
 	bus::EventBus,
@@ -64,6 +65,9 @@ pub fn management_commands() -> reinhardt::commands::CommandRegistry {
 	registry.register_capability(Box::new(
 		crate::apps::identity::services::provider_credential_command::Command,
 	));
+	registry.register_capability(Box::new(
+		crate::apps::identity::services::embedding_settings_command::Command,
+	));
 	registry
 }
 
@@ -79,20 +83,40 @@ pub enum ProcessRole {
 	Worker,
 }
 
+enum DatabaseSource {
+	Process,
+	Preview,
+	Provided(BackendConnection),
+}
+
 /// Populate the same request container used by native runserver and HTTP fixtures.
 pub async fn initialize(
 	context: &InjectionContext,
 	settings: &ProjectSettings,
 	connection: BackendConnection,
 ) -> Result<Federation> {
-	initialize_as(context, settings, connection, ProcessRole::Serve).await
+	initialize_as(
+		context,
+		settings,
+		DatabaseSource::Provided(connection),
+		ProcessRole::Serve,
+	)
+	.await
 }
 
-/// [`initialize`] for a process that knows which role it serves.
-pub async fn initialize_as(
+/// Open and register the fixed pools for one server or worker process.
+pub(crate) async fn initialize_process(
 	context: &InjectionContext,
 	settings: &ProjectSettings,
-	connection: BackendConnection,
+	role: ProcessRole,
+) -> Result<Federation> {
+	initialize_as(context, settings, DatabaseSource::Process, role).await
+}
+
+async fn initialize_as(
+	context: &InjectionContext,
+	settings: &ProjectSettings,
+	database: DatabaseSource,
 	role: ProcessRole,
 ) -> Result<Federation> {
 	// Native runserver/worker also need the application response logs. An
@@ -122,14 +146,28 @@ pub async fn initialize_as(
 		None => tracing::warn!("no Cache Salt Key configured; Native Runs will be rejected"),
 	}
 	crate::apps::execution::services::metrics::initialize_recorder()?;
-	let pool = connection
-		.into_postgres()
-		.ok_or_else(|| Error::Invalid("Aidash requires PostgreSQL".into()))?;
+	let store = match database {
+		DatabaseSource::Process => {
+			let pools = ProcessPools::connect(&config.database_url).await?;
+			Store::from_process_pools(pools, config.deployment.clone()).await?
+		}
+		DatabaseSource::Preview => {
+			let pool = crate::database::runtime::connect_preview(&config.database_url).await?;
+			Store::from_gateway_pool(pool, config.deployment.clone()).await?
+		}
+		DatabaseSource::Provided(connection) => {
+			let pool = connection
+				.into_postgres()
+				.ok_or_else(|| Error::Invalid("Aidash requires PostgreSQL".into()))?;
+			Store::from_pool(pool, config.deployment.clone()).await?
+		}
+	};
 	let keys = configure_deployment_keys(
 		settings.deployment.key.as_ref(),
 		&settings.core.base_dir,
 		config.deployment.clone(),
-		crate::database::native::Pool::from(pool.clone()),
+		// Federation signs protocol requests while a submission holds Work.
+		store.control_pool.clone(),
 	)
 	.await?;
 	if let Some(keys) = &keys {
@@ -140,8 +178,7 @@ pub async fn initialize_as(
 				.key,
 		);
 	}
-	let mut store = Store::from_pool(pool, config.deployment.clone())
-		.await?
+	let mut store = store
 		.with_dashboard_policy(config.dashboard_policy())
 		.with_cache_salt(cache_salt)
 		.with_keyless_origins(settings.keyless_endpoints.origins()?)
@@ -156,6 +193,7 @@ pub async fn initialize_as(
 		.with_test_limit_ceilings(settings.workbench_test_limits.ceilings()?)
 		.with_duties(settings.duties.poll()?)
 		.with_preview_limits(settings.preview_limits.limits()?)
+		.with_capacity(settings.deployment.capacity()?)
 		.with_preview(
 			config
 				.preview
@@ -163,6 +201,7 @@ pub async fn initialize_as(
 				.map(|preview| preview.domain.clone()),
 			config.preview.as_ref().map(|preview| preview.pod_port),
 		);
+	store.http_services = Arc::downgrade(context.singleton_scope());
 	configure_provider_credentials(&mut store, &settings.provider_credentials).await?;
 	configure_plan_connections(
 		&mut store,
@@ -180,6 +219,7 @@ pub async fn initialize_as(
 		role,
 	)?;
 	configure_tenant_secrets(&mut store, &settings.provider_credentials, role)?;
+	configure_site_signins(&mut store);
 	let registry = Registry::new(store.pool.clone(), &store.deployment)?
 		.with_keyless_origins(store.keyless.clone())
 		.with_provider_credentials(store.provider_credentials.is_some())
@@ -375,10 +415,18 @@ impl RuntimeTasks {
 			"metrics",
 			runtime_task(crate::apps::execution::services::metrics::run(
 				coordinator.clone(),
-				vec![
-					("main", federation.store.pool.clone()),
-					("control", federation.store.control_pool.clone()),
-				],
+				[
+					Some(("work", federation.store.pool.clone())),
+					Some(("control", federation.store.control_pool.clone())),
+					federation
+						.store
+						.process_recovery_pool
+						.clone()
+						.map(|pool| ("recovery", pool)),
+				]
+				.into_iter()
+				.flatten()
+				.collect(),
 			)),
 		);
 		if let Some(service) = event_streams.clone() {
@@ -390,11 +438,9 @@ impl RuntimeTasks {
 				runtime_task(async move { service.run(&url, &node, stopping).await }),
 			);
 		}
-		// Acquire pools before detaching tasks. A startup error drops both JoinSets.
-		let coordinator_runtime = federation.for_recovery().await?;
+		let recovery_runtime = federation.for_recovery().await?;
 		let (active_recovery, aborted_recovery) =
-			transaction_recovery_coordinators(&coordinator_runtime).await?;
-		let participant_runtime = federation.for_recovery().await?;
+			transaction_recovery_coordinators(&recovery_runtime).await?;
 		let worker_runtime = federation.for_runtime_workers().await?;
 		tasks.spawn_service(
 			"transaction coordinator",
@@ -403,7 +449,7 @@ impl RuntimeTasks {
 		tasks.spawn_service(
 			"transaction participant",
 			aidash_runtime::transactions::run_participant(transaction_participant(
-				&participant_runtime,
+				&recovery_runtime,
 			)),
 		);
 		tasks.spawn_service(
@@ -414,14 +460,14 @@ impl RuntimeTasks {
 			),
 		);
 		tasks.spawn_service(
-			"observation",
-			runtime_task(crate::apps::execution::observation::run(
-				worker_runtime.clone(),
-			)),
-		);
-		tasks.spawn_service(
 			"semantic worker",
 			runtime_task(crate::semantic::worker::run(worker_runtime.clone())),
+		);
+		tasks.spawn_service(
+			"tenant re-embedding",
+			runtime_task(crate::semantic::worker::run_reembedding(
+				worker_runtime.store.clone(),
+			)),
 		);
 		if event_streams.is_some() {
 			tasks.spawn_service("event bus", runtime_task(EventBus::run(federation.clone())));
@@ -523,7 +569,7 @@ impl RuntimeTasks {
 				let repository = operation_processing_repository(&jobs);
 				aidash_runtime::capabilities::read_recheck_loop(&repository, stopping).await
 			});
-			let (jobs, stopping) = (store.clone(), receiver.clone());
+			let (jobs, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			tasks.spawn_service("capabilities.read_recheck_maintenance", async move {
 				crate::apps::execution::capabilities::services::operations::read_recheck_maintenance(
 					&jobs, stopping,
@@ -538,30 +584,18 @@ impl RuntimeTasks {
 			tasks.spawn_service("capabilities.references", async move {
 				capability_background_jobs(&jobs).references(stopping).await
 			});
-			let (jobs, stopping) = (store.clone(), receiver.clone());
-			tasks.spawn_service("capabilities.cleanup", async move {
-				capability_background_jobs(&jobs).cleanup(stopping).await
-			});
-			let (jobs, stopping) = (store, receiver.clone());
+			let (jobs, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			tasks.spawn_service("capabilities.reclamation", async move {
 				capability_background_jobs(&jobs)
 					.reclamation(stopping)
 					.await
 			});
-			let transfers = federation.for_runtime_workers().await?;
-			let stopping = receiver.clone();
-			tasks.spawn_service(
-				"capability transfer",
-				runtime_task(async move {
-					crate::capabilities::transfer::run(transfers, stopping).await
-				}),
-			);
 		}
 		if federation.config.dashboard_session().is_some() {
 			tasks.spawn_service(
 				"dashboard session refresh",
 				runtime_task(crate::dashboard_auth::refresh_active(
-					federation.clone(),
+					recovery_runtime.clone(),
 					receiver.clone(),
 				)),
 			);
@@ -569,7 +603,7 @@ impl RuntimeTasks {
 			tasks.spawn_service(
 				"dashboard display retention",
 				runtime_task(crate::dashboard_auth::enforce_display_retention(
-					federation.clone(),
+					recovery_runtime.clone(),
 					receiver.clone(),
 				)),
 			);
@@ -644,7 +678,7 @@ impl RuntimeTasks {
 				},
 			)),
 		);
-		let retention = federation.store.clone();
+		let retention = recovery_runtime.store.clone();
 		let audit_retention_days = federation.config.tenancy.audit_retention_days;
 		let serving = event_streams.is_some();
 		tasks.spawn_service(
@@ -732,6 +766,19 @@ impl RuntimeTasks {
 				runtime_task(
 					async move { harness.deliver_terminal_messages_until(receiver).await },
 				),
+			);
+		}
+		if worker_count > 0 {
+			let admission = &worker_runtime.store.step_admission;
+			let effective = worker_count.min(admission.steps());
+			tracing::info!(
+				worker_count,
+				effective,
+				work_pool = worker_runtime.store.pool.usage().max,
+				step_connections = admission.weight(),
+				"worker slots: {effective} steps run at once (Step Admission: {} Work connections at {} per step)",
+				worker_runtime.store.pool.usage().max,
+				admission.weight(),
 			);
 		}
 		for _ in 0..worker_count {
@@ -1095,6 +1142,12 @@ impl aidash_application::ports::registry::CoreToolCatalog for NativeCoreToolCata
 	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
 		crate::capabilities::tools::legacy_specifications()
 	}
+	fn pre_scratch_specifications(
+		&self,
+	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
+		crate::capabilities::tools::pre_scratch_specifications()
+	}
+
 	fn specifications(
 		&self,
 		config: &aidash_domain::capabilities::CoreCapabilities,
@@ -1152,6 +1205,7 @@ pub(crate) fn channel_scope<'a>(
 		lease,
 		federation: None,
 		run_id: None,
+		inserted: false,
 		agent: None,
 	}
 }
@@ -2138,14 +2192,6 @@ impl aidash_application::ports::capabilities::processing::CapabilityBackgroundJo
 		.await
 		.map_err(Into::into)
 	}
-	async fn cleanup(
-		&self,
-		stopping: tokio::sync::watch::Receiver<bool>,
-	) -> aidash_application::Result<()> {
-		crate::apps::execution::capabilities::services::cleanup::run(self.store.clone(), stopping)
-			.await
-			.map_err(Into::into)
-	}
 	async fn reclamation(
 		&self,
 		stopping: tokio::sync::watch::Receiver<bool>,
@@ -2176,13 +2222,11 @@ pub(crate) fn reference_repository(
 pub(crate) fn reference_scope<'a>(
 	store: Option<&'a Store>,
 	access: &'a mut crate::authorization::access::Access,
-	area: Option<&'a mut crate::apps::execution::capabilities::serializers::contracts::Area>,
 ) -> crate::apps::execution::repositories::references::Scope<'a> {
 	use crate::apps::execution::repositories::references::{Authority, Scope};
 	Scope {
 		store,
 		authority: Authority::Borrowed(access),
-		area,
 		pending: None,
 	}
 }
@@ -2190,12 +2234,10 @@ pub(crate) fn reference_scope<'a>(
 pub(crate) fn approval_scope<'a>(
 	store: Option<&'a Store>,
 	access: &'a mut crate::authorization::access::Access,
-	area: Option<&'a crate::apps::execution::capabilities::serializers::contracts::Area>,
 ) -> crate::apps::execution::repositories::approvals::Scope<'a> {
 	crate::apps::execution::repositories::approvals::Scope {
 		store,
 		access,
-		area,
 		run: None,
 	}
 }
@@ -2213,35 +2255,12 @@ pub(crate) fn session_scope<'a>(
 	crate::apps::execution::repositories::sessions::Scope { store, access }
 }
 
-pub(crate) fn cleanup_scope<'a>(
-	store: Option<&'a Store>,
-	access: &'a mut crate::authorization::access::Access,
-) -> crate::apps::execution::repositories::cleanup::Scope<'a> {
-	crate::apps::execution::repositories::cleanup::Scope { store, access }
-}
-pub(crate) fn retention_scope<'a>(
-	store: Option<&'a Store>,
-	access: &'a mut crate::authorization::access::Access,
-) -> crate::apps::execution::repositories::retention::Scope<'a> {
-	crate::apps::execution::repositories::retention::Scope { store, access }
-}
-pub(crate) fn cleanup_repository(
-	store: &Store,
-) -> crate::apps::execution::repositories::cleanup::Repository<'_> {
-	crate::apps::execution::repositories::cleanup::Repository { store }
-}
-
 pub(crate) fn file_scope<'a>(
 	store: Option<&'a Store>,
 	access: &'a mut crate::authorization::access::Access,
 	run: Option<&'a crate::domain::Run>,
 ) -> crate::apps::execution::repositories::files::Scope<'a> {
-	crate::apps::execution::repositories::files::Scope {
-		store,
-		access,
-		run,
-		pending: None,
-	}
+	crate::apps::execution::repositories::files::Scope { store, access, run }
 }
 
 pub(crate) fn capability_configuration_scope<'a>(
@@ -2255,55 +2274,6 @@ pub(crate) fn skill_headroom(
 	store: &Store,
 ) -> crate::apps::execution::repositories::skills::Headroom<'_> {
 	crate::apps::execution::repositories::skills::Headroom { store }
-}
-
-pub(crate) fn transfer_repository(
-	federation: &crate::federation::Federation,
-) -> crate::apps::execution::repositories::transfer::Repository<'_> {
-	crate::apps::execution::repositories::transfer::Repository {
-		federation,
-		receiver: None,
-		delivery: None,
-	}
-}
-/// A transfer arriving at the Node `receiver`.
-pub(crate) fn transfer_receiver_repository(
-	federation: &crate::federation::Federation,
-	receiver: aidash_domain::nodes::NodeName,
-) -> crate::apps::execution::repositories::transfer::Repository<'_> {
-	crate::apps::execution::repositories::transfer::Repository {
-		federation,
-		receiver: Some(crate::apps::execution::repositories::transfer::Receiver {
-			address: federation
-				.config
-				.deployment
-				.node(receiver.clone())
-				.to_string(),
-			node: receiver,
-		}),
-		delivery: None,
-	}
-}
-/// A delivery from a Run executing for another Home, arriving at the Home Node `receiver`.
-pub(crate) fn home_delivery_repository(
-	federation: &crate::federation::Federation,
-	receiver: aidash_domain::nodes::NodeName,
-	delivery: crate::apps::execution::repositories::transfer::HomeDelivery,
-) -> crate::apps::execution::repositories::transfer::Repository<'_> {
-	let mut repository = transfer_receiver_repository(federation, receiver);
-	repository.delivery = Some(delivery);
-	repository
-}
-pub(crate) fn transfer_scope<'a>(
-	store: Option<&'a Store>,
-	access: &'a mut crate::authorization::access::Access,
-) -> crate::apps::execution::repositories::transfer::Scope<'a> {
-	crate::apps::execution::repositories::transfer::Scope {
-		store,
-		authority: crate::apps::execution::repositories::transfer::Authority::Borrowed(access),
-		receiving: None,
-		pending: None,
-	}
 }
 
 pub(crate) fn semantic_journal_repository(
@@ -2727,7 +2697,7 @@ pub(crate) fn terminal_repository(
 pub(crate) fn worker_step(
 	federation: &Federation,
 	run: aidash_domain::Run,
-	visibility: crate::transactions::gate::ReadLease,
+	visibility: crate::database::visibility::VisibilityEpoch,
 ) -> Box<dyn aidash_application::ports::execution::worker::WorkerStep> {
 	Box::new(crate::apps::execution::repositories::worker::Step {
 		guard: None,
@@ -2765,7 +2735,7 @@ pub(crate) fn execution_message_scope<'a>(
 pub(crate) fn execution_headroom(
 	federation: &Federation,
 ) -> crate::apps::federation::remote::repositories::headroom::Context<'_> {
-	crate::apps::federation::remote::repositories::headroom::Context(federation)
+	crate::apps::federation::remote::repositories::headroom::Context(federation, None)
 }
 
 pub(crate) fn oidc_settings(
@@ -3111,6 +3081,25 @@ pub(crate) fn admitted_semantic_transport(
 		inference: None,
 	};
 	transport
+}
+
+/// Installs Saved Site Sign-ins (ADR 0164) wherever a Secret Store exists. The
+/// server reads a storage state itself, so only a Store with a local reader (a
+/// PostgreSQL Store) loads and saves; on Cloud, whose Secret Manager adapter
+/// is write-only, the service lists and deletes metadata but holds no value.
+pub fn configure_site_signins(store: &mut Store) {
+	let Some(credentials) = store.provider_credentials.as_ref() else {
+		return;
+	};
+	store.site_signins = Some(Arc::new(aidash_application::site_signins::Service {
+		repository: Arc::new(
+			crate::apps::identity::repositories::site_signins::NativeRepository {
+				pool: store.control_pool.clone(),
+			},
+		),
+		store: credentials.store.clone(),
+		reader: store.provider_key_material_reader.clone(),
+	}));
 }
 
 /// Installs per-person Connections with a local reader on self-hosted or the

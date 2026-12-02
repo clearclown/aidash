@@ -119,23 +119,40 @@ pub async fn sweep(repository: &dyn PodUsageRepository, cursor: &mut Cursor) -> 
 		previous = Some(receipt.allocation_id);
 	}
 	let mut failure = None;
+	let mut failed = 0usize;
 	for (receipt, event) in page.receipts.iter().zip(events) {
 		if let Err(error) = repository.deliver_allocation(event).await {
-			tracing::warn!(allocation = %receipt.allocation_id, %error, "allocation usage delivery failed");
-			failure.get_or_insert(error);
+			failed += 1;
+			failure.get_or_insert_with(|| {
+				Error::External(format!(
+					"allocation {} delivery failed: {error}",
+					receipt.allocation_id
+				))
+			});
 			continue;
 		}
 		if let Err(error) = repository.acknowledge_allocation(receipt).await {
-			tracing::warn!(allocation = %receipt.allocation_id, %error, "allocation usage acknowledgement failed");
-			failure.get_or_insert(error);
+			failed += 1;
+			failure.get_or_insert_with(|| {
+				Error::External(format!(
+					"allocation {} acknowledgement failed: {error}",
+					receipt.allocation_id
+				))
+			});
 		}
 	}
 	// Advance despite individual failures; wrapping retries retained receipts and new lower UUIDs.
 	cursor.after = page.next_after;
 	if let Some(error) = failure {
+		if failed > 1 {
+			tracing::warn!(failed, "allocation receipts failed on one page");
+		}
 		return Err(error);
 	}
-	if page.pending_evidence > 0 {
+	// `pending_evidence` is Runner-wide and may include quarantined allocations
+	// that never complete, so report it only once a scan reaches its end; while
+	// `next_after` is set the caller keeps paging without a retry delay.
+	if page.next_after.is_none() && page.pending_evidence > 0 {
 		return Err(unavailable());
 	}
 	Ok(())

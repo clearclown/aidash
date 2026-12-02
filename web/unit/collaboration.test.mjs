@@ -98,13 +98,13 @@ test("undocumented views open their existing contextual owner", () => {
     "nodes",
     "agents",
     "registry",
-    "clusters",
     "deployment",
     "providerCredentials",
     "planConnections",
     "marketplace",
     "approvals",
     "schedules",
+    "siteSignins",
   ]);
 });
 test("legacy conversation and threads routes lead to collaboration", () => {

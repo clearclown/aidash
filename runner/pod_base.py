@@ -11,6 +11,7 @@ _PR_SET_NO_NEW_PRIVS = 38
 _PR_CAP_AMBIENT = 47
 _PR_CAP_AMBIENT_CLEAR_ALL = 4
 _CAP_VERSION_3 = 0x20080522
+SCRATCH_ROOT = '/scratch-system/scratch'
 
 
 class _Header(ctypes.Structure):
@@ -66,7 +67,7 @@ def enter_user_root(root, cwd, docker_enabled):
     if not isinstance(cwd, str):
         raise ValueError('cwd is required')
     if cwd.startswith('/') or '..' in cwd.split('/'):
-        raise ValueError('cwd must be relative to /scratch')
+        raise ValueError('cwd must be relative to /work')
     validate_system_root(root)
     import resource
     process_limit = int(os.environ['AIDASH_PROCESS_LIMIT'])
@@ -74,11 +75,46 @@ def enter_user_root(root, cwd, docker_enabled):
         raise ValueError('invalid guest process ceiling')
     resource.setrlimit(resource.RLIMIT_NPROC, (process_limit, process_limit))
     os.chroot(root)
-    target = os.path.realpath(os.path.join('/scratch', cwd))
-    if os.path.commonpath(['/scratch', target]) != '/scratch':
-        raise ValueError('cwd must resolve beneath /scratch')
-    os.chdir(target)
+    enter_working_directory('/work', cwd)
     drop_user_capabilities(docker_enabled)
+
+
+def enter_working_directory(root, cwd):
+    """Create Aidash's working folders without following replaced directory links."""
+    import uuid
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parts = cwd.split('/')
+    task_directory = False
+    if len(parts) == 2 and parts[0] in ('threads', 'duties'):
+        try:
+            task_directory = str(uuid.UUID(parts[1])) == parts[1]
+        except ValueError:
+            pass
+
+    directory = os.open(root, flags)
+    try:
+        try:
+            os.mkdir('shared', dir_fd=directory)
+        except FileExistsError:
+            pass
+        if task_directory:
+            for part in parts:
+                try:
+                    os.mkdir(part, dir_fd=directory)
+                except FileExistsError:
+                    pass
+                child = os.open(part, flags, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            os.fchdir(directory)
+        else:
+            target = os.path.realpath(os.path.join(root, cwd))
+            if os.path.commonpath([root, target]) != root:
+                raise ValueError('cwd must resolve beneath /work')
+            os.chdir(target)
+    finally:
+        os.close(directory)
 
 
 def save_image_environment(store, environ):
@@ -153,8 +189,11 @@ def mount_rootfs(docker_enabled):
             pass
         if not stat.S_ISDIR(os.lstat(runtime).st_mode):
             raise ValueError('Python session directory must not be a symlink')
+    # The Scratch Space appears at both /scratch and /work, so shell commands
+    # and the file tools see the same files whichever path a model uses.
     mounts = [('/proc', 'proc'), ('/dev', 'dev'), ('/tmp', 'tmp'),
-              ('/scratch-system/scratch', 'scratch'), ('/.aidash-helpers', '.aidash-helpers')]
+              (SCRATCH_ROOT, 'scratch'), (SCRATCH_ROOT, 'work'),
+              ('/.aidash-helpers', '.aidash-helpers')]
     if docker_enabled:
         mounts.append(('/docker-storage', 'var/lib/docker'))
     for source, relative in mounts:
@@ -265,7 +304,7 @@ def initialize_system_root(image_root, store, *, reset=False, image_identity=Non
         if backup.exists():
             shutil.rmtree(backup)
     staging = store / ('rootfs.' + uuid.uuid4().hex + '.new')
-    excluded = {'scratch', 'scratch-system', 'scratch-image', 'proc', 'sys', 'dev', 'tmp', '.aidash-helpers'}
+    excluded = {'scratch', 'work', 'scratch-system', 'scratch-image', 'proc', 'sys', 'dev', 'tmp', '.aidash-helpers'}
     copied_links = {}
 
     def copy_image_file(source, target):
@@ -293,7 +332,7 @@ def initialize_system_root(image_root, store, *, reset=False, image_identity=Non
                 info = source.lstat()
                 os.chown(target, info.st_uid, info.st_gid, follow_symlinks=False)
                 shutil.copystat(source, target, follow_symlinks=False)
-        for name in ('scratch', 'proc', 'sys', 'dev', 'tmp'):
+        for name in ('scratch', 'work', 'proc', 'sys', 'dev', 'tmp'):
             (staging / name).mkdir(exist_ok=True)
         if backup.exists():
             shutil.rmtree(backup)

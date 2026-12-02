@@ -138,9 +138,8 @@ fn metadata() -> SkillMetadata {
 
 mod exposure {
 	use super::*;
-	use crate::ports::capabilities::{
-		files::{Action, FileScopePort, Limits as FileLimits, VerifiedFile},
-		skills::Limits,
+	use crate::ports::capabilities::files::{
+		Action, FileScopePort, Limits as FileLimits, VerifiedFile,
 	};
 	use aidash_domain::{
 		RunControl, RunPhase,
@@ -173,9 +172,7 @@ mod exposure {
 		}
 		fn limits(&self) -> Result<FileLimits> {
 			Ok(FileLimits {
-				working_bytes: 1_000_000,
 				read_bytes: 16,
-				search_matches: 20,
 				search_bytes: 10_000,
 				search_seconds: 5,
 			})
@@ -204,20 +201,11 @@ mod exposure {
 			self.required.push(format!("{}:{action}", resource.id));
 			Ok(())
 		}
-		async fn serialize_sharing(&mut self) -> Result<()> {
-			panic!("unexpected serialize_sharing effect")
-		}
 		async fn for_run(&mut self, _: &RunMetadata) -> Result<Area> {
 			panic!("unexpected for_run effect")
 		}
 		async fn authorize(&mut self, _: &Area, _: &str) -> Result<()> {
 			panic!("unexpected authorize effect")
-		}
-		async fn current_run(&mut self, _: &Area) -> Result<Option<Uuid>> {
-			panic!("unexpected current_run effect")
-		}
-		async fn require_current(&mut self, _: &Area, _: &RunMetadata) -> Result<()> {
-			panic!("unexpected require_current effect")
 		}
 		async fn execute(
 			&mut self,
@@ -243,58 +231,9 @@ mod exposure {
 		async fn cache(&mut self, _: Uuid, _: &str, _: &Value) -> Result<()> {
 			panic!("unexpected cache effect")
 		}
-		async fn begin_pending(&mut self, _: Uuid, _: u64) -> Result<()> {
-			panic!("unexpected begin_pending effect")
-		}
-		async fn read_chunk(&mut self, _: &FileEntry, _: u64) -> Result<Vec<u8>> {
-			panic!("unexpected read_chunk effect")
-		}
-		async fn write_pending(&mut self, _: &[u8]) -> Result<()> {
-			panic!("unexpected write_pending effect")
-		}
-		async fn finish_pending(&mut self, _: &str) -> Result<(Uuid, String)> {
-			panic!("unexpected finish_pending effect")
-		}
-		async fn message(&mut self, _: Uuid, _: Uuid) -> Result<Value> {
-			panic!("unexpected message effect")
-		}
-		async fn documents(&mut self, _: &Entry) -> Result<Value> {
-			panic!("unexpected documents effect")
-		}
-		async fn text_file(
-			&mut self,
-			_: Uuid,
-			_: String,
-			_: &str,
-			_: FileScope,
-			_: Value,
-		) -> Result<FileEntry> {
-			panic!("unexpected text_file effect")
-		}
-		async fn previous_manifest(&mut self, _: &Area) -> Result<Value> {
-			panic!("unexpected previous_manifest effect")
-		}
-		async fn previous_generation(&mut self, _: &Area) -> Result<i64> {
-			panic!("unexpected previous_generation effect")
-		}
-		async fn supersede(&mut self, _: &Area, _: Uuid) -> Result<()> {
-			panic!("unexpected supersede effect")
-		}
-		async fn persist_manifest(&mut self, _: &Area) -> Result<()> {
-			panic!("unexpected persist_manifest effect")
-		}
-		async fn event(&mut self, _: Uuid, _: &str, _: Value) -> Result<()> {
-			panic!("unexpected event effect")
-		}
 	}
 	#[async_trait::async_trait]
 	impl SkillScope for Scope {
-		fn skill_limits(&self) -> Result<Limits> {
-			Ok(Limits {
-				files: 64,
-				bytes: 256_000,
-			})
-		}
 		async fn read_skill_file(&mut self, file: &FileEntry) -> Result<Vec<u8>> {
 			self.reads.push(file.file_id);
 			if self.denied.contains(&file.file_id) {
@@ -489,6 +428,73 @@ mod exposure {
 		assert_eq!(scope.updates, 0);
 	}
 
+	fn area(manifest: Value) -> Area {
+		serde_json::from_value(json!({
+			"id": Uuid::new_v4(), "tenant": "tenant", "home_node": NODE,
+			"thread_id": Uuid::new_v4(), "agent_id": "agent",
+			"owner": "owner", "generation": 0, "revision": 0, "epoch": 0, "state": "ready",
+			"manifest": manifest, "constraints": {},
+		}))
+		.unwrap()
+	}
+
+	#[rstest::rstest]
+	#[case::attached(false)]
+	#[case::mounted(true)]
+	#[tokio::test]
+	async fn direct_skills_pin_packages_larger_than_the_old_limits(#[case] mounted: bool) {
+		let mut scope = scope(true, &metadata());
+		let instructions = "---\nname: test\ndescription: Fixture\n---\nRead this.";
+		let assets: Vec<_> = (0..65)
+			.map(|index| SkillFile {
+				path: format!("asset-{index}.txt"),
+				content: "x".repeat(4_000),
+				encoding: None,
+			})
+			.collect();
+		let mut config = AgentConfig::from_snapshot(&scope.snapshot).unwrap();
+		config.core_capabilities.skills = true;
+		let area = if mounted {
+			let root = ".agents/skills";
+			config.skill_roots = vec![root.into()];
+			let entries: Vec<_> = std::iter::once(("SKILL.md", instructions))
+				.chain(
+					assets
+						.iter()
+						.map(|asset| (asset.path.as_str(), asset.content.as_str())),
+				)
+				.map(|(path, content)| {
+					let path = format!("{root}/test/{path}");
+					let file = file(&path, content.as_bytes());
+					scope.files.insert(path, content.as_bytes().to_vec());
+					file
+				})
+				.collect();
+			area(json!(entries))
+		} else {
+			let mut attachment = SkillAttachment {
+				skill_id: Uuid::new_v4(),
+				origin: "fixture".into(),
+				digest: String::new(),
+				instructions: instructions.into(),
+				files: assets,
+			};
+			attachment.digest = content_digest(&attachment);
+			config.skill_attachments = vec![attachment];
+			area(json!([]))
+		};
+
+		pin(&mut scope, run().id, &area, &config).await.unwrap();
+
+		let pinned: Vec<Pinned> = serde_json::from_value(scope.pinned).unwrap();
+		assert_eq!(pinned.len(), 1);
+		assert_eq!(pinned[0].files.len(), 66);
+		assert_eq!(
+			pinned[0].files.iter().map(|file| file.size).sum::<u64>(),
+			260_000 + instructions.len() as u64
+		);
+	}
+
 	#[tokio::test]
 	async fn declared_binary_attachment_files_stay_binary_after_pinning() {
 		// Arrange: base64 content whose decoded bytes happen to be UTF-8.
@@ -508,13 +514,7 @@ mod exposure {
 		let mut config = AgentConfig::from_snapshot(&scope.snapshot).unwrap();
 		config.core_capabilities.skills = true;
 		config.skill_attachments = vec![attachment.clone()];
-		let area: Area = serde_json::from_value(json!({
-			"id": Uuid::new_v4(), "tenant": "tenant", "home_node": NODE,
-			"thread_id": Uuid::new_v4(), "agent_id": "agent",
-			"owner": "owner", "generation": 0, "revision": 0, "epoch": 0, "state": "ready",
-			"manifest": [], "constraints": {}, "next_sequence": 0,
-		}))
-		.unwrap();
+		let area = area(json!([]));
 		pin(&mut scope, run.id, &area, &config).await.unwrap();
 		// Act
 		let mut read = async |path| {

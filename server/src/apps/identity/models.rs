@@ -99,6 +99,15 @@ pub use desktop_handoffs::DesktopHandoff;
 mod desktop_refresh_credentials;
 pub use desktop_refresh_credentials::DesktopRefreshCredential;
 
+mod mcp_authorization_requests;
+pub use mcp_authorization_requests::McpAuthorizationRequest;
+
+mod mcp_refresh_credentials;
+pub use mcp_refresh_credentials::McpRefreshCredential;
+
+mod mcp_sessions;
+pub use mcp_sessions::McpSession;
+
 pub mod provider_credentials;
 
 mod provider_authorizations;
@@ -121,5 +130,10 @@ pub mod oauth_clients;
 
 pub mod oauth_connections;
 
+pub mod site_signins;
+
 mod remote_connection_calls;
 pub use remote_connection_calls::RemoteConnectionCall;
+
+mod tenant_embedding_settings;
+pub use tenant_embedding_settings::TenantEmbeddingSettings;

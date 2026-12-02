@@ -3,7 +3,7 @@ import {
   coordinatorDefaults,
   type Binding,
 } from "./agent-bindings";
-import { extractDocument } from "./agent-documents";
+import { imageDocument } from "./agent-documents";
 import { registryDeployment } from "./node-selection";
 import { ApprovalReviewPanel } from "./approval-review";
 import { Button } from "./components/ui/button";
@@ -80,15 +80,12 @@ export type AgentEntry = {
   capabilities: string[];
   tags: string[];
   languages: string[];
-  skills: string[];
   schema: Record<string, unknown>;
   config: {
-    model: Ref;
+    model: Ref | null;
     instructions: string;
-    schema_version: number;
     bindings: Binding[];
     remove_default: string[];
-    max_steps: number;
     reference_embedding?: Ref;
   };
 };
@@ -283,7 +280,6 @@ const text = {
     model: "モデル",
     skills: "Skills",
     tools: "ツール",
-    maxSteps: "最大ステップ",
     docs: "非公開参照テキスト",
     docName: "文書名",
     docText: "抽出済みテキスト",
@@ -291,8 +287,6 @@ const text = {
     dependencies: "依存関係",
     permission:
       "要求する能力と実効権限は別です。登録だけでは実行権限は付与されません。",
-    noModels:
-      "利用可能なモデルがありません。管理者にモデル登録と参照権限を依頼してください。",
     noDrafts: "閲覧できる下書きはありません。",
     setup:
       "テスト環境はまだ構成されていません。管理者が安全なテスト接続を設定する必要があります。",
@@ -302,7 +296,7 @@ const text = {
     policyContext:
       "実効権限は対象のテナント・主体・スレッドを指定した時点で判定されます。",
     threads: "この版を使用したスレッド",
-    noModel: "モデル未選択",
+    noModel: "Task を始めるたびに選択",
     source: "接続中のNode",
     registered: "Registryに登録しました。Marketplace公開や実行許可は別です。",
     refresh: "再読み込み",
@@ -352,7 +346,6 @@ const text = {
     model: "Model",
     skills: "Skills",
     tools: "Tools",
-    maxSteps: "Maximum steps",
     docs: "Private reference text",
     docName: "Document name",
     docText: "Extracted text",
@@ -360,8 +353,6 @@ const text = {
     dependencies: "Dependencies",
     permission:
       "Requested capabilities and effective permissions differ. Registration does not grant execution.",
-    noModels:
-      "No available model. Ask an administrator to register a model and grant reference access.",
     noDrafts: "No drafts are visible to this identity.",
     setup:
       "The test environment is not configured. An administrator must provide a safe test connection.",
@@ -372,7 +363,7 @@ const text = {
     policyContext:
       "Effective permissions require a specific tenant, subject and thread at observation time.",
     threads: "Threads using this version",
-    noModel: "No model selected",
+    noModel: "Picked at each Task start",
     source: "Connected node",
     registered:
       "Registered in the Registry. Marketplace publication and execution grants are separate.",
@@ -436,7 +427,6 @@ function versionFields(
     ],
     ["Private references", draftKnowledgeDigest, registeredKnowledgeDigest],
     ["Instructions", draft.config.instructions, registered.config.instructions],
-    ["Maximum steps", draft.config.max_steps, registered.config.max_steps],
   ];
 }
 function versionDifferences(
@@ -469,7 +459,8 @@ function label(
     "—"
   );
 }
-function refKey(ref: Ref): string {
+function refKey(ref: Ref | null): string {
+  if (!ref) return "";
   return `${ref.id}@${ref.version}`;
 }
 function newEntry(model?: Ref): AgentEntry {
@@ -482,15 +473,12 @@ function newEntry(model?: Ref): AgentEntry {
     capabilities: [],
     tags: [],
     languages: ["ja", "en"],
-    skills: [],
     schema: {},
     config: {
-      model: model ?? { id: "", version: "" },
+      model: model ? { id: model.id, version: model.version } : null,
       instructions: "",
-      schema_version: 1,
       bindings: [],
       remove_default: [],
-      max_steps: 64,
     },
   };
 }
@@ -971,10 +959,6 @@ export function Workbench({
     setMessage("");
   };
   const create = async () => {
-    if (!models.length) {
-      setError(t.noModels);
-      return;
-    }
     setBusy(true);
     setError("");
     try {
@@ -1988,7 +1972,7 @@ export function Workbench({
         </Field>
       </Section>
       <Section title={ja ? "モデルと能力" : "Model and capabilities"}>
-        <div className="grid items-start gap-4 sm:grid-cols-[minmax(0,1fr)_160px]">
+        <div className="grid items-start gap-4 sm:grid-cols-2">
           <Field label={t.model}>
             <NativeSelect
               value={refKey(editing.config.model)}
@@ -1998,23 +1982,26 @@ export function Workbench({
                     (item) =>
                       `${item.id}@${item.version}` === event.target.value,
                   );
-                  if (model)
-                    value.config.model = {
-                      id: model.id,
-                      version: model.version,
-                    };
+                  value.config.model = model
+                    ? {
+                        id: model.id,
+                        version: model.version,
+                      }
+                    : null;
                 })
               }
             >
-              {!models.some(
-                (model) => refKey(model) === refKey(editing.config.model),
-              ) && (
-                <option value={refKey(editing.config.model)} disabled>
-                  {editing.config.model.id
-                    ? `${refKey(editing.config.model)} · ${ja ? "利用不可" : "Unavailable"}`
-                    : t.noModel}
-                </option>
-              )}
+              <option value="">{t.noModel}</option>
+              {editing.config.model &&
+                !models.some(
+                  (model) => refKey(model) === refKey(editing.config.model),
+                ) && (
+                  <option value={refKey(editing.config.model)} disabled>
+                    {editing.config.model.id
+                      ? `${refKey(editing.config.model)} · ${ja ? "利用不可" : "Unavailable"}`
+                      : t.noModel}
+                  </option>
+                )}
               {models.map((model) => (
                 <option
                   key={`${model.id}@${model.version}`}
@@ -2024,20 +2011,6 @@ export function Workbench({
                 </option>
               ))}
             </NativeSelect>
-          </Field>
-          <Field label={t.maxSteps}>
-            <Input
-              type="number"
-              min={1}
-              max={1000}
-              className="font-mono tabular"
-              value={editing.config.max_steps}
-              onChange={(event) =>
-                change((value) => {
-                  value.config.max_steps = Number(event.target.value);
-                })
-              }
-            />
           </Field>
           <div className="sm:col-span-2">
             <Field label={t.capabilities}>
@@ -2121,47 +2094,14 @@ export function Workbench({
               event.target.value = "";
               setReadingImages(true);
               try {
-                if (documents.length + files.length > 8)
-                  throw new Error(
-                    ja
-                      ? "参考資料は最大 8 件です。"
-                      : "At most 8 reference files are allowed.",
-                  );
                 const added = (await Promise.all(
-                  files.map(extractDocument),
+                  files.map(imageDocument),
                 )) as Document[];
                 const next = [...documents, ...added];
-                const total = next.reduce((sum, document) => {
-                  const encoded = document.data_base64;
-                  return (
-                    sum +
-                    (encoded
-                      ? Math.floor((encoded.length * 3) / 4) -
-                        (encoded.endsWith("==")
-                          ? 2
-                          : encoded.endsWith("=")
-                            ? 1
-                            : 0)
-                      : 0)
-                  );
-                }, 0);
-                if (total > 8 * 1024 * 1024)
-                  throw new Error(
-                    ja
-                      ? "参照画像の合計は 8 MiB 以下にしてください。"
-                      : "Reference images exceed 8 MiB.",
-                  );
                 setDocuments(next);
                 setDirty(true);
               } catch (error) {
-                setError(
-                  error instanceof Error &&
-                    error.message === "documentImageLimit"
-                    ? ja
-                      ? "参照画像の合計は 8 MiB 以下にしてください。"
-                      : "Reference images exceed 8 MiB."
-                    : String(error),
-                );
+                setError(String(error));
               } finally {
                 setReadingImages(false);
               }
@@ -2380,7 +2320,7 @@ export function Workbench({
       )}
       <InspectorSection title={t.dependencies}>
         <ul className="grid gap-2">
-          {editing?.config.model.id && (
+          {editing?.config.model?.id && (
             <li className="flex items-start gap-2">
               <Blocks aria-hidden className="mt-0.5 size-3.5 text-faint" />
               <span className="grid min-w-0">
@@ -2414,7 +2354,7 @@ export function Workbench({
             </li>
           ))}
         </ul>
-        {!editing?.config.model.id && <Hint>{t.noModel}</Hint>}
+        {!editing?.config.model?.id && <Hint>{t.noModel}</Hint>}
       </InspectorSection>
       <InspectorSection title={ja ? "要求する能力" : "Requested capabilities"}>
         {editing?.capabilities.length ? (
@@ -2850,7 +2790,7 @@ export function Workbench({
               [t.profile, editing ? label(editing, locale) : "—"],
               [
                 t.model,
-                editing?.config.model.id
+                editing?.config.model?.id
                   ? referenceName(editing.config.model)
                   : t.noModel,
               ],
@@ -3531,7 +3471,7 @@ export function Workbench({
           <Button
             variant="outline"
             type="button"
-            disabled={busy || !models.length}
+            disabled={busy}
             onClick={() => void create()}
           >
             <Plus aria-hidden />
@@ -3579,15 +3519,6 @@ export function Workbench({
           </Button>
         </div>
         {notices}
-        {!models.length && (
-          <Notice
-            role="status"
-            tone="warning"
-            className="shrink-0 rounded-none border-x-0 border-t-0 px-4 md:px-6"
-          >
-            {t.noModels}
-          </Notice>
-        )}
         {loading ? (
           <FormSkeleton label={t.loading} />
         ) : !current ? (

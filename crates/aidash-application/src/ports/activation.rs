@@ -41,7 +41,6 @@ pub trait SchedulingScope: Send {
 		target: Option<Uuid>,
 		cursor: RecoveryCursor,
 	) -> Result<Vec<RawRun>>;
-	async fn unblocked(&mut self, run: Uuid) -> Result<bool>;
 	async fn human_answered(&mut self, id: Uuid) -> Result<bool>;
 	/// Whether the Run accepted an input after sequence `seq`.
 	async fn input_after(&mut self, run: Uuid, seq: i64) -> Result<bool>;
@@ -52,15 +51,6 @@ pub trait SchedulingScope: Send {
 	-> Result<Option<DateTime<Utc>>>;
 	async fn approval(&mut self, id: Uuid) -> Result<Option<Approval>>;
 	async fn dependencies_ready(&mut self, task: Uuid) -> Result<bool>;
-	/// Puts a waking execution back into its Working Area's queue (#1008,
-	/// ADR 0140). An execution holds its place only while it is awake: one
-	/// that slept, or was paused, re-enters at the tail before it is leased,
-	/// and may be leased only if no awake execution precedes it there. False
-	/// when it must wait (it then waits at the tail) or its Area is busy.
-	/// An adapter without Working Areas has no queue to re-enter.
-	async fn rejoin(&mut self, _run: Uuid) -> Result<bool> {
-		Ok(true)
-	}
 	/// Compare revision, install the lease, advance revision and persist recovery state.
 	async fn lease(
 		&mut self,
@@ -120,19 +110,28 @@ pub trait ClaimScope: SchedulingScope {
 
 #[async_trait]
 pub trait VisibilityScope: Send {
-	async fn suspend(&mut self) -> Result<()>;
-	/// Execution consumes the retained lease and applies normal worker authorization.
+	/// Execution takes over the Visibility Epoch and applies normal worker authorization.
 	async fn advance(self: Box<Self>, run: Run, token: Uuid) -> Result<()>;
 }
 
+/// Held while a worker slot claims and runs one step (Step Admission, ADR
+/// 0153). Dropping it admits the next waiting slot.
+pub type StepPermit = Box<dyn Send + Sync>;
+
 #[async_trait]
 pub trait ActivationRepository: Send + Sync {
+	/// Wait until the database can give one step every connection it may hold
+	/// at once. A slot waits here before it claims or recovers a Run.
+	async fn admit_step(&self) -> Result<StepPermit> {
+		Ok(Box::new(()))
+	}
+	fn publication_pool_size(&self) -> usize;
 	fn node_id(&self) -> &str;
 	fn lease_seconds(&self) -> i32;
 	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>>;
 	async fn claim_scope(&self) -> Result<Box<dyn ClaimScope>>;
 	async fn recover(&self) -> Result<Option<(Run, Uuid)>>;
-	/// One batch, protected by the ordinary-state visibility barrier.
+	/// Reconcile one batch under a Visibility Epoch.
 	async fn reconcile(&self) -> Result<u64>;
 	/// Settles due rows that a claim would settle without work, then reserves due
 	/// rows that have no live message: never published in their current epoch, or,

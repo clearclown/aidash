@@ -327,6 +327,7 @@ async fn websocket_traffic_refreshes_activity_but_an_idle_connection_does_not() 
 			session: uuid::Uuid::new_v4(),
 			frame_ancestor: "https://dashboard.example".into(),
 			upstream: address.to_string(),
+			screen_token: None,
 		},
 		calls: Mutex::new(Vec::new()),
 		last_activity: Mutex::new(tokio::time::Instant::now()),

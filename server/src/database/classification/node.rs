@@ -23,13 +23,14 @@ pub enum Root {
 	RemoteUsage,
 	Observation,
 	Message,
-	RetentionHold,
 	Preview,
 	LivePreview,
 	Subnode,
 	ScratchSpace,
 	Record,
 	Duty,
+	Drive,
+	DriveJob,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ownership {
@@ -81,10 +82,15 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "egress_scope_connections"
 		| "egress_scope_events"
 		| "egress_scope_refusals" => Node("node"),
+		"drives" => Node("node"),
+		"drive_entries" | "drive_versions" | "drive_trash" | "drive_jobs" | "drive_index_requests" => Link("drive_id", Drive),
+		"drive_job_blobs" => Link("job_id", DriveJob),
+		"drive_run_reads" => Link("run_id", Run),
+		"drive_passages" | "drive_index_files" => Shared,
 		"nodes" => Audit,
 		"authorization_remote_terminal_receipts" => Recovery,
 		"node_registrations" => Registrations,
-		"core_areas" => Areas,
+		"core_execution_scopes" => Areas,
 		"core_records" => Records,
 		"core_objects" => Objects,
 		"task_dependencies" => CascadeTasks,
@@ -96,6 +102,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"authorization_credentials"
 		| "oauth_connections"
 		| "oauth_authorizations"
+		| "site_signins"
 		| "identity_approval_preferences"
 		| "identity_approval_rules" => Subject("subject"),
 		"registry_requests" | "core_requests" => Subject("principal"),
@@ -111,7 +118,6 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "duty_triggers"
 		| "duty_events"
 		| "duty_bookings"
-		| "artifacts"
 		| "messages"
 		| "conversations"
 		| "channel_attachments"
@@ -204,15 +210,11 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		// Every Egress request names its Run; the operation it once named is
 		// historical (#738).
 		"egress_requests" => Link("run_id", Run),
-		"core_manifest_revisions" => Link("area_id", Area),
-		// Each reference is a revision of an Area or a receipt of a record.
-		"core_blob_references" => Either("area_id", Area, "record_id", Record),
-		"core_retention_holds" => Link("area_id", Area),
-		"core_retention_files" => Link("hold_id", RetentionHold),
+		"core_blob_references" => Link("record_id", Record),
 		"message_file_versions" => Link("message_id", Message),
 		"core_previews" => Either("area_id", Area, "live_preview_id", LivePreview),
 		"core_preview_tickets" | "core_preview_sessions" => Link("preview_id", Preview),
-		"core_live_previews" => Either("run_id", Run, "area_id", Area),
+		"core_live_previews" => Link("run_id", Run),
 		"events" => Event,
 		"atomic_authority_attempts"
 		| "atomic_coordinators"
@@ -227,6 +229,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"activation_quarantine"
 		| "approval_observer_settings"
 		| "core_quotas"
+		| "core_capacity_limits"
 		| "core_preview_limits"
 		| "estimate_calibration_samples"
 		| "generation_policies"
@@ -251,6 +254,9 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "demo_tenants"
 		| "desktop_handoffs"
 		| "desktop_refresh_credentials"
+		| "mcp_authorization_requests"
+		| "mcp_refresh_credentials"
+		| "mcp_sessions"
 		| "node_names"
 		| "identity_tenant_approval_settings"
 		| "personal_tenants"
@@ -284,11 +290,14 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "agent_incident_events"
 		| "agent_incidents"
 		| "agent_knowledge_images"
+		| "agent_knowledge_extractions"
+		| "agent_knowledge_texts"
 		| "subnode_limits"
 		| "tenant_data_protection_history"
 		| "tenant_data_protection"
 		| "tenant_instructions"
 		| "tenant_execution_settings"
+		| "tenant_embedding_settings"
 		// A Node's Budget stays until a person removes it, and spend stays with
 		// the Tenant so purging a Node gives no money back (#1012); so does
 		// the lineage that carves a created Node's spend out of its creator's.
@@ -318,7 +327,11 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		// Content blobs are deduplicated across the Tenant, so they have no Node:
 		// a blob goes when no object, reference or upload names its digest.
 		| "core_blobs"
-		| "core_blob_uploads" => Shared,
+		| "core_blob_uploads"
+		// A resumable upload belongs to the person who started it, not to a
+		// Node, and expires on its own (ADR 0168).
+		| "core_tus_uploads"
+		| "core_tus_upload_parts" => Shared,
 		_ => {
 			// A reviewed build's canonical DeploymentWide classification itself
 			// proves that this table has no Node owner. New Tenant-owned tables

@@ -1,6 +1,9 @@
+import { uploadFile } from "../uploads";
 import { ProviderToolActivity } from "../provider-tools";
 import { SafetyStopPanel } from "./safety-stop";
+import { SettingRequest } from "./setting-request";
 import { ElicitationForm, elicitationMessage } from "./elicitation";
+import { BrowserHandover } from "./browser-handover";
 import { RunPlanUsage } from "../model-source";
 import { X } from "lucide-react";
 import { Button } from "../components/ui/button";
@@ -38,7 +41,6 @@ import {
   taskExecutions as taskRunPage,
 } from "../generated/aidash";
 import type {
-  Artifact,
   Discovery,
   Entry,
   HumanRequest,
@@ -67,8 +69,9 @@ import {
 import { GenerationAssignForm } from "../generation";
 import { EntityDetails } from "../entity-details";
 import { ApprovalReviewPanel } from "../approval-review";
+import { DocumentExtraction } from "../agent-documents";
+import { TaskGoal } from "./task-goal";
 import { RunSubnodes } from "./subnodes";
-import { ArtifactList } from "./channel";
 import {
   answeredAtDeadline,
   closedWhenRunEnded,
@@ -94,7 +97,6 @@ export type Selection = {
   thread?: Thread;
   run?: Run;
   request?: HumanRequest;
-  artifact?: Artifact;
   node?: string;
   carryResults?: {
     node: string;
@@ -103,6 +105,8 @@ export type Selection = {
     unapproved_dependencies: { id: string; version: string }[];
     carried: boolean;
   }[];
+  /** A new Agent version whose uploaded documents are being extracted. */
+  extraction?: { id: string; version: string };
 };
 export function OperationsDialog({
   selection,
@@ -168,8 +172,7 @@ export function OperationsDialog({
   const continues = request ? continuesAt(request) : null;
   const isDeploymentAdministrator =
     data.access.kind === "deployment_administrator";
-  const unavailable =
-    isDeploymentAdministrator && (d.kind === "entity" || d.kind === "cluster");
+  const unavailable = isDeploymentAdministrator && d.kind === "entity";
   const execution = ["thread", "goal", "task", "assign", "human"].includes(
     d.kind,
   );
@@ -209,8 +212,8 @@ export function OperationsDialog({
                   assign: "delegate",
                   generate: "generationAssign",
                   entity: "register",
-                  cluster: "register",
                   registrationCarry: "register",
+                  documentExtraction: "register",
                 } as Record<string, string>
               )[d.kind] ?? d.kind,
             )
@@ -225,6 +228,12 @@ export function OperationsDialog({
           <Hint>{copy.deploymentAdministratorExecution}</Hint>
         ) : (
           <>
+            {d.extraction && (
+              <DocumentExtraction
+                id={d.extraction.id}
+                version={d.extraction.version}
+              />
+            )}
             {d.kind === "registrationCarry" &&
               d.entity &&
               data.access.kind === "subject" &&
@@ -266,16 +275,20 @@ export function OperationsDialog({
                 <ThreadForm submit={submit} />
               </>
             )}
-            {d.kind === "goal" && <RequestForm data={data} submit={submit} />}
+            {d.kind === "goal" && (
+              <RequestForm
+                data={data}
+                submit={submit}
+                initialAgent={
+                  d.entity ? `${d.entity.id}@${d.entity.version}` : undefined
+                }
+              />
+            )}
             {d.kind === "task" && (
               <TaskForm data={data} thread={d.thread?.id} submit={submit} />
             )}
-            {(d.kind === "entity" || d.kind === "cluster") && (
-              <EntityForm
-                data={data}
-                submit={submit}
-                initial={d.kind === "cluster" ? "cluster" : "agent"}
-              />
+            {d.kind === "entity" && (
+              <EntityForm data={data} submit={submit} initial="agent" />
             )}
             {d.kind === "assign" && task && (
               <AssignForm
@@ -313,7 +326,23 @@ export function OperationsDialog({
               (request &&
               request.response === null &&
               (!d.node || d.node === data.node.id) ? (
-                request.kind === "MCP_ELICITATION" ? (
+                request.kind === "SETTING_REQUEST" ? (
+                  data.access.kind === "subject" && (
+                    <SettingRequest
+                      key={request.id}
+                      request={request}
+                      tenant={data.access.tenant}
+                      subject={data.access.subject}
+                      submit={submit}
+                    />
+                  )
+                ) : request.kind === "BROWSER_HANDOVER" ? (
+                  <BrowserHandover
+                    key={request.id}
+                    request={request}
+                    submit={submit}
+                  />
+                ) : request.kind === "MCP_ELICITATION" ? (
                   <ElicitationForm request={request} submit={submit} />
                 ) : (
                   <form
@@ -504,10 +533,13 @@ export function OperationsDialog({
                   <Disclosure summary={t("requirements")}>
                     <JsonView value={task.requirements} />
                   </Disclosure>
-                  <ArtifactList
-                    artifacts={(taskSnapshot.data?.artifacts ?? []).filter(
-                      (artifact) => artifact.task_id === task.id,
-                    )}
+                  <TaskGoal
+                    task={task}
+                    editable={
+                      data.access.kind === "subject" &&
+                      data.access.subject === task.created_by
+                    }
+                    submit={submit}
                   />
                 </>
               ) : (
@@ -737,6 +769,13 @@ function RunPanel({
           {run.error}
         </p>
       )}
+      {query.data?.pages[0].memory_notice_received && (
+        <Hint role="status">
+          {locale === "ja-JP"
+            ? "メモリの削除通知を受け取りました"
+            : "Received a memory deletion notice"}
+        </Hint>
+      )}
       <OutageWait run={run} />
       <DegradedContext run={run} />
       {/* The server denies subjects the stream of a foreign-home run. */}
@@ -789,11 +828,8 @@ function RunPanel({
                   if (!uploaded) {
                     setUploading(true);
                     uploaded = (
-                      await channelAttachmentUpload(run.thread_id, entry.file, {
-                        filename: entry.file.name,
-                        media_type:
-                          entry.file.type || "application/octet-stream",
-                        idempotency_key: entry.key,
+                      await channelAttachmentUpload(run.thread_id, {
+                        upload_id: await uploadFile(entry.file),
                       })
                     ).id;
                     setFiles((current) =>

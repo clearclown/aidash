@@ -179,14 +179,11 @@ impl DispatchPreparation for Preparation {
 }
 struct Visibility {
 	state: Arc<Mutex<State>>,
-	held: bool,
 }
 impl Drop for Visibility {
 	fn drop(&mut self) {
 		let mut state = self.state.lock().unwrap();
-		if self.held {
-			state.visibility -= 1;
-		}
+		state.visibility -= 1;
 		state.calls.push("visibility_drop".into());
 	}
 }
@@ -208,12 +205,6 @@ impl DispatchVisibility for Visibility {
 	async fn pending(&mut self) -> Result<Vec<Uuid>> {
 		point(&self.state, "pending").await?;
 		Ok(self.state.lock().unwrap().pending.clone())
-	}
-	async fn suspend(&mut self) -> Result<()> {
-		point(&self.state, "suspend").await?;
-		self.state.lock().unwrap().visibility -= 1;
-		self.held = false;
-		Ok(())
 	}
 }
 #[async_trait]
@@ -256,10 +247,10 @@ impl GenerationDispatchRepository for Repository {
 		self.0.lock().unwrap().visibility += 1;
 		Ok(Box::new(Visibility {
 			state: self.0.clone(),
-			held: true,
 		}))
 	}
 	async fn mark_peer_finalized(&self, _: Uuid) -> Result<()> {
+		assert_eq!(self.0.lock().unwrap().visibility, 0);
 		point(&self.0, "acknowledge").await?;
 		self.0
 			.lock()
@@ -278,7 +269,7 @@ impl GenerationDispatchSettlement for Repository {
 			let data = self.0.lock().unwrap();
 			assert_eq!(
 				data.visibility, 1,
-				"local refund remains visibility-protected"
+				"local refund requires a Visibility Epoch"
 			);
 			assert_eq!(data.record.as_ref().unwrap().usage, json!(usage));
 			assert_eq!(
@@ -294,7 +285,7 @@ impl GenerationDispatchSettlement for Repository {
 			let data = self.0.lock().unwrap();
 			assert_eq!(
 				data.visibility, 0,
-				"peer I/O cannot retain local visibility"
+				"peer I/O starts after the Visibility Epoch ends"
 			);
 			let record = data.record.as_ref().unwrap();
 			assert_eq!(record.peer_node, node);
@@ -542,10 +533,9 @@ async fn finalization_persists_exact_transition_before_either_refund(
 			"begin_visibility",
 			"terminal_record",
 			"local",
-			"suspend",
+			"visibility_drop",
 			"peer",
-			"acknowledge",
-			"visibility_drop"
+			"acknowledge"
 		]
 	);
 	assert!(data.record.as_ref().unwrap().peer_finalized);
@@ -655,9 +645,8 @@ async fn local_failure_still_delivers_peer_decision_but_never_acknowledges(
 			"begin_visibility",
 			"terminal_record",
 			"local",
-			"suspend",
-			"peer",
-			"visibility_drop"
+			"visibility_drop",
+			"peer"
 		]
 	);
 	assert!(
@@ -703,7 +692,6 @@ async fn provider_contract_failure_is_durable_and_acknowledged_but_still_returne
 }
 
 #[rstest]
-#[case("suspend")]
 #[case("peer")]
 #[case("acknowledge")]
 #[tokio::test]
@@ -729,7 +717,6 @@ async fn delivery_failure_retains_pending_outbox(
 
 #[rstest]
 #[case("local")]
-#[case("suspend")]
 #[case("peer")]
 #[tokio::test]
 async fn cancelled_delivery_releases_visibility_without_acknowledging(
@@ -799,7 +786,6 @@ async fn acknowledged_peer_is_skipped_but_local_settlement_is_retried(
 			"begin_visibility",
 			"terminal_record",
 			"local",
-			"suspend",
 			"visibility_drop"
 		]
 	);
@@ -807,7 +793,7 @@ async fn acknowledged_peer_is_skipped_but_local_settlement_is_retried(
 
 #[rstest]
 #[tokio::test]
-async fn recovery_suspends_scan_lease_and_continues_after_failed_delivery(
+async fn recovery_scans_pending_attempts_and_continues_after_failed_delivery(
 	repository: Repository,
 	input: Input,
 ) {
@@ -821,7 +807,12 @@ async fn recovery_suspends_scan_lease_and_continues_after_failed_delivery(
 	let data = repository.0.lock().unwrap();
 	assert_eq!(
 		&data.calls[..4],
-		["begin_visibility", "abort_stale", "pending", "suspend"]
+		[
+			"begin_visibility",
+			"abort_stale",
+			"pending",
+			"visibility_drop"
+		]
 	);
 	assert_eq!(data.calls.iter().filter(|name| *name == "peer").count(), 2);
 	assert_eq!(data.visibility, 0);
@@ -831,7 +822,6 @@ async fn recovery_suspends_scan_lease_and_continues_after_failed_delivery(
 #[rstest]
 #[case("abort_stale")]
 #[case("pending")]
-#[case("suspend")]
 #[tokio::test]
 async fn recovery_scan_failure_propagates_and_releases_visibility(
 	repository: Repository,

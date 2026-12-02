@@ -77,7 +77,7 @@ export const defaults = [
   "task_create",
   "task_delegate",
   "agent_discover",
-  "artifact_publish",
+  "deliverable_note",
   "workspace_message",
   "memory_mutate",
   "memory_recall",
@@ -156,12 +156,9 @@ export function AgentBindings({
   const ja = locale === "ja-JP";
   const [target, setTarget] = useState("");
   const origin = node;
-  const available = entries.filter(
-    (e) =>
-      ["tool", "bundle", "skill", "memory", "source", "decider"].includes(
-        e.kind,
-      ) &&
-      (e.kind !== "decider" || e.config?.hook === "context_selection"),
+  // Memory and approval judging are built in; an Agent cannot bind them.
+  const available = entries.filter((e) =>
+    ["tool", "bundle", "skill", "source"].includes(e.kind),
   );
   const labels = disambiguateLabels(
     available,

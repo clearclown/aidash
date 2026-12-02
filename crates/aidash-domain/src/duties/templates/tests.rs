@@ -18,9 +18,11 @@ fn script(source: &str) -> Script {
 
 fn definition() -> Definition {
 	Definition {
+		task_model: None,
 		title: "  GitHub CI duty ".into(),
 		mission: "Fix failing CI runs on main.\nKeep the build green.".into(),
 		procedure: "1. Read the failed job.\n2. Open a pull request.".into(),
+		goal: None,
 		agent: EntityRef {
 			id: "ci-fixer".into(),
 			version: "1.2.0".into(),
@@ -230,7 +232,7 @@ fn an_installed_template_is_a_duty_with_its_time_trigger_and_the_chosen_agent() 
 		version: "3.0.0".into(),
 	};
 	// Act
-	let duty = template.definition(agent.clone());
+	let duty = template.definition(agent.clone(), None);
 	// Assert: the work and the time trigger as given, the defaults of a new Duty.
 	assert!(duty.validate(now()).is_ok());
 	assert_eq!(duty.title, "GitHub CI duty");
@@ -345,10 +347,13 @@ fn an_update_changes_the_work_and_keeps_the_requesters_choices() {
 	let mut next = template();
 	next.mission = "Fix CI and report it.".into();
 	next.watcher = None;
-	let installed = template().definition(EntityRef {
-		id: "local-fixer".into(),
-		version: "3.0.0".into(),
-	});
+	let installed = template().definition(
+		EntityRef {
+			id: "local-fixer".into(),
+			version: "3.0.0".into(),
+		},
+		None,
+	);
 	// Act
 	let (updated, retimed) = next.update_patch().apply(&installed);
 	// Assert

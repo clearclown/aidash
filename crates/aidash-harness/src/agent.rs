@@ -58,6 +58,7 @@ struct BatchStep<'a> {
 
 mod connections;
 mod context_sources;
+mod handover;
 use context_sources::{collect_data_phase, read_planned_source};
 
 pub struct Executor<'a> {
@@ -99,6 +100,7 @@ impl<'a> Executor<'a> {
 				Err(Error::AuthorityRefused(refusal))
 			}
 			// A swallowed denial could leave a note behind; never read it here.
+			Err(Error::TaskModel(reason)) => Ok(json!({"error": reason})),
 			Err(Error::NotFound(message)) => {
 				tracing::info!(run_id = %run.id, tool = tool.name, %message, "tool call found nothing");
 				Ok(json!({"error":format!(
@@ -149,6 +151,14 @@ impl<'a> Executor<'a> {
 			) => {
 				tracing::info!(run_id = %run.id, tool = tool.name, %message, "tool call refused");
 				return Ok(Err(message));
+			}
+			// Arguments that do not deserialize are the model's to fix, not a
+			// reason to fail the Run (#1155 live check: a path given as a file id).
+			Err(Error::Json(error)) => {
+				tracing::info!(run_id = %run.id, tool = tool.name, %error, "tool input unreadable");
+				return Ok(Err(format!(
+					"The tool input could not be read: {error}. Correct the arguments to match the tool's schema and call it again."
+				)));
 			}
 			Err(Error::AuthorityRefused(refusal)) => *refusal,
 			Err(Error::Forbidden | Error::Unauthorized) => match note {
@@ -661,7 +671,6 @@ impl<'a> Executor<'a> {
 		store: &dyn ExecutionStore,
 		run: &mut Run,
 		token: Uuid,
-		agent: &ExecutionAgent,
 		decision: unassigned::ChildrenDecision,
 		answer: Answer<'_>,
 	) -> Result<()> {
@@ -755,13 +764,7 @@ impl<'a> Executor<'a> {
 				}));
 			}
 		}
-		// A person-created Unassigned Task needs a further model turn after the
-		// person answers. At the limit, keep the last step for that turn.
-		if !matches!(&decision, Decision::AskAboutUnassigned(_))
-			|| run.step.saturating_add(1) < agent.max_steps
-		{
-			run.step += 1;
-		}
+		run.step += 1;
 		store.save_run(run, token, "execution.waiting").await?;
 		Ok(())
 	}
@@ -890,7 +893,7 @@ impl<'a> Executor<'a> {
 				&entry,
 			)?),
 		};
-		let model_cfg: ModelConfig = ModelConfig::from_stored(entry.config)?;
+		let model_cfg = run_model_config(run, entry.config)?;
 		let summary_window = model_cfg.context_window;
 		let max_tokens = max_tokens
 			.min(summary.max_tokens)
@@ -926,7 +929,9 @@ impl<'a> Executor<'a> {
 			summary_model.max_output_tokens = Some(request.max_output_tokens);
 			request
 		} else {
-			summary_model.reasoning_effort = Some(aidash_domain::model::ReasoningEffort::None);
+			summary_model.reasoning_effort = Some(
+				task_reasoning_effort(run).unwrap_or(aidash_domain::model::ReasoningEffort::None),
+			);
 			summary_model.max_output_tokens = Some(max_tokens);
 			loop {
 				if let Some(last) = plan.absorbed.last() {
@@ -1104,7 +1109,7 @@ impl<'a> Executor<'a> {
 			}
 			return blocked;
 		}
-		// Like inference, release visibility and authorization locks during I/O.
+		// Release the authority transaction and pause visibility checks during provider I/O.
 		if let Some(guard) = guard {
 			guard.suspend().await?;
 		}
@@ -1394,7 +1399,7 @@ impl<'a> Executor<'a> {
 		if !declares_plugins || run.context.plugin_tools.is_some() {
 			return Ok(());
 		}
-		// Like inference, release visibility and authorization locks during I/O.
+		// Release the authority transaction and pause visibility checks during plugin discovery.
 		if let Some(guard) = guard {
 			guard.suspend().await?;
 		}
@@ -1550,7 +1555,6 @@ impl<'a> Executor<'a> {
 					TaskScript::Gone => return Err(duty_script::gone()),
 					TaskScript::Model => {}
 				}
-				self.record_start_content(run, &agent).await?;
 				if !run.context.history.iter().any(|entry| {
 					matches!(entry.event, context::ContextEvent::MemoryRecall { .. })
 				}) {
@@ -1594,14 +1598,11 @@ impl<'a> Executor<'a> {
 				if let Some(guard) = guard {
 					guard.inference().await?;
 				}
-				if run.step >= agent.max_steps {
-					return Err(Error::Invalid("agent max_steps exceeded".into()));
-				}
 				let model_entry = self
 					.environment
 					.catalog().get_for_run(&*run, &agent.model.id, &agent.model.version)
 					.await?;
-				let model_cfg: ModelConfig = ModelConfig::from_stored(model_entry.config)?;
+				let model_cfg = run_model_config(run,model_entry.config)?;
 				// Registration enforces the same pairing; never drop an opt-in
 				// silently or send breakpoints to another route (ADR 0019).
 				model_cfg.require_prompt_cache(agent.prompt_cache)?;
@@ -1638,15 +1639,14 @@ impl<'a> Executor<'a> {
 						run.context.estimate.snapshot = Some(snapshot);
 						snapshot
 					}
-					None if model_cfg.request_estimator() != RequestEstimator::Bytes
-						&& !run.context.estimate.demoted =>
+					None if !run.context.estimate.demoted =>
 					{
 						let samples = store
 							.calibration_samples(&model_cfg.model_id)
 							.await?;
 						let snapshot = EstimateSnapshot::choose(
 							run.step,
-							model_cfg.request_estimator(),
+							RequestEstimator::Calibrated,
 							false,
 							&samples,
 						);
@@ -1752,6 +1752,7 @@ impl<'a> Executor<'a> {
 					}
 				}
 				// Appended after the composed text so the slot ranges above stay valid.
+				append_thread_language(&mut instructions, &task.description);
 				if let Some(pinned) = &run.context.plugin_tools {
 					let resources: std::collections::BTreeSet<_> = pinned
 						.findings
@@ -1800,6 +1801,13 @@ impl<'a> Executor<'a> {
 					source_frame,
 				)
 				.await?;
+				let notices = self.environment.memory_deletion_notices(run).await?;
+				if !notices.is_empty() {
+					for notice in notices {
+						run.context.push(ContextEvent::MemoryDeletionNotice { notice });
+					}
+					store.checkpoint_memory_notices(run, token).await?;
+				}
 				let mut context = run.context.clone();
 				for entry in &mut context.history {
 					if let context::ContextEvent::MemoryRecall {
@@ -1953,15 +1961,18 @@ impl<'a> Executor<'a> {
 				{
 					push_turn_paragraph(AUTO_MODE_INSTRUCTION);
 				}
-				// A Native step state is recorded whenever it changes (#942), so it
-				// carries no step counter; a notice at 80 % and 90 % of the
-				// limit replaces it.
-				let mut agent_state = json!({"phase":run.phase()});
-				if let Some(notice) = aidash_domain::projection::native::step_limit_notice(run.step, agent.max_steps) {
-					agent_state["step_limit"] = json!(notice);
-				}
+				let agent_state = json!({"phase":run.phase()});
 				let mut pinned = json!({"identity":{"node_id":self.environment.node_id(),"agent_id":run.agent_id,"agent_version":run.agent_version},"task":task,"agent_state":agent_state});
                 pinned.as_object_mut().expect("request snapshot").extend(snapshot_sources);
+				if pinned.get("thread").is_none()
+					&& inputs.iter().any(|input| {
+						input.idempotency_key.starts_with(aidash_domain::run_input::THREAD_CONTINUATION_PREFIX)
+					})
+				{
+					pinned["thread"] = home
+						.step_observation(0, aidash_domain::context::observation::DEFAULT_LIMIT)
+						.await?;
+				}
 				if let Some(deferred_read) = &thinking.deferred_thread_read {
 					pinned["deferred_thread_read"] = json!(deferred_read);
 				}
@@ -1983,7 +1994,9 @@ impl<'a> Executor<'a> {
 				let mut new_messages = Vec::new();
 				for (position, (index, _)) in page.entries.iter().enumerate() {
 					let input = &inputs[*index];
-					if input.seq > context.media_inferred_seq {
+					// Thread attachments are available through Thread reads and
+					// explicit media selection, as with any other channel post.
+					if input.seq > context.media_inferred_seq && !input.is_channel_message() {
 						let id = input.message_id.ok_or_else(|| {
 							Error::External("run message home delivery is pending".into())
 						})?;
@@ -2342,6 +2355,7 @@ impl<'a> Executor<'a> {
 					.map_err(|_| unreducible(guard))?;
 				let source_delivery = fit_source_delivery(&context,&pinned,&request,&source_instruction_slots,guard.is_some_and(|authority|authority.is_remote()) || run.context.binding_snapshot.as_ref().is_some_and(|snapshot|snapshot.remote))?;
                 let source_request_digest=aidash_domain::registry::rules::digest(&serde_json::to_value(&request)?);
+                let goal_transcript = Box::new(request.context.clone());
                 let provider_tools_enabled = !request.provider_tools.is_empty();
 				let request_estimate = request.request_estimate();
 				let request_tokens = request_estimate.tokens as usize;
@@ -2385,8 +2399,8 @@ impl<'a> Executor<'a> {
 					)
 					.await?;
 				// Race only inference, not replay-unsafe tools or durable transitions.
-				// Release node-wide visibility and authorization row locks while the
-				// provider waits; both boundaries are reacquired before accepting output.
+				// Release the authority transaction and pause visibility checks during inference.
+				// Recheck the Visibility Epoch and authority before accepting output.
 				if let Some(guard) = guard {
 					guard.suspend().await?;
 				}
@@ -2643,6 +2657,11 @@ impl<'a> Executor<'a> {
 				}
 				// Keys of an older response can never match the new one's.
 				run.recovery.declined_calls.clear();
+				context.goal_transcript = result.tool_calls.is_empty().then_some(goal_transcript);
+				if !result.tool_calls.is_empty() || !result.provider_activity.is_empty() {
+					context.goal_judging.consecutive_not_yet = 0;
+				}
+				run.context = context;
 				run.state = RunState::ToolCall(Box::new(ToolCallState {
 wait_result: None,
 connection: None,
@@ -2745,6 +2764,24 @@ connection: None,
 					run.state = RunState::Thinking(next_pending);
 					store.save_run(run, token, "execution.message_received").await?;
 					return Ok(());
+				}
+				if run.state.tool()?.finalizing
+					&& let Some(completion) = run.context.final_completion.clone()
+				{
+					let abandon = run.state.tool()?.abandoning.iter().map(|task| task.id).collect::<Vec<_>>();
+					match home.complete(&run.completion_key(), &completion, &abandon).await {
+						Ok(message) => {
+							let impossible = message.verdict.is_some_and(|judgment| judgment.verdict == aidash_domain::goal::Verdict::Impossible);
+							run.state = if impossible { RunState::Failed(TerminalState {}) } else { RunState::Completed(TerminalState {}) };
+							run.context.goal_transcript = None;
+							return store.save_run(run, token, if impossible {"execution.failed"} else { "execution.completed" }).await;
+						}
+						Err(Error::Conflict(_)) | Err(Error::Domain(aidash_domain::Error::Conflict(_))) => {
+							run.state.tool_mut()?.finalizing = false;
+							run.context.final_completion = None;
+						}
+						Err(error) => return Err(error),
+					}
 				}
 				let mut result = run.state.tool()?.response.clone();
 				if run.state.tool()?.deferred_human_media {
@@ -2964,11 +3001,9 @@ connection: None,
 							return Ok(());
 						}
 						let children = home.child_summary(run.task_id).await?;
-						let no_step_left = run.step.saturating_add(1) >= agent.max_steps;
 						let decision = unassigned::decide_children(
 							&children,
 							&told_tasks(run),
-							no_step_left,
 						);
 						// Tasks to abandon as the parent completes; the final answer
 						// below carries them to `complete`.
@@ -2987,7 +3022,6 @@ connection: None,
 									store,
 									run,
 									token,
-									&agent,
 									held,
 									answer,
 								)
@@ -2995,28 +3029,44 @@ connection: None,
 								return Ok(());
 							}
 						};
-						// The Completion Gate: current Verification Evidence for the
-						// exact mounted content, or no applicable Check (#112).
-						if let completion::Gate::Saved = self
-							.completion_gate(run, token, &agent, home.as_ref(), guard)
-							.await?
-						{
+						// Read the attachment list before paying for a Goal judgment: an
+						// invalid list goes back to the model once as a correction, and a
+						// repeat of the same mistake fails as before.
+						let answer = match aidash_domain::deliverable::Answer::parse(&result.text) {
+							Ok(answer) => answer,
+							Err(error) => {
+								let instruction = format!(
+									"The final answer was not published: {error}. Answer again with a valid attachment list."
+								);
+								let repeated = matches!(
+									run.context.events().next_back(),
+									Some(ContextEvent::GoalFeedback { instruction: last }) if *last == instruction
+								);
+								if repeated {
+									return Err(error.into());
+								}
+								record_model_turn(run, &result.text, &[])?;
+								run.context.push(ContextEvent::GoalFeedback { instruction });
+								run.step += 1;
+								run.state = RunState::Thinking(ThinkingState::default());
+								store.save_run(run, token, "execution.answer_invalid").await?;
+								return Ok(());
+							}
+						};
+						let judged_goal = home.task().await?.goal;
+						let Some(verdict) = Box::pin(self.judge_goal(run, token, &agent, home.as_ref(), visibility, &result.text)).await? else {
 							return Ok(());
-						}
+						};
 						// What people and coordinating Agents read says what was
 						// abandoned. The Model Turn keeps the model's own words.
 						let published = unassigned::completion_answer(
-							&result.text, &run.recovery.early_abandoned_tasks, &abandoning,
+							&answer.text, &run.recovery.early_abandoned_tasks, &abandoning,
 						);
-						let artifact = ArtifactInput {
-							kind: "text".into(),
-							name: result_artifact_name(&home.task().await?.title),
-							content: json!(published),
-						};
+						let key = run.completion_key();
+						let mut completion = aidash_domain::deliverable::Completion::new(run.task_id, &key, published, verdict);
+						self.environment.collect_deliverable(run, &mut completion, &answer.attachments).await?;
+						let impossible = completion.verdict.as_ref().is_some_and(|verdict| verdict.verdict == aidash_domain::goal::Verdict::Impossible);
 						if let Some(guard) = guard {
-							guard
-								.action("artifact.create", "artifact", run.task_id)
-								.await?;
 							guard.action("task.complete", "task", run.task_id).await?;
 							// A Run on another Node cannot name a Task but its own;
 							// its Home checks `task.abandon` for the chain instead.
@@ -3029,8 +3079,8 @@ connection: None,
 						// The completion's outcome is saved with it: a cancel after this
 						// point settles exactly these abandonments.
 						run.state.tool_mut()?.abandoning = abandoning.clone();
+						run.context.final_completion = Some(Box::new(completion.clone()));
 						if !store.begin_final_completion(run, token).await? {
-							run.context.completion.basis = None;
 							run.state = RunState::Thinking(ThinkingState::default());
 
 							store.save_run(run, token, "execution.message_received").await?;
@@ -3042,33 +3092,32 @@ connection: None,
 							&result.text,
 							&result.tool_calls,
 						)?;
-						self.publish_model_text(home.as_ref(), guard, run, token, &published)
-							.await?;
 						let abandon_ids: Vec<Uuid> = abandoning.iter().map(|task| task.id).collect();
 						if let Err(error) = home
-							.complete(&format!("{}:complete", run.id), &artifact, &abandon_ids)
+							.complete(&key, &completion, &abandon_ids)
 							.await
 						{
 							if matches!(error, Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))) {
-								// A child created or handed over since the check: the
+								if home.task().await?.goal != judged_goal {
+                                    return self.restart_after_goal_edit(run, token).await;
+                                }
+                                // A child created or handed over since the check: the
 								// same rules apply to what is there now.
 								let children = home.child_summary(run.task_id).await?;
 								let decision = unassigned::decide_children(
 									&children,
 									&told_tasks(run),
-									run.step.saturating_add(1) >= agent.max_steps,
 								);
 								if !matches!(
 									decision,
 									unassigned::ChildrenDecision::Finish
 										| unassigned::ChildrenDecision::FinishAbandoning(_)
 								) {
-									run.context.completion.basis = None;
 									// The answer was published above and is in the Model Turn.
 									let answer = Answer {
 										text: &result.text,
 										calls: &result.tool_calls,
-										delivered: true,
+										delivered: false,
 									};
 									self.hold_for_children(
 										home.as_ref(),
@@ -3076,7 +3125,6 @@ connection: None,
 										store,
 										run,
 										token,
-										&agent,
 										decision,
 										answer,
 									)
@@ -3086,9 +3134,15 @@ connection: None,
 							}
 							return Err(error);
 						}
-						run.state = RunState::Completed(TerminalState {});
-
-						store.save_run(run, token, "execution.completed").await?;
+						let event = if impossible {
+							run.state = RunState::Failed(TerminalState {});
+							"execution.failed"
+						} else {
+							run.state = RunState::Completed(TerminalState {});
+							"execution.completed"
+						};
+						run.context.goal_transcript = None;
+						store.save_run(run, token, event).await?;
 					} else {
 						run.step += 1;
 						let mut next = run.state.tool()?.deferred_reads.clone();
@@ -3458,29 +3512,9 @@ connection: None,
 				} else if let Some(output) = prepared_result {
 					output
 				} else {
-					// Authority Changes enter without the Run's policy locks. A Scratch
-					// Space file call keeps them through Binding admission and releases
-					// them at the tool's Runner boundary.
-					let runner_file = pod_file_call(run, &contract.identity, &call.arguments);
-					if let Some(guard) = guard {
-						if contract.behavior.authority_change {
-							guard.suspend().await?;
-						}
-						if contract.behavior.authority_change || runner_file {
-							visibility.suspend().await?;
-						}
-					}
-					let (invoked, note) = refusal_note::scoped(tool.invoke(run, call.arguments.clone(), &key)).await;
-					if (contract.behavior.authority_change || runner_file) && let Some(guard) = guard {
-						// The file tool reacquired authority to settle. Release it before
-						// the visibility gate so a waiting Authority Change can proceed.
-						if runner_file {
-							guard.suspend().await?;
-						}
-						let resumed = visibility.resume().await;
-						guard.resume().await?;
-						resumed?;
-					}
+					let (invoked, note) = invoke_sequential(
+						tool.as_ref(), run, call, &key, &contract, guard, visibility,
+					).await?;
 					match invoked {
                         Ok(output) => {
                             if contract.behavior.tenant_tool_call() {
@@ -3493,29 +3527,18 @@ connection: None,
 					}
 				};
 				let mut selection = contract.behavior.model_media_selection(&call.arguments, &output);
-				if matches!(selection, Some(aidash_domain::media::ModelMedia::WorkingImage(_))) {
+				if matches!(selection, Some(aidash_domain::media::ModelMedia::ScratchImage(_))) {
 					let entry = self.environment.catalog()
 						.get_for_run(&*run, &agent.model.id, &agent.model.version).await?;
-					let model: ModelConfig = ModelConfig::from_stored(entry.config)?;
+					let model = run_model_config(run,entry.config)?;
 					if !selection.as_ref().expect("image selection").supported_by(&model.modalities) {
 						selection = None;
 					}
 				}
 				if let Some(selection) = selection {
+					// No count is checked beforehand (#1168 decision 12).
 					let mut selected = run.state.tool()?.selected_media.clone();
 					let deferred_count = run.state.tool()?.deferred_selected_media.len();
-					if selected.len() + deferred_count >= 8 {
-						return self
-							.tool_invocation_error(
-								run,
-								token,
-								call,
-								cursor,
-								unfinished_key,
-								"model media input exceeds count limit".into(),
-							)
-							.await;
-					}
 					selected.push(selection);
 					let mut selections = run.state.tool()?.deferred_selected_media.clone();
 					selections.extend(selected.iter().cloned());
@@ -3536,7 +3559,7 @@ connection: None,
 					// References. A withdrawn Source still stops the Run.
 					let headroom = self.environment.run_request_headroom(run).await?;
 					let model_entry = self.environment.catalog().get_for_run(&*run, &agent.model.id, &agent.model.version).await?;
-					let model: ModelConfig = ModelConfig::from_stored(model_entry.config)?;
+					let model = run_model_config(run,model_entry.config)?;
 					if let Some(adjusted) = aidash_application::execution::media::route_selected_renditions(&model, &selections, &parts)
 						&& adjusted != selections {
 						parts = tool_step!(*call, Box::pin(guard.model_media(&adjusted)), unfinished_key);
@@ -3672,16 +3695,22 @@ connection: None,
 				match framework {
 					FrameworkResult::Human(request_id) => {
 						// Only a model's question of a person on this Node has an
-						// Answer Deadline; the person's settings are read now.
-						let seconds = match guard {
-							Some(guard) if home.local() => guard.answer_deadline(run).await?,
-							_ => None,
+						// Answer Deadline; the person's settings are read now. A Browser
+						// Handover waits as long as its tool announced, whatever they say.
+						let answer_by = match handover::answer_by(&output) {
+							Some(answer_by) => Some(answer_by),
+							None => {
+								let seconds = match guard {
+									Some(guard) if home.local() => guard.answer_deadline(run).await?,
+									_ => None,
+								};
+								seconds.map(|seconds| chrono::Utc::now() + chrono::Duration::seconds(seconds))
+							}
 						};
 						run.step += 1;
 						run.state = RunState::Waiting(Box::new(WaitingState::Human {
 							request_id,
-							answer_by: seconds
-								.map(|seconds| chrono::Utc::now() + chrono::Duration::seconds(seconds)),
+							answer_by,
 							resume: ResumeState::Thinking(ThinkingState::default()),
 						}));
 					}
@@ -3702,16 +3731,7 @@ connection: None,
 			RunState::Waiting(waiting) => {
 				let mut waiting = *waiting;
 				let outage_resume = matches!(waiting, WaitingState::Outage { .. });
-				// A newer input ends a Completion Review without an answer: the
-				// candidate under review is stale.
-				let superseded = match waiting.request_id() {
-					Some(id) if completion::review_superseded(store, run, id).await? => {
-						completion::supersede_review(run, home.as_ref(), id).await?;
-						true
-					}
-					_ => false,
-				};
-				if let Some(id) = waiting.request_id().filter(|_| !superseded) {
+				if let Some(id) = waiting.request_id() {
 					if let Some(guard) = guard {
 						guard.human_read(id).await?;
 					}
@@ -3737,6 +3757,8 @@ connection: None,
                                 Err(Error::Conflict(_)) => home.human_request_by_id(id).await?,
                                 result => result?,
                             }
+                        } else if handover::is_handover(&h.kind) {
+                            handover::close_at_deadline(home.as_ref(), id).await?
                         } else { answer_at_deadline(home.as_ref(), id).await? };
 					}
 					let response = h.response.ok_or_else(||Error::Conflict("human request has not been answered".into()))?;
@@ -3786,16 +3808,23 @@ connection: None,
 						_ => {}
 					}
                     let connection_answered = self.connection_answer(run, &mut waiting, id, &response, guard, visibility).await?;
-					completion::answer_review(run, id, Some(&response));
 					// MCP form data is disclosed to its server, not to the model.
 					if !connection_answered && h.kind != "MCP_ELICITATION"
 						&& !matches!(waiting, WaitingState::Reconciliation { .. })
 					{
-						run.context.push(ContextEvent::Human {
-							request: h.prompt,
-							request_kind: h.kind,
-							response: answer_for_model(response),
-						});
+						// A Browser Handover's prompt holds the screen's routing token, which
+						// the model never reads.
+						let (request, response) = if handover::is_handover(&h.kind) {
+							handover::model_view(&h.prompt, &response)
+						} else {
+							(
+								h.prompt.clone(),
+								if h.kind == aidash_domain::setting_requests::KIND && response == answer_deadline_response() {
+									serde_json::from_str::<aidash_domain::setting_requests::Form>(&h.prompt)?.outcome("unanswered")
+								} else { answer_for_model(response) },
+							)
+						};
+						run.context.push(ContextEvent::Human { response, request, request_kind: h.kind });
 					}
 				}
 				run.state = match waiting {
@@ -3825,7 +3854,7 @@ connection: None,
 							if children.is_none() { children = Some(home.child_summary(run.task_id).await?); }
 							if let Some(summary) = &children
 								&& matches!(
-									unassigned::decide_children(summary, &told_tasks(run), false),
+									unassigned::decide_children(summary, &told_tasks(run)),
 									unassigned::ChildrenDecision::Wait
 								)
 							{
@@ -4392,10 +4421,52 @@ fn remote_budget(guard: Option<&dyn ExecutionAuthority>, error: Error) -> Error 
 	}
 }
 
+/// A bound Authority Change needs the Run's lease to validate and narrow
+/// the call. Dispatch then needs that lease released to change policy.
+async fn invoke_sequential(
+	tool: &dyn ExecutionTool,
+	run: &Run,
+	call: &aidash_domain::provider::ToolCall,
+	key: &str,
+	contract: &aidash_domain::tool::ToolContract,
+	guard: Option<&dyn ExecutionAuthority>,
+	visibility: &mut dyn ExecutionVisibility,
+) -> Result<(Result<Value>, Option<RefusalNote>)> {
+	let invoke = || refusal_note::scoped(tool.invoke(run, call.arguments.clone(), key));
+	let Some(guard) = guard else {
+		return Ok(invoke().await);
+	};
+	let outcome = if contract.behavior.authority_change {
+		let (admitted, note) = refusal_note::scoped(tool.admit(run, call.arguments.clone())).await;
+		let admitted = match admitted {
+			Ok(input) => input,
+			Err(error) => return Ok((Err(error), note)),
+		};
+		guard.suspend().await?;
+		visibility.suspend().await?;
+		refusal_note::scoped(tool.dispatch(run, admitted, key)).await
+	} else if pod_file_call(run, &contract.identity, &call.arguments) {
+		// The file tool releases authority at its Runner boundary and
+		// reacquires it to settle. Drop it before retaking visibility.
+		visibility.suspend().await?;
+		let outcome = invoke().await;
+		guard.suspend().await?;
+		outcome
+	} else {
+		return Ok(invoke().await);
+	};
+	let resumed = visibility.resume().await;
+	guard.resume().await?;
+	resumed?;
+	Ok(outcome)
+}
+
 fn pod_file_call(run: &Run, identity: &ToolIdentity, input: &Value) -> bool {
 	use aidash_domain::tool::{concurrency, providers::core_provider};
-	let uses_runner =
-		|operation| operation == "attachment_copy" || concurrency::pod_file_call(operation, input);
+	let uses_runner = |operation| {
+		matches!(operation, "attachment_copy" | "drive_copy")
+			|| concurrency::pod_file_call(operation, input)
+	};
 	match identity {
 		ToolIdentity::Builtin(name) => name.strip_prefix("builtin:").is_some_and(uses_runner),
 		ToolIdentity::Descriptor(identity) => run
@@ -4723,7 +4794,7 @@ fn settled_usage(result: &Result<provider::ModelResponse>) -> Option<&provider::
 }
 /// Whether the Summary Stage may absorb `event`. A message read is tracked
 /// and rechecked by its target. Other thread records, and observation
-/// pages that preview tasks, artifacts, events and messages together, are
+/// pages that preview tasks, events and messages together, are
 /// visible record by record, which a summary cannot recheck.
 fn summarizable(event: &ContextEvent, tools: &Tools) -> bool {
 	let ContextEvent::Tool { call, .. } = event else {
@@ -4781,7 +4852,9 @@ fn continuation_dependencies(
 	for entry in &rendered {
 		match &entry.event {
 			ContextEvent::Tool { .. } if !summarizable(&entry.event, tools) => return None,
-			ContextEvent::MemoryRecall { .. } => return None,
+			ContextEvent::MemoryRecall { .. } | ContextEvent::MemoryDeletionNotice { .. } => {
+				return None;
+			}
 			ContextEvent::ModelMediaObservation {
 				through_seq: Some(through_seq),
 				..
@@ -4860,6 +4933,20 @@ fn thread_tool_names(
 		("workspace_read", "workspace_observe")
 	} else {
 		("thread_read", "thread_observe")
+	}
+}
+
+/// Set the reply language before the provider can emit its first progress text.
+fn append_thread_language(instructions: &mut String, task: &str) {
+	// Inspect a bounded prefix of the authorized Task description. Short or
+	// ambiguous text leaves language selection to the model.
+	let end = task.char_indices().nth(4096).map_or(task.len(), |(i, _)| i);
+	let detected = whatlang::detect(&task[..end]).filter(whatlang::Info::is_reliable);
+	instructions.push_str("\n\n# Thread language\n\nFollow explicit reply-language instructions. Otherwise use the requesting person's language for every message they see, including the first progress update, questions, and the final reply.");
+	if let Some(info) = detected {
+		instructions.push_str("\nDetected Task language: ");
+		instructions.push_str(info.lang().eng_name());
+		instructions.push('.');
 	}
 }
 
@@ -5062,4 +5149,21 @@ pub(crate) fn cited_versions(record: &serde_json::Value) -> Vec<String> {
 				.collect()
 		})
 		.unwrap_or_default()
+}
+
+fn task_reasoning_effort(run: &Run) -> Option<aidash_domain::model::ReasoningEffort> {
+	run.context
+		.binding_snapshot
+		.as_deref()?
+		.task_model
+		.as_ref()?
+		.reasoning_effort
+}
+
+fn run_model_config(run: &Run, config: serde_json::Value) -> Result<ModelConfig> {
+	let mut model = ModelConfig::from_stored(config)?;
+	if let Some(effort) = task_reasoning_effort(run) {
+		model.reasoning_effort = Some(effort);
+	}
+	Ok(model)
 }

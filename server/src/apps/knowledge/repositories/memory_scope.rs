@@ -606,9 +606,15 @@ impl MemoryScope for Scope<'_, '_> {
 		limit: usize,
 		allowance: Allowance,
 	) -> aidash_application::Result<Option<Produced<Vec<Uuid>>>> {
-		self.thread_search(bank, text, allowed, limit, allowance)
-			.await
-			.map_err(Into::into)
+		let result = self
+			.thread_search(bank, text, allowed, limit, allowance)
+			.await;
+		if matches!(&result, Ok(None) | Err(_)) {
+			// A required call reached after fallback must replay that choice,
+			// including when the embedding settled before the vector failure.
+			self.models.record_thread_index_fallback();
+		}
+		result.map_err(Into::into)
 	}
 	async fn keyword(
 		&mut self,
@@ -657,6 +663,7 @@ impl MemoryScope for Scope<'_, '_> {
 				));
 			}
 			units::unexpired(self.lease, &unit).await?;
+			super::deletion_marks::require_read(self.lease, &unit).await?;
 			units::current_for_run(
 				self.lease,
 				bank.thread,

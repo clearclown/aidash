@@ -279,15 +279,26 @@ async fn receiver_preflight_intersects_executor_and_mapping_without_admitting_a_
 			+ aidash_domain::registry::bindings::DEFAULT_TOOLS.len()
 	);
 	for definition in definitions {
-		let entry = f
-			.registry
-			.get(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				definition["entry"]["id"].as_str().unwrap(),
-				definition["entry"]["version"].as_str().unwrap(),
-			)
-			.await
-			.unwrap();
+		let (id, version) = (
+			definition["entry"]["id"].as_str().unwrap(),
+			definition["entry"]["version"].as_str().unwrap(),
+		);
+		// Built-in Memory resolves without the Tenant Registry (decision 31).
+		let entry =
+			match aidash_domain::registry::bindings::memory_defaults::definition(id, version)
+				.unwrap()
+			{
+				Some(entry) => entry,
+				None => f
+					.registry
+					.get(
+						&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+						id,
+						version,
+					)
+					.await
+					.unwrap(),
+			};
 		assert_eq!(
 			definition["digest"],
 			digest(&serde_json::to_value(entry).unwrap())

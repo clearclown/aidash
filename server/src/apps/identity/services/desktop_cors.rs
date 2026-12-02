@@ -11,6 +11,15 @@ pub struct DesktopCors;
 #[async_trait]
 impl Middleware for DesktopCors {
 	async fn process(&self, request: Request, next: Arc<dyn Handler>) -> ViewResult<Response> {
+		// Only an OPTIONS naming the method it wants is a CORS preflight. Any
+		// other OPTIONS reaches its route, such as tus discovery (ADR 0168).
+		if request.method == http::Method::OPTIONS
+			&& !request
+				.headers
+				.contains_key(http::header::ACCESS_CONTROL_REQUEST_METHOD)
+		{
+			return next.handle(request).await;
+		}
 		let preflight = request.method == http::Method::OPTIONS;
 		let mut settings = CorsSettings::default();
 		settings.allow_origins = [
@@ -29,6 +38,11 @@ impl Middleware for DesktopCors {
 			"x-aidash-context",
 			"last-event-id",
 			"idempotency-key",
+			// Resumable uploads (tus 1.0, ADR 0168).
+			"tus-resumable",
+			"upload-length",
+			"upload-metadata",
+			"upload-offset",
 		]
 		.map(str::to_owned)
 		.to_vec();
@@ -50,7 +64,10 @@ impl Middleware for DesktopCors {
 		{
 			response.headers.insert(
 				http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-				http::HeaderValue::from_static("x-aidash-event-cursor, x-aidash-next-offset"),
+				http::HeaderValue::from_static(
+					"x-aidash-event-cursor, x-aidash-next-offset, location, tus-resumable, \
+					 tus-version, tus-extension, upload-offset, upload-length, upload-expires",
+				),
 			);
 		}
 		Ok(response)

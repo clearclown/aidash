@@ -16,16 +16,26 @@ pub(crate) struct AttachmentInput {
 	pub(crate) grant_id: Uuid,
 	pub(crate) admission_id: Uuid,
 	pub(crate) attachment_id: Uuid,
+	/// Where the requested part starts. An attachment of any size transfers
+	/// in parts (#1168 decision 13).
+	#[serde(default)]
+	pub(crate) offset: u64,
 }
 
+/// One part of an attachment, and what the whole is.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct AttachmentResponse {
 	pub(crate) filename: String,
 	pub(crate) media_type: String,
 	pub(crate) size_bytes: i64,
 	pub(crate) message_id: Uuid,
+	/// The SHA-256 of the whole attachment, which the caller checks after the
+	/// last part.
 	pub(crate) sha256: String,
+	pub(crate) offset: u64,
 	pub(crate) content_base64: String,
+	/// Where the next part starts; absent after the last part.
+	pub(crate) next_offset: Option<u64>,
 }
 
 /// Open a delivery from a Run executing for another Home (ADR 0139, decision 20). It names the
@@ -48,7 +58,7 @@ pub(crate) struct DeliveryChunk {
 	pub(crate) grant_id: Uuid,
 	pub(crate) admission_id: Uuid,
 	pub(crate) key: String,
-	/// The tool the Run called: `file_share` or `thread_message`.
+	/// The `thread_message` tool the Run called.
 	pub(crate) tool: String,
 	pub(crate) file: usize,
 	pub(crate) offset: u64,

@@ -59,31 +59,80 @@ Sources: <https://github.com/anthropics/skills>, <https://github.com/openai/skil
 
 ## Personal reference documents
 
-These are an Agent's private knowledge, sent with every request. A project's
-documents belong in a Reference set instead, which a Run reads on demand and
-which holds 256 files: see [Reference sets](../operations/core-capabilities.md#reference-sets).
+These are an Agent's private knowledge. A small set is sent with every request; a
+larger one is sent as a table of contents that the Agent opens on demand (see
+"Table of contents" below). A project's documents belong in a Reference set
+instead, which a Run reads on demand: see [Reference sets](../operations/core-capabilities.md#reference-sets).
 
-The agent form accepts PDF, Excel `.xlsx`, `.txt`/`.md`/`.csv`, and PNG, JPEG, GIF or WebP images. It extracts
-text in the browser, displays a preview, and allows removal before registration.
-PDF text retains page numbers; Excel values retain sheet names and cell addresses.
-It does not perform OCR, recalculate formulas, preserve formatting or images, or
-store the original text-document binary. Image originals are retained privately. Old `.xls` files must first be converted to `.xlsx`.
+The agent form accepts PDF, Excel `.xlsx`, `.txt`/`.md`/`.csv`, and PNG, JPEG, GIF or WebP images. It uploads
+each original through resumable uploads (tus 1.0, ADR 0168) and sends its
+`upload_id`; nothing is extracted in the browser (#1168 decision 16). Saving the
+agent records each original and answers at once; a server worker then extracts PDF
+and Excel originals on the Runner, page by page with 30 s per page (decision 6),
+and reads text files as they are, while images are kept whole when the agent is
+saved. `GET /api/agents/personal/{id}/{version}/documents` shows the person who
+registered the agent where each document stands (`extracting`, `ready`, `failed`
+or `cancelled`, with its reason), and the form and the agent's details show it
+as it changes. No Run of the version starts while a document is still
+`extracting`: claiming its Task is refused with `REFERENCE_DOCUMENTS_EXTRACTING`
+and can be tried again. A document the Runner cannot open fails with its reason
+and does not hold the agent up. One that waits on the Runner shows why and when
+it is tried next: 60 s after the first wait, doubling to at most an hour, and
+never given up. The person who registered the agent may try it now
+(`POST /api/agents/personal/{id}/{version}/documents/{document}/retry`) or cancel
+it (`.../cancel`); a cancelled document keeps the version from running, refused
+with `REFERENCE_DOCUMENTS_CANCELLED`, until it is retried. PDF text separates pages with a form feed and the document records its
+pages, pages without text, skipped pages and top-level bookmarks; Excel values
+retain sheet names and cell addresses. It does not perform OCR, recalculate
+formulas or preserve formatting. The original is kept privately by its digest, so
+an Agent can read a PDF page as an image with `file_read` `representation=page_image`
+in scope `reference_documents`. Old `.xls` files must first be converted to `.xlsx`.
 
-Limits: eight files, 10 MiB per file, 200 PDF pages, and 64 KiB of extracted UTF-8
-text across all files, and 8 MiB of image bytes across all images. The selected model's context budget can impose a lower limit.
-No content is silently truncated. Text documents without extractable text are rejected.
-PDF.js and ExcelJS are loaded only when their respective file types are selected.
+There is no limit on the number of documents, their size, their pages, their
+extracted text or their image bytes (#1168). The Tenant's storage bounds what a
+set holds. No content is silently truncated. A PDF without a text layer, such as
+a scan, registers with no text; `.txt`, `.md`, `.csv` and `.xlsx` documents
+without text are rejected. PDF.js and ExcelJS are loaded only when their
+respective file types are selected.
+
+### Table of contents
+
+A Run sends the Reference Documents of its Agent version in full only while their
+total stays below the smaller of 4,000 estimated tokens and a quarter of the
+Stable Prefix quota of the Agent's model (`(window - output limit) / 4`), as the
+harness's own estimator counts them (one token per byte today). Both numbers come
+from the model's declared limits, so the choice is the same at registration and on
+every step of every Run, and full loading never reaches the Stable Prefix's
+halving.
+
+Above that threshold, every request carries a table of contents instead: one line
+per document with its `file_id`, name, pages, estimated tokens and top-level PDF
+bookmarks. Images are listed by name. When the table itself would pass a quarter
+of the Stable Prefix quota, it lists as many documents as fit, says how many it
+leaves out, and names the call that lists them all
+(`file_search` with `scope: "reference_documents"`, `mode: "path"` and an empty
+query).
+
+An Agent opens a document with `file_read` (`scope: "reference_documents"`, the
+`file_id`, and `offset`/`max_bytes`, continuing from `next_offset`) and searches the
+documents with `file_search` (`scope: "reference_documents"`). Only Runs of the
+Agent version the documents were registered with can read them, OnDemand Sources
+included. The stored extracted text lives apart from the document records
+(`agent_knowledge_texts`), so a request that carries only the table of contents
+never reads it.
 
 `POST /api/agents/personal` requires a Tenant Subject with `registry.create` and accepts an `entry`, `documents`,
 and a required `Idempotency-Key` UUID. Registration, private document storage, and
 the registration event share a database transaction. Retries preserve the assigned
-agent ID; changing documents with the same key is rejected. The server validates
-extracted text and bounds independently of the browser.
+agent ID; changing documents with the same key is rejected. A document sent with
+its text is validated as it is; one sent as an upload is extracted first, and only
+the server records where its original is stored.
 
-Documents live in `agent_knowledge`, bound to the exact agent ID/version. Registry
+Document records live in `agent_knowledge` and their extracted texts in
+`agent_knowledge_texts`, bound to the exact agent ID/version. Registry
 entries contain only their SHA-256 digest. Registry reads, discovery, package
 metadata, and registration events do not include document names or contents.
-At inference time, the original agent loads extracted reference text and image names as reference data in the
+At inference time, the original agent loads extracted reference text and image names, or their table of contents, as reference data in the
 user context, separate from Skill and additional instructions. Image bytes are not loaded into every Run. Image references require an approved image-capable embedding pinned by the Agent version; registration embeds every image before atomically saving the documents and its private vector collection. Each Run queries that collection with the pinned definition, separately from Thread retrieval. If the definition is missing, its Catalog Approval is withdrawn, or its provider no longer has the model, register a new Agent version; temporary provider outages retry. Execution sends this
 data to the configured model provider and may produce derived content in artifacts.
 Anyone authorized to run the agent can therefore cause it to use its attached data.
