@@ -2,6 +2,7 @@
 
 import base64
 import ctypes
+import filecmp
 import json
 import os
 import re
@@ -69,11 +70,19 @@ def apply_patch(volume, work, cache, patch):
                     except FileNotFoundError:
                         pass
                 else:
+                    try:
+                        previous = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        previous = None
                     tmp = '.aidash-write-' + uuid4().hex
                     new = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=fd)
                     try:
                         with os.fdopen(new, 'wb') as out, (source / 'files' / digest).open('rb') as content:
                             shutil.copyfileobj(content, out, 1 << 20)
+                            if previous and stat.S_ISREG(previous.st_mode):
+                                os.fchown(out.fileno(), previous.st_uid, previous.st_gid)
+                                # A replaced executable never gains set-id permissions.
+                                os.fchmod(out.fileno(), stat.S_IMODE(previous.st_mode) & 0o777)
                             out.flush()
                             os.fsync(out.fileno())
                         try:
@@ -147,12 +156,14 @@ def inherited_lower(volume, cache, version, base):
                 first = item.get('hardlink')
                 if (first in layout and layout[first].get('kind') == 'file'
                         and layout[first].get('digest') == blob and (stage / first).is_file()
-                        and not name.startswith('work/')):
+                        and (not name.startswith('work/') or
+                             (cache / base / first).is_file() and
+                             filecmp.cmp(content, cache / base / first, shallow=False))):
                     os.link(stage / first, path, follow_symlinks=False)
                 else:
                     shutil.copyfile(content, path)
             elif kind == 'deleted':
-                if name.startswith('work/') and (cache / base / name).is_file():
+                if name.startswith('work/') and (cache / base / name).exists():
                     continue
                 os.mknod(path, stat.S_IFCHR, os.makedev(0, 0))
                 continue

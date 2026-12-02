@@ -15,17 +15,9 @@ use std::{collections::BTreeMap, io::Cursor};
 use tokio::io::AsyncReadExt as _;
 
 pub(super) type Files = BTreeMap<String, Digest>;
-const MAX_BYTES: u64 = 2 << 30;
-const MAX_FILES: usize = 50_000;
-
-fn regenerable(path: &str) -> bool {
-	path.split('/').any(|p| {
-		matches!(
-			p,
-			"node_modules" | "target" | ".venv" | "__pycache__" | "dist" | "build" | ".cache"
-		)
-	})
-}
+use aidash_domain::scratch::fold::{
+	FoldScope, MAX_BYTES, exceeds_limit, file_directory_conflict, regenerable,
+};
 
 pub(super) async fn load_base(
 	store: &Store,
@@ -63,6 +55,9 @@ pub(super) async fn blob(
 		.await?;
 	if bytes.len() as u64 > limit {
 		return Err(Error::Invalid("Fold input exceeds its size limit".into()));
+	}
+	if Digest::from_bytes(Sha256::digest(&bytes).into()) != digest {
+		return Err(Error::Conflict("Task Layer content digest mismatch".into()));
 	}
 	Ok(bytes)
 }
@@ -149,6 +144,39 @@ async fn ignore_rules(
 	Ok(rules)
 }
 
+fn changes(
+	scope: &FoldScope,
+	ancestor: &Files,
+	entries: &BTreeMap<String, Entry>,
+	rules: &BTreeMap<String, Gitignore>,
+) -> BTreeMap<String, Entry> {
+	let mut changes = BTreeMap::new();
+	for path in ancestor.keys().filter(|p| {
+		scope.includes(p)
+			&& hidden(entries, p)
+			&& !p
+				.match_indices('/')
+				.any(|(i, _)| matches!(entries.get(&p[..i]), Some(Entry::Unsupported)))
+	}) {
+		changes.insert(path.clone(), Entry::Deleted);
+	}
+	for (p, e) in entries.iter().filter(|(p, _)| scope.includes(p)) {
+		match e {
+			Entry::Directory | Entry::Opaque if !ancestor.contains_key(p) => {
+				changes.remove(p);
+			}
+			Entry::Directory | Entry::Opaque => {
+				changes.insert(p.clone(), Entry::Deleted);
+			}
+			_ => {
+				changes.insert(p.clone(), *e);
+			}
+		}
+	}
+	changes.retain(|p, _| !ignored(rules, p));
+	changes
+}
+
 async fn apply(
 	store: &Store,
 	tx: &mut Transaction,
@@ -171,8 +199,6 @@ async fn apply(
 		binding.manifest_bytes,
 	)
 	.await?;
-	let thread = format!("threads/{}/", task.thread_id);
-	let duty = task.started_by_duty.map(|id| format!("duties/{id}/"));
 	use reinhardt::query::{
 		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
@@ -186,52 +212,39 @@ async fn apply(
 	)
 	.scalar_all(&mut **tx)
 	.await?;
-	let plugin_dirs: std::collections::BTreeSet<_> = agents
-		.iter()
-		.map(|a| aidash_domain::agent_plugin::stdio_session::saved_data_directory(a))
-		.collect();
-	let plugin_path = |p: &str| {
-		p.rsplit_once('/').is_some_and(|(dir, file)| {
-			plugin_dirs.contains(dir)
-				&& aidash_domain::agent_plugin::PluginName::try_from(file.to_owned()).is_ok()
-		})
-	};
-	let eligible = |p: &str| {
-		(p.starts_with(&thread)
-			|| p.starts_with("shared/")
-			|| plugin_path(p)
-			|| duty.as_ref().is_some_and(|prefix| p.starts_with(prefix)))
-			&& !regenerable(p)
-	};
-	let rules = ignore_rules(store, tenant, snapshot, &ancestor, &entries, &thread).await?;
-	let mut changes = BTreeMap::new();
-	for path in ancestor
-		.keys()
-		.filter(|p| eligible(p) && hidden(&entries, p))
+	let scope = FoldScope::new(
+		task.thread_id,
+		task.started_by_duty,
+		agents.iter().map(String::as_str),
+	);
+	let rules = match ignore_rules(
+		store,
+		tenant,
+		snapshot,
+		&ancestor,
+		&entries,
+		&scope.thread_directory,
+	)
+	.await
 	{
-		changes.insert(path.clone(), Entry::Deleted);
-	}
-	for (p, e) in entries.iter().filter(|(p, _)| eligible(p)) {
-		match e {
-			Entry::Directory | Entry::Opaque if !ancestor.contains_key(p) => {
-				changes.remove(p);
-			}
-			Entry::Directory | Entry::Opaque => {
-				changes.insert(p.clone(), Entry::Deleted);
-			}
-			_ => {
-				changes.insert(p.clone(), *e);
-			}
+		Ok(rules) => rules,
+		Err(Error::Invalid(reason)) => {
+			lock_generation(&mut **tx, tenant, binding.fence).await?;
+			report.push_str(&format!(
+				"\nTask Layer retained: .gitignore could not be evaluated ({reason})."
+			));
+			return Ok(());
 		}
-	}
-	changes.retain(|p, _| !ignored(&rules, p));
+		Err(error) => return Err(error),
+	};
+	let changes = changes(&scope, &ancestor, &entries, &rules);
 	let bytes = changes.values().fold(0u64, |n, e| match e {
 		Entry::File { size, .. } => n.saturating_add(*size),
 		_ => n,
 	});
 	lock_space(&mut **tx, tenant, binding.scratch_space_id).await?;
 	lock_generation(&mut **tx, tenant, binding.fence).await?;
-	if bytes > MAX_BYTES || changes.len() > MAX_FILES {
+	if exceeds_limit(bytes, changes.len()) {
 		report.push_str("\n\nTask Layer Fold exceeded 2 GiB or 50,000 files. Publish to the Drive or use the Shared Directory instead.");
 		return Ok(());
 	}
@@ -246,30 +259,27 @@ async fn apply(
 	let mut changes: Vec<_> = changes.into_iter().collect();
 	changes.sort_by_key(|(_, e)| !matches!(e, Entry::Deleted));
 	for (p, entry) in changes {
-		aidash_domain::registry::rules::validate_path(&p)?;
+		if aidash_domain::registry::rules::validate_path(&p).is_err() {
+			report.push_str(&format!("\nFold conflict: {p:?} (invalid_path)"));
+			continue;
+		}
 		let base = ancestor.get(&p).copied();
 		let theirs = current.get(&p).copied();
 		let mut input = None;
 		let ours = match entry {
 			Entry::File { offset, size } => {
-				if p.match_indices('/')
-					.any(|(i, _)| current.contains_key(&p[..i]))
-					|| current
-						.range(format!("{p}/")..)
-						.next()
-						.is_some_and(|(k, _)| k.starts_with(&format!("{p}/")))
-				{
+				if file_directory_conflict(&current, &p) {
 					report.push_str(&format!("\nFold conflict: {p} (file_directory)"));
 					continue;
 				}
-				if plugin_path(&p)
+				if scope.plugin_data(&p)
 					&& size > aidash_domain::agent_plugin::stdio_session::MAX_PACKED_DATA_BYTES
 				{
 					report.push_str(&format!("\nFold conflict: {p} (plugin_data_too_large)"));
 					continue;
 				}
 				let (d, mut f) = snapshot.file(offset, size).await?;
-				if plugin_path(&p) {
+				if scope.plugin_data(&p) {
 					let mut bytes = Vec::new();
 					f.read_to_end(&mut bytes).await?;
 					if aidash_domain::agent_plugin::stdio_session::unpack_data(&bytes).is_none() {
@@ -289,7 +299,7 @@ async fn apply(
 			}
 		};
 		let mut loaded = Loaded(BTreeMap::new());
-		let last_writer = p.starts_with("shared/") || plugin_path(&p);
+		let last_writer = p.starts_with("shared/") || scope.plugin_data(&p);
 		if !last_writer
 			&& base != ours
 			&& theirs != base
@@ -586,7 +596,7 @@ pub(super) async fn effective_work(
 	tx: &mut Transaction,
 	tenant: &str,
 	snapshot: &Snapshot,
-) -> Result<Files> {
+) -> Result<(Files, std::collections::BTreeSet<String>)> {
 	let binding = &snapshot.binding;
 	let mut files = load_base(
 		store,
@@ -601,6 +611,33 @@ pub(super) async fn effective_work(
 		.into_iter()
 		.filter_map(|(p, e)| p.strip_prefix("work/").map(|p| (p.to_owned(), e)))
 		.collect();
+	let mut special = std::collections::BTreeSet::new();
+	if let Some(inherited) = &binding.inherited {
+		let manifest =
+			load_base(store, tenant, &inherited.digest, inherited.manifest_bytes).await?;
+		let layout = manifest
+			.get("layout.json")
+			.ok_or_else(|| Error::Invalid("missing child snapshot layout".into()))?;
+		let meta: BTreeMap<String, serde_json::Value> =
+			serde_json::from_slice(&blob(store, tenant, *layout, MAX_BYTES).await?)?;
+		for (path, item) in meta {
+			if let Some(p) = path.strip_prefix("work/")
+				&& !entries.contains_key(p)
+				&& !hidden(&entries, p)
+				&& matches!(
+					item["kind"].as_str(),
+					Some("opaque" | "symlink" | "fifo" | "deleted")
+				) {
+				special.insert(p.to_owned());
+			}
+		}
+	}
+	special.extend(
+		entries
+			.iter()
+			.filter(|(_, e)| matches!(e, Entry::Unsupported | Entry::Opaque | Entry::Deleted))
+			.map(|(p, _)| p.clone()),
+	);
 	files.retain(|p, _| !hidden(&entries, p) && !entries.contains_key(p));
 	for (p, entry) in entries {
 		if let Entry::File { offset, size } = entry {
@@ -610,7 +647,7 @@ pub(super) async fn effective_work(
 			files.insert(p, digest);
 		}
 	}
-	Ok(files)
+	Ok((files, special))
 }
 
 async fn remote(store: &Store, tx: &mut Transaction, task: Uuid) -> Result<bool> {
@@ -641,4 +678,60 @@ async fn remote(store: &Store, tx: &mut Transaction, task: Uuid) -> Result<bool>
 		store.deployment.as_str(),
 		&thread_node,
 	))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn nested_ignores_and_whiteouts_only_remove_owned_files() {
+		let thread = Uuid::new_v4();
+		let scope = FoldScope::new(thread, None, std::iter::empty());
+		let dir = format!("threads/{thread}");
+		let old = Digest::from_bytes([1; 32]);
+		let ancestor = Files::from([
+			(format!("{dir}/removed/file"), old),
+			(format!("{dir}/link/prior"), old),
+			("shared/prior".into(), old),
+		]);
+		let file = Entry::File {
+			offset: 0,
+			size: 10,
+		};
+		let entries = BTreeMap::from([
+			(format!("{dir}/removed"), Entry::Deleted),
+			(format!("{dir}/link"), Entry::Unsupported),
+			(format!("{dir}/ignored.log"), file),
+			(format!("{dir}/sub/accepted.log"), file),
+			(format!("{dir}/sub/ignored.log"), file),
+			("shared/prior".into(), Entry::Deleted),
+			("shared/target/item".into(), file),
+			("etc/service".into(), file),
+		]);
+		let mut root = GitignoreBuilder::new("");
+		root.add_line(None, "*.log").unwrap();
+		let mut sub = GitignoreBuilder::new("");
+		sub.add_line(None, "!accepted.log").unwrap();
+		let rules = BTreeMap::from([
+			(dir.clone(), root.build().unwrap()),
+			(format!("{dir}/sub"), sub.build().unwrap()),
+		]);
+		let selected = changes(&scope, &ancestor, &entries, &rules);
+		assert!(matches!(
+			selected.get(&format!("{dir}/removed/file")),
+			Some(Entry::Deleted)
+		));
+		assert!(matches!(selected.get("shared/prior"), Some(Entry::Deleted)));
+		assert!(selected.contains_key(&format!("{dir}/sub/accepted.log")));
+		for excluded in [
+			format!("{dir}/link/prior"),
+			format!("{dir}/ignored.log"),
+			format!("{dir}/sub/ignored.log"),
+			"shared/target/item".into(),
+			"etc/service".into(),
+		] {
+			assert!(!selected.contains_key(&excluded), "{excluded}");
+		}
+	}
 }

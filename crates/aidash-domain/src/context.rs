@@ -884,6 +884,7 @@ pub enum ContextEvent {
 		instruction: String,
 	},
 	TaskLayerNotice {
+		stint: uuid::Uuid,
 		instruction: String,
 	},
 	GoalFeedback {

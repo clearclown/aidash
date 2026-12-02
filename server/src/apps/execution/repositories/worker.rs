@@ -155,15 +155,26 @@ impl Step {
 				.await?)
 			})
 			.await?;
-		if let (Some(stint), Some(tenant)) = (stint, self.tenant.as_deref()) {
+		if let (Some(stint), Some(tenant), Some(guard)) =
+			(stint, self.tenant.as_deref(), self.guard.as_ref())
+			&& self.run.recovery.task_layer_stint != Some(stint)
+		{
+			guard
+				.mount_task_layer(&self.federation.store, tenant, true)
+				.await?;
 			for instruction in
 				super::task_pods::stint::start(&self.federation.store, &self.run, tenant, stint)
 					.await?
 			{
+				use aidash_domain::context::ContextEvent;
 				self.run
 					.context
-					.push(aidash_domain::context::ContextEvent::TaskLayerNotice { instruction });
+					.push(ContextEvent::TaskLayerNotice { stint, instruction });
 			}
+			guard
+				.mount_task_layer(&self.federation.store, tenant, false)
+				.await?;
+			self.run.recovery.task_layer_stint = Some(stint);
 		}
 		Ok(())
 	}

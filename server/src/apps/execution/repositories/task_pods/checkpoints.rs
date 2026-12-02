@@ -95,6 +95,7 @@ async fn deliver_event(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or(Error::Forbidden)?;
+	let captured_generation = layer.task_generation;
 	let binding = to_binding(&pod, &layer, version)?;
 	let runner = crate::bootstrap::operation_runner(store)?;
 	let external =
@@ -152,11 +153,13 @@ async fn deliver_event(
 				.map_err(DbError::from)?
 				.pop()
 				.ok_or(Error::Forbidden)?;
-			layer.stint_delta = Some(digest.to_string());
-			TaskLayer::objects()
-				.save_with_executor(&mut **tx, &layer)
-				.await
-				.map_err(DbError::from)?;
+			if layer.task_generation == captured_generation {
+				layer.stint_delta = Some(digest.to_string());
+				TaskLayer::objects()
+					.save_with_executor(&mut **tx, &layer)
+					.await
+					.map_err(DbError::from)?;
+			}
 			event.state = "uploaded".into();
 			event.digest = Some(digest.to_string());
 		}

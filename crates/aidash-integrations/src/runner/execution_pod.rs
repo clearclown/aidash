@@ -744,12 +744,24 @@ impl RunnerHttp {
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 		snapshot: uuid::Uuid,
 	) -> Result<Value> {
-		self.at_placement(
-			"/v2/layer/checkpoint",
-			&json!({"stint_id":snapshot, "snapshot":true}),
-			binding,
-		)
-		.await
+		let body = json!({"stint_id":snapshot, "snapshot":true});
+		let result = self
+			.at_placement("/v2/layer/checkpoint", &body, binding)
+			.await;
+		if matches!(
+			&result,
+			Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::StaleGeneration,
+				..
+			})
+		) {
+			// The offline reader may take a lease interval to schedule. Revalidate the
+			// same placement and resume that exact reader instead of leaving it behind.
+			return self
+				.at_placement("/v2/layer/checkpoint", &body, binding)
+				.await;
+		}
+		result
 	}
 
 	pub async fn layer_manifest(

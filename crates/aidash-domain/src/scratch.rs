@@ -1,5 +1,6 @@
 //! Scratch Space settings and authority, independent of storage and execution.
 pub mod execution_pod;
+pub mod fold;
 pub mod space_base;
 
 use std::{collections::BTreeSet, fmt};

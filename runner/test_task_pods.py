@@ -604,17 +604,20 @@ class TaskLayerFoldTests(TestCase):
         volume.mkdir()
         work.mkdir()
         (work / 'removed').touch()
+        existing = work / 'executable'
+        existing.touch(mode=0o750)
         data = b'child result'
         content = sha(data)
         version = {'id': str(uuid4()), 'digest': sha(b'patch')}
         source = cache / version['digest'] / 'work'
         (source / 'files').mkdir(parents=True)
         (source / 'files' / content).write_bytes(data)
-        (source / 'paths.json').write_text(json.dumps({'threads/t/new': content, 'removed': None}))
+        (source / 'paths.json').write_text(json.dumps({'threads/t/new': content, 'executable': content, 'removed': None}))
         apply_patch(volume, work, cache, version)
         output = work / 'threads/t/new'
         self.assertEqual(output.read_bytes(), data)
         self.assertFalse((work / 'removed').exists())
+        self.assertEqual(existing.stat().st_mode & 0o777, 0o750)
         output.write_bytes(b'parent edit')
         apply_patch(volume, work, cache, version)
         self.assertEqual(output.read_bytes(), b'parent edit')

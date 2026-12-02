@@ -72,6 +72,7 @@ async fn reconcile(
 	incoming: &Files,
 	current: &mut Files,
 	shared_wins: bool,
+	special: &BTreeSet<String>,
 ) -> Result<Vec<(String, String)>> {
 	let mut conflicts = Vec::new();
 	let paths: BTreeSet<_> = base
@@ -88,13 +89,9 @@ async fn reconcile(
 		let lww = shared_wins
 			&& (p.starts_with("shared/") || p.starts_with(".aidash/saved-plugin-data/"));
 		if ours.is_some()
-			&& (p
-				.match_indices('/')
-				.any(|(i, _)| current.contains_key(&p[..i]))
-				|| current
-					.range(format!("{p}/")..)
-					.next()
-					.is_some_and(|(k, _)| k.starts_with(&format!("{p}/"))))
+			&& (aidash_domain::scratch::fold::file_directory_conflict(current, p)
+				|| special.contains(p)
+				|| p.match_indices('/').any(|(i, _)| special.contains(&p[..i])))
 		{
 			conflicts.push((p.clone(), "file_directory".into()));
 			continue;
@@ -207,6 +204,7 @@ async fn children(
 	tenant: &str,
 	pending: Vec<TaskLayer>,
 	current: &mut Files,
+	special: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
 	let mut notices = Vec::new();
 	for mut child in pending {
@@ -220,6 +218,7 @@ async fn children(
 			&files(store, tenant, &after).await?,
 			current,
 			true,
+			special,
 		)
 		.await?;
 		if !conflicts.is_empty() {
@@ -303,7 +302,16 @@ pub(super) async fn first(
 	}
 	let before = files(store, &layer.tenant, lower).await?;
 	let mut view = before.clone();
-	children(store, tx, &layer.tenant, waiting, &mut view).await?;
+	let notices = children(
+		store,
+		tx,
+		&layer.tenant,
+		waiting,
+		&mut view,
+		&BTreeSet::new(),
+	)
+	.await?;
+	layer.stint_notices = Some(reinhardt::db::orm::Json(serde_json::to_value(notices)?));
 	patch(store, tx, layer, diff(&before, &view)).await
 }
 
@@ -333,7 +341,7 @@ pub(crate) async fn start(
 		return Ok(Vec::new());
 	};
 	if layer.last_stint_id == Some(stint) {
-		return Ok(Vec::new());
+		return notices(&layer);
 	}
 	let space = layer.scratch_space_id;
 	lock_space(&mut *tx, tenant, space).await?;
@@ -358,7 +366,11 @@ pub(crate) async fn start(
 	let current = base(store, &mut tx, tenant, space).await?;
 	let previous = layer.space_ancestor_id.unwrap_or(layer.base_version_id);
 	let waiting = pending(&mut tx, space, layer.task_id).await?;
-	let mut notices = Vec::new();
+	let mut notices = if layer.last_stint_id.is_none() {
+		notices(&layer)?
+	} else {
+		Vec::new()
+	};
 	if layer.last_stint_id != Some(stint) && (current.id != previous || !waiting.is_empty()) {
 		let binding = pinned_placement(&mut *tx, &pod).await?;
 		let runner = crate::bootstrap::operation_runner(store)?;
@@ -383,7 +395,7 @@ pub(crate) async fn start(
 			};
 			let observed = fold::effective_work(store, &mut tx, tenant, &snapshot).await;
 			let released = snapshot.release().await;
-			let observed = observed?;
+			let (observed, special) = observed?;
 			released?;
 			let old = files(store, tenant, &version(&mut tx, previous).await?).await?;
 			let new = files(store, tenant, &current).await?;
@@ -395,9 +407,21 @@ pub(crate) async fn start(
 			.await?;
 			let mut next_lower = lower.clone();
 			let mut next = observed.clone();
-			let lower_conflicts =
-				reconcile(store, &mut tx, tenant, &old, &new, &mut next_lower, false).await?;
-			let conflicts = reconcile(store, &mut tx, tenant, &old, &new, &mut next, false).await?;
+			let lower_conflicts = reconcile(
+				store,
+				&mut tx,
+				tenant,
+				&old,
+				&new,
+				&mut next_lower,
+				false,
+				&special,
+			)
+			.await?;
+			let conflicts = reconcile(
+				store, &mut tx, tenant, &old, &new, &mut next, false, &special,
+			)
+			.await?;
 			if !lower_conflicts.is_empty() || !conflicts.is_empty() {
 				let paths: BTreeSet<_> = lower_conflicts.into_iter().chain(conflicts).collect();
 				notices.push(format!(
@@ -423,7 +447,7 @@ pub(crate) async fn start(
 				.await?
 				.id;
 			}
-			notices.extend(children(store, &mut tx, tenant, waiting, &mut next).await?);
+			notices.extend(children(store, &mut tx, tenant, waiting, &mut next, &special).await?);
 			let mut projected = next_lower;
 			for (p, d) in diff(&lower, &observed) {
 				if let Some(d) = d {
@@ -443,10 +467,87 @@ pub(crate) async fn start(
 		}
 	}
 	layer.last_stint_id = Some(stint);
+	layer.stint_notices = Some(reinhardt::db::orm::Json(serde_json::to_value(&notices)?));
 	TaskLayer::objects()
 		.save_with_executor(&mut *tx, &layer)
 		.await
 		.map_err(DbError::from)?;
+	bases::collect_versions(&mut *tx, space).await?;
 	tx.commit().await?;
 	Ok(notices)
+}
+
+fn notices(layer: &TaskLayer) -> Result<Vec<String>> {
+	layer
+		.stint_notices
+		.as_ref()
+		.map(|v| serde_json::from_value(v.0.clone()).map_err(Into::into))
+		.unwrap_or_else(|| Ok(Vec::new()))
+}
+
+/// A child freezes its parent's view on admission, even if its first tool never opens a Pod.
+/// A committed patch must be installed before a second Stint or a completion snapshot.
+pub(crate) async fn needs_mount(
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	first: bool,
+) -> Result<bool> {
+	if store.capabilities.0.runner.is_none() {
+		return Ok(false);
+	}
+	let mut tx = store
+		.control_pool
+		.begin(&TenancyScope::tenant(tenant)?)
+		.await?;
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_task_id().eq(task))
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop();
+	if let Some(layer) = layer {
+		return Ok(layer.boot_patch.is_some_and(|v| v.0["installed"] != true));
+	}
+	if !first {
+		return Ok(false);
+	}
+	let is_child = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("tasks")
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.and_where(Expr::col("parent_id").is_not_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?
+	.is_some();
+	Ok(is_child || !pending(&mut tx, space, task).await?.is_empty())
+}
+
+pub(crate) async fn mounted(store: &Store, tenant: &str, fence: ExecutionFence) -> Result<()> {
+	let mut tx = store
+		.control_pool
+		.begin(&TenancyScope::tenant(tenant)?)
+		.await?;
+	lock_generation(&mut *tx, tenant, fence).await?;
+	let mut layer = TaskLayer::objects()
+		.filter(TaskLayer::field_task_id().eq(fence.task_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or(Error::Forbidden)?;
+	if let Some(p) = &mut layer.boot_patch {
+		p.0["installed"] = true.into();
+		TaskLayer::objects()
+			.save_with_executor(&mut *tx, &layer)
+			.await
+			.map_err(DbError::from)?;
+	}
+	tx.commit().await?;
+	Ok(())
 }

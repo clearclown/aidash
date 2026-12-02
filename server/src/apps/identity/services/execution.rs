@@ -2773,6 +2773,35 @@ impl Guard {
 			agent: entry.agent,
 		})
 	}
+	pub(crate) async fn mount_task_layer(
+		&self,
+		store: &Store,
+		tenant: &str,
+		first: bool,
+	) -> Result<()> {
+		use crate::apps::execution::repositories::{operations::pods, task_pods::stint};
+		if !stint::needs_mount(
+			store,
+			tenant,
+			self.scratch_space_id,
+			self.run.task_id,
+			first,
+		)
+		.await?
+		{
+			return Ok(());
+		}
+		let pod = pods::tool_context(store, &mut *self.access.write().await, &self.run.metadata())
+			.await?
+			.ok_or(Error::Forbidden)?;
+		let fence = pod.runtime.execution_fence().ok_or(Error::Forbidden)?;
+		pod.runtime
+			.try_ensure(&pod.settings)
+			.await
+			.map_err(|e| Error::External(e.to_string()))?;
+		stint::mounted(store, tenant, fence).await?;
+		Ok(())
+	}
 	pub async fn suspend(&self) -> Result<()> {
 		let mut access = self.access.write().await;
 		if access.tx.is_active() {

@@ -29,7 +29,22 @@ pub(crate) async fn lock_generation(
 	tenant: &str,
 	fence: ExecutionFence,
 ) -> Result<()> {
+	let pod = TaskPod::objects()
+		.filter(TaskPod::field_tenant().eq(tenant.to_owned()))
+		.filter(TaskPod::field_id().eq(fence.pod_id))
+		.filter(TaskPod::field_task_id().eq(Some(fence.task_id)))
+		.filter(
+			TaskPod::field_generation().eq(i64::try_from(fence.pod_generation.get())
+				.map_err(|_| Error::Conflict("stale Pod generation".into()))?),
+		)
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or_else(|| Error::Conflict("stale Task Pod generation".into()))?;
 	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
 		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
 		.filter(TaskLayer::field_task_id().eq(fence.task_id))
 		.filter(
@@ -225,6 +240,7 @@ pub(crate) async fn place(
 			.space_ancestor_id(Some(space_ancestor_id))
 			.result_version_id(None)
 			.last_stint_id(None)
+			.stint_notices(None)
 			.cleanup_receipt(None)
 			.pruned_generation(None)
 			.prune_retry_at(None)

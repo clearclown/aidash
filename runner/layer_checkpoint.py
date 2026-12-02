@@ -19,6 +19,7 @@ from uuid import UUID, uuid5
 def archive(root, output):
     """PAX keeps file metadata and xattrs; overlay whiteouts are device entries."""
     links = {}
+    observed = {}
 
     def version(info):
         return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
@@ -39,6 +40,7 @@ def archive(root, output):
     # never redirect a privileged snapshot read through a different parent.
     def visit(tar, parent, name, path):
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        observed[path] = version(info)
         item = header(path, info)
         if stat.S_ISREG(info.st_mode):
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -93,11 +95,29 @@ def archive(root, output):
         if version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != version(info):
             raise ValueError('Task Layer changed during snapshot')
 
+    def verify(parent, name, path):
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if observed.get(path) != version(info):
+            raise ValueError('Task Layer changed during snapshot')
+        if stat.S_ISDIR(info.st_mode):
+            child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                if version(os.fstat(child)) != version(info):
+                    raise ValueError('Task Layer changed during snapshot')
+                for entry in os.listdir(child):
+                    verify(child, entry, path + '/' + entry)
+                if version(os.fstat(child)) != version(info):
+                    raise ValueError('Task Layer changed during snapshot')
+            finally:
+                os.close(child)
+
     root = Path(root)
     parent = os.open(root.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         with tarfile.open(fileobj=output, mode='w|', format=tarfile.PAX_FORMAT) as tar:
             visit(tar, parent, root.name, '.')
+        # Every recorded inode version must span the instant between the two walks.
+        verify(parent, root.name, '.')
     finally:
         os.close(parent)
 
@@ -125,6 +145,12 @@ def archive_command(controller, name, stint, action="read-layer"):
 
     backend = controller.backend
     writable = action == 'prune-layer'
+    if writable:
+        # A lost generation may still have a differently named Pod on the same PVC.
+        owners = backend.kube_json(['get', 'pods', '-l',
+                                    'aidash.run/task-layer=' + backend.binding['layer_id'], '-o', 'json'])
+        if owners['items']:
+            raise ValueError('Task Layer still has an execution writer')
     if controller._get('pod', name):
         if action != 'read-layer':
             raise ValueError('offline Task Layer is still mounted')
@@ -300,6 +326,10 @@ def prune_layer(volume, receipt):
                         if hashlib.file_digest(src, 'sha256').hexdigest() == paths[path]:
                             os.unlink(name, dir_fd=parent)
         os.fsync(parent)
+    # A stopped Task can rebuild this read-only lower from its pinned manifest.
+    inherited = volume / 'inherited'
+    if inherited.is_dir() and not inherited.is_symlink():
+        shutil.rmtree(inherited)
     upper = os.open(volume / 'upper', os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         try:

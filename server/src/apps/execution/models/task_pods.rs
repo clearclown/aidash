@@ -60,6 +60,8 @@ pub struct TaskLayer {
 	#[field(null = true)]
 	pub last_stint_id: Option<Uuid>,
 	#[field(null = true)]
+	pub stint_notices: Option<Json<Value>>,
+	#[field(null = true)]
 	pub inherited_version_id: Option<Uuid>,
 	#[field(null = true)]
 	pub inherited_snapshot: Option<Json<Value>>,
