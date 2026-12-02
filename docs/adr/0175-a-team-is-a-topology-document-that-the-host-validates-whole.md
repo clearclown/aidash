@@ -32,6 +32,6 @@ Decided on 2026-12-01 and 2026-12-02 in the topology grilling (#1271, decisions 
 
 - ADR 0110 is amended: no leader, no allowance separate from the document, no Subnode created by a member, and the cap is the requester's authority (ADR 0174). `subnode_create`, `subnode_task`, `subnode_message` and the member tools give way to the Topology tools, a hand-over to Entry Points, and Topology Requests. ADR 0139 keys a receiving Node's consent to a team on the `subnode_*` tools and has to name the new ones.
 - The former Graph View's five Node-wide modes, its neighbourhood focus and its expansion into other Nodes are removed. The lanes that show who was awake when stay, for the Participants of the Thread. The per-Agent relationship graph is untouched.
-- On 2026-11-29 two executions of the same Agent waited for each other (#1191, #1240). A migration named `0197_unorder_runs` has since landed and whether they still wait was not checked. Until it is, a structure that relies on copies of one Agent running at once may be slower than it looks.
+- In a run on 2026-11-28 and 29 two executions of the same Agent waited for each other (#1191, #1240). A migration named `0197_unorder_runs` has since landed and whether they still wait was not checked. Until it is, a structure that relies on copies of one Agent running at once may be slower than it looks.
 - A message is a read for whoever receives it (#793). The more Threads a structure has, the further one withdrawn read reaches.
 - How the host counts the rounds of a ring or loop while it runs is not designed yet.
