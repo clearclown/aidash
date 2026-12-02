@@ -237,14 +237,21 @@ class TaskPods:
             ):
                 raise ExecutionPodError('stale_generation', 'Task Pod placement retired')
             key = (pod, binding['pod_generation'])
-            if path in ('/v2/base/has', '/v2/base/chunk'):
-                if (
-                    previous
-                    and previous.get('task_id')
-                    and previous != binding
-                    and previous['pod_generation'] >= binding['pod_generation']
-                ):
+            if previous and previous != binding:
+                same_layer = (
+                    previous['layer_id'] == binding['layer_id']
+                    and previous['scratch_space_id'] == logical
+                    and previous['task_id'] in (None, task)
+                )
+                next_generation = binding['pod_generation'] > previous[
+                    'pod_generation'
+                ] and binding['task_generation'] > (previous['task_generation'] or 0)
+                pool_claim = previous['task_id'] is None and pod_identity(previous) == pod_identity(
+                    binding
+                )
+                if not same_layer or not (next_generation or pool_claim):
                     raise ExecutionPodError('stale_generation', 'Task Pod placement has changed')
+            if path in ('/v2/base/has', '/v2/base/chunk'):
                 from base_transfer import receive
 
                 self.confirm(key, body['lease_expires_at'])
@@ -260,16 +267,6 @@ class TaskPods:
                 receipt = marker.parent / 'thread-clears' / str(UUID(body['thread_id']))
             if path in ('/v2/layer/read', '/v2/layer/release', '/v2/files/clear-status'):
                 # These durable receipts and archives can be read with the Task stopped.
-                if previous and (
-                    previous['layer_id'] != binding['layer_id']
-                    or previous['task_id'] not in (None, task)
-                    or previous['scratch_space_id'] != logical
-                    or previous['pod_generation'] > binding['pod_generation']
-                    or (previous['task_generation'] or 0) > binding['task_generation']
-                ):
-                    raise ExecutionPodError(
-                        'stale_generation', 'Task Layer archive placement has changed'
-                    )
                 self.confirm(key, body['lease_expires_at'])
                 if path == '/v2/files/clear-status':
                     if receipt is None:
@@ -287,24 +284,12 @@ class TaskPods:
                 and path == '/v2/pods/ensure'
             )
             if previous != binding:
-                if not claim and (
-                    path
-                    not in (
-                        '/v2/pods/ensure',
-                        '/v2/pods/delete',
-                        '/v2/runs/stop',
-                        '/v2/runs/stop_sessions',
-                        '/v2/layer/checkpoint',
-                    )
-                    or (
-                        previous
-                        and (
-                            binding['pod_generation'] <= previous['pod_generation']
-                            or binding['scratch_space_id'] != previous['scratch_space_id']
-                            or binding['layer_id'] != previous['layer_id']
-                            or binding['task_generation'] < (previous['task_generation'] or 0)
-                        )
-                    )
+                if not claim and path not in (
+                    '/v2/pods/ensure',
+                    '/v2/pods/delete',
+                    '/v2/runs/stop',
+                    '/v2/runs/stop_sessions',
+                    '/v2/layer/checkpoint',
                 ):
                     raise ExecutionPodError('stale_generation', 'Task Pod placement has changed')
                 self.confirm(key, body['lease_expires_at'])

@@ -192,6 +192,17 @@ class TaskPodTests(TestCase):
                     {'placement': bad, 'lease_expires_at': int(time.time()) + 30},
                     dispatch,
                 )
+        for wrong in (
+            dict(changed, pod_generation=3),
+            dict(changed, pod_generation=3, task_generation=3, task_id=str(uuid4())),
+        ):
+            with self.assertRaisesRegex(ExecutionPodError, 'placement has changed'):
+                manager.request(
+                    wrong['task_id'],
+                    '/v2/pods/ensure',
+                    {'placement': wrong, 'lease_expires_at': int(time.time()) + 30},
+                    dispatch,
+                )
         with self.assertRaises(ValueError):
             placement(changed, str(uuid4()))
 
