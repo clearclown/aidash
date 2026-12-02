@@ -130,17 +130,23 @@ use Classification::{DeploymentWide, TenantOwned};
 /// Every table the Community migrations create, grouped by app.
 pub const TABLES: &[Table] = &[
 	// execution
+	table("execution", "drive_job_blobs", TenantOwned),
+	table("execution", "drive_run_reads", TenantOwned),
+	table("execution", "drive_jobs", TenantOwned),
+	table("execution", "drive_trash", TenantOwned),
+	table("execution", "drive_entries", TenantOwned),
+	table("execution", "drive_versions", TenantOwned),
+	table("execution", "drives", TenantOwned),
 	// undecodable activation messages, before any Tenant is known
 	table("execution", "activation_quarantine", DeploymentWide),
 	table("execution", "context_compaction_attempts", TenantOwned),
-	table("execution", "core_areas", TenantOwned),
+	table("execution", "core_execution_scopes", TenantOwned),
 	table("execution", "core_blobs", TenantOwned),
 	table("execution", "core_blob_uploads", TenantOwned),
-	table("execution", "core_manifest_revisions", TenantOwned),
+	table("execution", "core_tus_uploads", TenantOwned),
+	table("execution", "core_tus_upload_parts", TenantOwned),
 	table("execution", "core_blob_references", TenantOwned),
 	table("execution", "core_objects", TenantOwned),
-	table("execution", "core_retention_holds", TenantOwned),
-	table("execution", "core_retention_files", TenantOwned),
 	table("execution", "core_previews", TenantOwned),
 	table("execution", "core_preview_tickets", TenantOwned),
 	table("execution", "core_preview_sessions", TenantOwned),
@@ -157,6 +163,8 @@ pub const TABLES: &[Table] = &[
 	table("execution", "egress_scope_events", TenantOwned),
 	table("execution", "egress_scope_refusals", TenantOwned),
 	table("execution", "core_quotas", TenantOwned),
+	// The Deployment's row and Deployment Administrators' per-Tenant overrides (#1168).
+	named("execution", "core_capacity_limits"),
 	table("execution", "core_records", TenantOwned),
 	table("execution", "core_requests", TenantOwned),
 	table("execution", "core_runs", TenantOwned),
@@ -309,6 +317,11 @@ pub const TABLES: &[Table] = &[
 	table("identity", "desktop_handoffs", DeploymentWide),
 	// desktop sessions
 	table("identity", "desktop_refresh_credentials", DeploymentWide),
+	// MCP client sign-in (#1207)
+	table("identity", "mcp_authorization_requests", DeploymentWide),
+	// MCP client sessions and their rotating refresh tokens
+	table("identity", "mcp_refresh_credentials", DeploymentWide),
+	table("identity", "mcp_sessions", DeploymentWide),
 	// Node names are never reused and name the receiving Node's Tenant before
 	// any scope opens (#241)
 	table("identity", "node_names", DeploymentWide),
@@ -343,6 +356,7 @@ pub const TABLES: &[Table] = &[
 	table("identity", "tenant_data_protection", TenantOwned),
 	table("identity", "tenant_instructions", TenantOwned),
 	table("identity", "tenant_execution_settings", TenantOwned),
+	table("identity", "tenant_embedding_settings", TenantOwned),
 	table("identity", "budgets", TenantOwned),
 	table("identity", "budget_notices", TenantOwned),
 	table("identity", "budget_spend", TenantOwned),
@@ -353,12 +367,17 @@ pub const TABLES: &[Table] = &[
 	// Tenant Secret metadata (ADR 0051); the values are in the Secret Store
 	table("identity", "tenant_secrets", TenantOwned),
 	table("identity", "oauth_clients", TenantOwned),
+	// Saved Site Sign-in metadata (ADR 0164); the values are in the Secret Store
+	table("identity", "site_signins", TenantOwned),
 	table("identity", "connection_scope_ceilings", TenantOwned),
 	// Tenant Deletions outlive purge and are read while the Tenant refuses everyone (ADR 0060)
 	table("identity", "tenant_deletions", DeploymentWide),
 	// Tenant root records: the Deployment's list of Tenants (ADR 0050)
 	table("identity", "tenants", DeploymentWide),
 	// knowledge
+	table("knowledge", "drive_index_files", TenantOwned),
+	table("knowledge", "drive_index_requests", TenantOwned),
+	table("knowledge", "drive_passages", TenantOwned),
 	table("knowledge", "memory_bank_decay", TenantOwned),
 	table("knowledge", "memory_bank_policy_changes", TenantOwned),
 	table("knowledge", "memory_bank_settings", TenantOwned),
@@ -421,6 +440,8 @@ pub const TABLES: &[Table] = &[
 	table("registry", "agent_incidents", TenantOwned),
 	table("registry", "agent_knowledge", TenantOwned),
 	table("registry", "agent_knowledge_images", TenantOwned),
+	table("registry", "agent_knowledge_extractions", TenantOwned),
+	table("registry", "agent_knowledge_texts", TenantOwned),
 	table("registry", "agent_plugin_copies", TenantOwned),
 	table("registry", "marketplace_plugin_recalls", DeploymentWide),
 	table("registry", "agent_test_limits", TenantOwned),
@@ -435,7 +456,6 @@ pub const TABLES: &[Table] = &[
 	// the migration ledger
 	table("reinhardt", "reinhardt_migrations", DeploymentWide),
 	// workspaces
-	table("workspaces", "artifacts", TenantOwned),
 	table("workspaces", "channel_attachments", TenantOwned),
 	table("workspaces", "channel_message_context", TenantOwned),
 	table("workspaces", "conversations", TenantOwned),

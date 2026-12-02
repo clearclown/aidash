@@ -227,7 +227,7 @@ def evaluate(call, node, model, profile, fixture=None, report=None, endpoint=Non
                     binding["exposure"] = "eager"
                 bindings.append(binding)
             bindings += [{"kind": "skill", "target": target(identifier), "narrow": {}} for identifier in skill_ids]
-            config = {"schema_version": 1, "model": model, "instructions": spec["instructions"],
+            config = {"model": model, "instructions": spec["instructions"],
                       "bindings": bindings, "remove_default": case.get("remove_default", []),
                       "max_steps": case.get("max_steps", spec.get("max_steps", 16))}
             if policy is not None:

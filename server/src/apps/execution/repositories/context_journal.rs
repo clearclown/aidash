@@ -238,6 +238,27 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 }
 
 pub(crate) const EVENTS: &str = "run_context_events";
+
+pub(crate) async fn has_memory_notice(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: Uuid,
+) -> Result<bool> {
+	let notice = native::query(
+		&Query::select()
+			.column(Alias::new("seq"))
+			.from(Alias::new(EVENTS))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("event").binary(
+				reinhardt::query::BinOper::PgOperator(reinhardt::query::types::PgBinOper::Contains),
+				Expr::value(serde_json::json!({"kind":"memory_deletion_notice"})),
+			))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(tx)
+	.await?;
+	Ok(notice.is_some())
+}
 const ATTEMPTS: &str = "context_compaction_attempts";
 
 fn signed(value: u64) -> Result<i64> {
@@ -354,21 +375,11 @@ pub(crate) fn abandon_open(run: Uuid) -> UpdateStatement {
 /// a memory evidence check, which waited on this Run's own memory work and
 /// hung the Run (#1121).
 async fn fence(tx: &mut native::Transaction, run: Uuid, worker: Uuid) -> Result<()> {
-	let leased: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
-			.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
-			.lock(LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?;
-	leased
-		.map(|_| ())
-		.ok_or_else(|| Error::Conflict("worker lease lost".into()))
+	if crate::apps::execution::models::Run::hold_worker_lease(tx.as_mut(), run, worker).await? {
+		Ok(())
+	} else {
+		Err(Error::Conflict("worker lease lost".into()))
+	}
 }
 
 /// Settle `attempt` only while it is open; returns whether it was.

@@ -390,6 +390,15 @@ impl PublicationScope for Scope {
 		.await
 		.map_err(Into::into)
 	}
+	async fn insert_texts(
+		&mut self,
+		entry: &Entry,
+		texts: Vec<aidash_domain::registry::knowledge::StoredText>,
+	) -> Result<()> {
+		crate::apps::registry::models::transaction_records::insert_texts(&mut self.tx, entry, texts)
+			.await
+			.map_err(Into::into)
+	}
 	async fn record_registration(
 		&mut self,
 		draft: &Draft,

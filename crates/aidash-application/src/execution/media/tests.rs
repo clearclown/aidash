@@ -61,7 +61,6 @@ fn model() -> ModelConfig {
 		provider_route: None,
 		cost: json!({}),
 		cache_mode: None,
-		request_estimator: None,
 		estimate_diagnostics: None,
 		reasoning_passback: None,
 	}
@@ -189,6 +188,9 @@ fn parts(parts: &[ContentPart]) -> Vec<Value> {
 		.map(|part| match part {
 			ContentPart::Text(text) => json!({"text":text}),
 			ContentPart::Image { media_type, bytes } => json!({"image":media_type,"bytes":bytes}),
+			ContentPart::EncodedImage {
+				media_type, base64, ..
+			} => json!({"image":media_type,"base64":base64}),
 			ContentPart::Audio { format, bytes } => json!({"audio":format,"bytes":bytes}),
 		})
 		.collect()
@@ -286,67 +288,19 @@ async fn messages_without_media_still_advance_the_last_complete_sequence(
 	);
 }
 #[rstest]
-#[case::count(true)]
-#[case::bytes(false)]
 #[tokio::test]
-async fn an_individual_message_over_the_limit_is_rejected_before_media_validation(
+async fn a_message_with_more_than_eight_attachments_is_not_refused_beforehand(
 	mut scope: Scope,
 	model: ModelConfig,
-	#[case] count: bool,
 ) {
-	let records = if count {
-		vec![image(); 9]
-	} else {
-		vec![attachment(
-			"too-large.png",
-			"image/png",
-			vec![0; 8 * 1024 * 1024 + 1],
-		)]
-	};
-	scope.rows.insert(id(1), records);
-	let error = load(&mut scope, id(10), &[(1, id(1), 128000)], &model)
+	// #1168 decision 12: no count or size is checked before the provider.
+	scope.rows.insert(id(1), vec![image(); 9]);
+	let output = load(&mut scope, id(10), &[(1, id(1), 128000)], &model)
 		.await
-		.err()
 		.unwrap();
-	assert!(
-		matches!(error,Error::Invalid(ref message) if message=="run media input exceeds count or byte limit")
-	);
-}
-#[rstest]
-#[case::count(true)]
-#[case::bytes(false)]
-#[tokio::test]
-async fn total_limits_defer_the_whole_next_message_without_examining_its_integrity(
-	mut scope: Scope,
-	model: ModelConfig,
-	#[case] count: bool,
-) {
-	let first = if count {
-		vec![image(); 8]
-	} else {
-		let mut bytes = vec![0; 8 * 1024 * 1024];
-		bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
-		vec![attachment("large.png", "image/png", bytes)]
-	};
-	scope.rows.insert(id(1), first.clone());
-	let mut next = image();
-	next.sha256 = "corrupt deferred record".into();
-	scope.rows.insert(id(2), vec![next]);
-	let output = load(
-		&mut scope,
-		id(10),
-		&[(1, id(1), 128000), (2, id(2), 128000)],
-		&model,
-	)
-	.await
-	.unwrap();
-	assert_eq!(output.parts.len(), first.len() * 2);
+	assert_eq!(output.parts.len(), 18);
 	assert_eq!(output.through_seq, Some(1));
-	assert!(output.has_more);
-	assert_eq!(
-		scope.calls,
-		vec![("attachments", id(1)), ("attachments", id(2))]
-	);
+	assert!(!output.has_more);
 }
 #[rstest]
 #[case::length(true)]
@@ -503,10 +457,11 @@ async fn even_deferred_messages_keep_the_original_authorization_preflight(
 ) {
 	scope.rows.insert(id(1), vec![image(); 8]);
 	scope.rows.insert(id(2), vec![image()]);
+	// The second message has no headroom left, so it waits for the next inference.
 	let output = authorized(
 		&mut scope,
 		id(10),
-		&[(1, id(1), 128000), (2, id(2), 128000), (3, id(3), 128000)],
+		&[(1, id(1), 128000), (2, id(2), 1), (3, id(3), 128000)],
 		&model,
 	)
 	.await
@@ -557,7 +512,7 @@ struct FileScope {
 	calls: Vec<(&'static str, Uuid)>,
 	denied: bool,
 	read_fault: Option<Uuid>,
-	subnode_area: Option<(Uuid, Uuid)>,
+
 	thread_attachments: BTreeMap<Uuid, (String, String, Vec<u8>)>,
 }
 #[fixture]
@@ -581,7 +536,7 @@ fn file_scope() -> FileScope {
 		calls: vec![],
 		denied: false,
 		read_fault: None,
-		subnode_area: None,
+
 		thread_attachments: BTreeMap::new(),
 	}
 }
@@ -602,57 +557,19 @@ fn selection(scope: &FileScope, file_id: Uuid) -> ModelMedia {
 
 #[rstest]
 #[tokio::test]
-async fn subnode_media_is_denied_unless_the_adapter_authorizes_that_area(
-	mut file_scope: FileScope,
-) {
-	let mut selected_file = match selection(&file_scope, id(1)) {
-		ModelMedia::File(file) => file,
-		_ => unreachable!(),
+async fn a_legacy_subnode_selection_does_not_open_any_file(mut file_scope: FileScope) {
+	let ModelMedia::File(mut selected_file) = selection(&file_scope, id(1)) else {
+		unreachable!();
 	};
 	selected_file.thread_id = Some(id(100));
 	selected_file.area_id = Some(id(101));
 	assert!(matches!(
 		selected(&mut file_scope, &[ModelMedia::File(selected_file)]).await,
-		Err(Error::Forbidden)
+		Err(Error::NotFound(_))
 	));
-	assert_eq!(
-		file_scope.calls,
-		vec![("snapshot", Uuid::nil()), ("subnode", id(101))]
-	);
+	assert!(file_scope.calls.is_empty());
 }
 
-#[rstest]
-#[tokio::test]
-async fn subnode_media_rechecks_area_and_digest_before_reading(mut file_scope: FileScope) {
-	file_scope.subnode_area = Some((id(100), id(101)));
-	let mut selected_file = match selection(&file_scope, id(1)) {
-		ModelMedia::File(file) => file,
-		_ => unreachable!(),
-	};
-	selected_file.thread_id = Some(id(100));
-	selected_file.area_id = Some(id(101));
-	selected(&mut file_scope, &[ModelMedia::File(selected_file.clone())])
-		.await
-		.unwrap();
-	assert_eq!(
-		file_scope.calls,
-		vec![
-			("snapshot", Uuid::nil()),
-			("subnode", id(101)),
-			("read", id(1))
-		]
-	);
-	file_scope.calls.clear();
-	selected_file.expected_digest = "changed".into();
-	assert!(matches!(
-		selected(&mut file_scope, &[ModelMedia::File(selected_file)]).await,
-		Err(Error::Conflict(_))
-	));
-	assert_eq!(
-		file_scope.calls,
-		vec![("snapshot", Uuid::nil()), ("subnode", id(101))]
-	);
-}
 #[async_trait]
 impl SelectedMediaScope for FileScope {
 	async fn current_files(&mut self) -> Result<Vec<SelectedFile>> {
@@ -663,17 +580,6 @@ impl SelectedMediaScope for FileScope {
 			Ok(self.files.clone())
 		}
 	}
-	async fn subnode_file(&mut self, thread: Uuid, area: Uuid, file: Uuid) -> Result<SelectedFile> {
-		self.calls.push(("subnode", area));
-		if self.subnode_area != Some((thread, area)) {
-			return Err(Error::Forbidden);
-		}
-		self.files
-			.iter()
-			.find(|entry| entry.file_id == file)
-			.cloned()
-			.ok_or_else(|| Error::NotFound("file unavailable".into()))
-	}
 	async fn read(&mut self, file: Uuid) -> Result<Vec<u8>> {
 		self.calls.push(("read", file));
 		if self.read_fault == Some(file) {
@@ -683,25 +589,21 @@ impl SelectedMediaScope for FileScope {
 		}
 		Ok(self.content[&file].clone())
 	}
-	async fn thread_image(
+	async fn reference_document_readable(
 		&mut self,
-		area: Uuid,
-		generation: i64,
-		file: Uuid,
-		path: &str,
-	) -> Result<Option<SelectedFile>> {
-		self.calls.push(("thread_image", area));
-		if self.denied {
-			return Err(Error::Forbidden);
-		}
-		if generation != 3 {
-			return Ok(None);
-		}
-		Ok(self
-			.files
-			.iter()
-			.find(|entry| entry.file_id == file && entry.path == path)
-			.cloned())
+		source: &aidash_domain::media::ReferenceDocumentSource,
+		digest: &str,
+	) -> Result<bool> {
+		Ok(source.agent_id == "research"
+			&& source.agent_version == "1.0.0"
+			&& digest == "b".repeat(64))
+	}
+	async fn page_image(
+		&mut self,
+		_selection: &aidash_domain::media::PageImageSelection,
+	) -> Result<Vec<u8>> {
+		self.calls.push(("page_image", Uuid::nil()));
+		Ok(image().content)
 	}
 	async fn thread_attachment(
 		&mut self,
@@ -716,52 +618,6 @@ impl SelectedMediaScope for FileScope {
 	}
 }
 
-#[rstest]
-#[tokio::test]
-async fn a_thread_match_opens_through_the_existing_model_media_reader(mut file_scope: FileScope) {
-	let file = file_scope.files[0].clone();
-	let selection = ModelMedia::WorkingImage(aidash_domain::media::WorkingImageSelection {
-		area_id: id(20),
-		generation: 3,
-		file_id: file.file_id,
-		path: file.path.clone(),
-		expected_digest: file.digest.clone(),
-	});
-	let output = selected(&mut file_scope, &[selection]).await.unwrap();
-	assert_eq!(
-		parts(&output),
-		vec![
-			json!({"text":"Selected file: inputs/saved.png"}),
-			json!({"image":"image/png","bytes":image().content})
-		]
-	);
-	assert_eq!(
-		file_scope.calls,
-		vec![
-			("snapshot", Uuid::nil()),
-			("thread_image", id(20)),
-			("read", id(1))
-		]
-	);
-}
-
-#[rstest]
-#[tokio::test]
-async fn a_stale_thread_image_never_reads_bytes(mut file_scope: FileScope) {
-	let file = file_scope.files[0].clone();
-	let selection = ModelMedia::WorkingImage(aidash_domain::media::WorkingImageSelection {
-		area_id: id(20),
-		generation: 2,
-		file_id: file.file_id,
-		path: file.path.clone(),
-		expected_digest: file.digest.clone(),
-	});
-	assert!(matches!(
-		selected(&mut file_scope, &[selection]).await,
-		Err(Error::NotFound(_))
-	));
-	assert!(!file_scope.calls.iter().any(|(call, _)| *call == "read"));
-}
 #[rstest]
 #[tokio::test]
 async fn selected_files_preserve_input_order_duplicates_labels_and_bytes(
@@ -796,17 +652,6 @@ async fn selected_files_preserve_input_order_duplicates_labels_and_bytes(
 			json!({"audio":"mp3","bytes":audio().content}),
 		]
 	);
-}
-#[rstest]
-#[tokio::test]
-async fn selected_count_limit_precedes_authority_and_file_snapshot(mut file_scope: FileScope) {
-	file_scope.denied = true;
-	let selections = vec![selection(&file_scope, id(1)); 9];
-	let error = selected(&mut file_scope, &selections).await.err().unwrap();
-	assert!(
-		matches!(error,Error::Invalid(ref message) if message == "model media input exceeds count limit")
-	);
-	assert!(file_scope.calls.is_empty());
 }
 #[rstest]
 #[tokio::test]
@@ -874,33 +719,6 @@ async fn selected_changed_digest_is_rejected_before_reading_that_file(
 	assert!(matches!(error,Error::Conflict(ref message) if message == "FILE_CHANGED"));
 	let mut expected = vec![("snapshot", Uuid::nil())];
 	if after_valid {
-		expected.push(("read", id(1)));
-	}
-	assert_eq!(file_scope.calls, expected);
-}
-#[rstest]
-#[case::first(false)]
-#[case::aggregate(true)]
-#[tokio::test]
-async fn selected_byte_limit_precedes_the_excess_file_read(
-	mut file_scope: FileScope,
-	#[case] aggregate: bool,
-) {
-	let first = selection(&file_scope, id(1));
-	let second = selection(&file_scope, id(2));
-	file_scope.files[0].size = 8 * 1024 * 1024;
-	let selections = if aggregate {
-		vec![first, second]
-	} else {
-		file_scope.files[0].size += 1;
-		vec![first]
-	};
-	let error = selected(&mut file_scope, &selections).await.err().unwrap();
-	assert!(
-		matches!(error,Error::Invalid(ref message) if message == "model media input exceeds byte limit")
-	);
-	let mut expected = vec![("snapshot", Uuid::nil())];
-	if aggregate {
 		expected.push(("read", id(1)));
 	}
 	assert_eq!(file_scope.calls, expected);
@@ -1087,14 +905,17 @@ async fn does_not_combine_individually_supported_formats_from_different_routes(
 
 #[rstest]
 #[tokio::test]
-async fn rendition_bytes_count_toward_the_inference_limit(
-	mut scope: Scope,
-	mut model: ModelConfig,
-) {
+async fn a_rendition_over_8_mib_meets_no_byte_cap(mut scope: Scope, mut model: ModelConfig) {
+	// #1168 decision 12: only the request's headroom bounds a batch; a
+	// provider that refuses the size says so itself.
 	model.media_routes = vec![routes(vec!["image/png".into(), "wav".into()])];
 	scope.wav_size = Some(8 * 1024 * 1024 + 1);
 	let result = load(&mut scope, id(10), &[(7, id(1), 128000)], &model).await;
-	assert!(matches!(result, Err(Error::Invalid(message)) if message.contains("byte limit")));
+	assert!(
+		!matches!(&result, Err(Error::Invalid(message)) if message.contains("byte limit")),
+		"{:?}",
+		result.as_ref().err()
+	);
 }
 
 #[rstest]
@@ -1151,4 +972,114 @@ fn a_text_only_model_gets_the_description_of_an_image_not_an_error(mut model: Mo
 	assert!(text_only);
 	assert!(!image_capable);
 	assert!(!audio, "audio keeps its explicit tool error");
+}
+
+fn page(source_digest: String) -> ModelMedia {
+	ModelMedia::PageImage(aidash_domain::media::PageImageSelection {
+		page_image: "c".repeat(64),
+		page: 3,
+		source_path: "references/book.pdf".into(),
+		source_digest,
+		drive_entry: None,
+		reference_document: None,
+	})
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_page_image_of_a_bound_reference_is_sent_as_a_labelled_png(mut file_scope: FileScope) {
+	let source = file_scope.files[0].digest.clone();
+	let output = selected(&mut file_scope, &[page(source)]).await.unwrap();
+	assert_eq!(
+		parts(&output),
+		vec![
+			json!({"text":"Page 3 of references/book.pdf (drawn at 150 dpi)"}),
+			json!({"image":"image/png","bytes":image().content}),
+		]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_reference_document_page_is_sent_only_to_runs_of_its_agent_version(
+	mut file_scope: FileScope,
+) {
+	let ModelMedia::PageImage(mut page) = page("b".repeat(64)) else {
+		unreachable!()
+	};
+	page.reference_document = Some(aidash_domain::media::ReferenceDocumentSource {
+		agent_id: "other".into(),
+		agent_version: "1.0.0".into(),
+	});
+	let error = selected(&mut file_scope, &[ModelMedia::PageImage(page.clone())])
+		.await
+		.unwrap_err();
+	assert!(matches!(error, Error::NotFound(_)), "{error:?}");
+	page.reference_document = Some(aidash_domain::media::ReferenceDocumentSource {
+		agent_id: "research".into(),
+		agent_version: "1.0.0".into(),
+	});
+	// The right Agent version, but a page of an original none of its
+	// Reference Documents has.
+	let mut foreign = page.clone();
+	foreign.source_digest = "e".repeat(64);
+	let error = selected(&mut file_scope, &[ModelMedia::PageImage(foreign)])
+		.await
+		.unwrap_err();
+	assert!(matches!(error, Error::NotFound(_)), "{error:?}");
+	assert_eq!(
+		selected(&mut file_scope, &[ModelMedia::PageImage(page)])
+			.await
+			.unwrap()
+			.len(),
+		2
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_page_image_whose_reference_is_no_longer_bound_is_not_sent(mut file_scope: FileScope) {
+	let error = selected(&mut file_scope, &[page("d".repeat(64))])
+		.await
+		.unwrap_err();
+	assert!(matches!(error, Error::NotFound(_)), "{error:?}");
+	assert!(
+		!file_scope
+			.calls
+			.iter()
+			.any(|(call, _)| *call == "page_image")
+	);
+}
+#[test]
+fn conversion_plans_choose_among_formats_not_files() {
+	// Seventy files of one format and one of another give four plans, not 2^71.
+	let formats = std::iter::repeat_n("audio/mpeg", 70).chain(std::iter::once("audio/ogg"));
+	let plans = conversion_plans(formats).unwrap();
+	assert_eq!(plans.len(), 4);
+	assert!(plans[0].is_empty());
+	assert_eq!(plans[1], std::collections::BTreeSet::from(["audio/ogg"]));
+	assert_eq!(
+		plans[3],
+		std::collections::BTreeSet::from(["audio/mpeg", "audio/ogg"])
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn selected_media_past_worker_memory_are_refused_before_they_are_read(
+	mut file_scope: FileScope,
+) {
+	// Arrange: a file declared larger than one inference may hold.
+	file_scope.files[0].size = MEDIA_MEMORY_BYTES + 1;
+	let selections = [selection(&file_scope, id(1))];
+
+	// Act
+	let error = selected(&mut file_scope, &selections).await.err().unwrap();
+
+	// Assert
+	assert!(
+		matches!(&error, Error::Invalid(message) if message.starts_with("MEDIA_MEMORY")),
+		"{error:?}"
+	);
+	assert_eq!(file_scope.calls, vec![("snapshot", Uuid::nil())]);
 }

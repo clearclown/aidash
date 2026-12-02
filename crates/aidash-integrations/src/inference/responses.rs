@@ -104,6 +104,13 @@ pub(crate) fn plan_rejection(status: u16, body: Option<&Value>) -> PlanRejection
 			disposition: None,
 		};
 	}
+	// The input itself was too large: nothing about the Plan Connection is wrong.
+	if let Some(error) = super::unnamed_input_too_large(status, body, false) {
+		return PlanRejection {
+			error,
+			disposition: None,
+		};
+	}
 	let disposition = aidash_domain::plan_connections::classify(status, code, param);
 	let error = match disposition {
 		Disposition::Fail(failure) => Error::Plan(failure),
@@ -168,9 +175,9 @@ pub(crate) fn request_body(
 }
 
 /// Send the salt line and the instructions as the first `input` item, a
-/// `developer` message, and leave top-level `instructions` empty (#1188).
+/// `developer` message, and leave top-level `instructions` empty (#1188, #1199).
 ///
-/// From GPT-6.2 on, the provider appends top-level `instructions` after
+/// From GPT-6.2 on, OpenAI appends top-level `instructions` after
 /// `input`, beyond every cache breakpoint, and bills them uncached on every
 /// request (OpenAI prompt caching guide). Left there, every request re-sent
 /// the whole instruction block at full price, and the Tenant Cache Salt no
@@ -226,11 +233,10 @@ fn openrouter_request_body(
 ) -> Result<Value> {
 	let mut body = input::encoded_openrouter_input_body(request)?;
 	body["model"] = json!(config.model_id);
-	body["instructions"] = json!(format!(
-		"{}{}",
-		salt.unwrap_or_default(),
-		request.instructions
-	));
+	lead_with_instructions(
+		&mut body,
+		&format!("{}{}", salt.unwrap_or_default(), request.instructions),
+	);
 	body["max_output_tokens"] = json!(request.max_output_tokens);
 	if request.disable_provider_transforms {
 		body["truncation"] = json!("disabled");
@@ -281,6 +287,7 @@ impl ModelProvider for ResponsesProvider {
 		})
 		.await
 		.map_err(|_| Error::External("model inference timed out".into()))?
+		.map_err(|error| super::name_input_too_large(error, &self.config))
 	}
 }
 
@@ -302,7 +309,7 @@ impl ResponsesProvider {
 		}
 		for part in &request.content_parts {
 			let modality = match part {
-				ContentPart::Image { .. } => "image",
+				ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => "image",
 				ContentPart::Audio { .. } => {
 					return Err(Error::Plan(Failure::Unsupported(
 						aidash_domain::plan_connections::Unsupported::Input,
@@ -424,7 +431,7 @@ impl ResponsesProvider {
 		}
 		for part in &request.content_parts {
 			let modality = match part {
-				ContentPart::Image { .. } => Some("image"),
+				ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => Some("image"),
 				ContentPart::Audio { .. } => {
 					return Err(Error::Invalid(
 						"The OpenRouter Responses adapter does not accept audio input".into(),
@@ -526,11 +533,7 @@ impl ResponsesProvider {
 		if !response.status().is_success() {
 			let status = response.status().as_u16();
 			let body = crate::response::json::<Value>(response, 16_384).await.ok();
-			return Err(super::rejection(
-				status,
-				body.as_ref(),
-				self.config.provider_credential.is_some(),
-			));
+			return Err(super::rejection(status, body.as_ref(), &self.config));
 		}
 		let result = if streaming {
 			read_stream(response, progress, stall, true).await
@@ -635,8 +638,13 @@ async fn read_stream(
 	stall: std::time::Duration,
 	openrouter: bool,
 ) -> Result<ModelResponse> {
+	let untyped = !response
+		.headers()
+		.contains_key(reqwest::header::CONTENT_TYPE);
 	match super::stream::media_type(&response) {
 		super::stream::MediaType::EventStream => {}
+		// ChatGPT plan responses can stream SSE without a Content-Type header.
+		super::stream::MediaType::Other if untyped && !openrouter => {}
 		// OpenRouter may answer a streamed request with one JSON response.
 		super::stream::MediaType::Json if openrouter => {
 			return parse_response(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?);
@@ -918,7 +926,12 @@ impl<'a> Assembler<'a> {
 				self.finished = Some(Err(if self.openrouter {
 					openrouter_stream_failure(event.get("error").or(Some(&event)))
 				} else {
-					stream_failure(Some(&event))
+					stream_failure(
+						event
+							.get("error")
+							.filter(|error| error.is_object())
+							.or(Some(&event)),
+					)
 				}));
 			}
 			// Lifecycle, reasoning and other events are liveness only.
@@ -978,6 +991,9 @@ fn stream_failure(error: Option<&Value>) -> Error {
 		Some(code) if code.ends_with("_unavailable") => 503,
 		_ => 502,
 	};
+	if let Some(error) = super::unnamed_input_too_large(status, body.as_ref(), true) {
+		return error;
+	}
 	let rejection = plan_rejection(status, body.as_ref());
 	match rejection.error {
 		Error::External(_) => Error::External(safe_upstream_reason(
@@ -1008,7 +1024,8 @@ fn openrouter_stream_failure(error: Option<&Value>) -> Error {
 			_ if body.as_ref().is_some_and(super::context_overflow) => 400,
 			_ => 502,
 		});
-	super::rejection(status, body.as_ref(), true)
+	// A failure inside an open stream names no model, so it keeps the plain mapping.
+	super::stream_rejection(status, body.as_ref(), true)
 }
 
 fn incomplete(

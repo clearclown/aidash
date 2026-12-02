@@ -56,6 +56,13 @@ impl StagingScope for NativeDeploymentAdministrator<'_> {
 	) -> aidash_application::Result<()> {
 		self.staging.insert_documents(entry, documents).await
 	}
+	async fn copy_texts(
+		&mut self,
+		original: &Entry,
+		entry: &Entry,
+	) -> aidash_application::Result<()> {
+		self.staging.copy_texts(original, entry).await
+	}
 	async fn save_provenance(
 		&mut self,
 		entry: &Entry,

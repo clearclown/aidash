@@ -63,12 +63,16 @@ pub fn start_recall_content(units: &[Unit]) -> serde_json::Value {
 	let facts: Vec<_> = units
 		.iter()
 		.map(|unit| {
-			serde_json::json!({
+			let mut fact = serde_json::json!({
 				"id": unit.id,
 				"revision": unit.revision,
 				"text": unit.content.text,
 				"evidence": unit.content.evidence,
-			})
+			});
+			if !unit.deletion_marks.is_empty() {
+				fact["deletion_marks"] = serde_json::json!(unit.deletion_marks);
+			}
+			fact
 		})
 		.collect();
 	serde_json::json!({"status": "ready", "facts": facts})
@@ -688,7 +692,7 @@ impl Engine<'_> {
 		} else {
 			BTreeMap::new()
 		};
-		let fused = recall::fuse_with_prior(
+		let mut fused = recall::fuse_with_prior(
 			&recall::Rankings {
 				semantic,
 				keyword,
@@ -696,13 +700,15 @@ impl Engine<'_> {
 				temporal,
 			},
 			&allowed,
-			limit,
+			allowed.len(),
 			self.policy.decay.as_ref(),
 			&retention,
 		)?;
 		let by_id: BTreeMap<_, _> = units.into_iter().map(|unit| (unit.id, unit)).collect();
+		fused.sort_by_key(|hit| !by_id[&hit.id].deletion_marks.is_empty());
 		let candidates: Vec<_> = fused
 			.iter()
+			.take(limit)
 			.map(|ranked| by_id[&ranked.id].clone())
 			.collect();
 		if candidates.is_empty() {
@@ -750,7 +756,7 @@ impl Engine<'_> {
 				self.policy.decay.as_ref().map(|_| &retention),
 			)
 		});
-		let scores = match self.policy.diversity_lambda_millionths {
+		let mut scores = match self.policy.diversity_lambda_millionths {
 			Some(lambda) if scores.len() > 1 => {
 				self.diversify(
 					scope,
@@ -764,6 +770,7 @@ impl Engine<'_> {
 			}
 			_ => scores,
 		};
+		scores.sort_by_key(|(id, _)| !by_id[id].deletion_marks.is_empty());
 		let mut selected = Vec::new();
 		if matches!(mode, RecallMode::TaskStart { .. }) {
 			for (id, _) in scores {

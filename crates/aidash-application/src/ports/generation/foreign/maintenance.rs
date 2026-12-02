@@ -6,10 +6,9 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
-#[async_trait]
-pub trait ForeignGenerationVisibility: Send {
-	async fn suspend(&mut self) -> Result<()>;
-}
+/// Keeps a Visibility Epoch active until dropped.
+pub trait ForeignGenerationVisibility: Send {}
+
 #[async_trait]
 pub trait ForeignGenerationMaintenance: Send + Sync {
 	fn now(&self) -> DateTime<Utc>;

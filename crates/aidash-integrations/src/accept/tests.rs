@@ -110,3 +110,24 @@ async fn a_failure_after_a_quiet_minute_starts_a_new_one() {
 	assert_eq!(failing.since, started);
 	assert_eq!(failing.count, 1);
 }
+
+#[rstest]
+#[case::aborted(io::ErrorKind::ConnectionAborted)]
+#[case::reset(io::ErrorKind::ConnectionReset)]
+#[case::refused(io::ErrorKind::ConnectionRefused)]
+#[case::interrupted(io::ErrorKind::Interrupted)]
+#[tokio::test(start_paused = true)]
+async fn a_connection_error_accepts_again_at_once_without_a_failure(#[case] kind: io::ErrorKind) {
+	// Arrange: a client reset its connection before it was accepted.
+	let (_stop, mut stopping) = watch::channel(false);
+	let mut failures = AcceptFailures::new("test.connection");
+	let started = Instant::now();
+	// Act
+	let accepted = failures
+		.settle(Err::<(), _>(io::Error::from(kind)), &mut stopping)
+		.await;
+	// Assert
+	assert_eq!(accepted, None);
+	assert_eq!(started.elapsed(), Duration::ZERO);
+	assert!(failures.failing.is_none());
+}

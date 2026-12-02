@@ -2,7 +2,7 @@
  *  dialog that installs one as the person's own Duty, the dialog that
  *  publishes one of their Duties as a template, and the template line on a
  *  Duty's page that offers a later version. */
-import { useMemo, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch } from "./transport";
 import { authorizationCatalog, registryList } from "./generated/aidash";
@@ -22,6 +22,10 @@ import { Input } from "./components/ui/input";
 import { NativeSelect } from "./components/ui/native-select";
 import { Textarea } from "./components/ui/textarea";
 import { triggerSummary, type Duty, type DutyDetail } from "./duties-model";
+import { DisplayState } from "./record-view";
+import { useTaskModel } from "./task-model-fields";
+import type { TaskModelFields } from "./task-model";
+import type { State } from "./types";
 import {
   agentChoices,
   agentKey,
@@ -331,15 +335,27 @@ export function DutyTemplateInstall({
       ? { id: manual.id.trim(), version: manual.version.trim() }
       : undefined;
   const target = thread || threads.data?.[0]?.id || "";
+  // The Task Model picker lives in the dashboard State, which only a signed-in
+  // dashboard provides; an Agent with its own model needs no pick.
+  const display = useContext(DisplayState);
+  const modelRun = useRef<ModelRun | undefined>(undefined);
+  const [modelReady, setModelReady] = useState(true);
   async function install() {
-    if (busy || !target) return;
+    if (busy || !target || !modelReady) return;
     setBusy(true);
     setError("");
     try {
-      const result = await apiFetch<InstalledDuty>(
-        `/api/marketplace/packages/${encodeURIComponent(packageKey)}/duty`,
-        post(installBody(digest, target, agent, requestKey)),
-      );
+      const send = (fields: TaskModelFields) =>
+        apiFetch<InstalledDuty>(
+          `/api/marketplace/packages/${encodeURIComponent(packageKey)}/duty`,
+          post({
+            ...installBody(digest, target, agent, requestKey),
+            ...fields,
+          }),
+        );
+      const result = modelRun.current
+        ? await modelRun.current(send)
+        : await send({});
       setInstalled(result);
       await client.invalidateQueries({ queryKey: ["duties"] });
     } catch (reason) {
@@ -424,6 +440,17 @@ export function DutyTemplateInstall({
                 </Field>
               </div>
             )}
+            {display && (
+              <TemplateTaskModel
+                data={display}
+                agent={agent}
+                node={node}
+                onChange={(ready, run) => {
+                  modelRun.current = run;
+                  setModelReady(ready);
+                }}
+              />
+            )}
             {error && <Alert>{error}</Alert>}
           </div>
         )}
@@ -433,7 +460,7 @@ export function DutyTemplateInstall({
           </Button>
           {!installed && (
             <Button
-              disabled={busy || !target || !agent}
+              disabled={busy || !target || !agent || !modelReady}
               onClick={() => void install()}
             >
               {words.install}
@@ -442,6 +469,41 @@ export function DutyTemplateInstall({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+type ModelRun = <T>(
+  action: (fields: TaskModelFields) => Promise<T>,
+) => Promise<T>;
+
+/** The Task Model pick for an installed Duty whose Agent has no model of its
+ *  own (#1154); it reports readiness and the submit wrapper to the dialog. */
+function TemplateTaskModel({
+  data,
+  agent,
+  node,
+  onChange,
+}: {
+  data: State;
+  agent: AgentRef | undefined;
+  node?: string;
+  onChange: (ready: boolean, run: ModelRun) => void;
+}) {
+  const entry = agent
+    ? data.registry.find(
+        (e) =>
+          e.kind === "agent" &&
+          e.id === agent.id &&
+          e.version === agent.version,
+      )
+    : undefined;
+  const taskModel = useTaskModel(data, entry, node);
+  useEffect(() => onChange(taskModel.ready, taskModel.run));
+  return (
+    <>
+      {taskModel.fields}
+      {taskModel.dialog}
+    </>
   );
 }
 

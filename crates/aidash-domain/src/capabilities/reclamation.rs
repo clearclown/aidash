@@ -7,6 +7,7 @@ pub fn provisional_kind(record: &str, object: &str) -> bool {
 			object,
 			"reference_staging" | "reference_original" | "reference_extraction"
 		),
+		"page_images" => object == "page_image",
 		_ => false,
 	}
 }

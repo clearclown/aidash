@@ -180,12 +180,12 @@ async fn world(fixture: ApplicationFixture, approval: bool) -> World {
 		(
 			"agent",
 			"research",
-			json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Read what you are asked to read","bindings":[page_reading]}),
+			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Read what you are asked to read","bindings":[page_reading]}),
 		),
 		(
 			"agent",
 			"plain",
-			json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Answer questions about this Workspace","bindings":[]}),
+			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Answer questions about this Workspace","bindings":[]}),
 		),
 	] {
 		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},"config":config});

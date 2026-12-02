@@ -133,7 +133,7 @@ fn thread_policy(tenant: &str) -> Value {
             "condition":{"op":"eq","left":{"source":"resource","path":"/owner"},
                 "right":{"source":"literal","value":"alice"}}},
             {"id":"node-use","effect":"allow","subjects":{"ids":["alice"]},"actions":["node.use"],"resources":{"kinds":["node"]}},
-            {"id":"thread-content","effect":"allow","subjects":{"ids":["alice"]},"actions":["task.read","artifact.read","message.read"],"resources":{"kinds":["task","artifact","message"]},"condition":{"op":"eq","left":{"source":"resource","path":"/owner"},"right":{"source":"literal","value":"alice"}}}]})
+            {"id":"thread-content","effect":"allow","subjects":{"ids":["alice"]},"actions":["task.read","message.read"],"resources":{"kinds":["task","message"]},"condition":{"op":"eq","left":{"source":"resource","path":"/owner"},"right":{"source":"literal","value":"alice"}}}]})
 }
 
 #[rstest::rstest]
@@ -292,7 +292,6 @@ async fn subject_credentials_enforce_thread_isolation_and_live_revocation(
 	for key in [
 		"threads",
 		"tasks",
-		"artifacts",
 		"events",
 		"runs",
 		"conversations",
@@ -302,7 +301,10 @@ async fn subject_credentials_enforce_thread_isolation_and_live_revocation(
 	}
 	assert_eq!(
 		scoped_request(&app, other, "GET", "/api/events", Value::Null).await,
-		(200, json!({"events": [], "unconfirmed": []}))
+		(
+			200,
+			json!({"cursor": 0, "partial": false, "events": [], "unconfirmed": []})
+		)
 	);
 	assert_eq!(
 		scoped_request(
@@ -1197,4 +1199,42 @@ fn lock_timeout_sql() -> String {
 			],
 		))
 		.to_string(PostgresQueryBuilder)
+}
+
+/// A replacement that keeps no group able to administer the Tenant is saved,
+/// and says so (#1170); one that keeps the Initial Policy's groups says nothing.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_replacement_without_an_administrator_group_is_saved_with_a_warning(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let tenant = "acme";
+	crate::endpoint::tenant_root(&app.runtime, tenant).await;
+	let (status, saved) = request(
+		&app,
+		&format!("/api/authorization/{tenant}"),
+		json!({"expected_revision":0,"bundle":thread_policy(tenant)}),
+		true,
+	)
+	.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(
+		saved["warnings"],
+		json!([{
+			"code": "no_administrator_group",
+			"message": saved["warnings"][0]["message"],
+		}])
+	);
+	let revision = saved["revision"].as_i64().unwrap();
+	let initial = aidash_domain::identity::tenancy::initial_policy(tenant, false).unwrap();
+	let (status, saved) = request(
+		&app,
+		&format!("/api/authorization/{tenant}"),
+		json!({"expected_revision":revision,"bundle":initial}),
+		true,
+	)
+	.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(saved["warnings"], json!([]));
 }

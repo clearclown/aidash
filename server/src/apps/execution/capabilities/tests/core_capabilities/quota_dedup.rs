@@ -1,3 +1,4 @@
+use super::reference_set_tests::{add, file};
 use super::*;
 
 #[rstest::rstest]
@@ -6,18 +7,25 @@ async fn concurrent_same_digest_reservations_do_not_double_count_retained_capaci
 	#[future] capability_fixture: CoreFixture,
 ) {
 	let mut c = Box::pin(capability_fixture).await;
-	let run = admit(&c).await;
 	let used: i64 = sqlx::query_scalar("SELECT used_bytes FROM core_quotas WHERE tenant='acme'")
 		.fetch_optional(c.f.store.pool.fixture_driver())
 		.await
 		.unwrap()
 		.unwrap_or(0);
+	let limit = used as u64 + 10;
 	let mut profile = (*c.f.store.capabilities.0).clone();
-	profile.retained_bytes = used as u64 + 10;
-	profile.working_bytes = profile.retained_bytes;
+	profile.working_bytes = limit;
 	c.f.store.capabilities = Runtime::new(profile).unwrap();
 	c.app.context.set_singleton(c.f.clone());
 	let pool = c.f.store.pool.fixture_driver();
+	// A Deployment Administrator limits the Tenant's storage (#1168).
+	sqlx::query(
+		"INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) VALUES ('acme', $1, 1)",
+	)
+	.bind(limit as i64)
+	.execute(pool)
+	.await
+	.unwrap();
 	let prior = b"used!";
 	fixture_blob(
 		pool,
@@ -42,12 +50,12 @@ async fn concurrent_same_digest_reservations_do_not_double_count_retained_capaci
 		.execute(&mut *owner)
 		.await
 		.unwrap();
-	let (status, result) = request(&c.app, &c.token, "POST", &path_for_patch(run.id),
-        json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"same.txt":null},"patch":"*** Begin Patch\n*** Add File: same.txt\n+abc\n*** End Patch"})).await;
+	let (status, result) = add(&c, &c.token, vec![file("same.txt", "abc\n")]).await;
 	owner.rollback().await.unwrap();
 	c.close().await;
 	assert_eq!(
 		status, 200,
 		"identical in-flight content must fit retained capacity: {result}"
 	);
+	assert_eq!(result["references"].as_array().unwrap().len(), 1);
 }

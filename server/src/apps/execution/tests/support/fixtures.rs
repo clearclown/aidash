@@ -256,6 +256,184 @@ pub async fn request(
 	json_response(method, path, response.status_code(), response.body())
 }
 
+/// Sends one tus 1.0 request (ADR 0168) with the Subject token.
+#[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
+pub async fn tus_request(
+	app: &TestApplication,
+	token: &str,
+	method: &str,
+	path: &str,
+	headers: &[(&str, &str)],
+	body: &[u8],
+) -> reinhardt::test::TestResponse {
+	let mut request = app
+		.api_http
+		.request(method.parse().unwrap(), path)
+		.header("Authorization", format!("Bearer {token}"))
+		.header("Tus-Resumable", "1.0.0")
+		.body(bytes::Bytes::copy_from_slice(body));
+	for (name, value) in headers {
+		request = request.header(*name, *value);
+	}
+	request.send().await.unwrap()
+}
+
+/// `Upload-Metadata` for a file name, media type and the SHA-256 of `bytes`.
+#[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
+pub fn tus_metadata(filename: &str, media_type: &str, bytes: &[u8]) -> String {
+	use base64::Engine as _;
+	let encode = |value: &str| base64::engine::general_purpose::STANDARD.encode(value);
+	format!(
+		"filename {},filetype {},sha256 {}",
+		encode(filename),
+		encode(media_type),
+		encode(&aidash_server::capabilities::objects::digest(bytes))
+	)
+}
+
+/// Uploads `bytes` through tus 1.0 in parts of at most `part` bytes and
+/// returns the upload id.
+#[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
+pub async fn tus_upload_in_parts(
+	app: &TestApplication,
+	token: &str,
+	filename: &str,
+	media_type: &str,
+	bytes: &[u8],
+	part: usize,
+) -> Uuid {
+	let length = bytes.len().to_string();
+	let metadata = tus_metadata(filename, media_type, bytes);
+	let created = tus_request(
+		app,
+		token,
+		"POST",
+		"/api/uploads",
+		&[("Upload-Length", &length), ("Upload-Metadata", &metadata)],
+		&[],
+	)
+	.await;
+	assert_eq!(
+		created.status_code(),
+		201,
+		"{}",
+		String::from_utf8_lossy(created.body())
+	);
+	let location = created.header("Location").unwrap().to_owned();
+	let id: Uuid = location
+		.strip_prefix("/api/uploads/")
+		.unwrap()
+		.parse()
+		.unwrap();
+	let mut offset = 0;
+	while offset < bytes.len() {
+		let end = (offset + part.max(1)).min(bytes.len());
+		let at = offset.to_string();
+		let response = tus_request(
+			app,
+			token,
+			"PATCH",
+			&location,
+			&[
+				("Upload-Offset", &at),
+				("Content-Type", "application/offset+octet-stream"),
+			],
+			&bytes[offset..end],
+		)
+		.await;
+		assert_eq!(
+			response.status_code(),
+			204,
+			"{}",
+			String::from_utf8_lossy(response.body())
+		);
+		assert_eq!(
+			response.header("Upload-Offset"),
+			Some(end.to_string().as_str())
+		);
+		offset = end;
+	}
+	id
+}
+
+/// Uploads `bytes` through tus 1.0 in one part and returns the upload id.
+#[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
+pub async fn tus_upload(
+	app: &TestApplication,
+	token: &str,
+	filename: &str,
+	media_type: &str,
+	bytes: &[u8],
+) -> Uuid {
+	tus_upload_in_parts(app, token, filename, media_type, bytes, bytes.len()).await
+}
+
+/// Uploads `bytes` and attaches them to `thread`; the body is the attachment.
+#[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
+pub async fn tus_attach(
+	app: &TestApplication,
+	token: &str,
+	thread: &str,
+	filename: &str,
+	media_type: &str,
+	bytes: &[u8],
+) -> (u16, Value) {
+	let upload_id = tus_upload(app, token, filename, media_type, bytes).await;
+	request(
+		app,
+		token,
+		"POST",
+		&format!("/api/threads/{thread}/attachments"),
+		serde_json::json!({"upload_id": upload_id}),
+	)
+	.await
+}
+
+/// Uploads `bytes` and makes them a Reference file. The body is the
+/// `ReferenceAdded` answer: `reference`, `reused` and `attachment`.
+#[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
+pub async fn tus_reference(
+	app: &TestApplication,
+	token: &str,
+	filename: &str,
+	media_type: &str,
+	bytes: &[u8],
+) -> (u16, Value) {
+	let upload_id = tus_upload(app, token, filename, media_type, bytes).await;
+	request(
+		app,
+		token,
+		"POST",
+		"/api/references",
+		serde_json::json!({"upload_id": upload_id}),
+	)
+	.await
+}
+
+/// Every row of `GET /api/registry/versions` for `node`, read page by page: the
+/// built-in definitions alone can fill the first page of 100.
+#[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
+pub async fn registry_versions(app: &TestApplication, token: &str, node: &str) -> (u16, Value) {
+	let mut versions = Vec::new();
+	let mut offset = Some(0);
+	while let Some(at) = offset {
+		let (status, page) = request(
+			app,
+			token,
+			"GET",
+			&format!("/api/registry/versions?node={node}&offset={at}"),
+			Value::Null,
+		)
+		.await;
+		if status != 200 {
+			return (status, page);
+		}
+		versions.extend(page["versions"].as_array().unwrap().iter().cloned());
+		offset = page["next_offset"].as_u64();
+	}
+	(200, serde_json::json!({ "versions": versions }))
+}
+
 #[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
 pub async fn get(app: &TestApplication, token: &str, path: &str) -> (u16, Value) {
 	request(app, token, "GET", path, Value::Null).await
@@ -515,7 +693,7 @@ pub async fn map_subject(
 	assert_eq!(status, 200, "{mapping}");
 }
 
-/// What the participant at `node` receives for `manifest` (ADR 0146): sealed
+/// What the participant at `node` receives for `manifest` (ADR 0151): sealed
 /// with the seed the coordinator stored, or with a fixed seed when no
 /// coordinator admitted it.
 #[allow(dead_code)]
@@ -594,7 +772,12 @@ fn json_response(method: &str, path: &str, status: u16, body: &[u8]) -> (u16, Va
 	} else {
 		(
 			status,
-			serde_json::from_slice(body).expect("JSON endpoint response"),
+			serde_json::from_slice(body).unwrap_or_else(|error| {
+				panic!(
+					"JSON endpoint response for {method} {path} ({status}): {error}: {}",
+					String::from_utf8_lossy(&body[..body.len().min(512)])
+				)
+			}),
 		)
 	}
 }
@@ -811,6 +994,9 @@ async fn bootstrap_with_policy(
 	if read_only_tool {
 		agent_bindings.push(json!({"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"http-read","version":"1.0.0"},"alias":"plugin_1","narrow":{}}));
 	}
+	if semantic {
+		agent_bindings.push(json!({"kind":"source","target":{"registry_deployment":f.config.deployment,"id":"fixture-thread-retrieval","version":"1.0.0"},"narrow":{}}));
+	}
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let authorization = Authorization {
 		pool: f.store.pool.clone(),
@@ -831,15 +1017,6 @@ async fn bootstrap_with_policy(
 			.await
 			.unwrap();
 	};
-	if semantic {
-		let memory = json!({"id":"semantic-memory","version":"1.0.0","kind":"memory","name":{"en":"Semantic Memory"},"description":{"en":"Explicit retrieval opt-in"},"schema":{},"config":{"schema_version":1,"source":{"adapter":"semantic_memory"}}});
-		f.registry
-			.register(&tenant, serde_json::from_value(memory).unwrap())
-			.await
-			.unwrap();
-		approve("semantic-memory").await;
-		agent_bindings.push(json!({"kind":"memory","target":{"registry_deployment":f.config.deployment,"id":"semantic-memory","version":"1.0.0"},"narrow":{}}));
-	}
 	// The model fixture is a Keyless endpoint on loopback (ADR 0036). An
 	// unreachable fixture address stays permitted so it keeps failing to connect.
 	f.store.keyless.permit_origin_of(endpoint).unwrap();
@@ -857,7 +1034,7 @@ async fn bootstrap_with_policy(
 		(
 			"agent",
 			"research",
-			json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Test approved work","bindings":agent_bindings,"remove_default":if files {json!([])} else {json!(["file_search","file_read"])} }),
+			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Test approved work","bindings":agent_bindings,"remove_default":if files {json!([])} else {json!(["file_search","file_read"])} }),
 		),
 	];
 	if read_only_tool {
@@ -867,6 +1044,16 @@ async fn bootstrap_with_policy(
 				"tool",
 				"http-read",
 				json!({"registry_deployment":f.config.deployment,"provider":"integration.http@1","operation":"invoke","default_alias":"plugin_1","tier":"integration","transport":{"transport":"http","endpoint":format!("{endpoint}/read"),"replay":"read_only"}}),
+			),
+		);
+	}
+	if semantic {
+		definitions.insert(
+			1,
+			(
+				"source",
+				"fixture-thread-retrieval",
+				json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"}}),
 			),
 		);
 	}
@@ -1213,6 +1400,7 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 				preview: None,
 				dashboard_origin: "http://localhost:3000".into(),
 				transaction_seed_key: [7; 32],
+				upload_expiry_seconds: 86_400,
 			},
 			client: http_client,
 			notify: Arc::new(tokio::sync::Notify::new()),

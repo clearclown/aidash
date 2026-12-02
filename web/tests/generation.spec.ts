@@ -9,6 +9,7 @@ import {
   createTenant,
   defaultNode,
   issueSubjectCredential,
+  setTenantEmbedding,
 } from "./tenant-fixture";
 import {
   installBearerDashboard,
@@ -84,14 +85,18 @@ async function createGenerationScenario(
       });
       if (current.ok()) {
         const index = await current.json();
+        // The read projection includes the Tenant-owned embedding; index
+        // mutations accept only the Thread's own options.
+        const spec = { ...index.spec, enabled: false };
+        delete spec.embedding;
         const response = await request.post(`${semanticRoot}/index`, {
           headers: cleanupHeaders,
           data: {
             expected_revision: index.revision,
-            spec: { ...index.spec, enabled: false },
+            spec,
           },
         });
-        expect(response.ok()).toBe(true);
+        expect(response.ok(), await response.text()).toBe(true);
       }
     }
   };
@@ -171,12 +176,16 @@ async function createGenerationScenario(
       {
         id: memoryDescriptor,
         version: "1.0.0",
-        kind: "memory",
+        // Memory is built in (#1022); Thread retrieval is a Source.
+        kind: "source",
         name: { en: "Approved semantic memory", ja: "承認済みメモリ" },
         description: {
           en: "Explicit semantic retrieval for the generated Agent",
         },
-        config: { schema_version: 1, source: { adapter: "semantic_memory" } },
+        config: {
+          schema_version: 1,
+          source: { adapter: "workspace_retrieval" },
+        },
       },
       credential.token,
     );
@@ -307,6 +316,11 @@ async function createGenerationScenario(
         )
       ).config,
     ).toEqual(embeddingConfig);
+    // A Thread index uses the Tenant embedding (#1020); this Tenant has no
+    // index yet, so the choice is active at once.
+    expect(
+      setTenantEmbedding(tenant, { id: embedder, version: "1.0.0" }).active,
+    ).toEqual({ id: embedder, version: "1.0.0" });
     await page.reload();
     await navigate("Agent生成");
     await page
@@ -327,7 +341,7 @@ async function createGenerationScenario(
       .selectOption(`${id}@1.0.0`);
     await dialog
       .getByLabel("追加するもの", { exact: true })
-      .selectOption(`memory:${memoryDescriptor}@1.0.0`);
+      .selectOption(`source:${memoryDescriptor}@1.0.0`);
     await dialog
       .getByRole("button", { name: "このエージェントに追加", exact: true })
       .click();
@@ -390,7 +404,6 @@ async function createGenerationScenario(
       {
         expected_revision: 0,
         spec: {
-          embedding: embeddingConfig,
           vector: {
             provider: "postgres",
             endpoint: "local",
@@ -406,12 +419,18 @@ async function createGenerationScenario(
       },
       credential.token,
     );
+    // Workspace retrieval reads Thread records; Built-in Memory owns facts.
+    const message = await api(
+      `/api/threads/${thread.id}/channel-messages`,
+      { content: "A car carries passengers.", idempotency_key: randomUUID() },
+      credential.token,
+    );
     const memory = await api(
       `${semanticRoot}/entries`,
       {
         key: "vehicle",
         expected_revision: 0,
-        source: { kind: "memory", text: "A car carries passengers." },
+        source: { kind: "message", id: message.message.id },
         metadata: {},
       },
       credential.token,

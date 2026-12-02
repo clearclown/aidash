@@ -6,7 +6,7 @@ import { cytoscapeCamera, expectCytoscapeFitted } from "./graph-fit-assertions";
 
 const graphSearch = (page: Page) =>
   page.getByRole("searchbox", {
-    name: "Search nodes, tasks, agents, or artifacts…",
+    name: "Search nodes, tasks, or agents…",
   });
 
 // The Deployment Administrator context shows no Tenant content (#484, ADR
@@ -318,7 +318,7 @@ test("all perspectives and layout engines render and execution events select tas
     const defaults: Record<string, string> = {
       mesh: "Planner Agent",
       collaboration: "Product Lab",
-      knowledge: "PRD",
+      knowledge: "Product Lab",
       execution: "Research & Plan",
       topology: "Planner Agent",
     };

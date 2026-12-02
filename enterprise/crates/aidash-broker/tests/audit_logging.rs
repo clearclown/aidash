@@ -195,7 +195,6 @@ async fn worker_mint_and_broker_audit_are_correlated_and_never_log_secrets() {
 			media_routes: vec![],
 			cost: json!({}),
 			cache_mode: None,
-			request_estimator: None,
 			provider_route: None,
 			estimate_diagnostics: None,
 			reasoning_passback: None,

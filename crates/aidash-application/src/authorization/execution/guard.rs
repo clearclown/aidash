@@ -129,7 +129,14 @@ async fn check_binding(
 		{
 			return Ok(UseRecheck::EmbeddingUnavailable(saved.identity.local()));
 		}
-		let current = if aidash_domain::registry::bindings::sources::is_selection_decider(
+		let current = if crate::registry::system::configurator::sandbox_operation(
+			&snapshot.agent,
+			&saved.identity,
+		)
+		.is_some()
+		{
+			scope.sandbox_metadata(&saved.identity.local()).await
+		} else if aidash_domain::registry::bindings::sources::is_selection_decider(
 			&saved.definition,
 		) {
 			// Dispatch approval may be deferred; readable immutable metadata may not.
@@ -149,11 +156,16 @@ async fn check_binding(
 				}
 			}
 		};
-		let current = match current {
+		let mut current = match current {
 			Ok(current) => current,
 			Err(Error::Forbidden) => return Ok(UseRecheck::Blocked(saved.identity.local())),
 			Err(error) => return Err(error),
 		};
+		// A Built-in agent is stored without binding normalization; admission
+		// saved the same bindings normalized, so compare it in that form (#1155).
+		if current.binding_normalization.is_none() && current.kind == "agent" {
+			current.binding_normalization = saved.definition.binding_normalization.clone();
+		}
 		if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?) != saved.digest {
 			return Err(if is_reference_embedding {
 				embedding_unavailable()
@@ -175,19 +187,6 @@ pub async fn authorize(
 ) -> Result<AgentConfig> {
 	if !scope.run_visible(run).await? {
 		return Err(Error::Forbidden);
-	}
-	// A conversation keeps its approved cluster even when its coordinator omits that cluster.
-	for cluster in scope.cluster_targets(run.thread_id).await? {
-		let (id, version) = cluster.rsplit_once('@').ok_or(Error::Forbidden)?;
-		scope
-			.catalog(
-				&EntityRef {
-					id: id.into(),
-					version: version.into(),
-				},
-				"cluster.execute",
-			)
-			.await?;
 	}
 	let task = scope.task_read(run.task_id).await?;
 	let resource = scope.task_resource(&task).await?;

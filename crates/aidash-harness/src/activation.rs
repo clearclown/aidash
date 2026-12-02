@@ -215,6 +215,20 @@ impl Runtime {
 			} else {
 				self.settings.fallback
 			};
+			// Step Admission (ADR 0153): wait, holding nothing, until a step this
+			// slot may claim or recover can get every connection it needs. The
+			// permit lasts for this pass, including the step it runs.
+			let _admitted = tokio::select! {
+				admitted = repository.admit_step() => match admitted {
+					Ok(permit) => permit,
+					Err(error) => {
+						tracing::warn!(%error, "step admission failed");
+						tokio::time::sleep(Duration::from_millis(100)).await;
+						continue;
+					}
+				},
+				_ = stopped(&mut stopping) => break,
+			};
 			if last_scan.elapsed() >= cadence {
 				last_scan = Instant::now();
 				let result = async {

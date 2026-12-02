@@ -4,7 +4,7 @@ use crate::{
 	ports::authorization::state::{ThreadListingScope, ThreadStateScope},
 };
 use aidash_domain::{
-	Artifact, Conversation, Event, HumanRequest, RunInspection, RunState, RunSummary, Task, Thread,
+	Conversation, Event, HumanRequest, RunInspection, RunState, RunSummary, Task, Thread,
 	WaitingState,
 	registry::Entry,
 	threads::TaskPage,
@@ -17,11 +17,12 @@ pub struct ThreadState {
 	pub registry: Vec<Entry>,
 	pub threads: Vec<Thread>,
 	pub tasks: Vec<Task>,
-	pub artifacts: Vec<Artifact>,
+
 	pub runs: Vec<RunSummary>,
 	pub human_requests: Vec<HumanRequest>,
 	pub conversations: Vec<Conversation>,
 	pub events: Vec<Event>,
+	pub partial: bool,
 	pub next_cursors: NextCursors,
 	/// Rows this read scanned and could not confirm because a Node did not
 	/// answer (#770). Counted within each window, so a window's count covers
@@ -37,9 +38,10 @@ pub struct NextCursors {
 	pub threads: Option<String>,
 	pub tasks: Option<String>,
 	pub runs: Option<String>,
-	pub artifacts: Option<String>,
+
 	pub human_requests: Option<String>,
 	pub conversations: Option<String>,
+	pub events: Option<String>,
 }
 
 fn cursor<T>(rows: &[T], id: impl Fn(&T) -> Uuid) -> Option<String> {
@@ -60,7 +62,11 @@ async fn thread_ok(
 	Ok(allowed)
 }
 
-pub async fn state(scope: &mut dyn ThreadStateScope, node: Option<&str>) -> Result<ThreadState> {
+pub async fn state(
+	scope: &mut dyn ThreadStateScope,
+	node: Option<&str>,
+	events_before: Option<i64>,
+) -> Result<ThreadState> {
 	let mut cache = HashMap::new();
 	let mut thread_ids = Vec::new();
 	let thread_candidates = scope.thread_candidates(node, None).await?;
@@ -98,22 +104,6 @@ pub async fn state(scope: &mut dyn ThreadStateScope, node: Option<&str>) -> Resu
 		if unconfirmed.settle(silence, Kind::Task, row.thread_id, allowed) {
 			thread_ids.push(row.thread_id);
 			tasks.push(row);
-		}
-	}
-	let mut artifacts = Vec::new();
-	let candidates = scope.artifact_candidates(node).await?;
-	cursors.artifacts = cursor(&candidates, |row| row.id);
-	scope.prepare_artifacts(&candidates).await?;
-	for row in candidates {
-		if !thread_ok(scope, &mut cache, row.thread_id).await? {
-			continue;
-		}
-		scope.begin_row();
-		let allowed = scope.artifact_visible(&row).await?;
-		let silence = scope.take_row_silence();
-		if unconfirmed.settle(silence, Kind::Artifact, row.thread_id, allowed) {
-			thread_ids.push(row.thread_id);
-			artifacts.push(row);
 		}
 	}
 	let mut runs = Vec::new();
@@ -200,8 +190,11 @@ pub async fn state(scope: &mut dyn ThreadStateScope, node: Option<&str>) -> Resu
 			conversations.push(row);
 		}
 	}
-	let (events, left_out) = scope.latest_visible_events(node).await?;
-	unconfirmed.merge(left_out);
+	let page = scope
+		.latest_visible_events(node, events_before.unwrap_or(i64::MAX))
+		.await?;
+	unconfirmed.merge(page.unconfirmed);
+	cursors.events = page.partial.then(|| page.cursor.to_string());
 	// A Thread that only an unconfirmed row belongs to is returned too, so
 	// the Web's Node filter keeps that row's warning (#664 decision 9, #770).
 	// Every window and the event scan are bounded, so this is bounded as well.
@@ -213,11 +206,12 @@ pub async fn state(scope: &mut dyn ThreadStateScope, node: Option<&str>) -> Resu
 		registry: scope.registry().await?,
 		threads: scope.thread_rows(&thread_ids).await?,
 		tasks,
-		artifacts,
+
 		runs,
 		human_requests,
 		conversations,
-		events,
+		events: page.events,
+		partial: page.partial,
 		next_cursors: cursors,
 		unconfirmed: unconfirmed_entries,
 	})

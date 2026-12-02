@@ -3,13 +3,13 @@ pub(crate) mod access;
 pub(crate) mod attachment_images;
 pub(crate) mod bindings;
 pub(crate) mod candidates;
-pub(crate) mod image_files;
-pub(crate) mod image_publications;
 pub(crate) mod indexing;
 pub(crate) mod memory_decay;
 pub(crate) mod memory_graph;
+pub(crate) mod reembedding;
 #[cfg(test)]
 use crate::apps::execution::test_database::DatabaseFixture;
+pub(crate) mod deletion_marks;
 /// One copy of the native-memory fixture for every repository test module.
 #[cfg(test)]
 #[allow(dead_code)] // Shared fixture includes helpers used only by the integration binary.
@@ -30,9 +30,6 @@ pub(crate) mod publications;
 pub(crate) mod receiver_caches;
 pub(crate) mod remote_memory_reads;
 pub(crate) mod remote_participants;
-#[cfg(test)]
-#[path = "tests/native_memory/retry_cycle.rs"]
-mod retry_cycle_tests;
 pub(crate) mod sharing;
 pub(crate) mod storage;
 pub(crate) mod units;

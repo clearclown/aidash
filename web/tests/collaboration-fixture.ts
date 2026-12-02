@@ -1,4 +1,3 @@
-import type { Artifact } from "../src/generated/models";
 import type { Unconfirmed } from "../src/unconfirmed";
 import type { Page } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
@@ -115,14 +114,12 @@ export function fixture(reference = false) {
     ],
     conversations: [],
     events: [],
-    artifacts: [] as Artifact[],
     unconfirmed: [] as Unconfirmed[],
     installations: [],
     next_cursors: {
       threads: null,
       tasks: null,
       runs: null,
-      artifacts: null,
       human_requests: null,
       conversations: null,
     },
@@ -207,25 +204,6 @@ export function fixture(reference = false) {
         prompt: "パッケージの公開を承認しますか？",
       },
     ];
-    data.artifacts = [
-      {
-        id: "artifact-one",
-        thread_id: "thread-one",
-        task_id: "task-1",
-        name: "release-checklist.md",
-        kind: "document",
-        content: {
-          checklist: [
-            "接続処理を確認",
-            "復旧テストを実行",
-            "人間の承認後に公開",
-          ],
-        },
-        created_by: "researcher",
-        idempotency_key: "artifact-key",
-        created_at: "2026-09-24T01:34:00Z",
-      },
-    ];
   }
   return data;
 }
@@ -254,6 +232,7 @@ export async function setup(
     planModel?: boolean;
     latestMessageChangesOnPoll?: boolean;
     messageAttachment?: boolean;
+    artifacts?: Artifact[];
     extraGraphAgent?: boolean;
     referenceLayout?: boolean;
     locale?: "ja-JP" | "en-US";
@@ -261,6 +240,7 @@ export async function setup(
     failFirstUpload?: boolean;
     coreCapabilities?: boolean;
     coreVersion?: boolean;
+    taskModelAgent?: boolean;
     runMediaRoutes?: string[][];
     invalidRun?: boolean;
     semanticPause?: string;
@@ -276,8 +256,10 @@ export async function setup(
     nativeMemoryDisabled?: boolean;
     remoteNativeCollision?: boolean;
     tenantActions?: string[];
+    configuratorRole?: "administrator" | "member" | "node administrator";
     /** When the Run waiting for the question continues without an answer. */
     answerBy?: string;
+    setting?: Record<string, unknown>;
     elicitation?: { message: string; schema: Record<string, unknown> };
     /** Items a silent Node left out; every list response carries them (#770). */
     unconfirmed?: Unconfirmed[];
@@ -293,6 +275,16 @@ export async function setup(
     options.subject ??
     (!options.administrator && options.dashboardContext === undefined);
   let data = fixture(options.referenceLayout);
+  if (options.artifacts) data.artifacts = options.artifacts;
+  if (options.configuratorRole) {
+    data.registry.push({
+      ...data.registry[0],
+      id: "aidash.tenant-configurator",
+      version: "0.1.0",
+      name: { en: "Tenant Configurator" },
+      config: { schema_version: 1, bindings: [], remove_default: [] },
+    });
+  }
   data.unconfirmed = options.unconfirmed ?? [];
   if (options.withoutWork) {
     data.tasks = [];
@@ -321,7 +313,7 @@ export async function setup(
           ["execution.created", "01:32:20", data.runs[0]],
           ["tool.invoke", "01:33:10", {}],
           ["task.completed", "01:34:00", { task: data.tasks[2] }],
-          ["artifact.created", "01:34:30", {}],
+          ["message.created", "01:34:30", {}],
           ["task.claimed", "01:35:00", data.tasks[3]],
           ["task.completed", "01:36:30", { task: data.tasks[3] }],
           ["task.claimed", "01:37:00", data.tasks[4]],
@@ -431,6 +423,15 @@ export async function setup(
       remove_default: [],
     };
   }
+  if (options.taskModelAgent) {
+    data.registry[0].config = { ...data.registry[0].config, model: null };
+    data.registry[1].config = {
+      ...data.registry[1].config,
+      provider_credential: "openrouter",
+      model_id: "anthropic/claude-sonnet-5.5",
+      reasoning_effort: "high",
+    };
+  }
   if (options.coreVersion)
     data.registry.push({ ...data.registry[0], version: "1.1.0" });
   if (options.extraGraphAgent) {
@@ -455,6 +456,10 @@ export async function setup(
   }
   if (options.approval) data.human_requests[0].kind = "APPROVAL_REQUIRED";
   if (options.answerBy) data.human_requests[0].answer_by = options.answerBy;
+  if (options.setting) {
+    data.human_requests[0].kind = "SETTING_REQUEST";
+    data.human_requests[0].prompt = JSON.stringify(options.setting);
+  }
   if (options.elicitation) {
     data.human_requests[0].kind = "MCP_ELICITATION";
     data.human_requests[0].prompt = JSON.stringify(options.elicitation);
@@ -514,6 +519,10 @@ export async function setup(
   >();
   const messageFiles = new Map<string, string[]>();
   let uploadFailures = options.failFirstUpload ? 1 : 0;
+  const tusUploads = new Map<
+    string,
+    { filename: string; media_type: string; size: number }
+  >();
   const submissions: { path: string; body: Record<string, unknown> }[] = [];
   const errors: string[] = [];
   let denyHistory = false;
@@ -611,7 +620,8 @@ export async function setup(
           label: null,
           actions: options.tenantActions ?? ["registry.create"],
           assignable_groups: [],
-          policy_revision: null,
+          policy_revision: options.configuratorRole === "member" ? null : 1,
+          can_start_configurator: options.configuratorRole === "administrator",
         },
       });
     if (path === "/api/registry/versions")
@@ -726,30 +736,61 @@ export async function setup(
         contentType: "text/plain",
       });
     }
+    // Files arrive as resumable uploads (tus 1.0, ADR 0168).
+    if (path === "/api/uploads" && request.method() === "POST") {
+      const metadata = Object.fromEntries(
+        (request.headers()["upload-metadata"] ?? "")
+          .split(",")
+          .map((pair) => pair.trim().split(" "))
+          .map(([key, value]) => [
+            key,
+            Buffer.from(value ?? "", "base64").toString(),
+          ]),
+      );
+      const id = `00000000-0000-4000-8000-${String(tusUploads.size + 1).padStart(12, "0")}`;
+      tusUploads.set(id, {
+        filename: metadata.filename,
+        media_type: metadata.filetype || "application/octet-stream",
+        size: 0,
+      });
+      return route.fulfill({
+        status: 201,
+        headers: { "Tus-Resumable": "1.0.0", Location: `/api/uploads/${id}` },
+      });
+    }
+    if (path.startsWith("/api/uploads/") && request.method() === "PATCH") {
+      const upload = tusUploads.get(path.split("/")[3])!;
+      upload.size += request.postDataBuffer()?.byteLength ?? 0;
+      return route.fulfill({
+        status: 204,
+        headers: {
+          "Tus-Resumable": "1.0.0",
+          "Upload-Offset": String(upload.size),
+        },
+      });
+    }
     if (
       /^\/api\/threads\/[^/]+\/attachments$/.test(path) &&
       request.method() === "POST"
     ) {
+      const body = request.postDataJSON() as { upload_id: string };
+      const upload = tusUploads.get(body.upload_id)!;
       submissions.push({
         path,
-        body: {
-          ...Object.fromEntries(url.searchParams),
-          size: request.postDataBuffer()?.byteLength,
-        },
+        body: { ...body, ...upload },
       });
       if (uploadFailures-- > 0)
         return route.fulfill({
           status: 503,
           json: { error: "upload unavailable" },
         });
-      const key = url.searchParams.get("idempotency_key")!;
-      const attachment = uploads.get(key) ?? {
-        id: `upload-${key}`,
-        filename: url.searchParams.get("filename")!,
-        media_type: url.searchParams.get("media_type")!,
-        size_bytes: request.postDataBuffer()?.byteLength ?? 0,
+      const attachment = uploads.get(body.upload_id) ?? {
+        id: `upload-${body.upload_id}`,
+        filename: upload.filename,
+        media_type: upload.media_type,
+        size_bytes: upload.size,
       };
-      uploads.set(key, attachment);
+      uploads.set(body.upload_id, attachment);
       return route.fulfill({ json: attachment });
     }
     if (request.method() === "POST") {
@@ -811,6 +852,12 @@ export async function setup(
         data.runs[0].control = "ACTIVE";
         return route.fulfill({ json: data.runs[0] });
       }
+      if (path === "/api/setting-requests/question-one/answer") {
+        data.human_requests[0].response = {
+          outcome: body.action === "decline" ? "declined" : "saved",
+        };
+        return route.fulfill({ json: data.human_requests[0] });
+      }
       if (path === "/api/human-requests/question-one/answer") {
         data.human_requests[0].response = body;
         return route.fulfill({ json: data.human_requests[0] });
@@ -846,9 +893,6 @@ export async function setup(
           thread,
           messages: messages[thread.id],
           tasks: data.tasks.filter((task) => task.thread_id === thread.id),
-          artifacts: data.artifacts.filter(
-            (artifact) => artifact.thread_id === thread.id,
-          ),
           events:
             thread.id === "thread-one"
               ? [...referenceEvents, ...deadlineEvents]

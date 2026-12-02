@@ -26,6 +26,15 @@ pub struct MediaMeasurements {
 	pub duration_ms: Option<i64>,
 }
 
+/// The bytes of a new attachment.
+#[derive(Clone, Copy)]
+pub enum AttachmentContent<'a> {
+	/// Given whole, as an Agent attaches a file it made.
+	Bytes(&'a [u8]),
+	/// Already stored and verified, as a finished upload is (ADR 0168).
+	Stored { object_id: Uuid, size: u64 },
+}
+
 pub struct AttachmentUpload<'a> {
 	pub filename: &'a str,
 	pub media_type: &'a str,
@@ -153,13 +162,68 @@ pub async fn upload(
 	content: &[u8],
 ) -> Result<ChannelAttachment> {
 	validate_attachment(input.filename, input.media_type, content)?;
+	let digest = format!("{:x}", Sha256::digest(content));
+	store(
+		scope,
+		thread,
+		input,
+		&digest,
+		AttachmentContent::Bytes(content),
+	)
+	.await
+}
+/// Attach a finished upload (ADR 0168), whose bytes are already stored and
+/// verified against `digest`. Its id is the idempotency key, so taking the
+/// same upload again answers with the same attachment.
+pub async fn upload_stored(
+	scope: &mut dyn ChannelScope,
+	thread: Uuid,
+	input: AttachmentUpload<'_>,
+	digest: &str,
+	object_id: Uuid,
+	size: u64,
+) -> Result<ChannelAttachment> {
+	validate_attachment_metadata(input.filename, input.media_type)?;
+	if size == 0 {
+		return Err(Error::Invalid("attachment must not be empty".into()));
+	}
+	store(
+		scope,
+		thread,
+		input,
+		digest,
+		AttachmentContent::Stored { object_id, size },
+	)
+	.await
+}
+/// The attachment an upload already became, for a replay of taking it.
+pub async fn replayed(
+	scope: &mut dyn ChannelScope,
+	thread: Uuid,
+	key: Uuid,
+) -> Result<ChannelAttachment> {
+	let uploader = scope.principal();
+	let existing = scope.existing_attachment(thread, &uploader, key).await?;
+	if existing.thread_id != thread || existing.uploaded_by != uploader {
+		return Err(Error::Conflict(
+			"attachment idempotency scope changed".into(),
+		));
+	}
+	Ok(existing.metadata())
+}
+async fn store(
+	scope: &mut dyn ChannelScope,
+	thread: Uuid,
+	input: AttachmentUpload<'_>,
+	digest: &str,
+	content: AttachmentContent<'_>,
+) -> Result<ChannelAttachment> {
 	if let Some(description) = input.description {
 		validate_attachment_description(input.media_type, description)?;
 	}
 	let uploader = scope.principal();
-	let digest = format!("{:x}", Sha256::digest(content));
 	let attachment = match scope
-		.insert_attachment(thread, &uploader, &input, &digest, content)
+		.insert_attachment(thread, &uploader, &input, digest, content)
 		.await?
 	{
 		Some(record) => record,
@@ -167,13 +231,22 @@ pub async fn upload(
 			let existing = scope
 				.existing_attachment(thread, &uploader, input.idempotency_key)
 				.await?;
+			let same_bytes = match content {
+				AttachmentContent::Bytes(bytes) => {
+					attachment_bytes(scope, &existing).await? == bytes
+				}
+				// A verified digest names the bytes.
+				AttachmentContent::Stored { size, .. } => {
+					u64::try_from(existing.size_bytes).ok() == Some(size)
+				}
+			};
 			if existing.sha256 != digest
 				|| existing.filename != input.filename
 				|| existing.media_type != input.media_type
 				|| input
 					.description
 					.is_some_and(|text| existing.description.as_deref() != Some(text))
-				|| attachment_bytes(scope, &existing).await? != content
+				|| !same_bytes
 			{
 				return Err(Error::Conflict(
 					"attachment idempotency key was reused with different content or metadata"
@@ -193,7 +266,7 @@ pub async fn upload(
 	}
 	Ok(attachment.metadata())
 }
-async fn attachment_bytes(
+pub async fn attachment_bytes(
 	scope: &mut dyn ChannelScope,
 	attachment: &AttachmentState,
 ) -> Result<Vec<u8>> {
@@ -250,11 +323,11 @@ pub async fn describe(
 	metadata.description = Some(description.to_owned());
 	Ok(metadata)
 }
-pub async fn download(
+pub async fn authorize_download(
 	scope: &mut dyn ChannelScope,
 	thread: Uuid,
 	id: Uuid,
-) -> Result<(ChannelAttachment, Vec<u8>)> {
+) -> Result<(AttachmentState, bool)> {
 	let attachment = scope
 		.attachment(thread, id)
 		.await?
@@ -262,7 +335,16 @@ pub async fn download(
 	let message = attachment
 		.message_id
 		.ok_or_else(|| Error::NotFound("attachment unavailable".into()))?;
-	scope.message(thread, message).await?;
+	let message = scope.message(thread, message).await?;
+	Ok((attachment, message.completion.is_some()))
+}
+
+pub async fn download(
+	scope: &mut dyn ChannelScope,
+	thread: Uuid,
+	id: Uuid,
+) -> Result<(ChannelAttachment, Vec<u8>)> {
+	let (attachment, _) = authorize_download(scope, thread, id).await?;
 	let content = attachment_bytes(scope, &attachment).await?;
 	Ok((attachment.metadata(), content))
 }

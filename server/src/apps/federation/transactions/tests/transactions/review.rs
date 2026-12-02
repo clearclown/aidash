@@ -94,7 +94,7 @@ async fn authorization_submission_and_abort_work_with_one_control_connection(
 	drop(app);
 	old_pool.close().await;
 	let app = common::application(f.clone()).await;
-	// Each ordinary route holds its visibility lease in the only control slot.
+	// Each ordinary route starts its Visibility Epoch using the only Control slot.
 	for path in ["catalog", "revisions", "decisions"] {
 		// The catalog is the Subject's; revisions and decisions are read through
 		// a Tenant Administrator Mapping.
@@ -425,7 +425,7 @@ async fn transaction_targets_must_belong_to_the_exact_participant_node(
 			json!({"kind":kind,"thread_id":thread,"expected_revision":0,"title":"Intrusion"})
 		}
 		"complete_task" => {
-			json!({"kind":kind,"task_id":task_id,"expected_revision":1,"artifact":{"kind":"text","name":"Answer","content":"Must not write"}})
+			json!({"kind":kind,"task_id":task_id,"expected_revision":1,"text":"Must not write"})
 		}
 		_ => {
 			json!({"kind":kind,"run_id":run.id,"task_id":task_id,"expected_revision":run.revision})

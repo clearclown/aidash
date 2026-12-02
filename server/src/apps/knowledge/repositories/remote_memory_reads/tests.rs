@@ -1,6 +1,6 @@
 //! Exercise the sole production read writer in a real database, including a
 //! deliberately broad fixture scope so RLS cannot hide a missing Tenant filter.
-use super::super::fixture::{bounds, content, reference, setup};
+use super::super::fixture::{bounds, builtin_memory, content, reference, setup};
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use aidash_application::tenancy::TEST_FIXTURE;
@@ -89,7 +89,7 @@ async fn node_purge_source_record_retains_tenant_existence_and_historical_revisi
 	sqlx::query("INSERT INTO authorization_remote_grants (id,tenant,task_id,task_revision,thread_id,node,node_id,credential_id,root_subject,subject_chain,inspection,expires_at,revoked,semantic) VALUES ($1,'acme',$2,1,$3,$4,'aidash://peer',$5,'reader',ARRAY['reader'],'{}',clock_timestamp()+interval '1 day',false,'{\"mode\":\"disabled\"}')").bind(grant).bind(task).bind(thread).bind(node).bind(credential).execute(pool).await.unwrap();
 	let provider = Provider {
 		node_id: bank.home.clone(),
-		entry: reference("p"),
+		entry: builtin_memory(),
 		digest: "fixture".into(),
 		configuration_digest: "fixture".into(),
 	};
@@ -97,14 +97,14 @@ async fn node_purge_source_record_retains_tenant_existence_and_historical_revisi
 		selection: NativeRequest {
 			participant: Uuid::new_v4(),
 			expected_revision: 1,
-			provider: reference("p"),
+			provider: builtin_memory(),
 		},
 		generation: None,
 		participant: aidash_domain::memory::Binding {
 			bank: bank.clone(),
 			participant_revision: 1,
 			agent: reference("a"),
-			provider: reference("p"),
+			provider: builtin_memory(),
 		},
 		agent: provider.clone(),
 		banks: vec![NativeBank {
@@ -121,7 +121,7 @@ async fn node_purge_source_record_retains_tenant_existence_and_historical_revisi
 	let context = NativeContext {
 		banks: vec![NativeRecall {
 			bank: bank.clone(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			recall: Recall::Ready {
 				units: vec![Unit {
 					id: unit_id,
@@ -132,6 +132,7 @@ async fn node_purge_source_record_retains_tenant_existence_and_historical_revisi
 					updated_at: now,
 					deleted: false,
 					stale: false,
+					deletion_marks: vec![],
 				}],
 			},
 		}],

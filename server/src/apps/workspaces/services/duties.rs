@@ -4,7 +4,7 @@
 use super::access::Lease;
 use crate::apps::workspaces::repositories::{
 	duties::{self as repository, Filter, Stop},
-	scratch::{self, NativeScratchServices, ScratchAdapter},
+	scratch::{NativeScratchServices, ScratchAdapter},
 };
 use crate::apps::workspaces::serializers::duties::{DetailView, DutyNotice, DutyView, NoticesView};
 use crate::{
@@ -17,16 +17,12 @@ use crate::{
 	federation::Federation,
 	store::Store,
 };
-use aidash_application::{
-	Error as AppError,
-	duties::{self as app, DutyScope, Listing, Origin},
-};
+use aidash_application::duties::{self as app, DutyScope, Listing, Origin};
 use aidash_domain::{
 	approval_rules::{ApprovalMode, MODE_RESOURCE},
 	duties::{self, Claim, Definition, Duty, Halt, Patch, Tick, TickStatus},
 	policy::SubjectKind,
 	registry::{EntityRef, Search},
-	scratch::ScratchState,
 	tenancy::TenantName,
 };
 use chrono::{DateTime, Duration, Utc};
@@ -194,9 +190,39 @@ impl DutyScope for Adapter<'_> {
 		}
 		Ok(true)
 	}
-	async fn require_agent(&mut self, agent: &EntityRef) -> aidash_application::Result<()> {
-		crate::apps::identity::services::catalog::entry(self.access, agent, "agent.execute")
-			.await?;
+	async fn require_agent(
+		&mut self,
+		agent: &EntityRef,
+		selection: Option<&aidash_domain::TaskModel>,
+	) -> aidash_application::Result<()> {
+		let entry =
+			crate::apps::identity::services::catalog::entry(self.access, agent, "agent.execute")
+				.await?;
+		let caller = self.access.subjects.clone();
+		let address = self.access.catalog_address().await?;
+		self.access.subjects.push(aidash_domain::qualified_agent(
+			&address,
+			&agent.id,
+			&agent.version,
+		));
+		let admitted: crate::Result<()> = async {
+			use crate::apps::registry::repositories::bindings::{authorized, check_task_model};
+			check_task_model(self.store, false, self.access, &entry, selection, &caller).await?;
+			if selection.is_some() && entry.config["model"].is_null() {
+				authorized(
+					selection,
+					self.access,
+					&entry,
+					false,
+					self.store.provider_credentials.is_some(),
+				)
+				.await?;
+			}
+			Ok(())
+		}
+		.await;
+		self.access.subjects = caller;
+		admitted?;
 		use reinhardt::query::QueryStatementBuilder as _;
 		// A generated agent staffs only the Duties of the person whose chain
 		// generated it, while it is live (#1012 decision 49); anyone else
@@ -276,9 +302,14 @@ impl DutyScope for Adapter<'_> {
 		from: Uuid,
 		definition: &Definition,
 	) -> aidash_application::Result<Uuid> {
-		// The Requester opens the Duty's own Thread in the Node and
-		// Scratch Space it was registered from (#1008, ADR 0140).
-		let place = self.thread_place(from).await?;
+		let mut place = self.thread_place(from).await?;
+		let tenant = tenant(self.access);
+		place.scratch_space_id = crate::apps::workspaces::repositories::scratch::default_space_id(
+			&mut **self.access.tx,
+			&tenant,
+			&place.node,
+		)
+		.await?;
 		Ok(self
 			.open_in(Uuid::new_v4(), &place, definition, None)
 			.await?)
@@ -295,12 +326,18 @@ impl DutyScope for Adapter<'_> {
 		deleted_at: DateTime<Utc>,
 		definition: &Definition,
 	) -> aidash_application::Result<Uuid> {
-		// Only where the deleted Thread was: a Duty never moves to another
-		// Scratch Space unseen (#991, ADR 0145).
+		// Reopen the Duty in the same Node, in its default Scratch Space, where
+		// a Duty's Tasks work (ADR 0162).
 		let place = self.thread_place(deleted).await?;
 		let tenant = tenant(self.access);
 		let person = self.subject().to_owned();
 		let node = aidash_domain::nodes::NodeName::parse(&place.node)?;
+		let default_space = crate::apps::workspaces::repositories::scratch::default_space_id(
+			&mut **self.access.tx,
+			&tenant,
+			&place.node,
+		)
+		.await?;
 		let mut services = NativeScratchServices {
 			policy: self.scratch_policy,
 		};
@@ -309,40 +346,50 @@ impl DutyScope for Adapter<'_> {
 			services: &mut services,
 			person_override: None,
 		};
-		// The selection holds the Scratch Space lock through the Thread and
-		// Duty writes in this same transaction.
 		let selection = aidash_application::scratch::select_for_thread(
 			&mut scope,
 			&node,
-			&definition.title,
-			Some(place.scratch_space_id),
+			Some(default_space),
 			self.now,
 		)
 		.await;
-		if let Err(error) = selection {
-			if !matches!(error, AppError::Forbidden | AppError::NotFound(_)) {
-				return Err(error);
-			}
-			// Explain why the original Space cannot be selected. The selection
-			// already locked it if it exists.
-			let reason =
-				match scratch::read(&mut *self.access.tx, &tenant, place.scratch_space_id).await? {
-					None => "the Scratch Space of the Duty's deleted Thread no longer exists",
-					Some(space) if space.state != ScratchState::Active => {
-						"the Scratch Space of the Duty's deleted Thread can no longer be used"
+		let scratch_space_id = match selection {
+			Ok(id) => id,
+			// Explain why the replacement cannot open, as before the default
+			// space replaced the deleted Thread's own one (#991, ADR 0145).
+			Err(
+				error @ (aidash_application::Error::Forbidden
+				| aidash_application::Error::NotFound(_)),
+			) => {
+				let space = crate::apps::workspaces::repositories::scratch::read(
+					&mut **self.access.tx,
+					&tenant,
+					default_space,
+				)
+				.await?;
+				let reason = match space {
+					None => "the Node's default Scratch Space no longer exists",
+					Some(space) if space.state != aidash_domain::scratch::ScratchState::Active => {
+						"the Node's default Scratch Space can no longer be used"
 					}
 					Some(space) if !space.may_use(&person) => {
-						"the Duty's new Thread opens in the Scratch Space of its deleted Thread, which \
-					 you cannot use; ask its creator to add you as a member"
+						"the Duty's new Thread opens in the Node's default Scratch Space, which you \
+						 cannot use"
 					}
-					Some(_) if matches!(error, AppError::Forbidden) => {
-						"the Scratch Space of the Duty's deleted Thread cannot be used with the current \
-					 Node access or execution policy"
+					Some(_) if matches!(error, aidash_application::Error::Forbidden) => {
+						"the Node's default Scratch Space cannot be used with the current Node access \
+						 or execution policy"
 					}
 					Some(_) => return Err(error),
 				};
-			return Err(AppError::Invalid(reason.into()));
-		}
+				return Err(aidash_application::Error::Invalid(reason.into()));
+			}
+			Err(error) => return Err(error),
+		};
+		let place = ThreadPlace {
+			scratch_space_id,
+			..place
+		};
 		let note = format!(
 			"The Duty's previous Thread was deleted at {}.",
 			deleted_at.format("%Y-%m-%d %H:%M UTC")
@@ -725,6 +772,7 @@ pub(crate) async fn start_with(
 		(thread, definition.agent.id.clone()),
 		crate::apps::execution::capabilities::serializers::contracts::Enqueue {
 			idempotency_key: tick_key(duty.id, key.0, &format!("{}:run", key.1)),
+			task_model: definition.task_model.clone(),
 			agent_version: definition.agent.version.clone(),
 			title,
 			description,
@@ -1045,16 +1093,29 @@ async fn fire(
 	// Set when the tick shows the Duty must stop, before the start rolls back.
 	let mut stopping: Option<(Halt, String, TickStatus)> = None;
 	let result: Result<Fired> = async {
-		let Some(duty) = repository::claim(lease.tx(), tenant, id, now).await? else {
+		let Some(mut duty) = repository::claim(lease.tx(), tenant, id, now).await? else {
 			return Ok(Fired::Nothing);
 		};
 		let Some(due) = duty.next_scheduled_at else {
 			return Ok(Fired::Nothing);
 		};
-		let Some(claim) = duty.timing().claim(due, now)? else {
+		let timing = duty.timing();
+		let aligned = timing.scheduled_due(due)?;
+		if aligned != due {
+			duty.next_scheduled_at = Some(aligned);
+			if duty.next_fire_at().is_some_and(|fire_at| fire_at > now) {
+				duty.updated_at = now;
+				repository::save(lease.tx(), tenant, &duty).await?;
+				return Ok(Fired::Nothing);
+			}
+		}
+		let Some(claim) = timing.claim(aligned, now)? else {
 			return Ok(Fired::Nothing);
 		};
 		claimed = Some((claim.clone(), duty.revision));
+		if let Some(mark) = claim.skipped_mark() {
+			skipped_tick(lease.tx(), tenant, &duty, aligned, &mark, now).await?;
+		}
 		// While the previous Task is open the tick is skipped: the default
 		// a Router may later replace (#1011).
 		let skip = if claim.late {
@@ -1066,7 +1127,7 @@ async fn fire(
 		};
 		if let Some(reason) = skip {
 			advance(lease.tx(), tenant, &duty, &claim, now).await?;
-			skipped_tick(lease.tx(), tenant, &duty, &claim, &reason, now).await?;
+			skipped_tick(lease.tx(), tenant, &duty, claim.scheduled_at, &reason, now).await?;
 			return Ok(Fired::Skipped(reason));
 		}
 		// The Requester must still be able to register it and start Tasks
@@ -1129,12 +1190,12 @@ async fn fire(
 		{
 			let reason = format!("{}: {}", duties::skip::LIMIT, refusal.code);
 			advance(lease.tx(), tenant, &duty, &claim, now).await?;
-			skipped_tick(lease.tx(), tenant, &duty, &claim, &reason, now).await?;
+			skipped_tick(lease.tx(), tenant, &duty, claim.scheduled_at, &reason, now).await?;
 			return Ok(Fired::Skipped(reason));
 		}
 		if let Some(reason) = budget_skip(&mut lease, tenant, &duty, now).await? {
 			advance(lease.tx(), tenant, &duty, &claim, now).await?;
-			skipped_tick(lease.tx(), tenant, &duty, &claim, &reason, now).await?;
+			skipped_tick(lease.tx(), tenant, &duty, claim.scheduled_at, &reason, now).await?;
 			return Ok(Fired::Skipped(reason));
 		}
 		let task = start(f, &mut lease, &duty, (claim.scheduled_at, "")).await?;
@@ -1212,7 +1273,7 @@ async fn skipped_tick(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	duty: &Duty,
-	claim: &Claim,
+	scheduled_at: DateTime<Utc>,
 	reason: &str,
 	now: DateTime<Utc>,
 ) -> Result<()> {
@@ -1223,7 +1284,7 @@ async fn skipped_tick(
 		&Tick {
 			id: Uuid::new_v4(),
 			duty_id: duty.id,
-			scheduled_at: claim.scheduled_at,
+			scheduled_at,
 			recorded_at: now,
 			status: TickStatus::Skipped,
 			reason: Some(reason.to_owned()),
@@ -1265,6 +1326,10 @@ async fn record_miss(
 			Miss::Stop(_, reason, status) => (*status, reason.clone()),
 		};
 		if let Some(claim) = claim {
+			if let (Some(due), Some(mark)) = (duty.next_scheduled_at, claim.skipped_mark()) {
+				let aligned = duty.timing().scheduled_due(due)?;
+				skipped_tick(&mut tx, tenant, &duty, aligned, &mark, now).await?;
+			}
 			duty.next_scheduled_at = claim.next;
 		}
 		match miss {
@@ -1356,6 +1421,18 @@ pub(crate) async fn stop_for_tenant(
 		.len())
 }
 
+/// The Tenant Configurator names the dedicated Agent instead of defaulting
+/// to itself; `check_definition` refuses a Duty naming the Configurator.
+fn refuse_configurator_duty(caller: &str, agent: Option<&EntityRef>) -> Result<()> {
+	match aidash_domain::identity::tenant_administration::duty_agent_refusal(
+		caller,
+		agent.map(|agent| agent.id.as_str()),
+	) {
+		Some(reason) => Err(Error::Invalid(reason.into())),
+		None => Ok(()),
+	}
+}
+
 /// A Duty tool call by an Agent (#557 decisions 5 to 7, #1011). It acts for
 /// the person at the root of the Run's chain, with the credential the Run
 /// was admitted with, in the Run's Thread. A Run a Duty started may set
@@ -1436,10 +1513,13 @@ pub async fn agent_tool(
 			"duty_create" => {
 				let input: tool::Create =
 					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+				refuse_configurator_duty(&run.agent_id, input.agent.as_ref())?;
 				let definition = Definition {
+					task_model: input.task_model,
 					title: input.title,
 					mission: input.mission,
 					procedure: input.procedure.unwrap_or_default(),
+					goal: input.goal,
 					agent: input.agent.unwrap_or_else(|| EntityRef {
 						id: run.agent_id.clone(),
 						version: run.agent_version.clone(),
@@ -1481,9 +1561,11 @@ pub async fn agent_tool(
 					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
 				own(&scope.load(input.duty_id).await?)?;
 				let patch = Patch {
+					task_model: input.task_model,
 					title: input.title,
 					mission: input.mission,
 					procedure: input.procedure,
+					goal: input.goal,
 					agent: input.agent,
 					trigger: input.trigger,
 					approval_mode: input.approval_mode,

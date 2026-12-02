@@ -93,6 +93,14 @@ pub trait PublicationScope: DraftScope + DefinitionWriter {
 	async fn insert_image_data(&mut self, _entry: &Entry, _data: Value) -> Result<()> {
 		Err(crate::Error::Forbidden)
 	}
+	/// Store the extracted texts the canonical records of `entry` describe.
+	async fn insert_texts(
+		&mut self,
+		_entry: &Entry,
+		_texts: Vec<aidash_domain::registry::knowledge::StoredText>,
+	) -> Result<()> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn validate_prepared_embedding(&mut self, entry: &Entry) -> Result<()> {
 		if self.definition(&entry.id, &entry.version).await? != *entry {
 			return Err(crate::Error::Conflict(

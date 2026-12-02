@@ -1,7 +1,7 @@
 //! Native, identity-bound ports for portable tool execution.
 use aidash_application::{Result, ports::tools::ToolOperations};
 use aidash_domain::{
-	Artifact, ArtifactInput, HumanRequest, NewTask, Task,
+	HumanRequest, NewTask, Task,
 	exposure::DirectSkill,
 	provider::ToolSpec,
 	registry::{EntityRef, Search, SkillFile},
@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
+mod configurator;
 pub(crate) struct Operations(pub(crate) crate::tool::ToolContext);
 fn operation_error(error: crate::Error) -> aidash_application::Error {
 	match error {
@@ -71,7 +72,7 @@ pub(crate) fn run_model(run: &aidash_domain::Run) -> Result<aidash_domain::model
 		.definitions
 		.iter()
 		.find(|entry| {
-			entry.identity.local() == agent.model
+			Some(entry.identity.local()) == agent.model
 				&& entry.identity.registry_deployment == snapshot.agent.registry_deployment
 		})
 		.ok_or(aidash_application::Error::Forbidden)?;
@@ -184,6 +185,11 @@ impl ToolOperations for Operations {
 		.map_err(Into::into)
 	}
 
+	async fn configure(&self, operation: &str, input: Value) -> Result<Value> {
+		configurator::execute(&self.0.home.federation, &self.0.run, operation, input)
+			.await
+			.map_err(operation_error)
+	}
 	async fn node(&self, key: &str, operation: &str, input: Value) -> Result<Value> {
 		crate::apps::identity::services::nodes::agent_tool(
 			&self.0.home.federation,
@@ -292,19 +298,51 @@ impl ToolOperations for Operations {
 		}
 		Ok(json!(self.0.home.assign(id, policy, reason, draft).await?))
 	}
+	async fn set_child_goal(&self, key: &str, task: Uuid, goal: &str) -> Result<()> {
+		self.0
+			.home
+			.set_child_goal(key, task, goal)
+			.await
+			.map_err(Into::into)
+	}
+	async fn authorize_delegation(
+		&self,
+		call: &aidash_domain::provider::ToolCall,
+		contract: &aidash_domain::tool::ToolContract,
+	) -> Result<()> {
+		self.0
+			.home
+			.tool_authority()
+			.ok_or(aidash_application::Error::Forbidden)?
+			.authorize_delegation(&self.0.run, call, contract)
+			.await
+	}
 	async fn delegate_with_key(
 		&self,
 		key: &str,
 		id: Uuid,
 		node: &str,
 		agent: &EntityRef,
+		selection: Option<&aidash_domain::TaskModel>,
 	) -> Result<Value> {
 		Ok(json!(
-			self.0.home.delegate_with_key(key, id, node, agent).await?
+			self.0
+				.home
+				.delegate_selected(key, id, node, agent, selection)
+				.await?
 		))
 	}
-	async fn artifact(&self, key: &str, input: &ArtifactInput) -> Result<Artifact> {
-		self.0.home.artifact(key, input).await.map_err(Into::into)
+	async fn deliverable_note(
+		&self,
+		key: &str,
+		input: &aidash_domain::deliverable::OutsideVersion,
+	) -> Result<()> {
+		let scope = self.0.home.tenancy().await?;
+		self.0
+			.store
+			.record_outside_version(&scope, &self.0.run, key, input)
+			.await
+			.map_err(Into::into)
 	}
 	async fn message(&self, key: &str, content: &str) -> Result<()> {
 		self.0.home.message(key, content).await.map_err(Into::into)
@@ -315,9 +353,9 @@ impl ToolOperations for Operations {
 		content: &str,
 		files: &[String],
 		descriptions: &std::collections::BTreeMap<String, String>,
-	) -> Result<()> {
+	) -> Result<Option<u64>> {
 		if files.is_empty() {
-			return self.message(key, content).await;
+			return self.message(key, content).await.map(|()| None);
 		}
 		if !self.0.run.is_local(self.0.store.deployment.as_str()) {
 			// The Home takes the bytes as Thread Attachments of the message it posts for the
@@ -346,6 +384,8 @@ impl ToolOperations for Operations {
 			.authority
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
+		// A local message stays in this Tenant's storage, which the write refuses
+		// itself when full; nothing is advertised.
 		authority
 			.message_with_files(
 				&self.0.store,
@@ -356,6 +396,7 @@ impl ToolOperations for Operations {
 				descriptions,
 			)
 			.await
+			.map(|()| None)
 			.map_err(operation_error)
 	}
 	async fn attachment(&self, id: &str, model_input: bool) -> Result<Value> {
@@ -408,49 +449,8 @@ impl ToolOperations for Operations {
 	}
 	async fn attachment_copy(&self, input: Value) -> Result<Value> {
 		if !self.0.run.is_local(self.0.store.deployment.as_str()) {
-			// Reach: the Home's Thread (ADR 0139, decision 20). The Home keeps the attachment
-			// and answers the receiver's pull; the bytes land where the Run's commands run.
-			let id: Uuid = serde_json::from_value(input["id"].clone())
-				.map_err(|_| aidash_application::Error::Invalid("invalid attachment id".into()))?;
-			let record = self
-				.0
-				.home
-				.read_record("attachment", &id.to_string())
-				.await?;
-			let message_id: Uuid = serde_json::from_value(record["message_id"].clone())
-				.map_err(|_| aidash_application::Error::Forbidden)?;
-			let digest = record["sha256"]
-				.as_str()
-				.ok_or(aidash_application::Error::Forbidden)?;
-			let media_type = record["attachment"]["media_type"]
-				.as_str()
-				.ok_or(aidash_application::Error::Forbidden)?
-				.to_owned();
-			// Fetched before any authority lease is taken: the pull is a Home request. It is
-			// bounded at 8 MiB by `/thread-attachment/1/fetch`, which is below the 100 MiB a
-			// Thread Attachment may be.
-			let (_, _, content) = self
-				.0
-				.home
-				.thread_attachment(id, message_id, digest)
-				.await?
-				.ok_or(aidash_application::Error::Forbidden)?;
-			let authority = self
-				.0
-				.home
-				.tool_authority()
-				.ok_or(aidash_application::Error::Forbidden)?;
-			return authority
-				.copy_pulled_thread_attachment(
-					&self.0.store,
-					&self.0.run,
-					input,
-					message_id,
-					media_type,
-					&content,
-				)
-				.await
-				.map_err(operation_error);
+			// The receiving Node's readers cannot inherit the Home's authority.
+			return Ok(aidash_application::scratch::copy_would_disclose());
 		}
 		let authority = self
 			.0
@@ -483,25 +483,6 @@ impl ToolOperations for Operations {
 		self.0
 			.home
 			.read_record_chunk(kind, id, offset, maximum)
-			.await
-			.map_err(Into::into)
-	}
-	async fn thread_image(
-		&self,
-		selection: &aidash_domain::media::WorkingImageSelection,
-		representation: &str,
-	) -> Result<Value> {
-		let ctx = &self.0;
-		if !ctx.run.is_local(ctx.store.deployment.as_str()) {
-			return Err(aidash_application::Error::Forbidden);
-		}
-		let authority = ctx
-			.home
-			.authority
-			.as_ref()
-			.ok_or(aidash_application::Error::Forbidden)?;
-		authority
-			.thread_image(&ctx.store, &ctx.run, selection, representation)
 			.await
 			.map_err(Into::into)
 	}
@@ -696,7 +677,9 @@ impl ToolOperations for Operations {
 			.map_err(Into::into)
 	}
 	fn skill_read_bytes(&self) -> Result<usize> {
-		Ok(self.0.store.capabilities.0.limits.read_bytes)
+		Ok(crate::apps::execution::repositories::files::run_read_bytes(
+			Some(&self.0.run),
+		))
 	}
 	async fn tenant_secret(
 		&self,

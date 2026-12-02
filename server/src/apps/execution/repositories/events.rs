@@ -1,6 +1,7 @@
 //! Native event publication and inbox admission retain their original fences.
 use crate::{
 	apps::execution::models::{Event as Record, Inbox},
+	database::visibility::VisibilityEpoch,
 	store::Store,
 };
 use aidash_application::{Result, ports::events::*};
@@ -14,24 +15,25 @@ pub(crate) struct Outbox {
 struct Batch {
 	records: Vec<Record>,
 	pool: crate::database::native::Pool,
-	// TransactionExecutor is Send; the mutex only makes the owned RAII guard
-	// shareable while independent publication acknowledgements run concurrently.
-	_visibility: tokio::sync::Mutex<crate::transactions::gate::ReadLease>,
+	_visibility: VisibilityEpoch,
 }
 #[async_trait]
 impl EventOutbox for Outbox {
 	async fn claim(&self) -> Result<Box<dyn EventOutboxBatch>> {
-		let visibility = crate::transactions::gate::ReadLease::begin(&self.store).await?;
+		let visibility = VisibilityEpoch::begin_for(&self.store, "outbox").await?;
 		let records = Record::claim_outbox(&self.store.pool).await?;
 		Ok(Box::new(Batch {
 			records,
 			pool: self.store.pool.clone(),
-			_visibility: tokio::sync::Mutex::new(visibility),
+			_visibility: visibility,
 		}))
 	}
 }
 #[async_trait]
 impl EventOutboxBatch for Batch {
+	fn publication_pool_size(&self) -> usize {
+		self.pool.usage().max as usize
+	}
 	fn events(&self) -> Vec<Event> {
 		self.records.iter().cloned().map(Event::from).collect()
 	}

@@ -39,6 +39,60 @@ class ChartsTest(unittest.TestCase):
     base = {'deployment': {'id': 'aidash://fixture'}, 'existingSecret': 'fixture',
             'capabilities': {'storage': {'existingClaim': 'objects'}}}
 
+    def database_budgets(self, values):
+        objects = render(self.aidash, values)
+        budgets = []
+        for role in ('server', 'worker'):
+            workload = select(objects, 'Deployment', '-aidash-' + role)
+            environment = workload['spec']['template']['spec']['containers'][0]['env']
+            budgets.append(int(next(item['value'] for item in environment
+                                    if item['name'] == 'AIDASH_DATABASE_CONNECTION_BUDGET')))
+        return budgets
+
+    def test_database_budget_accepts_twelve_per_process_and_refuses_eleven(self):
+        # 1 GiB with 25% headroom and 98 MiB shared buffers supports 67
+        # connections. Jobs, superusers and one Preview replica reserve 31.
+        database = {'postgresMemoryLimit': '1Gi', 'sharedBuffersMiB': 98}
+        preview = {'enabled': True, 'inProcess': False, 'domain': 'preview.fixture.example'}
+        values = dict(self.base, server={'replicas': 2}, database=database, preview=preview)
+        self.assertEqual(self.database_budgets(values), [12, 12])
+        self.assertEqual(self.database_budgets(dict(values, preview=dict(preview, inProcess=True))),
+                         [14, 14])
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.database_budgets(dict(values, database=dict(database, sharedBuffersMiB=108)))
+
+    def test_database_budget_reserves_the_rolling_update_surge(self):
+        # Without a shared claim both Deployments roll with maxSurge: 1, so two
+        # server, one worker and one surge Pod each share the connections.
+        values = {'deployment': {'id': 'aidash://fixture'}, 'existingSecret': 'fixture',
+                  'server': {'replicas': 2}}
+        rolling = self.database_budgets(values)
+        recreated = self.database_budgets(dict(values, capabilities=self.base['capabilities']))
+        # The default 565 available connections split five ways, then three ways.
+        self.assertEqual((rolling, recreated), ([113, 113], [188, 188]))
+
+    def test_database_sizing_agrees_across_application_and_environment_charts(self):
+        values = {'postgres': POSTGRES,
+                  'edge': {'hostname': 'fixture.example', 'admissionImage': 'admission' + DIGEST},
+                  'activity': {'existingSecret': 'observer', 'observerImage': 'observer' + DIGEST,
+                               'collectorImage': 'collector' + DIGEST}}
+        for memory, shared in ((None, None), ('5G', 128)):
+            with self.subTest(memory=memory):
+                environment = values
+                application = dict(self.base, server={'replicas': 0})
+                if memory is not None:
+                    environment = dict(values, postgres=dict(POSTGRES, sharedBuffersMiB=shared,
+                                                              resources={'limits': {'memory': memory}}))
+                    application['database'] = {'postgresMemoryLimit': memory, 'sharedBuffersMiB': shared}
+                objects = render(self.environment, environment)
+                postgres = select(objects, 'StatefulSet', '-postgres')
+                args = postgres['spec']['template']['spec']['containers'][0]['args']
+                max_connections = int(next(arg.split('=')[1] for arg in args
+                                           if arg.startswith('max_connections=')))
+                # With only one worker and both gateways disabled, the rendered
+                # budget plus the jobs and superuser reserves is max_connections.
+                self.assertEqual(self.database_budgets(application)[1] + 23, max_connections)
+
     def test_protected_memory_schedules_backup_and_independent_prune(self):
         gcip = {'dashboard': {'gcip': {'project_id': 'fixture', 'web_api_key': 'public',
                                       'public_origin': 'https://fixture.aidash.run', 'tenant_bindings': {}}}}
@@ -397,6 +451,10 @@ class ChartsTest(unittest.TestCase):
         for role in ('server', 'worker'):
             settings = json.loads(self.mounted(custom, role, 'AIDASH_CAPABILITY_PROFILE'))['egress']
             self.assertEqual(settings['tenant_groups'], {'acme': 'dedicated'})
+        # Ten replicas in each of two groups reserve eighty connections apiece.
+        work = select(custom, 'Deployment', '-aidash-worker')
+        env = work['spec']['template']['spec']['containers'][0]['env']
+        self.assertIn({'name': 'AIDASH_DATABASE_CONNECTION_BUDGET', 'value': '202'}, env)
         policy = select(objects, 'NetworkPolicy', '-egress-internal')['spec']
         self.assertEqual(policy['podSelector']['matchLabels']['app.kubernetes.io/component'], 'egress')
         ingress = policy['ingress'][0]
@@ -902,7 +960,16 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(egress['from'], [{'podSelector': {'matchLabels': {'app.kubernetes.io/component': 'egress'}}}])
         self.assertEqual(egress['ports'], [{'protocol': 'TCP', 'port': 5432}])
         postgres = select(objects, 'StatefulSet', '-postgres')['spec']['template']['spec']['containers'][0]
-        self.assertEqual(postgres['args'], ['-c', 'max_connections=300'])
+        self.assertEqual(postgres['args'], ['-c', 'shared_buffers=256MB', '-c', 'max_connections=588'])
+        self.assertEqual(postgres['resources']['limits']['memory'], '8Gi')
+        self.assertEqual(postgres['resources']['requests']['memory'], '256Mi')
+        for memory, maximum in (('4097Mi', 281), ('8G', 546), ('8.589934592e9', 588)):
+            with self.subTest(memory=memory):
+                resized = render(self.environment, dict(values, postgres=dict(POSTGRES, resources={
+                    'limits': {'memory': memory},
+                })))
+                postgres = select(resized, 'StatefulSet', '-postgres')['spec']['template']['spec']['containers'][0]
+                self.assertEqual(postgres['args'], ['-c', 'shared_buffers=256MB', '-c', f'max_connections={maximum}'])
         self.assertEqual(observer['from'], [{'podSelector': {'matchLabels': {'aidash.run/activity': 'fixture'}}}])
         self.assertEqual(observer['ports'], [{'protocol': 'TCP', 'port': 5432}])
         self.assertEqual(maintenance['ports'], [{'protocol': 'TCP', 'port': 5432}])
@@ -1105,6 +1172,7 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(env['AIDASH_PREVIEW_IN_PROCESS'], 'false')
         self.assertEqual(env['AIDASH_PREVIEW_PUBLIC_PORT'], '443')
         self.assertEqual(env['AIDASH_PREVIEW_POD_PORT'], '3000')
+        self.assertEqual(env['AIDASH_PREVIEW_HANDOVER_PORT'], '6080')
         self.assertTrue(container['securityContext']['readOnlyRootFilesystem'])
         ingress = select(objects, 'Ingress', '-preview')
         self.assertEqual(ingress['spec']['rules'][0]['host'], '*.aidashusercontent.app')
@@ -1114,7 +1182,9 @@ class ChartsTest(unittest.TestCase):
                       and value['metadata']['name'] == 'fixture-preview-sandbox')
         self.assertEqual(policy['metadata']['namespace'], 'fixture-sandbox')
         self.assertEqual(policy['spec']['podSelector']['matchLabels'], {'aidash-sandbox': 'true'})
-        self.assertEqual(policy['spec']['ingress'][0]['ports'], [{'protocol': 'TCP', 'port': 3000}])
+        # The Live preview port and the Agent Browser handover screen.
+        self.assertEqual(policy['spec']['ingress'][0]['ports'],
+                         [{'protocol': 'TCP', 'port': 3000}, {'protocol': 'TCP', 'port': 6080}])
         self.assertEqual(policy['spec']['ingress'][0]['from'][0]['podSelector']['matchLabels'],
                          {'app.kubernetes.io/instance': 'fixture',
                           'app.kubernetes.io/component': 'preview'})
