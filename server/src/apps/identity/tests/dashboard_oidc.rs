@@ -2867,3 +2867,15 @@ mod common_auth_settings;
 
 #[path = "support/personal_credentials.rs"]
 mod personal_credentials;
+
+#[path = "support/oidc_provider.rs"]
+mod oidc_provider;
+
+#[path = "dashboard_oidc/sign_in_flow.rs"]
+mod sign_in_flow;
+
+#[path = "dashboard_oidc/wrong_tenant.rs"]
+mod wrong_tenant;
+
+#[path = "dashboard_oidc/build_sign_in.rs"]
+mod build_sign_in;
