@@ -1,0 +1,176 @@
+import base64
+from contextlib import nullcontext
+import hashlib
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+from base_transfer import receive
+from node_cache import NodeCache
+from task_pods import TaskPods, allocation_key, placement, select_image_source
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def binding():
+    return dict(pod_id=str(uuid4()), pod_generation=1, task_id=str(uuid4()),
+                task_generation=1, layer_id=str(uuid4()), scratch_space_id=str(uuid4()),
+                base_manifest=sha(b'{}'), manifest_bytes=2)
+
+
+def test_cache_reuses_image_across_spaces_and_evicts_only_after_last_pin(tmp_path, monkeypatch):
+    root = tmp_path / 'cache'
+    pods = tmp_path / 'pods'
+    pods.mkdir()
+    cache = NodeCache(root, 64, pods)
+    calls = []
+
+    def run(argv, **_):
+        if 'cp' in argv:
+            calls.append(argv)
+            (Path(argv[-1]) / 'shell').write_bytes(b'image')
+
+    monkeypatch.setattr('node_cache.subprocess.run', run)
+    monkeypatch.setattr('node_cache.allocated_bytes', lambda path, *args: 32)
+    first = cache.image('one.test/image@sha256:' + sha(b'image'), set())
+    again = cache.image('other.test/guest@sha256:' + sha(b'image'), set())
+    assert again.stat().st_ino == first.stat().st_ino
+    assert len(calls) == 1
+    pins = root / 'pins'
+    pins.mkdir()
+    users = [str(uuid4()), str(uuid4())]
+    for uid in users:
+        (pods / uid).mkdir()
+        (pins / (uid + '.json')).write_text(json.dumps([str(first.relative_to(root))]))
+    data = json.dumps({'dir/file': sha(b'content')}).encode()
+    def base():
+        return cache.space(str(uuid4()), sha(data), data, lambda _: nullcontext(io.BytesIO(b'content')), set())
+    older = base()
+    (pods / users[0]).rmdir()
+    newer = base()
+    assert first.is_dir() and not older.exists()
+    assert (newer / 'work/dir/file').read_bytes() == b'content'
+    (pods / users[1]).rmdir()
+    base()
+    assert not first.exists()
+
+
+def test_bad_content_never_publishes(tmp_path):
+    cache = NodeCache(tmp_path, 16 << 20)
+    for name in ('ok', '../outside'):
+        data = json.dumps({name: sha(b'expected')}).encode()
+        with pytest.raises(ValueError):
+            cache.space(str(uuid4()), sha(data), data, lambda _: nullcontext(io.BytesIO(b'wrong')), set())
+    assert not list((tmp_path / 'metadata').glob('*.json'))
+
+
+def test_staging_retries_and_verifies_before_publication(tmp_path):
+    data = b'new file'
+    request = dict(digest=sha(data), offset=0, complete=False, data=base64.b64encode(data).decode())
+    for _ in range(2):
+        assert receive(tmp_path, '/v2/base/chunk', request)
+    assert not receive(tmp_path, '/v2/base/has', request)
+    assert receive(tmp_path, '/v2/base/chunk', dict(request, offset=len(data), complete=True, data=''))
+    assert receive(tmp_path, '/v2/base/has', request)
+    assert (tmp_path / sha(data)).read_bytes() == data
+
+
+@pytest.mark.parametrize(('setting', 'phase', 'expected'), [
+    ('auto', 'Succeeded', 'imageVolume'), ('auto', 'Failed', 'nodeCache'),
+    ('imageVolume', 'Succeeded', 'imageVolume'), ('nodeCache', None, 'nodeCache')])
+def test_startup_source_requires_real_mount(setting, phase, expected):
+    class Probe:
+        created = False
+        deleted = False
+        def kube(self, args, data=None, **_):
+            if args[0] == 'create':
+                spec = json.loads(data)['spec']
+                assert spec['containers'][0]['volumeMounts'][0]['readOnly']
+                assert '/proc/self/mountinfo' in spec['containers'][0]['command'][-1]
+                self.created = True
+            else:
+                self.deleted = True
+            return SimpleNamespace(returncode=0)
+        def kube_json(self, _):
+            return {'status': {'phase': phase}}
+    runner = Probe()
+    config = dict(image_source=setting, helper_image='helper', runtime_class='runsc')
+    assert select_image_source(runner, config) == expected
+    assert runner.created == runner.deleted == bool(phase)
+    if phase == 'Failed':
+        with pytest.raises(RuntimeError):
+            select_image_source(runner, dict(config, image_source='imageVolume'))
+
+
+def test_controller_refuses_stale_task_and_pod_before_dispatch(tmp_path, monkeypatch):
+    from execution_pod import ExecutionPodError
+    task = binding()
+    local_root = tmp_path / 'controller'
+    local_root.mkdir()
+    controller = SimpleNamespace(backend=SimpleNamespace(root=local_root), stop=lambda *_args, **_: None)
+    runner = SimpleNamespace(root=tmp_path)
+    manager = TaskPods(runner)
+    monkeypatch.setattr(manager, 'controller', lambda _: controller)
+    def dispatch(_controller, _path, body):
+        assert body['scratch_space_id'] == allocation_key(body['placement'])
+        return {}
+    manager.request(task['task_id'], '/v2/pods/ensure', {'placement': task}, dispatch)
+    changed = dict(task, pod_generation=2, task_generation=2)
+    manager.request(task['task_id'], '/v2/pods/ensure', {'placement': changed}, dispatch)
+    for bad in [task, dict(changed, task_generation=1), dict(changed, scratch_space_id=str(uuid4()))]:
+        with pytest.raises(ExecutionPodError, match='placement has changed'):
+            manager.request(task['task_id'], '/v2/commands/submit', {'placement': bad}, dispatch)
+    with pytest.raises(ValueError):
+        placement(changed, str(uuid4()))
+
+
+def test_empty_pool_claim_keeps_pod_and_pvc(tmp_path, monkeypatch):
+    from runner_journal import save
+    from task_pods import pod_identity
+    from pod_base import claim_task
+    task = binding()
+    task['layer_id'] = task['pod_id']
+    empty = dict(task, task_id=None, task_generation=None)
+    runner = SimpleNamespace(root=tmp_path)
+    manager = TaskPods(runner)
+    folder = manager.root / task['pod_id']
+    folder.mkdir()
+    save(folder / 'placement.json', empty)
+    assert allocation_key(task) == allocation_key(empty)
+    assert pod_identity(task) == pod_identity(empty)
+    controller = SimpleNamespace(backend=SimpleNamespace(root=folder))
+    monkeypatch.setattr(manager, 'controller', lambda _: controller)
+    manager.request(task['task_id'], '/v2/pods/ensure', {'placement': task}, lambda *_: {})
+    assert json.loads((folder / 'placement.json').read_bytes()) == task
+    monkeypatch.setattr('pod_base.TASK_BINDING', str(tmp_path / 'kernel-claim'))
+    monkeypatch.setenv('AIDASH_POD_PLACEMENT', json.dumps(pod_identity(empty)))
+    claim_task(task)
+    claim_task(task)
+    with pytest.raises(ValueError):
+        claim_task(dict(task, task_id=str(uuid4())))
+    with pytest.raises(ValueError):
+        claim_task(dict(task, pod_generation=2))
+
+
+def test_lease_observation_is_bound_to_actual_pod_and_generation(tmp_path):
+    from control import scratch_resource_name
+    from runner_journal import save
+    task = binding()
+    stale = dict(task, pod_generation=2)
+    def pod(b):
+        return {'metadata': {'uid': str(uuid4()), 'name': scratch_resource_name(allocation_key(b)),
+                             'annotations': {'aidash.run/task-placement': json.dumps(b)}},
+                'status': {'phase': 'Running', 'conditions': [{'type': 'Ready', 'status': 'True'}]}}
+    runner = SimpleNamespace(root=tmp_path, kube_json=lambda _: {'items': [pod(task), pod(stale)]},
+                             execution_pods=SimpleNamespace(config={}))
+    manager = TaskPods(runner)
+    folder = manager.root / task['pod_id']
+    folder.mkdir()
+    save(folder / 'placement.json', task)
+    assert manager.renewals()['pods'] == [{'pod_id': task['pod_id'], 'generation': 1, 'ready': True}]

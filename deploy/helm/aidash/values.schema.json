@@ -40,6 +40,26 @@
     "execution": {
       "type": "object",
       "properties": {
+        "pods": {
+          "type": "object",
+          "properties": {
+            "imageSource": {
+              "enum": ["auto", "imageVolume", "nodeCache"],
+              "default": "auto"
+            },
+            "warmPoolSize": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 16,
+              "default": 2
+            },
+            "nodeCacheBytes": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 214748364800
+            }
+          }
+        },
         "paths": {
           "type": "object",
           "properties": {

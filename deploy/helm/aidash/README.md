@@ -380,6 +380,23 @@ provide a storage class and size for its kept claim. Use a class with reclaim
 `Retain` on GCP. Supply its bearer token using `execution.runner.existingSecret`
 and `execution.runner.tokenKey`; never put it in Helm values.
 
+Task Pods mount the digest-pinned execution image read-only below the Space Base and
+the writable Task Layer on its PVC. The Runner chooses the image source at startup.
+With `execution.pods.imageSource: auto` (the default), it starts a probe on the
+execution RuntimeClass and checks the image mount from inside the container.
+A working Kubernetes ImageVolume mount selects the OCI volume. Otherwise the
+node guard extracts the pulled digest into a node-local cache once and later Pods
+mount that directory read-only. Set `imageVolume` to require the probe to pass,
+or `nodeCache` to select the cache directly.
+
+The cache backend requires containerd, its node-side `ctr` binary, the privileged
+node guard and writable space under `/var/lib/aidash-node-cache` on each execution
+node. The guard uses the image kubelet pulled with the Pod's image credentials.
+Images and Space Base versions occupy separate directories under the release's
+cache root. They share `execution.pods.nodeCacheBytes`, which defaults to 200 GiB
+per node. Eviction removes the least recently used unpinned entries first.
+Task Pods mount only their pinned image and their own Space's base directory.
+
 Execution usage is one complete Pod allocation per Kubernetes Pod UID, including
 Python cells that reuse a frozen interpreter. `allocations/<uid>.json` in the
 Runner journal retains its native Tenant context and provider evidence separately

@@ -1,0 +1,96 @@
+"""Transfer immutable Space Base blobs to the guard of the scheduled node."""
+import base64
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import threading
+
+from node_cache import digest, manifest_files
+from runner_journal import sync_directory
+
+
+def receive(folder, route, request):
+    """A retry may restart a transfer or repeat the last accepted chunk."""
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    checksum = digest(request['digest'])
+    target = folder / checksum
+    if route == '/v2/base/has' or target.is_file():
+        return target.is_file()
+    offset = request['offset']
+    data = base64.b64decode(request['data'], validate=True)
+    if type(offset) is not int or offset < 0 or len(data) > 1 << 20:
+        raise ValueError('invalid Space Base chunk')
+    partial = target.with_suffix('.partial')
+    with partial.open('a+b') as out:
+        size = out.tell()
+        if offset > size:
+            raise ValueError('missing Space Base chunk')
+        if offset < size:
+            out.seek(offset)
+            if out.read(len(data)) != data:
+                raise ValueError('conflicting Space Base chunk')
+        else:
+            out.write(data)
+        if request['complete'] is True:
+            if data or size != offset:
+                raise ValueError('invalid final Space Base chunk')
+            out.seek(0)
+            sha = hashlib.sha256()
+            while chunk := out.read(1 << 20):
+                sha.update(chunk)
+            if sha.hexdigest() != checksum:
+                partial.unlink()
+                raise ValueError('staged blob digest mismatch')
+            os.fsync(out.fileno())
+            os.replace(partial, target)
+            sync_directory(folder)
+    return True
+
+
+def materialize(backend, guard, request, folder):
+    version = request['version']
+    manifest = (folder / version).read_bytes()
+    files = manifest_files(manifest, version)
+    header = dict(request, manifest_bytes=len(manifest))
+    command = backend.command + guard + ['space']
+    with subprocess.Popen(command, stdin=subprocess.PIPE, env=backend.environment) as process:
+        timer = threading.Timer(1800, process.kill)
+        timer.start()
+        try:
+            try:
+                with process.stdin as stream:
+                    stream.write(json.dumps(header).encode() + b'\n')
+                    stream.write(manifest)
+                    for checksum in files.values():
+                        with (folder / checksum).open('rb') as source:
+                            stream.write(os.fstat(source.fileno()).st_size.to_bytes(8, 'big'))
+                            shutil.copyfileobj(source, stream, 1 << 20)
+            except BrokenPipeError:
+                # A guard that already has this version returns without reading the body.
+                pass
+            if process.wait():
+                raise RuntimeError('node guard could not materialize the Space Base')
+        finally:
+            timer.cancel()
+
+
+@contextmanager
+def next_blob(stream):
+    size = stream.read(8)
+    if len(size) != 8:
+        raise ValueError('missing Space Base file length')
+
+    class BoundedReader:
+        remaining = int.from_bytes(size, 'big')
+
+        def read(self, count):
+            chunk = stream.read(min(count, self.remaining))
+            if self.remaining and not chunk:
+                raise ValueError('incomplete Space Base file')
+            self.remaining -= len(chunk)
+            return chunk
+
+    yield BoundedReader()

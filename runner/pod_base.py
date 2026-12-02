@@ -254,6 +254,14 @@ def bootstrap():
         output.mkdir(mode=0o700)
     except OSError:
         pass
+    if 'AIDASH_POD_PLACEMENT' in os.environ:
+        import runpy
+        import time
+        while not Path(TASK_BINDING).is_file():
+            time.sleep(.1)
+        layer = runpy.run_path('/.aidash-helpers/task_layer.py')
+        layer['mount_task_layer'](Path('/scratch-system'), Path('/space-base'), Path('/task-image'),
+                                  __import__('json').loads(Path(TASK_BINDING).read_bytes())['base_manifest'], os.environ['AIDASH_IMAGE_ID'])
     mount_rootfs(os.environ.get('AIDASH_DOCKER_ENABLED') == 'true')
     Path(BOOTSTRAP_TRACKER_PATH).unlink(missing_ok=True)
     fd = os.open(BOOTSTRAP_READY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -368,6 +376,27 @@ def initialize_system_root(image_root, store, *, reset=False, image_identity=Non
     return True
 
 
+TASK_BINDING = '/scratch-system/operations/.task-placement'
+
+
+def claim_task(value):
+    import json
+    import tempfile
+    from pathlib import Path
+    identity = json.loads(os.environ['AIDASH_POD_PLACEMENT'])
+    if any(value.get(k) != v for k, v in identity.items()) or not value.get('task_id') or not value.get('task_generation'):
+        raise ValueError('Task placement does not match the Pod')
+    path = Path(TASK_BINDING)
+    with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
+        tmp.write(json.dumps(value).encode())
+        tmp.flush()
+        try:
+            os.link(tmp.name, path)
+        except FileExistsError:
+            if json.loads(path.read_bytes()) != value:
+                raise ValueError('Task Pod already belongs to a different generation')
+
+
 if __name__ == '__main__':
     import sys
     from pathlib import Path
@@ -375,6 +404,16 @@ if __name__ == '__main__':
         bootstrap()
     elif sys.argv[1:] == ['ready']:
         raise SystemExit(0 if bootstrap_ready() else 1)
+    elif len(sys.argv) == 3 and sys.argv[1] == 'claim-task':
+        import json
+        claim_task(json.loads(sys.argv[2]))
+    elif len(sys.argv) >= 4 and sys.argv[1] == 'fenced-exec':
+        import json
+        if json.loads(sys.argv[2]) != json.loads(Path(TASK_BINDING).read_bytes()):
+            raise SystemExit('stale Task Pod generation')
+        os.execvp(sys.argv[3], sys.argv[3:])
+    elif sys.argv[1:] == ['image-environment']:
+        save_image_environment('/run/aidash-image', os.environ)
     elif sys.argv[1:] == ['init']:
         copied = initialize_system_root('/', '/scratch-image',
                                         reset=os.environ.get('AIDASH_RESET_SYSTEM') == 'true',

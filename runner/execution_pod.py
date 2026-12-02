@@ -493,6 +493,9 @@ def execution_manifests(settings, config):
         # Loopback (Live previews) and the gateway itself must not be sent through the proxy.
         bypass = 'localhost,127.0.0.1,::1,' + urlsplit(config['proxy_endpoint']).hostname
         podspec['containers'][0]['env'] += [{'name': key, 'value': bypass} for key in ('NO_PROXY', 'no_proxy')]
+    if binding := settings.get('placement'):
+        from task_pods import configure_task_pod
+        configure_task_pod(claim, pod, settings, binding, config)
     return claim, pod
 
 
@@ -738,7 +741,7 @@ class ExecutionPodController:
                 if not metadata.get('uid') or not node or epoch < 1:
                     time.sleep(.2)
                     continue
-                claim = self._get('pvc', name)
+                claim = self._get('pvc', self.config.get('claim_name', name))
                 if not claim or not claim.get('spec', {}).get('volumeName'):
                     time.sleep(.2)
                     continue
@@ -1014,7 +1017,7 @@ print(json.dumps(r))'''
                 raise ValueError('invalid image status')
         except Exception as error:
             raise ExecutionPodError('image_status_unavailable', 'Could not verify the system image identity') from error
-        return {'protocol': 'aidash-runner/2', 'pod': name, 'claim': name, 'image_changed': changed}
+        return {'protocol': 'aidash-runner/2', 'pod': name, 'claim': self.config.get('claim_name', name), 'image_changed': changed}
 
     def ensure(self, settings):
         with self._space_lock(settings['scratch_space_id']):
@@ -1050,8 +1053,10 @@ print(json.dumps(r))'''
             'aidash.run/helper-protocol': HELPER_PROTOCOL,
             'aidash.run/command-slots': str(settings.get('command_slots', 8)),
         }
+        if 'placement' in settings:
+            pod['metadata']['annotations']['aidash.run/task-placement'] = json.dumps(settings['placement'], sort_keys=True)
         self._require_space_termination_confirmed(settings['scratch_space_id'])
-        existing_claim = self._get('pvc', name)
+        existing_claim = self._get('pvc', self.config.get('claim_name', name))
         if existing_claim is None:
             try:
                 self.backend.kube(['create', '-f', '-'], json.dumps(claim).encode())
@@ -1061,7 +1066,10 @@ print(json.dumps(r))'''
                 raise ExecutionPodError('volume_unprovisionable', volume_refusal(settings, str(error))) from None
         else:
             current = existing_claim['spec']['resources']['requests']['storage']
-            if quantity_bytes(current) != settings['capacity_bytes']:
+            if 'placement' in settings and quantity_bytes(current) < settings['capacity_bytes']:
+                patch = {'spec': {'resources': {'requests': {'storage': str(settings['capacity_bytes'])}}}}
+                self.backend.kube(['patch', 'pvc', self.config.get('claim_name', name), '--type=merge', '-p', json.dumps(patch)])
+            elif quantity_bytes(current) != settings['capacity_bytes']:
                 raise ExecutionPodError('capacity_mismatch', 'Scratch Space capacity differs from the existing claim')
         existing_pod = self._get('pod', name)
         if existing_pod:
@@ -1074,7 +1082,7 @@ print(json.dumps(r))'''
                 existing_pod = None
         if existing_pod is None:
             self._terminate_recorded_pod(settings['scratch_space_id'])
-            pod['metadata']['annotations']['aidash.run/epoch'] = str(self.reserve_epoch(settings['scratch_space_id']))
+            pod['metadata']['annotations']['aidash.run/epoch'] = str(settings['placement']['pod_generation'] if 'placement' in settings else self.reserve_epoch(settings['scratch_space_id']))
             self.backend.kube(['create', '-f', '-'], json.dumps(pod).encode())
             self.touch_space(settings['scratch_space_id'])
         elif self._pod_update_due(settings['scratch_space_id'], existing_pod, time.time()):
@@ -1112,6 +1120,11 @@ print(json.dumps(r))'''
             return self._pod_receipt(name, settings['image'])
         try:
             self._admit_pod(name, settings)
+            if 'placement' in settings:
+                from task_pods import prepare_node_cache
+                prepare_node_cache(self.backend, self.config, name, settings)
+                if settings['placement']['task_id'] is None:
+                    return {'pooled': True}
             # Readiness includes scheduling and image pull. START_LIMIT_SECONDS bounds failed-start retries.
             self.backend.kube(['wait', '--for=condition=Ready', 'pod/' + name, '--timeout=1800s'], timeout=1810)
             admitted_uid = self._verify_running_pod(name, settings)
@@ -1130,7 +1143,7 @@ print(json.dumps(r))'''
         except Exception as error:
             detail = str(error).strip() or type(error).__name__
             # A Pod that waited on a volume the cluster could not provision says so.
-            refusal = self._claim_refusal(name)
+            refusal = self._claim_refusal(self.config.get('claim_name', name))
             try:
                 self.stop(settings['scratch_space_id'])
             except Exception as cleanup:
@@ -1242,6 +1255,8 @@ print(json.dumps(r))'''
             self.viewers.pop(scratch_space_id, None)
         if queue:
             queue.close(wait=False)
+        if hasattr(self.backend, 'mark_stopped'):
+            self.backend.mark_stopped(reason)
         return {'stopped': True}
 
     # Statuses with which the API server rejects a request without acting on it. Any other failure,
@@ -1412,7 +1427,7 @@ print(json.dumps(r))'''
         from control import save, scratch_resource_name
         name = scratch_resource_name(scratch_space_id)
         with self._space_lock(scratch_space_id):
-            claim = self._get('pvc', name)
+            claim = self._get('pvc', self.config.get('claim_name', name))
             if claim and claim.get('spec', {}).get('volumeName'):
                 self._volume_for_purge(claim)
             journal_paths = self._space_journal_paths(scratch_space_id)
@@ -1471,7 +1486,7 @@ print(json.dumps(r))'''
         name = scratch_resource_name(scratch_space_id)
         path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
         state = json.loads(path.read_bytes()) if path.exists() else {}
-        claim = self._get('pvc', name)
+        claim = self._get('pvc', self.config.get('claim_name', name))
         volume = self._volume_for_purge(claim) if claim and claim.get('spec', {}).get('volumeName') else None
         if volume:
             self._record_volume(scratch_space_id, volume)
@@ -1483,7 +1498,7 @@ print(json.dumps(r))'''
         self._terminate_recorded_pod(scratch_space_id)
         self.backend.kube(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
         self._clear_space_unconfirmed(scratch_space_id)
-        self.backend.kube(['delete', 'pvc', name, '--ignore-not-found', '--wait=true'])
+        self.backend.kube(['delete', 'pvc', self.config.get('claim_name', name), '--ignore-not-found', '--wait=true'])
         if volume:
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
@@ -3368,7 +3383,7 @@ print(json.dumps(r))'''
         scratch = settings['scratch_space_id']
         name = scratch_resource_name(scratch)
         with self._space_lock(scratch):
-            if self._get('pvc', name) is None:
+            if self._get('pvc', self.config.get('claim_name', name)) is None:
                 return {'cleared': True}
             self.ensure(settings)
             return self.file_operation('clear_thread', {
@@ -3670,7 +3685,7 @@ print(json.dumps(r))'''
                         if held:
                             continue
                         with self.lock:
-                            if current - space['last_command_at'] < 1800:
+                            if current - space['last_command_at'] < 300:
                                 continue
                             viewers = self.viewers.get(scratch_id, {})
                             self.viewers[scratch_id] = {key: expiry for key, expiry in viewers.items() if expiry > current}
