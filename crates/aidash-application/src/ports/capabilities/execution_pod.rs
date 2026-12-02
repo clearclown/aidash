@@ -74,6 +74,8 @@ pub enum ExecutionPodErrorCode {
 	McpUnavailable,
 	PurgeInProgress,
 	SessionInterrupted,
+	/// A completed Python cell published a result the helper could not decode.
+	PythonResultInvalid,
 	Unknown(String),
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -88,31 +90,37 @@ impl ExecutionPodErrorCode {
 		use ExecutionPodErrorCode::*;
 		match self {
 			InvalidPath => RecoveryOwner::Agent(
-				"Choose a relative Scratch Space path, for example notes/report.txt.",
+				"Allowed: a relative Scratch Space path without '..'. Example: notes/report.txt.",
 			),
 			FileNotFound => RecoveryOwner::Agent(
-				"Select an existing file. List the parent directory first, for example with shell command ls -la .",
+				"Allowed: an existing path in this Scratch Space. Example: run shell ls -la . and choose a listed name.",
 			),
 			InvalidRequest | RequestRejected | InvalidFileRequest => RecoveryOwner::Agent(
-				"Use the tool schema and the field limit above. For a file read, for example, start with offset 0.",
+				"Allowed: the fields and limits in the tool schema. Example: for a file read start with offset 0 and max_bytes 65536.",
 			),
 			ScratchDiskFull => RecoveryOwner::Agent(
-				"Free enough Scratch Space for the proposed write. For example, inspect usage with du -sh ./build before deciding what to keep.",
+				"Allowed: a write that fits the remaining Scratch Space. Example: inspect du -sh ./build, remove unneeded files, then retry the same write.",
 			),
 			CommandConflict => RecoveryOwner::Agent(
-				"An operation ID accepts one set of arguments. Poll the existing command ID before requesting different work.",
+				"Allowed: one argument set per operation ID. Example: poll the existing ID with shell_poll instead of resubmitting different work.",
 			),
 			CommandNotFound | NotBackground => RecoveryOwner::Agent(
-				"Use an operation ID from this Run and of the required kind. For example, select the ID from your background process list.",
+				"Allowed: an operation ID from this Run of the required kind. Example: select an ID from process_list before polling or stopping it.",
 			),
 			CommandRefused => RecoveryOwner::Agent(
-				"This operation was stopped before it started. Check Run control before requesting a new command.",
+				"Allowed: a new command only while the Run is active. Example: check Run control, then submit the command again.",
 			),
-			PodProcessLimit => {
-				RecoveryOwner::Agent("Use fewer simultaneous processes, for example make -j2.")
-			}
+			PodProcessLimit => RecoveryOwner::Agent(
+				"Allowed: fewer simultaneous processes than the limit above. Example: run make -j4 instead of make -j16.",
+			),
 			PythonUnavailable => RecoveryOwner::Agent(
-				"Use an installed interpreter. For example, check command -v python3 in the Scratch Space.",
+				"Allowed: an interpreter installed in this Scratch Space. Example: run shell command command -v python3, then use code_interpreter.",
+			),
+			BrowserNotStarted => RecoveryOwner::Agent(
+				"Allowed: browser calls after browser_start succeeds. Example: call browser_start, then retry the browser call.",
+			),
+			PythonResultInvalid => RecoveryOwner::Agent(
+				"Allowed: a cell result that fits the output budget. Example: print at most 100 lines, then rerun the cell.",
 			),
 
 			SettingsMismatch | CapacityMismatch | VolumeUnprovisionable | PurgeUnsupported => {
@@ -156,7 +164,6 @@ impl ExecutionPodErrorCode {
 			| PodUpdating
 			| BrowserBusy
 			| BrowserCallFailed
-			| BrowserNotStarted
 			| BrowserStartFailed
 			| BrowserStarting
 			| BrowserStateFailed
@@ -254,6 +261,7 @@ impl From<&str> for ExecutionPodErrorCode {
 			"mcp_unavailable" => Self::McpUnavailable,
 			"purge_in_progress" => Self::PurgeInProgress,
 			"session_interrupted" => Self::SessionInterrupted,
+			"python_result_invalid" => Self::PythonResultInvalid,
 			other => Self::Unknown(other.into()),
 		}
 	}
@@ -327,6 +335,7 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::McpUnavailable => "mcp_unavailable",
 			Self::PurgeInProgress => "purge_in_progress",
 			Self::SessionInterrupted => "session_interrupted",
+			Self::PythonResultInvalid => "python_result_invalid",
 			Self::PodUpdating => "pod_updating",
 			Self::Unknown(value) => value,
 		};
@@ -930,5 +939,53 @@ mod egress_credential_tests {
 		let value = serde_json::to_value(&request).unwrap();
 		assert_eq!(value["proxy_credential"], "canary");
 		assert!(!format!("{request:?}").contains("canary"));
+	}
+
+	#[test]
+	fn every_literal_runner_error_code_is_known() {
+		let sources = [
+			(
+				"control.py",
+				include_str!("../../../../../runner/control.py"),
+			),
+			(
+				"execution_pod.py",
+				include_str!("../../../../../runner/execution_pod.py"),
+			),
+			(
+				"files_v2.py",
+				include_str!("../../../../../runner/files_v2.py"),
+			),
+			(
+				"mcp_session.py",
+				include_str!("../../../../../runner/mcp_session.py"),
+			),
+			(
+				"sandbox_v2.py",
+				include_str!("../../../../../runner/sandbox_v2.py"),
+			),
+			(
+				"system_changes.py",
+				include_str!("../../../../../runner/system_changes.py"),
+			),
+		];
+		let pattern = regex::Regex::new(r"ExecutionPodError\(\s*'([a-z_]+)'").unwrap();
+		let missing: Vec<_> = sources
+			.iter()
+			.flat_map(|(name, source)| {
+				pattern.captures_iter(source).filter_map(|capture| {
+					let code = &capture[1];
+					matches!(
+						ExecutionPodErrorCode::from(code),
+						ExecutionPodErrorCode::Unknown(_)
+					)
+					.then(|| format!("{name}: {code}"))
+				})
+			})
+			.collect();
+		assert!(
+			missing.is_empty(),
+			"Runner error codes missing from ExecutionPodErrorCode: {missing:?}"
+		);
 	}
 }

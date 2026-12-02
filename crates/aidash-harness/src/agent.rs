@@ -197,6 +197,9 @@ impl<'a> Executor<'a> {
 				| Error::Domain(aidash_domain::Error::Invalid(message)),
 			) => {
 				tracing::info!(run_id = %run.id, tool = tool.name, %message, "tool call refused");
+				let message =
+					aidash_application::capabilities::input_correction::guidance(&message)
+						.map_or(message, |guidance| format!("{message}. {guidance}"));
 				return Ok(Err(message));
 			}
 			// Arguments that do not deserialize are the model's to fix, not a

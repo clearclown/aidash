@@ -252,8 +252,14 @@ pub async fn invoke(
 	} else {
 		scope.limits()?.read_bytes
 	};
+	// A clear-intent offset past the end is clamped like a file read, not refused.
+	let requested = offset;
+	let offset = offset.min(text.chars().count());
 	let (content, next) = text_chunk(text, offset, limit, maximum)?;
-	let result = json!({"skill":skill.metadata,"path":path,"content":content,"digest":file.digest,"next_offset":next,"truncated":next.is_some(),"files":if name=="skill_load"{json!(skill.files.iter().map(|f|json!({"path":f.path,"digest":f.digest,"size":f.size})).collect::<Vec<_>>())}else{Value::Null}});
+	let mut result = json!({"skill":skill.metadata,"path":path,"content":content,"digest":file.digest,"next_offset":next,"truncated":next.is_some(),"files":if name=="skill_load"{json!(skill.files.iter().map(|f|json!({"path":f.path,"digest":f.digest,"size":f.size})).collect::<Vec<_>>())}else{Value::Null}});
+	if offset != requested {
+		result["input_correction"] = json!({"field":"offset","requested":requested,"used":offset});
+	}
 	// Under `deferred@1` all load state lives in the Run's Exposure set.
 	if name == "skill_load" && !deferred(scope)? {
 		skill.loaded = true;

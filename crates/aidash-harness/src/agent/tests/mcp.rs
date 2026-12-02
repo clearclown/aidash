@@ -13,6 +13,7 @@ enum Reply {
 	LiveThenModern,
 	InvalidInput,
 	Refused,
+	Outage,
 }
 
 struct Remote(Reply);
@@ -63,6 +64,14 @@ impl ExecutionTool for Remote {
 	) -> Result<ToolRound> {
 		match self.0 {
 			Reply::Refused => Err(Error::Refused("the plugin tool refused the call".into())),
+			Reply::Outage => Err(Error::Port(Box::new(
+				aidash_application::recovery::DependencyWait {
+					service: "MCP endpoint".into(),
+					reason: "the endpoint did not answer".into(),
+					started_at: chrono::Utc::now(),
+					next_try: chrono::Utc::now(),
+				},
+			))),
 			Reply::InvalidInput => {
 				let input = RequiredInput {
 					request_state: Some("invalid".into()),
@@ -174,6 +183,25 @@ async fn a_refused_round_is_a_call_error_the_model_hears(mut fixture: Fixture) {
 			.unwrap(),
 		Some(json!({"error":"the plugin tool refused the call"}))
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_dependency_wait_before_the_round_is_never_marked_uncertain(mut fixture: Fixture) {
+	fixture.run.state = RunState::ToolCall(Box::default());
+
+	let result = execute(&mut fixture, &Remote(Reply::Outage)).await;
+
+	assert!(matches!(
+		result,
+		Err(Error::Port(source))
+			if source.is::<aidash_application::recovery::DependencyWait>()
+	));
+	let key = format!("{KEY}:mcp:round:0");
+	let journal = fixture.backend.0.journal.lock().unwrap();
+	let entry = journal.get(&key).expect("round invocation journaled");
+	assert_eq!(entry.delivery_failures, 1);
+	assert!(entry.delivery_pending);
 }
 
 #[rstest]

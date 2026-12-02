@@ -837,5 +837,12 @@ mod exposure {
 				.unwrap()["content"],
 			"OnDemand body"
 		);
+		// A clear-intent offset past the end is clamped like a file read.
+		let past_end = json!({"skill_id":private.skill_id,"digest":private.digest,"path":"SKILL.md","offset":999,"max_chars":16});
+		let corrected = invoke(&mut scope, &run(), "skill_read", past_end)
+			.await
+			.unwrap();
+		assert_eq!(corrected["content"], "");
+		assert_eq!(corrected["input_correction"]["used"], 13);
 	}
 }

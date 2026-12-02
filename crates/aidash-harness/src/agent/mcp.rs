@@ -283,6 +283,21 @@ impl Executor<'_> {
 							retry_after,
 						});
 					}
+					Err(Error::Port(source))
+						if source.is::<aidash_application::recovery::DependencyWait>()
+							|| source
+								.downcast_ref::<aidash_application::ports::capabilities::execution_pod::PodOutage>(
+								)
+								.is_some_and(|outage| !outage.may_have_run) =>
+					{
+						// The dependency refused before the MCP endpoint received the
+						// call, so the same call is retried and never reconciled as
+						// UNCERTAIN.
+						store
+							.invocation_not_delivered(run, token, &round_key)
+							.await?;
+						return Err(Error::Port(source));
+					}
 					Err(error) if error.answer_may_be_lost() => {
 						store.invocation_answer_lost(run, token, &round_key).await?;
 						return Err(error);
