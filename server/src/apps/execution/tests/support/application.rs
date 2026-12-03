@@ -15,7 +15,6 @@ use rstest::fixture;
 use std::sync::Arc;
 use std::{future::Future, pin::Pin};
 
-#[allow(clippy::duplicate_mod)]
 #[path = "settings.rs"]
 mod settings;
 #[allow(unused_imports)] // Process integration targets also serialize their fixture settings.

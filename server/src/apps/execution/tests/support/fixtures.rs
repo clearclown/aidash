@@ -80,10 +80,8 @@ pub use application::{
 };
 #[path = "peer.rs"]
 mod peer;
-#[allow(clippy::duplicate_mod)]
 #[path = "federation.rs"]
 pub mod peering;
-#[allow(clippy::duplicate_mod)]
 #[path = "upstream.rs"]
 pub mod upstream_fixtures;
 #[allow(unused_imports)] // Worker-process fixtures share this settings module.
@@ -91,7 +89,6 @@ pub(crate) use application::{process_settings, settings_for};
 #[allow(unused_imports)] // Only federation suites consume fixed-origin application fixtures.
 pub use peer::{FixedServerGuard as PeerServerGuard, PeerFixture, PeerFuture, native_peer};
 
-#[allow(clippy::duplicate_mod)]
 #[path = "browser_context.rs"]
 mod browser_context;
 
@@ -211,7 +208,6 @@ pub async fn lease_entered_run(store: &Store, worker: Uuid) -> aidash_server::do
 	run
 }
 
-#[allow(clippy::duplicate_mod)]
 #[path = "tenant_roots.rs"]
 mod tenant_roots;
 #[allow(unused_imports)] // Only suites that issue the first Subject Credential use it.

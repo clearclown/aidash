@@ -7,7 +7,6 @@ mod default_scratch;
 use reinhardt::db::migrations::{FilesystemSource, MigrationSource};
 use reinhardt::db::orm::connection::DatabaseConnectionLease;
 use reinhardt::query::QueryStatementBuilder as _;
-#[allow(clippy::duplicate_mod)]
 #[path = "postgres.rs"]
 mod postgres;
 use futures_util::{
