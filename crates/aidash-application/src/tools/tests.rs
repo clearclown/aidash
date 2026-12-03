@@ -655,6 +655,42 @@ async fn strict_task_wait_with_no_trigger_waits_for_own_tasks(
 	);
 }
 
+#[test]
+fn conducted_discovery_offers_filters_that_registry_search_accepts() {
+	let tool = builtins().remove("agent_discover").unwrap();
+	let spec = tool.declaration();
+	let filters = spec.parameters["properties"].as_object().unwrap();
+	assert!(!filters.is_empty());
+	assert!(!filters.contains_key("skill"));
+	for field in filters.keys() {
+		let input = json!({(field):"example"});
+		super::check_call_arguments(&spec.parameters, &input).unwrap();
+		serde_json::from_value::<aidash_domain::registry::Search>(input).unwrap();
+	}
+}
+
+#[test]
+fn conducted_goal_can_omit_the_topology_but_cannot_name_an_empty_one() {
+	let tool = builtins().remove("goal_propose").unwrap();
+	let schema = tool.declaration().parameters;
+	for input in [
+		json!({"goal":"Publish the report"}),
+		json!({"goal":"Publish the report","saved_topology":null}),
+		json!({"goal":"Publish the report","saved_topology":{"id":"report-team","version":"1.0.0"}}),
+	] {
+		super::check_call_arguments(&schema, &input).unwrap();
+	}
+	for input in [
+		json!({"goal":"Publish the report","saved_topology":{"id":"","version":""}}),
+		json!({"goal":"Publish the report","saved_topology":{"id":"report-team"}}),
+	] {
+		assert!(matches!(
+			super::check_call_arguments(&schema, &input),
+			Err(Error::Invalid(_))
+		));
+	}
+}
+
 /// A schema mismatch names the field and what the schema expects, never the value.
 #[rstest]
 #[case::null(json!({"kind":"thread","id":null}), "invalid arguments: /id: expected string, got null")]

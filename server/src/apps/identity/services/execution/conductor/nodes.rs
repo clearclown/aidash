@@ -253,9 +253,18 @@ pub(super) async fn reply(
 	answer: &str,
 ) -> Result<Value> {
 	use crate::apps::identity::repositories::{home_execution, remote_commands::humans};
-	let task: Uuid = serde_json::from_value(question["task"].clone())?;
-	let grant: Uuid = serde_json::from_value(question["grant"].clone())?;
-	let request: Uuid = serde_json::from_value(question["request"].clone())?;
+	let id = |field: &str| {
+		question[field]
+			.as_str()
+			.and_then(|value| Uuid::parse_str(value).ok())
+			.filter(|uuid| !uuid.is_nil())
+			.ok_or_else(|| Error::Invalid(format!(
+				"question.{field} must be a nonzero UUID from an open Node question. For ordinary handoff, omit question or use null."
+			)))
+	};
+	let task = id("task")?;
+	let grant = id("grant")?;
+	let request = id("request")?;
 	let binding = home_execution::binding(access, grant)
 		.await?
 		.ok_or(Error::Forbidden)?;

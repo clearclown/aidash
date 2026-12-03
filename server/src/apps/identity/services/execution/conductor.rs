@@ -752,7 +752,7 @@ async fn invoke(
 		let goal = input["goal"]
 			.as_str()
 			.ok_or_else(|| Error::Invalid("A Goal is required".into()))?;
-		if let Some(choice) = input.get("saved_topology") {
+		if let Some(choice) = input.get("saved_topology").filter(|value| !value.is_null()) {
 			if let Some(existing) = &selected {
 				if existing != choice {
 					return Err(Error::Refused(
@@ -923,7 +923,7 @@ async fn team_operation(
 		}
 	}
 	if op == "work_handoff"
-		&& let Some(question) = input.get("question")
+		&& let Some(question) = input.get("question").filter(|value| !value.is_null())
 	{
 		let mut output = nodes::reply(
 			access,

@@ -458,6 +458,27 @@ pub fn legacy_human_entries(validation: &DefinitionValidation, node: &str) -> Re
 	Ok(old)
 }
 
+fn legacy_conducted_tool_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let specs: std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> =
+		serde_json::from_str(include_str!("system/legacy/conducted_tool_specs.json"))?;
+	let mut entries = entries(validation, node)?;
+	entries.retain_mut(|entry| {
+		let Some(spec) = specs.get(entry.id.trim_start_matches("aidash.")) else {
+			return false;
+		};
+		entry.version = "1.0.0".into();
+		entry
+			.description
+			.insert("en".into(), spec.description.clone());
+		entry.schema = spec.parameters.clone();
+		true
+	});
+	Ok(entries)
+}
+
 /// The Node's system definitions, including the private roles used to build
 /// Binding snapshots for built-in Memory.
 pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
@@ -482,6 +503,7 @@ pub fn pinned_declarations(
 		.chain(legacy_journal_entries(validation, node)?)
 		.chain(legacy_task_model_entries(validation, node)?)
 		.chain(legacy_memory_and_skill_entries(validation, node)?)
+		.chain(legacy_conducted_tool_entries(validation, node)?)
 		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?))
@@ -604,6 +626,7 @@ pub async fn seed(
 		.chain(legacy_journal_entries(validation, node)?)
 		.chain(legacy_task_model_entries(validation, node)?)
 		.chain(legacy_memory_and_skill_entries(validation, node)?)
+		.chain(legacy_conducted_tool_entries(validation, node)?)
 		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?)
