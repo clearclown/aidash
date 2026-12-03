@@ -925,7 +925,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	let scenario = Scenario::open_on(a.clone(), aa.clone(), false, false, script).await;
 	// The receiving Conductor needs its own scripted queue: the two Nodes'
 	// model requests must not consume each other's responses.
-	let receiver_responses = Arc::new(Mutex::new(VecDeque::new()));
+	let receiver_responses = Arc::new(Mutex::new(VecDeque::<Value>::new()));
 	let receiver_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
 	let receiver_queue = receiver_responses.clone();
 	let receiver_capture = receiver_requests.clone();
