@@ -536,9 +536,11 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 	let b = Batching::with_files(runtime, scripted_model, 2, &["東京の資料\n".repeat(4)]).await;
 	let run = b.delegate(b.task).await;
 	let file = &b.files[0];
-	// A search page may return the model's window / 8, whose worst-case
-	// escaping never fits a batch's budget (#1168 decision 9), so this batch
-	// pairs a metadata read with a bounded text read.
+	// #1168 decision 9: a `file_search` page may return up to the model
+	// window / 8, and the batch planner must reserve that worst case, so a
+	// search is admitted alone and its read follows in the next step. This
+	// batch therefore pairs a metadata read with a bounded text read; that is
+	// the decided budget rule, not a regression.
 	b.script(&[
 		(
 			"provider-search",
@@ -654,7 +656,8 @@ async fn batched_reads_share_the_working_area_row(
 		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
 		QueryStatementBuilder as _,
 	};
-	// Arrange: a Run positioned at a two-read model response.
+	// Arrange: a Run positioned at a two-read model response. Both reads are
+	// bounded by the batch budget; a `file_search` worst case is not.
 	let b = Batching::with_files(runtime, scripted_model, 2, &["東京\n".to_owned()]).await;
 	let run = b.delegate(b.task).await;
 	let file = &b.files[0];
