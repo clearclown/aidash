@@ -661,8 +661,8 @@ async fn batched_reads_share_the_working_area_row(
 	b.script(&[
 		(
 			"provider-search",
-			"file_search",
-			json!({"query":"東京","mode":"literal","scope":"references"}),
+			"file_read",
+			json!({"file_id":file["file_id"],"representation":"metadata"}),
 		),
 		(
 			"provider-read",
