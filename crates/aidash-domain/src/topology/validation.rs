@@ -47,6 +47,14 @@ pub const STAGE_THREE: Support<'static> = Support {
 	],
 };
 
+/// Every shape and composition, with only the Agent Participant kind. The
+/// Conductor advertises this until people, other Nodes and draft Agents turn
+/// on with lane G.
+pub const STAGE_THREE_AGENTS: Support<'static> = Support {
+	operators: STAGE_THREE.operators,
+	participants: STAGE_ONE.participants,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Rule {

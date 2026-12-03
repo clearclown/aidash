@@ -149,7 +149,7 @@ impl<'a> Executor<'a> {
 				| Error::Refused(message)
 				| Error::Domain(aidash_domain::Error::Invalid(message)),
 			) => {
-				tracing::info!(run_id = %run.id, tool = tool.name, %message, "tool call refused");
+				tracing::info!(run_id = %run.id, agent = %run.agent_id, tool = tool.name, %message, "tool call refused");
 				return Ok(Err(message));
 			}
 			// Arguments that do not deserialize are the model's to fix, not a
@@ -3620,7 +3620,13 @@ connection: None,
 					return Ok(());
 				}
 				if let FrameworkResult::Wait(seconds) = framework && !resumed_operation {
-					let seconds = if run.agent_id == aidash_domain::tool::conductor::ID && call.name == "work_handoff" {
+					let seconds = if output["team_wait"] == true && (call.name=="work_handoff" || aidash_domain::topology::team::TOOLS.contains(&call.name.as_str())) {
+                        run.recovery.team_wait = true;
+                        if call.name == "work_handoff" {
+                            run.recovery.team_tasks = serde_json::from_value(output["team_tasks"].clone())?;
+                        }
+                        3600
+                    } else if run.agent_id == aidash_domain::tool::conductor::ID && call.name == "work_handoff" {
 						run.recovery.handoff_task = Some(serde_json::from_value(output["task_id"].clone())?);
 						3600
 					} else if call.arguments.get("seconds").is_none() {
@@ -3841,10 +3847,34 @@ connection: None,
 						let input = inputs.last().is_some_and(|input| input.seq > observed);
 						let ThreadEvents { mut events, dropped } = store.workspace_events(run, cursor).await?;
 						let mut returned = None;
+                        if run.recovery.team_wait {
+                            let failed = events.iter().any(|event| run.recovery.team_tasks.contains(&event.task_id)
+                                && matches!(event.status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
+                            let wake = failed || inputs.iter().any(|msg| msg.seq > observed
+                                && msg.wakes_team());
+                            if !wake {
+                                let latest = events.last().map_or(cursor, |e| e.generation);
+                                let scanned = inputs.last().map_or(observed, |last| last.seq.max(observed));
+                                if let ResumeState::ToolCall(state) = &mut resume {
+                                    state.included_input_seq = scanned;
+                                }
+                                run.observed_input_seq = run.observed_input_seq.max(scanned);
+                                run.recovery.thread_event_cursor = Some(latest);
+                                run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+                                    wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+                                    cursor: latest,
+                                    resume,
+                                }));
+                                store.save_run(run, token, "execution.waiting_for_team").await?;
+                                return Ok(());
+                            }
+                            run.recovery.team_wait = false;
+                            run.recovery.team_tasks.clear();
+                        }
 						if let Some(child) = run.recovery.handoff_task {
 							let latest = events.last().map_or(cursor, |e| e.generation);
 							events.retain(|event| event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
-							let person_input = inputs.iter().any(|msg| msg.seq > observed && !msg.is_data);
+							let person_input = inputs.iter().any(|msg| msg.seq > observed && msg.wakes_team());
 							if !person_input && events.is_empty() {
 								if let ResumeState::ToolCall(state) = &mut resume {
 									state.included_input_seq = inputs.last().map_or(observed,|last| last.seq.max(observed));

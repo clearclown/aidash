@@ -16,7 +16,8 @@ use uuid::Uuid;
 pub(crate) struct ThreadDetail {
 	#[serde(flatten)]
 	pub snapshot: ThreadSnapshot,
-	pub card_number: i64,
+	#[schemars(required)]
+	pub card_number: Option<i64>,
 	pub conducted: bool,
 }
 
@@ -112,7 +113,7 @@ pub(crate) struct CardTopology {
 	pub participants: Vec<ParticipantActivity>,
 }
 
-async fn runs(access: &mut Access, task: Uuid) -> Result<Vec<RunMetadata>> {
+pub(super) async fn runs(access: &mut Access, task: Uuid) -> Result<Vec<RunMetadata>> {
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("task_executions"))
@@ -165,29 +166,39 @@ async fn state(access: &mut Access, run: Option<&RunMetadata>) -> Result<State> 
 }
 
 async fn cost(access: &mut Access, ids: Vec<Uuid>) -> Result<Option<i64>> {
+	cost_at(access, ids, None).await
+}
+
+pub(super) async fn cost_at(
+	access: &mut Access,
+	ids: Vec<Uuid>,
+	at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Option<i64>> {
 	if ids.is_empty() {
 		return Ok(Some(0));
 	}
-	let row = native::query(
-		&Query::select()
-			.expr_as(
-				Func::count(Expr::col("attempt_id").into()),
-				Alias::new("calls"),
-			)
-			.expr_as(
-				Func::count(Expr::col("cost_nanocredits").into()),
-				Alias::new("priced"),
-			)
-			.expr_as(
-				Func::sum(Expr::col("cost_nanocredits").into()).cast_as("int8"),
-				Alias::new("cost"),
-			)
-			.from(Alias::new("inference_usage"))
-			.and_where(Expr::col("run_id").is_in(ids.into_iter().map(Expr::value)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut **access.tx)
-	.await?;
+	let mut query = Query::select();
+	query
+		.expr_as(
+			Func::count(Expr::col("attempt_id").into()),
+			Alias::new("calls"),
+		)
+		.expr_as(
+			Func::count(Expr::col("cost_nanocredits").into()),
+			Alias::new("priced"),
+		)
+		.expr_as(
+			Func::sum(Expr::col("cost_nanocredits").into()).cast_as("int8"),
+			Alias::new("cost"),
+		)
+		.from(Alias::new("inference_usage"))
+		.and_where(Expr::col("run_id").is_in(ids.into_iter().map(Expr::value)));
+	if let Some(at) = at {
+		query.and_where(Expr::col("completed_at").lte(Expr::value(at)));
+	}
+	let row = native::query(&query.to_string(PostgresQueryBuilder))
+		.fetch_one(&mut **access.tx)
+		.await?;
 	let calls: i64 = row.try_get("calls")?;
 	if calls == 0 {
 		Ok(Some(0))
@@ -209,6 +220,8 @@ struct AppliedTeam {
 
 #[derive(Default, Deserialize)]
 struct TeamRuntime {
+	#[serde(default)]
+	work: aidash_domain::topology::team::Work,
 	#[serde(default)]
 	links: BTreeMap<String, Uuid>,
 	#[serde(default)]
@@ -380,6 +393,7 @@ async fn local_activity(
 	access: &mut Access,
 	id: String,
 	tasks: Vec<Task>,
+	has_work: bool,
 ) -> Result<ParticipantActivity> {
 	let mut current = None;
 	let mut latest_state = None;
@@ -390,7 +404,7 @@ async fn local_activity(
 			if latest_state.is_none() || (current.is_none() && !task.status.is_terminal()) {
 				latest_state = Some(state(access, work.first()).await?);
 			}
-			if current.is_none() && !task.status.is_terminal() {
+			if has_work && current.is_none() && !task.status.is_terminal() {
 				current = Some(Work {
 					id: task.id,
 					title: task.title,
@@ -524,8 +538,10 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 			} else {
 				continue;
 			};
+			let has_work =
+				!saved.runtime.members.contains_key(&id) || saved.runtime.work.unfinished(&id);
 			card.participants
-				.push(local_activity(access, id, tasks).await?);
+				.push(local_activity(access, id, tasks, has_work).await?);
 		}
 		card.thread_ids = Some(links);
 		card.topology = Some(TeamDocument {

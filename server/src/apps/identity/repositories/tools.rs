@@ -116,6 +116,14 @@ impl AgentToolScope for Scope<'_> {
 		let Some(row) = rows.into_iter().next() else {
 			return Ok(None);
 		};
+		// The Conductor owns the Subnode but is not one of its members. It keeps
+		// the root authority it had before the team existed, so the member
+		// lookup below is skipped for it.
+		if self.run.agent_id == aidash_domain::tool::conductor::ID
+			&& row.creator_run_id == self.run.id
+		{
+			return Ok(None);
+		}
 		if row.state != "active" {
 			return Err(aidash_application::Error::Forbidden);
 		}
@@ -131,9 +139,36 @@ impl AgentToolScope for Scope<'_> {
 		if members.is_empty() {
 			return Err(aidash_application::Error::Forbidden);
 		}
+		let mut allowance = serde_json::from_value(row.allowance.0)?;
+		let mut routed = None;
+		if row.creator_agent_id == aidash_domain::tool::conductor::ID {
+			let root: Option<Uuid> = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("card_thread_id"))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("id").eq(Expr::value(self.run.thread_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut **self.access.tx)
+			.await?;
+			if let Some(root) = root
+				&& let Some(saved) =
+					crate::authorization::execution::conductor::saved(&mut self.access, root)
+						.await? && !saved.runtime.members.is_empty()
+				&& let Some((id, member)) = saved
+					.runtime
+					.members
+					.iter()
+					.find(|(_, m)| m.run == self.run.id && m.task == self.run.task_id)
+			{
+				allowance = member.allowance.clone();
+				routed = Some(aidash_domain::topology::team::tools(&saved.document, id));
+			}
+		}
 		Ok(Some(
 			aidash_application::ports::authorization::tools::MemberAuthority {
-				allowance: serde_json::from_value(row.allowance.0)?,
+				allowance,
+				routed,
 				conducted: row.creator_agent_id == aidash_domain::tool::conductor::ID,
 			},
 		))

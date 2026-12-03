@@ -602,6 +602,7 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		// The Agent Browser's screen is shown by this Node to the person asked, and a Saved
 		// Site Sign-in is never loaded for a Federation-delegated Run (ADR 0163, 0164).
 		op if crate::browser::is_browser_tool(op) => ToolReach::Never,
+		op if crate::topology::team::TOOLS.contains(&op) => ToolReach::Never,
 		op if super::conductor::TOOLS.contains(&op) => ToolReach::Never,
 		op if super::configurator::TOOLS.contains(&op) => ToolReach::Never,
 		_ => return None,
@@ -899,7 +900,8 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
 		}
-		"work_handoff" => {
+		"write_note" => {}
+		"ask" | "pass" | "work_return" | "work_handoff" | "topology_request" => {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
 		}
@@ -1000,6 +1002,11 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"goal_propose",
 	"topology_check",
 	"topology_apply",
+	"ask",
+	"pass",
+	"work_return",
+	"write_note",
+	"topology_request",
 	"work_handoff",
 	"aidash_api_catalog",
 	"tenant_overview",
@@ -1318,6 +1325,7 @@ mod tests {
 				.chain([crate::browser::HANDOVER_TOOL])
 				.chain(crate::tool::configurator::TOOLS.iter().copied())
 				.chain(crate::tool::conductor::TOOLS.iter().copied())
+				.chain(crate::topology::team::TOOLS.iter().copied())
 				.collect()
 			)
 		);

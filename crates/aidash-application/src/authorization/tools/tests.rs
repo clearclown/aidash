@@ -439,6 +439,7 @@ impl AgentToolScope for Scope<'_> {
 			crate::ports::authorization::tools::MemberAuthority {
 				allowance,
 				conducted: self.0.conducted,
+				routed: None,
 			}
 		}))
 	}

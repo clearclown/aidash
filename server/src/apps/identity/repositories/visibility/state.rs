@@ -48,7 +48,14 @@ pub(super) fn conducted_candidate(table: &str) -> reinhardt::query::SimpleExpr {
 				Expr::col((Alias::new("card_thread"), Alias::new("id")))
 					.equals((Alias::new(table), Alias::new(id))),
 			)
-			.and_where(Expr::col((Alias::new("card_thread"), Alias::new("conducted"))).eq(true))
+			.and_where(
+				Expr::col((Alias::new("card_thread"), Alias::new("conducted")))
+					.eq(true)
+					.or(
+						Expr::col((Alias::new("card_thread"), Alias::new("card_thread_id")))
+							.is_not_null(),
+					),
+			)
 			.to_owned(),
 	)
 	.into()
@@ -121,6 +128,7 @@ impl StateReads<'_> {
 			q.and_where(Expr::col("deleted_at").is_null()).and_where(
 				Expr::col("conducted")
 					.eq(false)
+					.and(Expr::col("card_thread_id").is_null())
 					.or(Expr::col("node_readable").eq(true))
 					.or(Expr::col("created_by").eq(self.access.identity.subject.as_str())),
 			);
@@ -129,7 +137,11 @@ impl StateReads<'_> {
 				.expr(Expr::value(1))
 				.from(Alias::new("threads"))
 				.and_where(Expr::col("id").equals((Alias::new(table), Alias::new("thread_id"))))
-				.and_where(Expr::col("conducted").eq(true))
+				.and_where(
+					Expr::col("conducted")
+						.eq(true)
+						.or(Expr::col("card_thread_id").is_not_null()),
+				)
 				.and_where(Expr::col("node_readable").eq(false))
 				.and_where(Expr::col("created_by").ne(self.access.identity.subject.as_str()))
 				.to_owned();

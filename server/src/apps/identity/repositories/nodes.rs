@@ -469,7 +469,14 @@ pub(crate) fn conducted_thread(thread: SimpleExpr) -> SimpleExpr {
 			.expr(Expr::value(1))
 			.from_as(Alias::new("threads"), Alias::new("member_thread"))
 			.and_where(Expr::col((Alias::new("member_thread"), Alias::new("id"))).eq(thread))
-			.and_where(Expr::col((Alias::new("member_thread"), Alias::new("conducted"))).eq(true))
+			.and_where(
+				Expr::col((Alias::new("member_thread"), Alias::new("conducted")))
+					.eq(true)
+					.or(
+						Expr::col((Alias::new("member_thread"), Alias::new("card_thread_id")))
+							.is_not_null(),
+					),
+			)
 			.to_owned(),
 	)
 	.into()
@@ -497,6 +504,7 @@ pub(crate) fn live_thread_condition(
 		live.and_where(
 			col("conducted")
 				.eq(false)
+				.and(col("card_thread_id").is_null())
 				.or(col("created_by").eq(subject))
 				.or(col("node_readable").eq(true)),
 		);

@@ -16,7 +16,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Create {
-	pub leader: EntityRef,
+	pub leader: Option<EntityRef>,
 	pub members: Vec<EntityRef>,
 	pub allowance: Allowance,
 	pub title: Option<String>,
@@ -84,12 +84,17 @@ pub async fn create(
 	if let Some(existing) = scope.replay(run, key, input).await? {
 		return Ok(existing);
 	}
-	if !input.members.contains(&input.leader) {
+	if input.members.is_empty()
+		|| match &input.leader {
+			Some(leader) => !input.members.contains(leader),
+			None => run.agent_id != aidash_domain::tool::conductor::ID,
+		} {
 		return Err(refused(subnodes::Refusal::LeaderNotMember));
 	}
 	let mut member_ids = BTreeSet::new();
 	for member in &input.members {
-		if !member_ids.insert(&member.id) {
+		let version = input.leader.is_none().then_some(member.version.as_str());
+		if !member_ids.insert((&member.id, version)) {
 			return Err(refused(subnodes::Refusal::DuplicateMember(
 				member.id.clone(),
 			)));

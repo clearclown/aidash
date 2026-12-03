@@ -51,6 +51,8 @@ macro_rules! participants {
             pub fn id(&self) -> &str { match self { $(Self::$kind { id, .. } => id),+ } }
             pub fn why(&self) -> &str { match self { $(Self::$kind { why, .. } => why),+ } }
             pub fn role(&self) -> &str { match self { $(Self::$kind { role, .. } => role),+ } }
+            pub fn tools(&self) -> &[String] { match self { $(Self::$kind { tools, .. } => tools),+ } }
+            pub fn secrets(&self) -> &[String] { match self { $(Self::$kind { secrets, .. } => secrets),+ } }
             pub fn kind(&self) -> ParticipantKind {
                 match self { $(Self::$kind { .. } => ParticipantKind::$kind),+ }
             }

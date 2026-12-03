@@ -40,6 +40,7 @@ pub struct RunStore {
 }
 
 pub(crate) struct ThreadInsert<'a> {
+	pub card_thread_id: Option<Uuid>,
 	pub id: Uuid,
 	pub tenant: &'a str,
 	pub node: &'a aidash_domain::nodes::NodeName,
@@ -1040,6 +1041,7 @@ impl Store {
 			.create_thread_in(
 				&mut tx,
 				ThreadInsert {
+					card_thread_id: None,
 					id: Uuid::new_v4(),
 					tenant,
 					node: &node,
@@ -1082,6 +1084,7 @@ impl Store {
 		input: ThreadInsert<'_>,
 	) -> Result<Thread> {
 		let ThreadInsert {
+			card_thread_id,
 			id,
 			tenant,
 			node,
@@ -1103,6 +1106,7 @@ impl Store {
 						Alias::new("tenant"),
 						Alias::new("scratch_space_id"),
 						Alias::new("created_by"),
+						Alias::new("card_thread_id"),
 					])
 					.from_subquery(
 						Query::select()
@@ -1118,6 +1122,7 @@ impl Store {
 							.expr(Expr::value(tenant.to_owned()))
 							.expr(Expr::value(scratch_space_id))
 							.expr(Expr::value(created_by.to_owned()))
+							.expr(Expr::value(card_thread_id))
 							.to_owned(),
 					)
 					.returning_all()
@@ -3122,7 +3127,7 @@ impl Store {
 		}
 		Self::insert_output_in(tx, member, thread, "message", message).await
 	}
-	async fn insert_output_in(
+	pub(crate) async fn insert_output_in(
 		tx: &mut crate::database::native::Transaction,
 		run: Uuid,
 		thread: Uuid,

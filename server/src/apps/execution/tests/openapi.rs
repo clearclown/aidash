@@ -32,6 +32,8 @@ fn openapi_describes_authenticated_management_routes_and_streams(document: Value
 		("/api/marketplace/publication-access", "post"),
 		("/api/threads", "post"),
 		("/api/threads/{id}/topology", "get"),
+		("/api/threads/{id}/topology/history", "get"),
+		("/api/threads/{id}/topology/requests", "post"),
 		("/api/nodes/{node}/kanban", "get"),
 		("/api/tenants/{tenant}/conductor-model", "get"),
 		("/api/tenants/{tenant}/conductor-model", "put"),

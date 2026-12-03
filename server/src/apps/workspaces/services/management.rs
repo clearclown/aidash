@@ -207,7 +207,7 @@ impl CollaborationManagement {
 			return Err(Error::Forbidden);
 		};
 		scope
-			.message_keyed(id, &input.content, input.idempotency_key)
+			.message_with_team(id, &input.content, input.idempotency_key, Some(&f))
 			.await?;
 		Ok(SentResponse { sent: true })
 	}
@@ -290,6 +290,42 @@ impl CollaborationManagement {
 			Ok(input)
 		}
 		.await;
+		access.finish(result).await
+	}
+}
+
+impl CollaborationManagement {
+	pub(crate) async fn topology_request(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		headers: HeaderMap,
+		input: super::super::repositories::topology_requests::EditRequest,
+	) -> Result<super::super::repositories::topology_requests::PostedRequest> {
+		let key = match headers.get("idempotency-key") {
+			None => Uuid::new_v4(),
+			Some(value) => value
+				.to_str()
+				.ok()
+				.and_then(|s| s.parse().ok())
+				.ok_or_else(|| Error::Invalid("Idempotency-Key must be a UUID.".into()))?,
+		};
+		super::super::repositories::topology_requests::post(&self.runtime, actor, id, key, input)
+			.await
+	}
+	pub(crate) async fn topology_history(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		input: super::super::repositories::topology_history::HistoryQuery,
+	) -> Result<super::super::repositories::topology_history::HistoryPage> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::NotFound("Thread".into()));
+		};
+		let mut access =
+			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
+		let result =
+			super::super::repositories::topology_history::history(&mut access, id, input).await;
 		access.finish(result).await
 	}
 }

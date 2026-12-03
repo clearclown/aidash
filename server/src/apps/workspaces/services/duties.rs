@@ -93,6 +93,7 @@ impl Adapter<'_> {
 			.create_thread_in(
 				&mut self.access.tx,
 				crate::apps::execution::repositories::store::ThreadInsert {
+					card_thread_id: None,
 					id,
 					tenant: &tenant,
 					node: &node,
