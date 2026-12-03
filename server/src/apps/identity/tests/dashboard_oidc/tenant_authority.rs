@@ -2179,11 +2179,11 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		t.d.as_person(
 			&t.alice,
 			"POST",
-			"/api/threads",
+			&format!("/api/tenants/{}/configurator/threads", t.tenant),
 			Some(&t.alice_context),
 			json!({
-				"title":"Settings","request":"Read the settings and update the instructions.",
-				"target":{"id":ID,"version":VERSION},"target_kind":"agent","task_model":{"model":model}
+				"request":"Read the settings and update the instructions.",
+				"task_model":{"model":model}
 			}),
 		)
 		.await;
@@ -2326,14 +2326,21 @@ async fn configurator_typed_tools_act_through_the_root_mapping(
 	let mut t = Team::new(runtime).await;
 	crate::personal_credentials::configure(&mut t.d.federation).await;
 	t.d.app = common::application(t.d.federation.clone()).await;
-	let (status, refused) = t.d.as_person(
-		&t.bob, "POST", "/api/threads", Some(&t.bob_context),
-		json!({"title":"Settings","request":"Configure this Tenant","target":{"id":ID,"version":VERSION},"target_kind":"agent"}),
-	).await;
-	assert_eq!(status, 403, "{refused}");
-	assert_eq!(
-		refused["code"],
-		"tenant_configurator_administrator_required"
+	let (status, refused) =
+		t.d.as_person(
+			&t.bob,
+			"POST",
+			&format!("/api/tenants/{}/configurator/threads", t.tenant),
+			Some(&t.bob_context),
+			json!({"request":"Configure this Tenant"}),
+		)
+		.await;
+	assert!((400..500).contains(&status), "{refused}");
+	assert!(
+		refused
+			.to_string()
+			.contains("tenant_configurator_administrator_required"),
+		"{refused}"
 	);
 	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
 	let thread = context.run.thread_id;

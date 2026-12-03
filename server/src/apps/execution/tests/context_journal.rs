@@ -44,6 +44,14 @@ async fn leased(f: &Federation, app: &TestApplication, token: &str) -> (Run, Uui
 	(run, worker)
 }
 
+/// A conducted Thread's Conductor Run: a top-level Run with a plain
+/// requester grant, so the export check sees the Thread it expects.
+async fn conducted_root(f: &Federation, token: &str) -> Run {
+	common::start_research_handoff(f, token, "Journal", "Reply", "Reply")
+		.await
+		.conductor_run
+}
+
 fn project(run: &mut Run, head: u64, imported: u64) {
 	run.context.history = (1..=head)
 		.map(|seq| HistoryEntry {
@@ -245,10 +253,10 @@ async fn export_tracks_cross_run_reads_and_refuses_them_without_run_read(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
 	let (mut policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
-	let (reader, reader_worker) = leased(&f, &app, &token).await;
-	let (target, target_worker) = leased(&f, &app, &token).await;
-	let (other, other_worker) = leased(&f, &app, &token).await;
-	let (denied_reader, denied_worker) = leased(&f, &app, &token).await;
+	let reader = conducted_root(&f, &token).await;
+	let target = conducted_root(&f, &token).await;
+	let other = conducted_root(&f, &token).await;
+	let denied_reader = conducted_root(&f, &token).await;
 	// A model may send its Task ID as the optional Journal Run ID. The
 	// reader exists, but the named target does not; this is a correctable
 	// input error, not a missing reader or a lost execution lease.
@@ -297,22 +305,6 @@ async fn export_tracks_cross_run_reads_and_refuses_them_without_run_read(
 	let count: i64 = sqlx::query_scalar("SELECT count(*) FROM authorization_run_reads WHERE run_id=$1 AND resource_kind='run' AND resource_id=$2")
 		.bind(denied_reader.id).bind(other.id).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
 	assert_eq!(count, 0);
-	f.store
-		.release_lease(&TEST_FIXTURE, reader.id, reader_worker)
-		.await
-		.unwrap();
-	f.store
-		.release_lease(&TEST_FIXTURE, target.id, target_worker)
-		.await
-		.unwrap();
-	f.store
-		.release_lease(&TEST_FIXTURE, other.id, other_worker)
-		.await
-		.unwrap();
-	f.store
-		.release_lease(&TEST_FIXTURE, denied_reader.id, denied_worker)
-		.await
-		.unwrap();
 	cleanup(f, &url, &schema).await;
 }
 
