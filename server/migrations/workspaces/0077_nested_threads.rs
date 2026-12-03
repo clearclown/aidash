@@ -23,8 +23,8 @@ pub(super) fn migration() -> Migration {
         })
         .add_operation(Operation::AddConstraintDefinition {
             table:"threads".into(),
-            constraint:Constraint::ForeignKey{name:"threads_card_fkey".into(),columns:vec!["card_thread_id".into()],referenced_table:"threads".into(),
-                referenced_columns:vec!["id".into()],on_delete:ForeignKeyAction::Cascade,on_update:ForeignKeyAction::NoAction,deferrable:None},
+            constraint:Constraint::ForeignKey{name:"threads_card_fkey".into(),columns:vec!["tenant".into(),"card_thread_id".into()],referenced_table:"threads".into(),
+                referenced_columns:vec!["tenant".into(),"id".into()],on_delete:ForeignKeyAction::Cascade,on_update:ForeignKeyAction::NoAction,deferrable:None},
         })
         .add_operation(Operation::RunSQL {
             sql:include_str!("sql/forward/0077_existing_card_links.sql").into(),

@@ -10356,7 +10356,7 @@
             "type": "object"
           },
           "ThreadTargetKind": {
-            "enum": ["agent", "node"],
+            "enum": ["node"],
             "type": "string"
           }
         },
@@ -10753,6 +10753,9 @@
                 },
                 "type": "array"
               },
+              "from_another_node": {
+                "type": "boolean"
+              },
               "messages": {
                 "items": {
                   "$ref": "#/components/schemas/Message"
@@ -10794,6 +10797,7 @@
               "messages",
               "unconfirmed",
               "card_number",
+              "from_another_node",
               "conducted"
             ],
             "type": "object"
@@ -30965,7 +30969,7 @@
             "type": "object"
           },
           "ThreadTargetKind": {
-            "enum": ["agent", "node"],
+            "enum": ["node"],
             "type": "string"
           },
           "ToolAsk": {
@@ -55549,7 +55553,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -55666,6 +55677,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -55750,6 +55771,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -55995,7 +56017,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -56112,6 +56141,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -56196,6 +56235,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -56438,7 +56478,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -56555,6 +56602,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -56639,6 +56696,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -57053,7 +57111,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -57170,6 +57235,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -57254,6 +57329,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -57624,7 +57700,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -57741,6 +57824,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -57825,6 +57918,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -58067,7 +58161,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -58184,6 +58285,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -58268,6 +58379,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -58510,7 +58622,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -58627,6 +58746,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -58711,6 +58840,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -58953,7 +59083,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -59070,6 +59207,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -59154,6 +59301,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -60732,7 +60880,14 @@
           "ChartDuty": {
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "created_by_task": {
                 "format": "uuid",
@@ -60749,6 +60904,16 @@
               },
               "requester": {
                 "type": "string"
+              },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "spend": {
                 "anyOf": [
@@ -60769,7 +60934,14 @@
                 "type": "string"
               }
             },
-            "required": ["id", "title", "requester", "agent", "state"],
+            "required": [
+              "id",
+              "title",
+              "requester",
+              "agent",
+              "saved_topology",
+              "state"
+            ],
             "type": "object"
           },
           "ChartNode": {
@@ -61512,7 +61684,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -61629,6 +61808,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -61713,6 +61902,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -62062,7 +62252,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -62179,6 +62376,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -62263,6 +62470,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -62547,7 +62755,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -62664,6 +62879,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -62748,6 +62973,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -65485,6 +65711,16 @@
               "doing": {
                 "$ref": "#/components/schemas/KanbanPage"
               },
+              "duty_stacks": {
+                "additionalProperties": {
+                  "items": {
+                    "$ref": "#/components/schemas/KanbanCard"
+                  },
+                  "type": "array"
+                },
+                "default": {},
+                "type": "object"
+              },
               "ended": {
                 "$ref": "#/components/schemas/KanbanPage"
               },
@@ -65498,7 +65734,14 @@
                 "$ref": "#/components/schemas/KanbanPage"
               }
             },
-            "required": ["planning", "your_turn", "doing", "stuck", "ended"],
+            "required": [
+              "duty_stacks",
+              "planning",
+              "your_turn",
+              "doing",
+              "stuck",
+              "ended"
+            ],
             "type": "object"
           },
           "KanbanCard": {
@@ -65522,6 +65765,10 @@
                     "type": "null"
                   }
                 ]
+              },
+              "from_another_node": {
+                "default": false,
+                "type": "boolean"
               },
               "last_changed_at": {
                 "format": "date-time",
@@ -65575,6 +65822,7 @@
             "required": [
               "thread_id",
               "number",
+              "from_another_node",
               "title",
               "conducted",
               "requester",
@@ -67797,6 +68045,712 @@
         },
         "schema": {
           "$ref": "#/components/schemas/PostedRequest"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/management.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "tenant-configurator-thread",
+    "path": "/api/tenants/{tenant}/configurator/threads",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "Conversation": {
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "created_by": {
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scratch_space_id": {
+                "description": "Fixed when the conversation starts.",
+                "format": "uuid",
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              },
+              "target_kind": {
+                "$ref": "#/components/schemas/ThreadTargetKind"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "scratch_space_id",
+              "created_by",
+              "id",
+              "thread_id",
+              "target",
+              "target_kind",
+              "created_at"
+            ],
+            "type": "object"
+          },
+          "Delegation": {
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "agent_version": {
+                "type": "string"
+              },
+              "node_id": {
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": ["task_id", "node_id", "agent_id", "agent_version"],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "NodeName": {
+            "description": "The identifier Aidash assigns to a Node, in the same form as a Tenant name:\n`<adjective>-<noun>-<8 random characters>`. Unique within its Deployment,\nnever changed and never reused.",
+            "type": "string"
+          },
+          "Task": {
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "created_by": {
+                "type": "string"
+              },
+              "dependencies": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "description": {
+                "type": "string"
+              },
+              "goal": {
+                "maxLength": 4000,
+                "type": ["string", "null"]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "owner": {
+                "type": ["string", "null"]
+              },
+              "parent_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "requirements": {},
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "started_by_duty": {
+                "description": "The Duty that started this Task automatically, if any.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "status": {
+                "$ref": "#/components/schemas/TaskStatus"
+              },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "thread_id",
+              "title",
+              "description",
+              "status",
+              "requirements",
+              "owner",
+              "created_by",
+              "dependencies",
+              "parent_id",
+              "revision",
+              "created_at"
+            ],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
+            "type": "object"
+          },
+          "TaskStatus": {
+            "enum": [
+              "OPEN",
+              "CLAIMED",
+              "RUNNING",
+              "COMPLETED",
+              "FAILED",
+              "BLOCKED",
+              "CANCELLED",
+              "ABANDONED"
+            ],
+            "type": "string"
+          },
+          "ThreadOpened": {
+            "description": "What opening a Thread returns (#1008, ADR 0140): the Thread's own fields\nand, when a person asked an Agent or Node for something, the\nconversation record, the Root Task whose description is the request, and\nits delegation when an Agent was selected.",
+            "properties": {
+              "conversation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Conversation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "created_by": {
+                "description": "The person (or the Duty's requester) who opened it.",
+                "type": "string"
+              },
+              "delegation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Delegation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "node": {
+                "$ref": "#/components/schemas/NodeName",
+                "description": "The Node of its Tenant that the Thread, its Tasks and its Runs belong to."
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scratch_space_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Task"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "scratch_space_id",
+              "node",
+              "title",
+              "created_by",
+              "revision",
+              "created_at",
+              "conversation",
+              "task",
+              "delegation"
+            ],
+            "type": "object"
+          },
+          "ThreadTargetKind": {
+            "enum": ["node"],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ThreadOpened"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/execution_settings.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "thread-topology-save",
+    "path": "/api/threads/{id}/topology/drafts",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AgentNormalization": {
+            "additionalProperties": false,
+            "description": "Read-only registration metadata is compiled by the Node before publication.",
+            "properties": {
+              "bindings": {
+                "items": {
+                  "$ref": "#/components/schemas/NormalizedBinding"
+                },
+                "type": "array"
+              },
+              "registry_deployment": {
+                "type": "string"
+              },
+              "schema_version": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["schema_version", "registry_deployment", "bindings"],
+            "type": "object"
+          },
+          "Binding3": {
+            "additionalProperties": false,
+            "properties": {
+              "alias": {
+                "type": ["string", "null"]
+              },
+              "exposure": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BindingExposure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Only valid for Tools, bundles and Skills under the `deferred@1` policy."
+              },
+              "kind": {
+                "$ref": "#/components/schemas/BindingKind"
+              },
+              "members": {
+                "description": "An empty member list binds the entire bundle. IDs are unique within a bundle.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "narrow": {
+                "$ref": "#/components/schemas/Narrowing"
+              },
+              "target": {
+                "$ref": "#/components/schemas/QualifiedRef"
+              }
+            },
+            "required": ["kind", "target", "narrow"],
+            "type": "object"
+          },
+          "BindingExposure": {
+            "description": "Per-Binding exposure under `deferred@1`. Absent means Deferred.",
+            "enum": ["eager", "deferred"],
+            "type": "string"
+          },
+          "BindingKind": {
+            "enum": [
+              "tool",
+              "bundle",
+              "skill",
+              "memory",
+              "source",
+              "decider",
+              "external_service"
+            ],
+            "type": "string"
+          },
+          "BindingOrigin": {
+            "description": "Only the registration resolver creates provenance; it is absent from writable Bindings.",
+            "enum": [
+              "required",
+              "default",
+              "explicit",
+              "skill_support",
+              "companion"
+            ],
+            "type": "string"
+          },
+          "Concurrency": {
+            "description": "Whether a tool's calls may share a Tool Batch. Registry configuration can\nonly lower a provider's declaration, never raise it.",
+            "oneOf": [
+              {
+                "description": "Every call runs alone, in the model's order.",
+                "enum": ["sequential"],
+                "type": "string"
+              },
+              {
+                "description": "Read-only calls whose provider derives Resource Claims and an output bound.",
+                "enum": ["shared_read"],
+                "type": "string"
+              }
+            ]
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "MarketplaceProjection": {
+            "additionalProperties": false,
+            "properties": {
+              "contract": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "installation": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "tenant": {
+                "type": "string"
+              }
+            },
+            "required": ["contract", "tenant", "installation", "revision"],
+            "type": "object"
+          },
+          "Narrowing": {
+            "additionalProperties": false,
+            "description": "No effect, replay, approval or disclosure field is accepted here. Concurrency\nsafety may only be lowered; a claim above the provider's is rejected.",
+            "properties": {
+              "allowed_hosts": {
+                "items": {
+                  "type": "string"
+                },
+                "type": ["array", "null"],
+                "uniqueItems": true
+              },
+              "concurrency": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Concurrency"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "decision": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Restrictions"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "limits": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "provider_tool": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Parameters"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Provider-owned tools take immutable Binding parameters, never model arguments."
+              },
+              "scope": {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": true
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "NormalizedBinding": {
+            "additionalProperties": false,
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/Binding3"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/BindingOrigin"
+              }
+            },
+            "required": ["binding", "origin"],
+            "type": "object"
+          },
+          "Parameters": {
+            "additionalProperties": false,
+            "description": "Binding-owned configuration, copied into the immutable Binding snapshot.\nNo default is deserialized: an author must explicitly pin every spending cap.",
+            "properties": {
+              "max_tool_calls": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "parameters": {}
+            },
+            "required": ["max_tool_calls", "parameters"],
+            "type": "object"
+          },
+          "QualifiedRef": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "registry_deployment": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["registry_deployment", "id", "version"],
+            "type": "object"
+          },
+          "RegistrationCarryResult": {
+            "properties": {
+              "carried": {
+                "type": "boolean"
+              },
+              "changed": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "node": {
+                "type": "string"
+              },
+              "source_version": {
+                "type": ["string", "null"]
+              },
+              "unapproved_dependencies": {
+                "items": {
+                  "$ref": "#/components/schemas/EntityRef"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "node",
+              "source_version",
+              "changed",
+              "unapproved_dependencies",
+              "carried"
+            ],
+            "type": "object"
+          },
+          "RegistryCreateResult": {
+            "description": "The registered definition and the result of carrying each Node's approval.",
+            "properties": {
+              "binding_normalization": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AgentNormalization"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "capabilities": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "carry_results": {
+                "items": {
+                  "$ref": "#/components/schemas/RegistrationCarryResult"
+                },
+                "type": "array"
+              },
+              "config": {
+                "additionalProperties": true,
+                "default": {},
+                "type": "object"
+              },
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "type": "string"
+              },
+              "installation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MarketplaceProjection"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "languages": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "schema": {
+                "default": {}
+              },
+              "tags": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "version",
+              "kind",
+              "name",
+              "description",
+              "capabilities",
+              "tags",
+              "languages",
+              "schema",
+              "config",
+              "carry_results"
+            ],
+            "type": "object"
+          },
+          "Restrictions": {
+            "additionalProperties": false,
+            "description": "What a Binding may tighten. A lower threshold takes the conservative action\nat a lower probability. Approval reads `threshold` and `max_calls_per_run`;\nsource selection also uses `forbid_apply`.",
+            "properties": {
+              "forbid_apply": {
+                "default": false,
+                "type": "boolean"
+              },
+              "max_calls_per_run": {
+                "description": "A lower per-Run call limit than the Decider version declares.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "preserve_recent": {
+                "default": 6,
+                "description": "Events, or on the Native Projection Version Model Turns, never classified.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "threshold": {
+                "default": "3fe0000000000000",
+                "description": "The probability at which an answer takes the conservative action; lower\nis stricter. A Route's own threshold is intersected in when it is asked.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "threshold",
+              "preserve_recent",
+              "forbid_apply",
+              "max_calls_per_run"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/RegistryCreateResult"
         }
       }
     },
