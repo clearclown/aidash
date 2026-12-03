@@ -306,6 +306,16 @@ fn request_body_limit(method: &http::Method, path: &str) -> usize {
 		BODY_LIMIT
 	}
 }
+
+/// The response deadline for `path`. A Federation Home command runs a use case
+/// that may itself make bounded authority calls, so the receiver must allow the
+/// sender's command budget rather than the deployment's general deadline. Other
+/// routes keep their configured deadline.
+fn response_timeout(path: &str, default: Duration) -> Duration {
+	path.strip_prefix("/federation/v0.1")
+		.and_then(aidash_application::federation::authority::inbound_request_timeout)
+		.map_or(default, |budget| budget.max(default))
+}
 const MAX_RATE_BUCKETS: usize = 16_384;
 const PRUNE_INTERVAL: usize = 1024;
 const FULL_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
@@ -584,7 +594,7 @@ impl Middleware for Gateway {
 						request.extensions.insert(lease.clone());
 					}
 					let mut response = match tokio::time::timeout(
-						protection.settings.timeout,
+						response_timeout(&path, protection.settings.timeout),
 						next.handle(request),
 					)
 					.await
