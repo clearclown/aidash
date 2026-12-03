@@ -1105,17 +1105,22 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		assert!(worker.worker_once().await.unwrap(), "{:?}", run.state);
 	}
 	assert!(asked);
-	let captured = receiver_requests.lock().unwrap();
+	let (saw_cycle, requests) = {
+		let captured = receiver_requests.lock().unwrap();
+		(
+			captured
+				.iter()
+				.any(|r| r["messages"].to_string().contains("node_cycle")),
+			captured
+				.iter()
+				.map(|r| r["messages"].to_string())
+				.collect::<Vec<_>>()
+				.join("\n===\n"),
+		)
+	};
 	assert!(
-		captured
-			.iter()
-			.any(|r| r["messages"].to_string().contains("node_cycle")),
-		"the receiving Conductor did not see the node_cycle refusal; requests: {}",
-		captured
-			.iter()
-			.map(|r| r["messages"].to_string())
-			.collect::<Vec<_>>()
-			.join("\n===\n")
+		saw_cycle,
+		"the receiving Conductor did not see the node_cycle refusal; requests: {requests}"
 	);
 	let inputs = a.store.run_inputs(&TEST_FIXTURE, asker_id).await.unwrap();
 	let question = inputs
