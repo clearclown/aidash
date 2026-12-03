@@ -170,7 +170,7 @@ async fn registry_versions_skips_retired_kinds_without_removing_them(
 	let retired = Query::insert()
 		.into_table(Alias::new("registry"))
 		.columns(["tenant", "id", "version", "kind", "metadata"].map(Alias::new))
-		.values_panic([
+		.values_expr(vec![
 			Expr::value("acme").into(),
 			Expr::value("retired-fixture").into(),
 			Expr::value("1.0.0").into(),
@@ -182,6 +182,7 @@ async fn registry_versions_skips_retired_kinds_without_removing_them(
 			}))
 			.into(),
 		])
+		.unwrap()
 		.to_string(PostgresQueryBuilder);
 	assert_eq!(
 		sqlx::query(&retired)
