@@ -1,3 +1,4 @@
+#[allow(clippy::duplicate_mod)]
 #[path = "postgres.rs"]
 pub(super) mod postgres;
 use futures_util::{

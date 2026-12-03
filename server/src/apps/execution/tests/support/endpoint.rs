@@ -4,10 +4,13 @@ use futures_util::{
 	FutureExt,
 	future::{BoxFuture, Shared},
 };
+#[allow(clippy::duplicate_mod)]
 #[path = "browser_context.rs"]
 mod browser_context;
+#[allow(clippy::duplicate_mod)]
 #[path = "settings.rs"]
 mod settings;
+#[allow(clippy::duplicate_mod)]
 #[path = "tenant_roots.rs"]
 mod tenant_roots;
 use aidash_server::{bootstrap, federation::Federation};
