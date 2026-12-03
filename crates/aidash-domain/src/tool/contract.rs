@@ -900,8 +900,8 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
 		}
-		"write_note" | "topology_request" => {}
-		"ask" | "pass" | "work_return" | "work_handoff" => {
+		"write_note" => {}
+		"ask" | "pass" | "work_return" | "work_handoff" | "topology_request" => {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
 		}

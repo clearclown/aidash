@@ -784,7 +784,10 @@ pub(super) async fn participate(
 		}
 	}
 	deliver(access, f, &state, run, &key, notices, true).await?;
-	let result = if matches!(op, "ask" | "pass" | "work_return") {
+	// A request asks the Conductor to decide; the asking Participant must not
+	// finish its task first, because that completion would wake the Conductor
+	// ahead of the request's notice.
+	let result = if matches!(op, "ask" | "pass" | "work_return" | "topology_request") {
 		json!({"team_wait":true,"wait_seconds":3600})
 	} else {
 		json!({"sent":true})

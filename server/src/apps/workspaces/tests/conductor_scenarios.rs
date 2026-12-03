@@ -992,24 +992,11 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 		.execute(&mut *tx)
 		.await
 		.unwrap();
-	let lead: Uuid = sqlx::query_scalar(
-		"SELECT (topology->'runtime'->'members'->'a'->>'run')::uuid FROM threads WHERE id=$1",
-	)
-	.bind(scenario.thread)
-	.fetch_one(&mut *tx)
-	.await
-	.unwrap();
 	let invalid_posts:i64=sqlx::query_scalar("SELECT count(*) FROM messages WHERE content=$1 AND thread_id IN (SELECT id FROM threads WHERE card_thread_id=$2)")
         .bind("This pair is undeclared.").bind(scenario.thread).fetch_one(&mut *tx).await.unwrap();
 	tx.commit().await.unwrap();
 	assert_eq!(invalid_posts, 0);
-	// Keep the caller's work outstanding while the Conductor handles the request.
-	scenario
-		.runtime
-		.store
-		.control(&TEST_FIXTURE, lead, aidash_domain::RunControlAction::Pause)
-		.await
-		.unwrap();
+	// The hand-off still held by `a` is the unfinished work the removal must refuse.
 	let mut replacement = document(&[]);
 	replacement["shape"]["why"] = json!("The requester asked for one reviewer.");
 	replacement["why_entry_exit"] = json!("All checks would go to the new reviewer.");
@@ -1023,21 +1010,27 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 			json!({"kind":"question","prompt":"The original Participant still holds work."}),
 		),
 	]);
-	for _ in 0..60 {
-		if scenario.requests.lock().unwrap().iter().any(|q| {
-			q["messages"]
-				.to_string()
-				.contains("unfinished work cannot be removed")
-		}) {
+	let refused = |request: &Value| {
+		request["messages"].as_array().is_some_and(|messages| {
+			messages.iter().any(|message| {
+				message["role"] == "tool"
+					&& message["content"]
+						.to_string()
+						.contains("unfinished work cannot be removed")
+			})
+		})
+	};
+	for _ in 0..200 {
+		if scenario.requests.lock().unwrap().iter().any(refused) {
 			break;
 		}
 		tick(&worker).await;
 	}
 	assert!(scenario.attempts().await > before);
 	assert_eq!(scenario.card().await["topology"]["revision"], 1);
-	assert!(scenario.requests.lock().unwrap().iter().any(|q| {
-		q["messages"]
-			.to_string()
-			.contains("unfinished work cannot be removed")
-	}));
+	assert!(
+		scenario.requests.lock().unwrap().iter().any(refused),
+		"conductor run {} has no refusal tool result",
+		scenario.run
+	);
 }

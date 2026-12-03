@@ -243,6 +243,33 @@ fn people_nodes_and_board_rules_use_the_written_relations() {
 }
 
 #[test]
+fn agent_only_stage_refuses_people_nodes_and_drafts() {
+	for participant in [
+		json!({"id":"a","person":"requester","role":"Approve","why":"standard"}),
+		json!({"id":"a","node":"remote","role":"Answer","why":"standard"}),
+		json!({
+			"id":"a",
+			"draft":{"policy":"standard","instructions":"Answer"},
+			"role":"Answer",
+			"why":"standard"
+		}),
+	] {
+		let mut doc = one();
+		doc["participants"] = json!([participant]);
+		let violations = parse(&doc.to_string(), &STAGE_THREE_AGENTS).unwrap_err();
+		let refusal = violations
+			.iter()
+			.find(|violation| violation.code == "not_supported_yet")
+			.unwrap_or_else(|| panic!("{violations:?}"));
+		assert_eq!(refusal.path, "/participants/0");
+		assert!(
+			refusal.message.contains("is not supported yet"),
+			"{refusal:?}"
+		);
+	}
+}
+
+#[test]
 fn malformed_objects_report_the_independent_field_paths() {
 	let mut doc = one();
 	doc["participants"][0]

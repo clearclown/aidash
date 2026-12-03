@@ -69,10 +69,7 @@ struct Team {
 	role: String,
 }
 
-pub(crate) const SUPPORTED: topology::Support<'static> = topology::Support {
-	operators: topology::STAGE_THREE.operators,
-	participants: topology::STAGE_ONE.participants,
-};
+pub(crate) const SUPPORTED: topology::Support<'static> = topology::STAGE_THREE_AGENTS;
 
 async fn check(
 	access: &mut Access,
@@ -342,7 +339,10 @@ async fn invoke(
 	let thread = access.thread(run.thread_id).await?;
 	if thread.attributes["conducted"] != true
 		|| thread.attributes["owner"] != access.identity.subject
-		|| access.subjects.as_slice() != std::slice::from_ref(&access.identity.subject)
+		|| !access
+			.subjects
+			.iter()
+			.any(|subject| subject == &access.identity.subject)
 	{
 		return Err(Error::Forbidden);
 	}

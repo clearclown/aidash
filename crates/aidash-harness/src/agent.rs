@@ -149,7 +149,7 @@ impl<'a> Executor<'a> {
 				| Error::Refused(message)
 				| Error::Domain(aidash_domain::Error::Invalid(message)),
 			) => {
-				tracing::info!(run_id = %run.id, tool = tool.name, %message, "tool call refused");
+				tracing::info!(run_id = %run.id, agent = %run.agent_id, tool = tool.name, %message, "tool call refused");
 				return Ok(Err(message));
 			}
 			// Arguments that do not deserialize are the model's to fix, not a

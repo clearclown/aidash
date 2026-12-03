@@ -175,10 +175,19 @@ pub(crate) async fn confirmed(
 	else {
 		return Ok(false);
 	};
-	if message.thread_id != run.thread_id
-		|| message.run_id.is_some()
-		|| message.sender != access.identity.subject
-	{
+	// A Participant asks for a structural change. It needs the requester only
+	// when it adds tools, Secrets or another kind of Participant; a change that
+	// only removes or rearranges existing authority proceeds to the team check.
+	// `request_message` already proved the message belongs to this Card.
+	if message.run_id.is_some() {
+		let Some(saved) =
+			crate::authorization::execution::conductor::saved(access, run.thread_id).await?
+		else {
+			return Ok(false);
+		};
+		return Ok(!adds_authority(&saved.document, &document));
+	}
+	if message.thread_id != run.thread_id || message.sender != access.identity.subject {
 		return Ok(false);
 	}
 	let data: Option<Value> = crate::database::native::query_scalar(
@@ -205,4 +214,32 @@ pub(crate) async fn confirmed(
 		return Ok(false);
 	};
 	Ok(serde_json::to_value(proposed)? == serde_json::to_value(document)?)
+}
+
+fn adds_authority(
+	old: &aidash_domain::topology::Topology,
+	new: &aidash_domain::topology::Topology,
+) -> bool {
+	use std::collections::BTreeSet;
+	let tools = |doc: &aidash_domain::topology::Topology| {
+		doc.participants
+			.iter()
+			.flat_map(|p| p.tools().iter().cloned())
+			.collect::<BTreeSet<_>>()
+	};
+	let secrets = |doc: &aidash_domain::topology::Topology| {
+		doc.participants
+			.iter()
+			.flat_map(|p| p.secrets().iter().cloned())
+			.collect::<BTreeSet<_>>()
+	};
+	if !tools(new).is_subset(&tools(old)) || !secrets(new).is_subset(&secrets(old)) {
+		return true;
+	}
+	new.participants.iter().any(|participant| {
+		participant.kind() != aidash_domain::topology::ParticipantKind::Agent
+			&& !old.participants.iter().any(|previous| {
+				previous.id() == participant.id() && previous.kind() == participant.kind()
+			})
+	})
 }

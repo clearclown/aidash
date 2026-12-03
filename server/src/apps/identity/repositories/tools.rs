@@ -116,6 +116,14 @@ impl AgentToolScope for Scope<'_> {
 		let Some(row) = rows.into_iter().next() else {
 			return Ok(None);
 		};
+		// The Conductor owns the Subnode but is not one of its members. It keeps
+		// the root authority it had before the team existed, so the member
+		// lookup below is skipped for it.
+		if self.run.agent_id == aidash_domain::tool::conductor::ID
+			&& row.creator_run_id == self.run.id
+		{
+			return Ok(None);
+		}
 		if row.state != "active" {
 			return Err(aidash_application::Error::Forbidden);
 		}
@@ -147,13 +155,12 @@ impl AgentToolScope for Scope<'_> {
 				&& let Some(saved) =
 					crate::authorization::execution::conductor::saved(&mut self.access, root)
 						.await? && !saved.runtime.members.is_empty()
-			{
-				let (id, member) = saved
+				&& let Some((id, member)) = saved
 					.runtime
 					.members
 					.iter()
 					.find(|(_, m)| m.run == self.run.id && m.task == self.run.task_id)
-					.ok_or(aidash_application::Error::Forbidden)?;
+			{
 				allowance = member.allowance.clone();
 				routed = Some(aidash_domain::topology::team::tools(&saved.document, id));
 			}
