@@ -443,11 +443,6 @@ def execution_manifests(settings, config):
         mounts.append({'name': 'docker', 'mountPath': '/docker-storage'})
     limits = {'cpu': str(settings['cpu']), 'memory': str(settings['memory_bytes']),
               'ephemeral-storage': str(1 << 30)}
-    # The limit bounds user code; the request only schedules the Pod. Without
-    # a request Kubernetes charges the limit, so a 2 CPU Pod never schedules
-    # on a small CI node beside the system Pods and v1 operations.
-    resources = {'limits': limits,
-                 'requests': {'cpu': '100m', 'memory': '128Mi', 'ephemeral-storage': '100Mi'}}
     podspec = {'runtimeClassName': config['docker_runtime_class'] if docker else config['runtime_class'],
                'restartPolicy': 'Never',
                'automountServiceAccountToken': False, 'enableServiceLinks': False,
@@ -457,7 +452,7 @@ def execution_manifests(settings, config):
                    {'name': 'helpers', 'image': config['helper_image'],
                     'command': ['python3', '-I', '/opt/aidash/prepare_helpers.py'],
                     'env': [{'name': 'AIDASH_PROCESS_LIMIT', 'value': str(processes)}],
-                    'securityContext': init_security, 'resources': resources,
+                    'securityContext': init_security, 'resources': {'limits': limits},
                     'volumeMounts': [{'name': 'helpers', 'mountPath': '/helpers'},
                                      {'name': 'scratch', 'mountPath': '/scratch-system'}]},
                    {'name': 'image-root', 'image': settings['image'],
@@ -465,7 +460,7 @@ def execution_manifests(settings, config):
                     'env': [{'name': key, 'value': ''} for key in ('LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'PYTHONHOME')] +
                            [{'name': 'AIDASH_RESET_SYSTEM', 'value': str(bool(settings.get('_reset_system'))).lower()},
                             {'name': 'AIDASH_IMAGE_ID', 'value': settings['image']}],
-                    'securityContext': image_security, 'resources': resources,
+                    'securityContext': image_security, 'resources': {'limits': limits},
                     'volumeMounts': [{'name': 'scratch', 'mountPath': '/scratch-image', 'subPath': 'image-root'},
                                      {'name': 'helpers', 'mountPath': '/.aidash-helpers', 'readOnly': True}]},
                ],
@@ -477,7 +472,7 @@ def execution_manifests(settings, config):
                                        {'name': 'AIDASH_PROCESS_LIMIT', 'value': str(processes)},
                                        {'name': 'AIDASH_POD_UID',
                                         'valueFrom': {'fieldRef': {'fieldPath': 'metadata.uid'}}}],
-                               'securityContext': security, 'resources': resources,
+                               'securityContext': security, 'resources': {'limits': limits},
                                'volumeMounts': mounts}], 'volumes': volumes}
     podspec['nodeSelector'] = dict(config.get('node_selector', {}))
     podspec['tolerations'] = list(config.get('tolerations', []))
