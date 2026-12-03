@@ -57,7 +57,8 @@ pub async fn start_conducted_handoff(
 		task_model,
 		interaction::StartTopology::Saved(reference),
 	)
-	.await?;
+	.await
+	.map_err(|error| Error::Invalid(format!("conducted start: {error:?}")))?;
 	let thread = opened.thread;
 	let delegation = opened.delegation;
 	let root = opened
@@ -84,7 +85,8 @@ pub async fn start_conducted_handoff(
 				resume: false,
 			},
 		)
-		.await?;
+		.await
+		.map_err(|error| Error::Invalid(format!("goal: {error:?}")))?;
 		let document = conductor::approved_document(&mut access, reference).await?;
 		let handoff = conductor::handoff_document(
 			&mut access,
@@ -95,7 +97,8 @@ pub async fn start_conducted_handoff(
 			conductor::Handoff::Work(goal),
 			&format!("test-handoff:{}", thread.id),
 		)
-		.await?;
+		.await
+		.map_err(|error| Error::Invalid(format!("handoff: {error:?}")))?;
 		let agent_task = handoff["task_id"]
 			.as_str()
 			.and_then(|id| Uuid::parse_str(id).ok())
