@@ -1064,29 +1064,15 @@ async fn bootstrap_with_policy(
 ) -> (Value, String, Uuid) {
 	let (policy, token) =
 		bootstrap_environment(f, app, endpoint, semantic, files, read_only_tool, policy).await;
-	let (status, thread) = request(
-		app,
+	let handoff = start_research_handoff(
+		f,
 		&token,
-		"POST",
-		"/api/threads",
-		json!({"title":"Approved task"}),
+		"Approved task",
+		"Use approved tools",
+		"Use approved tools",
 	)
 	.await;
-	assert_eq!(status, 200);
-	let (status, task) = request(
-		app,
-		&token,
-		"POST",
-		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-		json!({"title":"Research","description":"Use approved tools"}),
-	)
-	.await;
-	assert_eq!(status, 200);
-	(
-		policy,
-		token,
-		Uuid::parse_str(task["id"].as_str().unwrap()).unwrap(),
-	)
+	(policy, token, handoff.agent_task)
 }
 
 /// The fixture policy and a subject token, without opening a Thread.

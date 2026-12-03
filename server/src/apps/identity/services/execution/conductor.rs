@@ -202,12 +202,7 @@ async fn check(
 			)
 			.await?;
 			let config = AgentConfig::from_snapshot(&snapshot)?;
-			if !snapshot.agent_plugins.is_empty()
-				|| snapshot
-					.definitions
-					.iter()
-					.any(|d| d.definition.kind == "cluster")
-			{
+			if !snapshot.agent_plugins.is_empty() {
 				issue(
 					Rule::Authority,
 					"unbounded_member",

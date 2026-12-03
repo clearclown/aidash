@@ -7,10 +7,6 @@ use common::*;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-fn conversation() -> Value {
-	json!({"title":"Scoped conversation","request":"Complete approved work","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"})
-}
-
 #[rstest::rstest]
 #[tokio::test]
 async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
@@ -198,10 +194,9 @@ async fn a_request_opens_a_thread_whose_root_task_carries_it(
 		json!({"title":"Just a Thread"}),
 	)
 	.await;
-	assert_eq!(status, 200, "{empty}");
 	assert!(
-		empty["task"].is_null() && empty["conversation"].is_null(),
-		"{empty}"
+		(400..500).contains(&status),
+		"a Thread without a request or a target is refused: {empty}"
 	);
 	cleanup(f, &url, &schema).await;
 }
@@ -614,54 +609,3 @@ use reinhardt::query::QueryStatementBuilder as _;
 use reinhardt::query::SimpleExpr;
 
 use reinhardt::query::Expr;
-
-/// A conversation creates its new Thread, so it also creates the index its
-/// target's Built-in Memory requires, from the Tenant's embedding (#647, #1022).
-///
-/// The direct conversation is retired with the Agent target; the conducted
-/// path's index is a lane A / #1227 concern, so this test's meaning cannot
-/// survive as written.
-#[rstest::rstest]
-#[tokio::test]
-#[ignore = "the direct conversation's Built-in Memory index is retired with the Agent target"]
-async fn a_conversation_creates_the_thread_index_for_built_in_memory(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
-	// Arrange: the fixture Agent binds no memory, so it uses Built-in Memory.
-	let (f, url, schema) = fixture.runtime.parts();
-	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	// Act
-	let (status, created) = common::post(&app, &token, "/api/threads", conversation()).await;
-	// Assert: the agent was delegated, and the event names Built-in Memory.
-	assert_eq!(status, 200, "{created}");
-	let thread = created["id"].as_str().unwrap();
-	let (status, index) = common::get(
-		&app,
-		&token,
-		&format!("/api/threads/{thread}/semantic/index"),
-	)
-	.await;
-	assert_eq!(status, 200, "{index}");
-	assert_eq!(index["revision"], 1);
-	assert_eq!(index["spec"]["enabled"], true);
-	let event: Value = sqlx::query_scalar(
-		"SELECT data FROM events WHERE thread_id = $1 AND kind = 'conversation.index_created'",
-	)
-	.bind(thread.parse::<Uuid>().unwrap())
-	.fetch_one(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(event["id"], created["conversation"]["id"]);
-	assert_eq!(event["agent"], json!({"id":"research","version":"1.0.0"}));
-	assert_eq!(
-		event["memory_provider"],
-		json!({
-			"id": aidash_domain::registry::bindings::memory_defaults::MEMORY_ID,
-			"version": aidash_domain::registry::bindings::memory_defaults::VERSION,
-		})
-	);
-	cleanup(f, &url, &schema).await;
-}

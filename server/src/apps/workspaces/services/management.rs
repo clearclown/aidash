@@ -116,32 +116,9 @@ impl CollaborationManagement {
 				.await?
 				.into())
 			}
-			(None, None) => {
-				// A request is the description of a Root Task for an Agent or
-				// Node; a Thread opened without one has no request.
-				if input.request.is_some() || input.goal.is_some() {
-					return Err(Error::Invalid(
-						"a request names the Agent or Node it is for".into(),
-					));
-				}
-				let Some(scope) = scoped(&f, actor) else {
-					return Err(Error::Forbidden);
-				};
-				let thread = scope
-					.create(
-						&input.title,
-						input.node.as_ref(),
-						input.scratch_space_id,
-						&f.config.scratch_policy,
-					)
-					.await?;
-				Ok(aidash_domain::threads::ThreadOpened {
-					thread,
-					conversation: None,
-					task: None,
-					delegation: None,
-				})
-			}
+			(None, None) => Err(Error::Invalid(
+				"A Thread starts from a request, a saved Topology or a Node.".into(),
+			)),
 			_ => Err(Error::Invalid(
 				"target and target_kind are given together".into(),
 			)),
@@ -216,6 +193,11 @@ impl CollaborationManagement {
 		headers: HeaderMap,
 		input: NewTask,
 	) -> Result<Task> {
+		if input.parent_id.is_none() {
+			return Err(Error::Invalid(
+				"A top-level Thread starts from a request, not from a Root Task.".into(),
+			));
+		}
 		let f = self.runtime.clone();
 		let Some(scope) = scoped(&f, actor) else {
 			return Err(Error::Forbidden);

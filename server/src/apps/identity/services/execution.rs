@@ -2070,15 +2070,6 @@ impl WorkerAuthority {
 				f.store.provider_credentials.is_some(),
 			)
 			.await?;
-			if snapshot
-				.definitions
-				.iter()
-				.any(|definition| definition.definition.kind == "cluster")
-			{
-				return Err(Error::Refused(
-					"Subnode members cannot bind a Cluster".into(),
-				));
-			}
 			if !snapshot.agent_plugins.is_empty() {
 				return Err(Error::Refused(
 					"Agent Plugin tools cannot be constrained by a Subnode allowance".into(),
@@ -2196,15 +2187,6 @@ impl WorkerAuthority {
 				f.store.provider_credentials.is_some(),
 			)
 			.await?;
-			if snapshot
-				.definitions
-				.iter()
-				.any(|definition| definition.definition.kind == "cluster")
-			{
-				return Err(Error::Refused(
-					"Subnode members cannot bind a Cluster".into(),
-				));
-			}
 			if !snapshot.agent_plugins.is_empty() {
 				return Err(Error::Refused(
 					"Agent Plugin tools cannot be constrained by a Subnode allowance".into(),

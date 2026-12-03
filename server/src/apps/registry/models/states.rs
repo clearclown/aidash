@@ -46,9 +46,6 @@ pub enum RegistryAgentResourceRefRequiredKind {
 	#[model_enum(value = "skill")]
 	#[serde(rename = "skill")]
 	Skill,
-	#[model_enum(value = "cluster")]
-	#[serde(rename = "cluster")]
-	Cluster,
 }
 
 // Reinhardt #6456: use the declared storage codec for composite identity metadata.

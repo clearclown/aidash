@@ -68,7 +68,6 @@ pub fn memory_provider(kind: &str, config: &serde_json::Value) -> bool {
 	kind == "memory" && config.get("schema_version").is_none()
 }
 pub const SKILL_TOOLS: &[&str] = &["skill_list", "skill_load", "skill_read"];
-pub const COORDINATOR_TOOLS: &[&str] = &["task_create", "task_delegate", "agent_discover"];
 /// Required under `deferred@1` only, with canonical aliases.
 pub const EXPOSURE_TOOLS: &[&str] = &[
 	"capability_search",
