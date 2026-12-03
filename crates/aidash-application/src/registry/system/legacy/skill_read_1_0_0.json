@@ -4,11 +4,7 @@
       "type": "object",
       "title": "SkillRead",
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "required": [
-        "skill_id",
-        "digest",
-        "path"
-      ],
+      "required": ["skill_id", "digest", "path"],
       "properties": {
         "path": {
           "type": "string"
@@ -17,10 +13,7 @@
           "type": "string"
         },
         "offset": {
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": ["integer", "null"],
           "format": "uint",
           "minimum": 0,
           "description": "Zero-based Unicode scalar-value position in the text file."
@@ -30,10 +23,7 @@
           "format": "uuid"
         },
         "max_chars": {
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": ["integer", "null"],
           "format": "uint",
           "minimum": 0,
           "description": "Maximum scalar values; encoded-byte resource limits apply independently."
@@ -43,20 +33,14 @@
     },
     {
       "type": "object",
-      "required": [
-        "skill",
-        "path"
-      ],
+      "required": ["skill", "path"],
       "properties": {
         "path": {
           "type": "string"
         },
         "skill": {
           "type": "object",
-          "required": [
-            "id",
-            "version"
-          ],
+          "required": ["id", "version"],
           "properties": {
             "id": {
               "type": "string"

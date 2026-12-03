@@ -3,11 +3,7 @@
   "$defs": {
     "Bank": {
       "type": "object",
-      "required": [
-        "home",
-        "tenant",
-        "workspace"
-      ],
+      "required": ["home", "tenant", "workspace"],
       "properties": {
         "home": {
           "type": "string"
@@ -20,10 +16,7 @@
           "format": "uuid"
         },
         "participant": {
-          "type": [
-            "string",
-            "null"
-          ],
+          "type": ["string", "null"],
           "format": "uuid",
           "description": "`None` is the explicitly published Workspace bank."
         }
@@ -32,22 +25,12 @@
       "additionalProperties": false
     },
     "Kind": {
-      "enum": [
-        "world",
-        "experience",
-        "observation",
-        "mental_model"
-      ],
+      "enum": ["world", "experience", "observation", "mental_model"],
       "type": "string"
     },
     "Link": {
       "type": "object",
-      "required": [
-        "target",
-        "revision",
-        "kind",
-        "weight"
-      ],
+      "required": ["target", "revision", "kind", "weight"],
       "properties": {
         "kind": {
           "$ref": "#/$defs/LinkKind"
@@ -71,11 +54,7 @@
       "oneOf": [
         {
           "type": "object",
-          "required": [
-            "operation",
-            "id",
-            "content"
-          ],
+          "required": ["operation", "id", "content"],
           "properties": {
             "id": {
               "type": "string",
@@ -93,12 +72,7 @@
         },
         {
           "type": "object",
-          "required": [
-            "operation",
-            "id",
-            "expected_revision",
-            "content"
-          ],
+          "required": ["operation", "id", "expected_revision", "content"],
           "properties": {
             "id": {
               "type": "string",
@@ -120,11 +94,7 @@
         },
         {
           "type": "object",
-          "required": [
-            "operation",
-            "id",
-            "expected_revision"
-          ],
+          "required": ["operation", "id", "expected_revision"],
           "properties": {
             "id": {
               "type": "string",
@@ -145,10 +115,7 @@
     },
     "Entity": {
       "type": "object",
-      "required": [
-        "name",
-        "category"
-      ],
+      "required": ["name", "category"],
       "properties": {
         "name": {
           "type": "string"
@@ -169,14 +136,7 @@
     },
     "Content": {
       "type": "object",
-      "required": [
-        "text",
-        "kind",
-        "learning",
-        "entities",
-        "evidence",
-        "links"
-      ],
+      "required": ["text", "kind", "learning", "entities", "evidence", "links"],
       "properties": {
         "kind": {
           "$ref": "#/$defs/Kind"
@@ -238,11 +198,7 @@
       "oneOf": [
         {
           "type": "object",
-          "required": [
-            "kind",
-            "id",
-            "revision"
-          ],
+          "required": ["kind", "id", "revision"],
           "properties": {
             "id": {
               "type": "string",
@@ -262,12 +218,7 @@
         },
         {
           "type": "object",
-          "required": [
-            "kind",
-            "bank",
-            "id",
-            "revision"
-          ],
+          "required": ["kind", "bank", "id", "revision"],
           "properties": {
             "id": {
               "type": "string",
@@ -289,12 +240,7 @@
         },
         {
           "type": "object",
-          "required": [
-            "kind",
-            "id",
-            "revision",
-            "digest"
-          ],
+          "required": ["kind", "id", "revision", "digest"],
           "properties": {
             "id": {
               "type": "string",
@@ -316,12 +262,7 @@
         },
         {
           "type": "object",
-          "required": [
-            "kind",
-            "id",
-            "revision",
-            "digest"
-          ],
+          "required": ["kind", "id", "revision", "digest"],
           "properties": {
             "id": {
               "type": "string",
@@ -343,12 +284,7 @@
         },
         {
           "type": "object",
-          "required": [
-            "kind",
-            "id",
-            "revision",
-            "digest"
-          ],
+          "required": ["kind", "id", "revision", "digest"],
           "properties": {
             "id": {
               "type": "string",
@@ -370,12 +306,7 @@
         },
         {
           "type": "object",
-          "required": [
-            "kind",
-            "run_id",
-            "from_seq",
-            "through_seq"
-          ],
+          "required": ["kind", "run_id", "from_seq", "through_seq"],
           "properties": {
             "kind": {
               "type": "string",
@@ -402,30 +333,16 @@
       ]
     },
     "Learning": {
-      "enum": [
-        "fact",
-        "preference",
-        "procedure",
-        "failure"
-      ],
+      "enum": ["fact", "preference", "procedure", "failure"],
       "type": "string"
     },
     "LinkKind": {
-      "enum": [
-        "entity",
-        "semantic",
-        "temporal",
-        "causes",
-        "caused_by"
-      ],
+      "enum": ["entity", "semantic", "temporal", "causes", "caused_by"],
       "type": "string"
     },
     "TimeRange": {
       "type": "object",
-      "required": [
-        "start",
-        "end"
-      ],
+      "required": ["start", "end"],
       "properties": {
         "end": {
           "type": "string",
@@ -440,10 +357,7 @@
     },
     "MentalModel": {
       "type": "object",
-      "required": [
-        "question",
-        "automatic_refresh"
-      ],
+      "required": ["question", "automatic_refresh"],
       "properties": {
         "question": {
           "type": "string"
@@ -457,11 +371,7 @@
     "Verification": {
       "oneOf": [
         {
-          "enum": [
-            "unverified",
-            "supported",
-            "contradicted"
-          ],
+          "enum": ["unverified", "supported", "contradicted"],
           "type": "string"
         },
         {
@@ -475,9 +385,7 @@
   },
   "title": "MemoryMutationInput",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "required": [
-    "changes"
-  ],
+  "required": ["changes"],
   "properties": {
     "changes": {
       "type": "array",
