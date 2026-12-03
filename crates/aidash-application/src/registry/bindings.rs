@@ -140,6 +140,7 @@ pub async fn resolve_with_model(
 		catalog.installation(installation).await?;
 	}
 	let agent_definition_original_normalization = agent_definition.binding_normalization.clone();
+	let stored_agent_definition = agent_definition.clone();
 	let mut agent_definition = agent_definition.clone();
 	normalize_agent(catalog, &mut agent_definition, &agent.registry_deployment).await?;
 	if agent_definition.binding_normalization != agent_definition_original_normalization {
@@ -165,7 +166,9 @@ pub async fn resolve_with_model(
 		})
 		.collect();
 	let mut definitions: BTreeMap<QualifiedRef, Entry> = BTreeMap::new();
-	definitions.insert(agent.clone(), agent_definition.clone());
+	// Pin the stored entry, not the normalized copy: the receiving Node
+	// compares this digest with its own Registry row.
+	definitions.insert(agent.clone(), stored_agent_definition);
 	let mut resolved: BTreeMap<QualifiedRef, ResolvedBinding> = BTreeMap::new();
 	let mut aliases = BTreeSet::new();
 	let mut source_skill_support = agent_plugins.iter().any(|plugin| !plugin.skills.is_empty());

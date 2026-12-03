@@ -259,7 +259,22 @@ async fn check(
 			let deployment = access.node_id.clone();
 			let configured = f.store.provider_credentials.is_some();
 			let snapshot = if draft.is_some() {
-				bindings::preview(access.tx.as_mut(), &deployment, &entry, configured).await?
+				match bindings::preview(access.tx.as_mut(), &deployment, &entry, configured).await {
+					Ok(snapshot) => snapshot,
+					// A Draft may name a model the policy does not allow. The
+					// model check above reports it; do not turn the whole check
+					// into a failure that hides the violations already found.
+					Err(aidash_application::Error::NotFound(_)) => {
+						issue(
+							Rule::Models,
+							"model_unavailable",
+							"model",
+							"The model must be approved on this Node.",
+						);
+						continue;
+					}
+					Err(error) => return Err(error.into()),
+				}
 			} else {
 				bindings::snapshot_mode(
 					&mut access.tx,

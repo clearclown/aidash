@@ -237,6 +237,11 @@ async fn inspect_in(
 		.await?;
 		access.pinned_installation(&current).await?;
 		if digest(&serde_json::to_value(current)?) != pinned.digest {
+			tracing::warn!(
+				dependency = %pinned.identity.id,
+				version = %pinned.identity.version,
+				"pinned dependency digest changed on the receiving Node"
+			);
 			return Err(Error::RemoteExecutionRefused(
 				aidash_domain::federation::execution::Refusal::DefinitionChanged,
 			));
