@@ -4023,6 +4023,8 @@ class PythonSessionMappingTest(unittest.TestCase):
 
 
 class BootstrapReadinessRegressionTest(unittest.TestCase):
+    # The test process can be PID 1 in a container. Its subprocess tests
+    # still require normal SIGCHLD handling, unlike the production bootstrap.
     def test_bootstrap_reports_ready_only_after_mounts_and_initialization(self):
         import tempfile
         from pathlib import Path
@@ -4042,6 +4044,7 @@ class BootstrapReadinessRegressionTest(unittest.TestCase):
                  patch.object(pod_base, 'BOOTSTRAP_TRACKER_PATH', tracker, create=True), \
                  patch.object(pod_base, 'OUTPUT_DIRECTORY', str(Path(directory) / 'output')), \
                  patch.dict('os.environ', {'AIDASH_POD_UID': 'pod-uid', 'AIDASH_PROCESS_LIMIT': '128'}), \
+                 patch('os.getpid', return_value=2), \
                  patch('resource.setrlimit'), patch.object(pod_base, 'mount_rootfs', side_effect=mount), \
                  patch('signal.pause', side_effect=InterruptedError):
                 with self.assertRaises(InterruptedError):
@@ -4069,6 +4072,7 @@ class BootstrapReadinessRegressionTest(unittest.TestCase):
                  patch.object(pod_base, 'BOOTSTRAP_TRACKER_PATH', str(Path(directory) / 'tracker')), \
                  patch.object(pod_base, 'OUTPUT_DIRECTORY', str(output)), \
                  patch.dict('os.environ', {'AIDASH_POD_UID': 'uid', 'AIDASH_PROCESS_LIMIT': '128'}), \
+                 patch('os.getpid', return_value=2), \
                  patch('resource.setrlimit'), patch.object(pod_base, 'mount_rootfs'), \
                  patch.object(Path, 'mkdir', mkdir), patch('signal.pause', side_effect=InterruptedError):
                 with self.assertRaises(InterruptedError):
@@ -4526,6 +4530,8 @@ class V2NetworkPolicyTest(unittest.TestCase):
         result = subprocess.run([sys.executable, '-I', '-c', code, str(helper)],
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'OSError: [Errno 0] prctl', result.stderr)
+        self.assertEqual(result.stdout, b'')
 
     def test_negative_probe_requires_reachable_positive_controls(self):
         from execution_pod import verify_positive_controls
