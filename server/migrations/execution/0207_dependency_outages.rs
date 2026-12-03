@@ -35,6 +35,6 @@ pub(super) fn migration() -> Migration {
 		// Reinhardt has no operation for PostgreSQL row-level security policies.
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0207_dependency_outages.sql").into(),
-			reverse_sql: Some("DROP POLICY tenant_isolation ON public.dependency_outages".into()),
+			reverse_sql: Some(include_str!("sql/backward/0207_dependency_outages.sql").into()),
 		})
 }
