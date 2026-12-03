@@ -890,7 +890,9 @@ class ExecutionPodController:
         try:
             self.backend.kube(['create', '-f', '-'], json.dumps(policy).encode())
             self.backend.kube(['create', '-f', '-'], json.dumps(canary).encode())
-            self.backend.kube(['wait', '--for=condition=Ready', 'pod/' + canary_name, '--timeout=60s'], timeout=70)
+            # A one-CPU CI node starts the canary slowly; 60s was a startup
+            # deadline, not an isolation requirement.
+            self.backend.kube(['wait', '--for=condition=Ready', 'pod/' + canary_name, '--timeout=180s'], timeout=190)
             listener = self.backend.guard_execution_pod(pod, settings, 'execution', container_id, epoch,
                                                         action='v2_network_start', nonce=nonce)
             target_pod = self._get('pod', canary_name)
