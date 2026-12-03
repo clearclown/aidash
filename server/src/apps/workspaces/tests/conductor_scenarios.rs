@@ -923,7 +923,40 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		));
 	}
 	let scenario = Scenario::open_on(a.clone(), aa.clone(), false, false, script).await;
-	let (policy, bt, _) = common::bootstrap(&b, &ba, &scenario._provider.url).await;
+	// The receiving Conductor needs its own scripted queue: the two Nodes'
+	// model requests must not consume each other's responses.
+	let receiver_responses = Arc::new(Mutex::new(VecDeque::new()));
+	let receiver_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+	let receiver_queue = receiver_responses.clone();
+	let receiver_capture = receiver_requests.clone();
+	let receiver_router = StubRouter::new()
+		.route(
+			"/v1/chat/completions",
+			http::Method::POST,
+			upstream_fixtures::reply(move |request: reinhardt::Request| {
+				receiver_capture
+					.lock()
+					.unwrap()
+					.push(request.json().unwrap());
+				let response = receiver_queue.lock().unwrap().pop_front();
+				async move {
+					let Some(message) = response else {
+						return reinhardt::Response::internal_server_error();
+					};
+					let finish = if message["tool_calls"].is_array() {
+						"tool_calls"
+					} else {
+						"stop"
+					};
+					reinhardt::Response::ok()
+						.with_json(&json!({"choices":[{"index":0,"finish_reason":finish,"message":message}],"usage":{"prompt_tokens":12,"completion_tokens":5}}))
+						.unwrap()
+				}
+			}),
+		)
+		.into_server_router();
+	let _receiver_provider = upstream_fixtures::upstream(Arc::new(receiver_router)).await;
+	let (policy, bt, _) = common::bootstrap(&b, &ba, &_receiver_provider.url).await;
 	let mut policy = serde_json::from_value(policy).unwrap();
 	aidash_application::registry::system::install_subjects(&mut policy, &bn);
 	common::replace_policy(&b.store, "acme", json!(policy)).await;
@@ -1050,7 +1083,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	)
 	.await;
 	assert!(matches!(status, 401 | 403 | 404), "{denied}");
-	scenario.responses.lock().unwrap().extend([
+	receiver_responses.lock().unwrap().extend([
 		call("topology_check", json!({"document":doc(&an).to_string()})),
 		call(
 			"human_request",
@@ -1070,16 +1103,13 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		assert!(worker.worker_once().await.unwrap(), "{:?}", run.state);
 	}
 	assert!(asked);
-	// The shared model stub captures both Conductors; the receiving Conductor's
-	// cycle refusal need not be the very last request it saw.
 	assert!(
-		scenario
-			.requests
+		receiver_requests
 			.lock()
 			.unwrap()
 			.iter()
 			.any(|r| r["messages"].to_string().contains("node_cycle")),
-		"no model request saw the node_cycle refusal"
+		"the receiving Conductor did not see the node_cycle refusal"
 	);
 	let inputs = a.store.run_inputs(&TEST_FIXTURE, asker_id).await.unwrap();
 	let question = inputs
