@@ -260,6 +260,11 @@ pub fn legacy_file_entries(validation: &DefinitionValidation, node: &str) -> Res
 				.insert("en".into(), spec.description.clone());
 			entry.schema = spec.parameters.clone();
 		}
+		if operation == "file_search"
+			&& let Some(scopes) = entry.schema["properties"]["scope"]["enum"].as_array_mut()
+		{
+			scopes.retain(|scope| scope != "reference_documents");
+		}
 	}
 	Ok(old)
 }
@@ -382,6 +387,17 @@ pub fn legacy_task_model_entries(
 			| "aidash.duty_update" => "1.0.0",
 			_ => continue,
 		};
+		if matches!(
+			entry.id.as_str(),
+			"aidash.duty_create" | "aidash.duty_update"
+		) {
+			if let Some(properties) = entry.schema["properties"].as_object_mut() {
+				properties.remove("saved_topology");
+			}
+			let mut before_topologies = entry.clone();
+			before_topologies.version = "1.1.0".into();
+			legacy.push(before_topologies);
+		}
 		strip_goal(&mut entry);
 		if entry.id == "aidash.task_create" {
 			entry.description.insert("en".into(),"Decompose a goal or task. Create a subtask in this workspace; returns its ID. Delegate it next. A subtask nobody is given is abandoned when this Run finishes.".into());
@@ -400,6 +416,27 @@ pub fn legacy_task_model_entries(
 			defs.remove("ReasoningEffort");
 		}
 		entry.version = version.into();
+		legacy.push(entry);
+	}
+	Ok(legacy)
+}
+
+fn legacy_memory_and_skill_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let mut legacy = Vec::new();
+	for mut entry in entries(validation, node)? {
+		let (version, schema) = match entry.id.as_str() {
+			"aidash.memory_mutate" => (
+				"1.1.0",
+				include_str!("system/legacy/memory_mutate_1_1_0.json"),
+			),
+			"aidash.skill_read" => ("1.0.0", include_str!("system/legacy/skill_read_1_0_0.json")),
+			_ => continue,
+		};
+		entry.version = version.into();
+		entry.schema = serde_json::from_str(schema)?;
 		legacy.push(entry);
 	}
 	Ok(legacy)
@@ -444,6 +481,7 @@ pub fn pinned_declarations(
 		.chain(legacy_goal_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)
 		.chain(legacy_task_model_entries(validation, node)?)
+		.chain(legacy_memory_and_skill_entries(validation, node)?)
 		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?))
@@ -562,6 +600,7 @@ pub async fn seed(
 		.chain(legacy_goal_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)
 		.chain(legacy_task_model_entries(validation, node)?)
+		.chain(legacy_memory_and_skill_entries(validation, node)?)
 		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?)
