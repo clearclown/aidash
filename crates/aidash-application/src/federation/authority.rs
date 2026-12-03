@@ -8,6 +8,14 @@ use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 
 pub const HOME_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+/// A Home command runs one use case, and that use case may itself ask other
+/// Nodes: discovery reads cards from them, and an onward delegation prepares
+/// and activates the next grant through two bounded authority calls. Budget
+/// the command's own work and both calls, so a Home that is still delegating
+/// answers rather than being abandoned after one leaf-call deadline. A
+/// timeout this side of the effect is indistinguishable from a lost reply and
+/// becomes an uncertain `NodeUnreachable`, which a caller can only reconcile.
+pub const HOME_COMMAND_TIMEOUT: Duration = HOME_REQUEST_TIMEOUT.saturating_mul(3);
 /// Only personal tool calls have an invocation journal that classifies delivery.
 pub fn is_connection_call(path: &str, body: &Value) -> bool {
 	path == "/scoped/execution/commands"
@@ -19,6 +27,44 @@ fn home_authority(path: &str) -> bool {
 	path == "/scoped/execution/commands"
 		|| path.starts_with("/scoped/execution/grants/")
 		|| path.starts_with("/scoped/execution/deliveries/")
+}
+
+/// The budget a Home authority path allows. A command may make bounded calls
+/// of its own, so it gets [`HOME_COMMAND_TIMEOUT`]; the other Home paths
+/// answer one call within [`HOME_REQUEST_TIMEOUT`]. Non-Home paths are bounded
+/// by their transport and answer `None`.
+pub fn home_request_timeout(path: &str) -> Option<Duration> {
+	if path == "/scoped/execution/commands" {
+		Some(HOME_COMMAND_TIMEOUT)
+	} else if home_authority(path) {
+		Some(HOME_REQUEST_TIMEOUT)
+	} else {
+		None
+	}
+}
+
+/// A peer's discovery read lists the receiver's catalog and decides every
+/// entry, so it is a composite read rather than one leaf call, and gets the
+/// composite budget. The receiver answers within its general HTTP deadline
+/// (30 seconds by default); at the 10-second leaf deadline a loaded receiver
+/// looked unreachable, and discovery silently dropped every Agent it served.
+/// Staying under the outer deadline keeps the caller's own response in time,
+/// and a lost discovery is re-read on the next request.
+pub const PEER_DISCOVERY_TIMEOUT: Duration = HOME_REQUEST_TIMEOUT;
+
+/// The budget a peer discovery read allows, or `None` for every other path,
+/// which stays bounded by its transport.
+pub fn peer_discovery_timeout(path: &str) -> Option<Duration> {
+	(path == "/scoped/discover").then_some(PEER_DISCOVERY_TIMEOUT)
+}
+
+/// The response deadline a receiver must allow for a Federation path, with the
+/// `/federation/v0.1` prefix removed. It mirrors [`home_request_timeout`] and
+/// [`peer_discovery_timeout`] so the receiver does not answer `504` while the
+/// sender still waits: a Home command or a discovery read may take longer than
+/// the deployment's general HTTP deadline.
+pub fn inbound_request_timeout(path: &str) -> Option<Duration> {
+	home_request_timeout(path).or_else(|| peer_discovery_timeout(path))
 }
 
 fn home_unreachable(node: &str) -> Error {
@@ -66,9 +112,10 @@ impl Client {
 			}
 		})?;
 		let home = home_authority(path);
+		let budget = home_request_timeout(path);
 		let request = self.transport.request(&route, path, body);
-		let reply = if home {
-			tokio::time::timeout(HOME_REQUEST_TIMEOUT, request)
+		let reply = if let Some(budget) = budget {
+			tokio::time::timeout(budget, request)
 				.await
 				.map_err(|_| home_unreachable(node))?
 		} else {

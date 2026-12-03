@@ -364,6 +364,103 @@ fn an_envelope_without_a_node_or_another_code_is_not_unreachable() {
 }
 
 #[rstest]
+#[case::command("/scoped/execution/commands", Some(HOME_COMMAND_TIMEOUT))]
+#[case::grant("/scoped/execution/grants/describe", Some(HOME_REQUEST_TIMEOUT))]
+#[case::delivery("/scoped/execution/deliveries/chunks", Some(HOME_REQUEST_TIMEOUT))]
+#[case::leaf("/scoped/registry/verify", None)]
+fn only_a_home_command_gets_the_command_budget(
+	#[case] path: &str,
+	#[case] expected: Option<std::time::Duration>,
+) {
+	assert_eq!(home_request_timeout(path), expected);
+}
+
+#[rstest]
+#[case::discover("/scoped/discover", Some(PEER_DISCOVERY_TIMEOUT))]
+#[case::task_models("/scoped/task-models", None)]
+#[case::command("/scoped/execution/commands", None)]
+fn only_a_peer_discovery_read_gets_the_discovery_budget(
+	#[case] path: &str,
+	#[case] expected: Option<std::time::Duration>,
+) {
+	assert_eq!(peer_discovery_timeout(path), expected);
+}
+
+#[test]
+fn a_receiver_allows_the_discovery_budget_as_well_as_the_home_budgets() {
+	let inbound = |path: &str| inbound_request_timeout(path);
+	assert_eq!(inbound("/scoped/discover"), Some(PEER_DISCOVERY_TIMEOUT));
+	assert_eq!(
+		inbound("/scoped/execution/commands"),
+		Some(HOME_COMMAND_TIMEOUT)
+	);
+	assert_eq!(
+		inbound("/scoped/execution/grants/describe"),
+		Some(HOME_REQUEST_TIMEOUT)
+	);
+	assert_eq!(inbound("/scoped/task-models"), None);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_home_command_outlasts_one_leaf_authority_call() {
+	struct HomePeer;
+	#[async_trait]
+	impl Peers for HomePeer {
+		async fn route(
+			&self,
+			node: &str,
+			_: &crate::federation::inbound::RequestDigest<'_>,
+		) -> Result<Route> {
+			Ok(crate::test_support::foreign_route(node))
+		}
+	}
+	struct SlowWire;
+	#[async_trait]
+	impl Transport for SlowWire {
+		async fn request(&self, _: &Route, _: &str, _: &Value) -> Result<Reply> {
+			tokio::time::sleep(HOME_REQUEST_TIMEOUT + std::time::Duration::from_secs(1)).await;
+			Ok(reply(200))
+		}
+	}
+	let result = Client::new(Arc::new(HomePeer), Arc::new(SlowWire))
+		.request::<Value>("aidash://home", "/scoped/execution/commands", &json!({}))
+		.await;
+	assert!(result.is_ok(), "{result:?}");
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_home_command_that_never_answers_ends_at_the_command_budget() {
+	struct HomePeer;
+	#[async_trait]
+	impl Peers for HomePeer {
+		async fn route(
+			&self,
+			node: &str,
+			_: &crate::federation::inbound::RequestDigest<'_>,
+		) -> Result<Route> {
+			Ok(crate::test_support::foreign_route(node))
+		}
+	}
+	struct SilentWire;
+	#[async_trait]
+	impl Transport for SilentWire {
+		async fn request(&self, _: &Route, _: &str, _: &Value) -> Result<Reply> {
+			std::future::pending().await
+		}
+	}
+	let start = tokio::time::Instant::now();
+	let result = Client::new(Arc::new(HomePeer), Arc::new(SilentWire))
+		.request::<Value>("aidash://home", "/scoped/execution/commands", &json!({}))
+		.await;
+	assert!(
+		matches!(result, Err(Error::NodeUnreachable { node, after_effect: true }) if node == "aidash://home")
+	);
+	assert_eq!(start.elapsed(), HOME_COMMAND_TIMEOUT);
+}
+
+#[rstest]
 #[case::bad_gateway("/scoped/execution/commands", Some(502))]
 #[case::unavailable("/scoped/execution/grants/describe", Some(503))]
 #[case::gateway_timeout("/scoped/execution/deliveries/chunks", Some(504))]
