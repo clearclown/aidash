@@ -1848,15 +1848,16 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	assert_eq!(status, 200, "{body}");
 	let bob = common::issued_credential(&f.store, "acme", "bob").await;
 	let bob = bob["token"].as_str().unwrap();
-	// Bob writes into the Node's shared default Scratch Space. A named space
-	// is private to its creator, and its Thread refuses a second person's
-	// message even after that person is made a member, so this case keeps the
-	// default space the pre-#1168 test used.
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Report", "request":"Report with a file", "target":{"id":"research","version":"1.0.0"}, "target_kind":"agent"})).await;
+	// The messages are posted before the Thread has a Root Task. Once it has
+	// one, a composer message is delivered to it as input (#1251), and the Run
+	// would read Alice's note too; it also refuses a second person's message.
+	let (status, created) =
+		common::post(&app, &token, "/api/threads", json!({"title":"Report"})).await;
 	assert_eq!(status, 200, "{created}");
 	let thread = created["id"].as_str().unwrap().to_owned();
-	// The Run reads Bob's message, because its outputs stay hidden from a reader
-	// who may not read what it read. Alice's own message stays out of that.
+	// The Run reads Bob's original, because its outputs stay hidden from a
+	// reader who may not read what it read. Alice's own message stays out of
+	// that.
 	let attachment = upload(&app, bob, &thread, "selected.png", "image/png", PNG).await;
 	let (status, body) = common::post(&app, bob, &format!("/api/threads/{thread}/channel-messages"), json!({"content":"Please inspect", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
 	assert_eq!(status, 200, "{body}");
