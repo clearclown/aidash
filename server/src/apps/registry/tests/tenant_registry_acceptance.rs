@@ -17,7 +17,7 @@ use aidash_domain::policy::{Policy, ResourceSelector, Subject, SubjectKind, Subj
 use aidash_domain::tenancy::TenantName;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SimpleExpr,
+	SimpleExpr, Value as QueryValue,
 };
 use reinhardt::test::APIClient;
 use reinhardt::test::fixtures::api_client_from_url;
@@ -186,16 +186,15 @@ async fn registry_versions_skips_retired_kinds_without_removing_them(
 		.into_table(Alias::new("registry"))
 		.columns(["tenant", "id", "version", "kind", "metadata"].map(Alias::new))
 		.values_panic([
-			Expr::value("acme").into(),
-			Expr::value("retired-fixture").into(),
-			Expr::value("1.0.0").into(),
-			Expr::value("decider").into(),
-			Expr::value(json!({
+			"acme".into(),
+			"retired-fixture".into(),
+			"1.0.0".into(),
+			"decider".into(),
+			QueryValue::from(json!({
 				"id":"retired-fixture", "version":"1.0.0", "kind":"decider",
 				"name":{"en":"Historical fixture"}, "description":{"en":"Upgrade fixture"},
 				"schema":{}, "config":{}
-			}))
-			.into(),
+			})),
 		])
 		.to_string(PostgresQueryBuilder);
 	assert_eq!(
