@@ -437,12 +437,15 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 		&fixture,
 		false,
 		vec![
-			call("goal_propose", json!({"goal":"Check the report."})),
+			call(
+				"goal_propose",
+				json!({"goal":"Check the report.","saved_topology":null}),
+			),
 			call("topology_check", json!({"document":bad.to_string()})),
 			call("topology_apply", json!({"document":team.to_string()})),
 			call(
 				"work_handoff",
-				json!({"instruction":"Check the report for errors."}),
+				json!({"instruction":"Check the report for errors.","question":null}),
 			),
 			call(
 				"human_request",
