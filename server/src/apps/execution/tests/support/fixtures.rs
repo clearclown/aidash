@@ -639,32 +639,6 @@ pub async fn register_source(
 	}
 }
 
-/// POSTs a Peer Graph View request as `subject` of the sending Node.
-#[allow(dead_code)]
-pub async fn post_graph(
-	app: &TestApplication,
-	source: &Source,
-	subject: &str,
-	payload: &Value,
-) -> (u16, Value) {
-	use peering::Bearer;
-	let receiver = source.receiver.to_string();
-	let bearer = Bearer::Signed(&source.remote, source.node.clone());
-	let response = peering::post_as(
-		&app.client(),
-		&receiver,
-		bearer,
-		subject,
-		"/federation/v0.1/scoped/graph",
-		payload,
-	)
-	.await;
-	(
-		response.status_code(),
-		response.json_value().unwrap_or(Value::Null),
-	)
-}
-
 /// `local`'s Tenant maps `subject` of the Node `source` (a Tenant of `other`'s
 /// Deployment) to a new credential of its own `subject`.
 #[allow(dead_code)]

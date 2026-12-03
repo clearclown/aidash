@@ -998,6 +998,36 @@ def render():
                 add(endpoint, "Malformed JSON cannot reach the use case", 400,
                     path=uri, body="{", headers=SUBJECT, node_unchanged=True)
             continue
+        if route["name"] in {"tenant-conductor-model", "tenant-conductor-model-update"}:
+            uri = path.replace("{tenant}", "{{tenant}}")
+            body = '{"task_model":null}' if method == "PUT" else None
+            add(endpoint, "Anonymous settings request is rejected", 401, path=uri, body=body)
+            add(endpoint, "A subject credential cannot administer Tenant settings", 403,
+                path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "Deployment Administrator cannot administer a Tenant's Conductor model", 403,
+                path=uri, headers=DEPLOYMENT_ADMINISTRATOR, body=body)
+            continue
+        if route["name"] == "thread-topology":
+            uri = path.replace("{id}", MISSING)
+            add(endpoint, "Anonymous Card read is rejected", 401, path=uri)
+            add(endpoint, "An unavailable Thread has no visible Card", 404, path=uri, headers=SUBJECT)
+            add(endpoint, "A direct Thread has no Conductor or team", 200,
+                path=path.replace("{id}", "{{thread_id}}"), headers=SUBJECT,
+                checks="expect(res.getBody().conducted).to.equal(false); expect(res.getBody().conductor).to.equal(null); expect(res.getBody().participants).to.deep.equal([]);")
+            continue
+        if route["name"] in {"node-kanban", "node-thread-visibility-update"}:
+            uri = path.replace("{node}", "{{tenant_node}}")
+            body = '{"node_readable":false}' if method == "PUT" else None
+            add(endpoint, "Anonymous request is rejected", 401, path=uri, body=body)
+            add(endpoint, "Deployment credentials cannot read Tenant content or change its visibility",
+                403, path=uri, headers=DEPLOYMENT_ADMINISTRATOR, body=body)
+            if method == "GET":
+                add(endpoint, "Members can read a page in every column", 200, path=uri, headers=SUBJECT,
+                    checks='for(const column of ["planning","your_turn","doing","stuck","ended"]){expect(res.getBody()[column].cards).to.be.an("array");}')
+            else:
+                add(endpoint, "An incomplete visibility setting is refused", 422,
+                    path=uri, headers=SUBJECT, body="{}")
+            continue
         if path.startswith("/api/nodes/{node}/drive"):
             uri = path.replace("{node}", "{{tenant_node}}")
             name = route["name"]
@@ -1712,7 +1742,6 @@ def render():
             "remote-semantic-home-provenance",
             "remote-semantic-execution-provenance",
             "remote_execution_list",
-            "federated_graph_peers",
             "execution_scope",
             "command_output_download",
             "core_outbound_history",

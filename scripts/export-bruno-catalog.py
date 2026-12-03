@@ -27,6 +27,11 @@ REGISTRATION_KEYS = NODE_PATH + "/registration-keys"
 # These entries cannot include a route absent from the saved native inventory.
 ADDITIONS = {
     ("GET", "/api/scratch-spaces/{id}/system-changes"): ("scratch-system-changes", "workspaces/scratch"),
+    ("GET", "/api/threads/{id}/topology"): ("thread-topology", "workspaces/management"),
+    ("GET", "/api/tenants/{tenant}/conductor-model"): ("tenant-conductor-model", "execution_settings"),
+    ("PUT", "/api/tenants/{tenant}/conductor-model"): ("tenant-conductor-model-update", "execution_settings"),
+    ("GET", "/api/nodes/{node}/kanban"): ("node-kanban", "workspaces/management"),
+    ("PUT", "/api/nodes/{node}/thread-visibility"): ("node-thread-visibility-update", "workspaces/management"),
     ("GET", "/api/tenants/{tenant}/embedding-settings"): ("tenant-embedding-settings", "embedding_settings"),
     ("PUT", "/api/tenants/{tenant}/embedding-settings"): ("tenant-embedding-settings-update", "embedding_settings"),
     ("GET", DRIVE_PATH): ("drive-browse", DRIVE_SOURCE),

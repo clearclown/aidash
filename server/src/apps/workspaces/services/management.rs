@@ -45,6 +45,43 @@ impl CollaborationManagement {
 	) -> Result<aidash_domain::threads::ThreadOpened> {
 		crate::http::validate(&input)?;
 		let f = self.runtime.clone();
+		if input.target.is_none()
+			&& input.target_kind.is_none()
+			&& let Some(request) = &input.request
+		{
+			let Actor::Subject(identity) = actor else {
+				return Err(Error::Forbidden);
+			};
+			if input.goal.is_some() || input.scratch_space_id.is_some() {
+				return Err(Error::Invalid(
+					"Start a conducted Thread with the request, Node and optional Task Model."
+						.into(),
+				));
+			}
+			let title = if input.title.is_empty() {
+				request
+					.lines()
+					.next()
+					.unwrap_or(request)
+					.chars()
+					.take(100)
+					.collect()
+			} else {
+				input.title
+			};
+			return interaction::conducted(
+				&f,
+				&identity,
+				&title,
+				request,
+				input.node.as_ref(),
+				input.task_model,
+			)
+			.await;
+		}
+		if input.title.is_empty() {
+			return Err(Error::Invalid("Thread title is required".into()));
+		}
 		match (&input.target, &input.target_kind) {
 			(Some(target), Some(target_kind)) => {
 				let request = input.request.as_deref().ok_or_else(|| {
@@ -101,17 +138,27 @@ impl CollaborationManagement {
 			)),
 		}
 	}
+	pub(crate) async fn topology(
+		&self,
+		actor: Actor,
+		id: Uuid,
+	) -> Result<crate::apps::workspaces::repositories::topology::CardTopology> {
+		scoped(&self.runtime, actor)
+			.ok_or_else(|| Error::NotFound("Thread".into()))?
+			.topology(id)
+			.await
+	}
 	pub(crate) async fn thread_get(
 		&self,
 		actor: Actor,
 		id: Uuid,
 		events_before: Option<i64>,
-	) -> Result<ThreadSnapshot> {
+	) -> Result<crate::apps::workspaces::repositories::topology::ThreadDetail> {
 		let f = self.runtime.clone();
 		let Some(scope) = scoped(&f, actor) else {
 			return Err(Error::Forbidden);
 		};
-		scope.snapshot_before(id, events_before).await
+		scope.card_detail(id, events_before).await
 	}
 	pub(crate) async fn thread_update(
 		&self,
@@ -189,5 +236,60 @@ impl CollaborationManagement {
 			return Err(Error::Forbidden);
 		};
 		interaction::task_goal(&self.runtime, &identity, id, change).await
+	}
+}
+
+impl CollaborationManagement {
+	pub(crate) async fn kanban(
+		&self,
+		actor: Actor,
+		node: String,
+		cursors: aidash_domain::threads::kanban::Cursors,
+	) -> Result<aidash_domain::threads::kanban::Board> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		let mut access =
+			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
+		access.lists = true;
+		let result = crate::apps::workspaces::repositories::kanban::board(
+			&mut access,
+			aidash_domain::nodes::NodeName::parse(&node)?,
+			&cursors,
+		)
+		.await;
+		access.finish(result).await
+	}
+	pub(crate) async fn set_thread_visibility(
+		&self,
+		actor: Actor,
+		node: String,
+		input: super::super::serializers::management::ThreadVisibility,
+	) -> Result<super::super::serializers::management::ThreadVisibility> {
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		let mut access =
+			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
+		let result = async {
+			let name = aidash_domain::nodes::NodeName::parse(&node)?;
+			let resource = access.node_resource(&name).await?;
+			access.require(&resource, "node.administer").await?;
+			let sql = Query::update()
+				.table(Alias::new("nodes"))
+				.value(Alias::new("threads_node_readable"), input.node_readable)
+				.and_where(Expr::col("tenant").eq(identity.tenant))
+				.and_where(Expr::col("name").eq(node))
+				.to_string(PostgresQueryBuilder);
+			crate::database::native::query(&sql)
+				.execute(&mut **access.tx)
+				.await?;
+			Ok(input)
+		}
+		.await;
+		access.finish(result).await
 	}
 }

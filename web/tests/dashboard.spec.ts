@@ -96,17 +96,10 @@ test(
     await expect(
       page.getByRole("button", { name: "新しい依頼", exact: true }),
     ).toBeVisible();
-    await page.goto("/graph");
-    await page
-      .getByLabel("グラフの視点", { exact: true })
-      .selectOption("neighborhood");
-    // Node topology draws the Tenant's own agents and tasks, so it belongs to
-    // the Tenant subject, not the Deployment Administrator (#599).
-    await page
-      .getByRole("button", { name: "ノード構成と通信", exact: true })
-      .click();
-    await expect(page.locator(".mesh-canvas svg > g")).toHaveCount(1);
-    await expect(page.locator(".collab-run-grid button")).not.toHaveCount(0);
+    await page.goto("/kanban");
+    await expect(
+      page.getByRole("heading", { name: "カンバン", exact: true }),
+    ).toBeVisible();
     for (const view of ["agents", "registry", "marketplace", "node"]) {
       await page.goto(`/settings?view=${view}`);
       await expect(page.locator(".collab-settings-select select")).toHaveValue(

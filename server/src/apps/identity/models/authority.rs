@@ -326,7 +326,7 @@ impl AuthorizationCredential {
 		actor: &str,
 		mapping: Option<Uuid>,
 	) -> Result<Credential> {
-		if aidash_domain::identity::tenant_administration::is_configurator_subject(subject) {
+		if aidash_domain::identity::tenant_administration::is_builtin_agent_subject(subject) {
 			return Err(Error::Forbidden);
 		}
 		authority_control(tx).await?;

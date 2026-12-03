@@ -415,21 +415,6 @@ impl Federation {
 			.await
 			.map_err(Into::into)
 	}
-	pub(crate) async fn peer_response(
-		&self,
-		sender: &Sender,
-		node: &str,
-		method: Method,
-		path: &str,
-		body: Option<&Value>,
-	) -> Result<reqwest::Response> {
-		let route = self.route(sender, node).await?;
-		super::wire::Wire::of(self)
-			.http
-			.send(&route, method.as_str(), path, body)
-			.await
-			.map_err(Into::into)
-	}
 }
 
 // All worker operations use this single home-node boundary.
