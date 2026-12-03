@@ -12,7 +12,8 @@ use chrono::{DateTime, Duration, Utc};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
-use reinhardt::db::orm::{Model, OrmExecutor, QueryRow};
+use reinhardt::db::orm::query::FieldAssignment;
+use reinhardt::db::orm::{AtomicTransaction, Model, OrmExecutor, QueryRow};
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, IntoIden, JoinType, LockType, OnConflict,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, TableRef,
@@ -104,6 +105,30 @@ impl DashboardLoginTransaction {
 }
 
 impl DashboardIdentity {
+	/// Serialize profile and session-status writers with each other. These
+	/// writers leave the identity key and its Run authority intact. Identity
+	/// Disablement takes FOR UPDATE and still waits for Run authority leases.
+	async fn lock_sign_in_row(
+		tx: &mut AtomicTransaction,
+		filter: SimpleExpr,
+	) -> Result<Option<Self>> {
+		let (sql, values) = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new(Self::table_name()))
+			.and_where(filter)
+			.lock(LockType::NoKeyUpdate)
+			.build(PostgresQueryBuilder);
+		let lock_started = Instant::now();
+		let row = TransactionExecutor::fetch_optional(tx, &sql, convert_values(values)).await?;
+		tracing::debug!(
+			wait_ms = lock_started.elapsed().as_millis() as u64,
+			"dashboard identity sign-in write lock acquired"
+		);
+		let Some(row) = row else { return Ok(None) };
+		let id = row.get::<Uuid>("id").map_err(FrameworkError::from)?;
+		Ok(Some(Self::find(tx, id).await?))
+	}
+
 	pub(crate) async fn register(
 		db: &Pool,
 		sign_in: &aidash_domain::identity::dashboard::SignIn,
@@ -153,20 +178,14 @@ impl DashboardIdentity {
 				)
 				.build(PostgresQueryBuilder);
 			TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
-			let lock_started = Instant::now();
-			let mut identity = Self::objects()
-				.filter(Self::field_issuer().eq(issuer.clone()))
-				.filter(Self::field_subject().eq(subject.clone()))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop()
-				.ok_or_else(|| Error::NotFound("identity".into()))?;
-			tracing::debug!(
-				wait_ms = lock_started.elapsed().as_millis() as u64,
-				"dashboard identity register lock acquired"
-			);
+			let mut identity = Self::lock_sign_in_row(
+				tx,
+				Expr::col("issuer")
+					.eq(Expr::value(issuer.clone()))
+					.and(Expr::col("subject").eq(Expr::value(subject.clone()))),
+			)
+			.await?
+			.ok_or_else(|| Error::NotFound("identity".into()))?;
 			// Under the identity lock. Display Erasure is permanent, so an erased
 			// External Identity never records Display Attributes again. A disabled
 			// one has no retention basis and its sign-in is rejected, so it neither
@@ -175,7 +194,23 @@ impl DashboardIdentity {
 				identity.verified_email = sign_in.verified_email.clone();
 				identity.display_name = sign_in.display_name.clone();
 				identity.display_observed_at = Some(now);
-				Self::objects().update_with_conn(tx, &identity).await?;
+				let fields: Vec<FieldAssignment> = vec![
+					(
+						Self::field_verified_email(),
+						identity.verified_email.clone(),
+					)
+						.into(),
+					(Self::field_display_name(), identity.display_name.clone()).into(),
+					(
+						Self::field_display_observed_at(),
+						identity.display_observed_at,
+					)
+						.into(),
+				];
+				Self::objects()
+					.filter(Self::field_id().eq(identity.id))
+					.update_fields_with_conn(tx, fields)
+					.await?;
 			}
 			// End old requests before exposing refreshed claims. Display retention
 			// keeps this sign-in's claims because it began after those requests.
@@ -203,13 +238,8 @@ impl DashboardIdentity {
 		valid_since: Option<DateTime<Utc>>,
 	) -> Result<()> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
-			let mut row = Self::objects()
-				.filter(Self::field_id().eq(id))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop()
+			let mut row = Self::lock_sign_in_row(tx, Expr::col("id").eq(Expr::value(id)))
+				.await?
 				.ok_or(Error::Forbidden)?;
 			if row.disabled_at.is_some() {
 				return Err(Error::Forbidden);
@@ -222,7 +252,14 @@ impl DashboardIdentity {
 				(Some(previous), Some(current)) => Some(previous.max(current)),
 				(previous, current) => previous.or(current),
 			};
-			Self::objects().update_with_conn(tx, &row).await?;
+			let timestamps = [
+				(Self::field_last_valid_at(), row.last_valid_at),
+				(Self::field_valid_since(), row.valid_since),
+			];
+			Self::objects()
+				.filter(Self::field_id().eq(id))
+				.update_fields_with_conn(tx, timestamps)
+				.await?;
 			if let Some(since) = row.valid_since {
 				let revoked_at = database_time(tx).await?;
 				DashboardSession::objects()
