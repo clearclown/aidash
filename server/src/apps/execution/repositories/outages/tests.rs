@@ -126,11 +126,9 @@ async fn shared_retry_survives_restart_and_releases_provider_runs_in_waves(
 	}
 	tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 	assert!(parked[5].admit(timeout).await.is_err());
+	// A prevented retry made no provider call, so it gives up its slot and the
+	// next group goes on without waiting for it.
 	parked[4].yield_retry(tickets[4]).await;
-	let retry = parked[4].admit(timeout).await.unwrap();
-	parked[4].answered(tickets[4]).await;
-	assert!(parked[5].admit(timeout).await.is_err());
-	parked[4].answered(retry).await;
 	let tickets =
 		futures_util::future::join_all(parked[5..10].iter().map(|g| g.admit(timeout))).await;
 	let tickets: Vec<_> = tickets
@@ -138,6 +136,8 @@ async fn shared_retry_survives_restart_and_releases_provider_runs_in_waves(
 		.collect::<aidash_application::Result<_>>()
 		.unwrap();
 	assert!(parked[10].admit(timeout).await.is_err());
+	// The yielded member waits again for a later group.
+	assert!(parked[4].admit(timeout).await.is_err());
 	assert!(
 		parked[5]
 			.failed(tickets[0], "rate_limit", Duration::seconds(60))
@@ -150,7 +150,8 @@ async fn shared_retry_survives_restart_and_releases_provider_runs_in_waves(
 	let rows = list(&pool, DeploymentScopeReason::DeploymentAdministratorList)
 		.await
 		.unwrap();
-	assert_eq!(rows[0].waiting, parked.len() - 5);
+	// The four answered members left; the yielded one waits again.
+	assert_eq!(rows[0].waiting, parked.len() - 4);
 }
 
 #[test]
