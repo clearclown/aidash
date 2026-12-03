@@ -576,7 +576,10 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "subnode_remove_member"
 		| "subnode_dissolve"
 		| "delete_subnode"
-		| "subnode_message" => ToolReach::ReceiverAgents,
+		| "subnode_message"
+		| "topology_check"
+		| "topology_apply"
+		| "work_handoff" => ToolReach::ReceiverAgents,
 		"human_request" | "connection_request" => ToolReach::People,
 		"outbound_get" => ToolReach::ExternalServices,
 		"shell" | "shell_poll" | "shell_cancel" | "code_interpreter" | "python_poll"
@@ -602,8 +605,8 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		// The Agent Browser's screen is shown by this Node to the person asked, and a Saved
 		// Site Sign-in is never loaded for a Federation-delegated Run (ADR 0163, 0164).
 		op if crate::browser::is_browser_tool(op) => ToolReach::Never,
-		op if crate::topology::team::TOOLS.contains(&op) => ToolReach::Never,
-		op if super::conductor::TOOLS.contains(&op) => ToolReach::Never,
+		op if crate::topology::team::TOOLS.contains(&op) => ToolReach::ReceiverAgents,
+		"goal_propose" => ToolReach::Never,
 		op if super::configurator::TOOLS.contains(&op) => ToolReach::Never,
 		_ => return None,
 	})
@@ -1271,7 +1274,15 @@ mod tests {
 				"subnode_remove_member",
 				"subnode_dissolve",
 				"delete_subnode",
-				"subnode_message"
+				"subnode_message",
+				"topology_check",
+				"topology_apply",
+				"work_handoff",
+				"ask",
+				"pass",
+				"write_note",
+				"work_return",
+				"topology_request"
 			])
 		);
 		assert_eq!(
@@ -1324,8 +1335,7 @@ mod tests {
 				.chain(crate::browser::FORWARDED_TOOLS.iter().copied())
 				.chain([crate::browser::HANDOVER_TOOL])
 				.chain(crate::tool::configurator::TOOLS.iter().copied())
-				.chain(crate::tool::conductor::TOOLS.iter().copied())
-				.chain(crate::topology::team::TOOLS.iter().copied())
+				.chain(["goal_propose"])
 				.collect()
 			)
 		);

@@ -19,6 +19,8 @@ pub struct Work {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Piece {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	node_task: Option<uuid::Uuid>,
 	holder: String,
 	// None is the Conductor. A Participant may ask once per waiting turn.
 	asker: Option<String>,
@@ -54,6 +56,7 @@ impl Work {
 		text: &str,
 	) {
 		self.pieces.push(Piece {
+			node_task: None,
 			holder: holder.into(),
 			asker,
 			ask_thread,
@@ -182,8 +185,48 @@ impl Work {
 		if !self.unfinished(from) && doc.participants.iter().any(|p| p.id() == from) {
 			return Ok(Vec::new());
 		}
+		self.answer_held(doc, from, text, None)
+	}
+
+	/// Bind just the pieces delivered in this Node notice to the source Task.
+	pub fn bind_node(&mut self, from: &str, task: uuid::Uuid) -> Result<(), &'static str> {
+		let mut found = false;
+		for piece in self
+			.pieces
+			.iter_mut()
+			.filter(|p| p.holder == from && p.message.is_empty() && p.node_task.is_none())
+		{
+			piece.node_task = Some(task);
+			found = true;
+		}
+		if !found {
+			return Err("No newly delivered work belongs to this Node.");
+		}
+		Ok(())
+	}
+
+	pub fn answer_node(
+		&mut self,
+		doc: &Topology,
+		from: &str,
+		task: uuid::Uuid,
+		text: &str,
+	) -> Result<Vec<Notice>, &'static str> {
+		self.answer_held(doc, from, text, Some(task))
+	}
+
+	fn answer_held(
+		&mut self,
+		doc: &Topology,
+		from: &str,
+		text: &str,
+		task: Option<uuid::Uuid>,
+	) -> Result<Vec<Notice>, &'static str> {
 		self.can_act(from)?;
-		let held = |p: &Piece| p.holder == from && p.message.is_empty();
+		let held = |p: &Piece| p.holder == from && p.message.is_empty() && p.node_task == task;
+		if !self.pieces.iter().any(held) {
+			return Err("No matching handoff is ready for this return.");
+		}
 		if !doc.exit_points.iter().any(|id| id == from)
 			&& self
 				.pieces

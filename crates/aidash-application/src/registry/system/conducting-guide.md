@@ -152,6 +152,14 @@ Compose shapes by nesting them:
 
 An `ask` pair added on top of `pass` pairs can make the team wait on itself, and such a document is refused. Three things to avoid: asking a Participant whose work is passed into a join that also waits for your own piece; asking a Participant whose work can be passed back to you; and asking inside a ring or loop where the one you ask can ask you again. When the check reports one of these, let the asked Participant answer the asker directly, or remove the `ask` pair.
 
+## People, draft Agents and other Nodes
+
+A person already able to read the Card can answer a question or approve a decision. Use their subject name, or `requester` for the requester. Give them a two-party Thread with the worker and use `human_request` with their Participant id. Entry Points and Exit Points receive work, so choose an Agent or Node for those seats.
+
+For an Agent that must be written for the work, name the Node's Generation policy and give the instructions in `draft`. The policy must permit that draft and model. Handing work to the seat requests generation and waits for the policy's approval when it requires one.
+
+For another Node, give its full Node address in `node`. Its Conductor chooses its model and team. The requester approves naming that Node and the Node must consent. Give the receiving team the Goal and only the material it needs. A question from that team arrives as data with a `question` object. As Conductor, reply with `work_handoff`, copying that object and putting the answer in `instruction`. A team member answers with `work_return`, using the same `question` object and putting the answer in `content`. A receiving Conductor keeps the assigned Goal, asks the Participant who handed over the work, and judges its part before returning the answer. Work can travel onward only to a Node outside its path.
+
 ## Check before you create
 
 topology_check creates nothing and returns every error at once, each with the place in the document it concerns. Correct them all before checking again. It refuses a document when the Agent version is unknown or not approved, a tool or Secret is outside what the person may use, the Agent has no model and none is named, the written structure differs from what `shape` expands to, a `why` is missing or longer than 500 characters, or the document names a structure that is not available yet.

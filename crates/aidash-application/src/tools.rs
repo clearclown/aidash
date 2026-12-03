@@ -1004,10 +1004,21 @@ impl Builtin {
 						"use browser_handover to hand the browser to a person".into(),
 					));
 				}
-				let request = ctx
-					.operations
-					.human_request(kind, required(&input, "prompt")?, key)
-					.await?;
+				let prompt = required(&input, "prompt")?;
+				let request = if let Some(participant) = input.get("participant") {
+					ctx.operations
+						.ask_participant(
+							participant.as_str().ok_or_else(|| {
+								Error::Invalid("Name a person Participant.".into())
+							})?,
+							kind,
+							prompt,
+							key,
+						)
+						.await?
+				} else {
+					ctx.operations.human_request(kind, prompt, key).await?
+				};
 				Ok(json!({"human_request_id":request.id}))
 			}
 			"capability_search"
@@ -1323,7 +1334,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			contract: aidash_domain::tool::builtin_contract("human_request")
 				.expect("declared builtin"),
 			description: "Ask the human for input and wait for a response. Approval requests do not grant permission until answered.",
-			schema: json!({"type":"object","required":["kind","prompt"],"properties":{"kind":{"enum":["QUESTION","APPROVAL_REQUIRED","CONFIRMATION","INFORMATION_REQUEST"]},"prompt":string},"additionalProperties":false}),
+			schema: json!({"type":"object","required":["kind","prompt"],"properties":{"kind":{"enum":["QUESTION","APPROVAL_REQUIRED","CONFIRMATION","INFORMATION_REQUEST"]},"prompt":string,"participant":{"type":"string","description":"The id of a person Participant in this Topology."}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "capability_search",

@@ -699,7 +699,7 @@ impl ExecutionHome for NativeHome {
 
 	async fn task(&self) -> Result<Task> {
 		let mut task = Home::task(&self.0).await?;
-		if self.0.run.agent_id == aidash_domain::tool::conductor::ID {
+		if self.0.run.agent_id == aidash_domain::tool::conductor::ID && self.0.local() {
 			let authority = self
 				.0
 				.authority
@@ -782,6 +782,7 @@ impl ExecutionHome for NativeHome {
 		self.0
 			.authority
 			.as_ref()
+			.or(self.0.receiver.as_ref())
 			.ok_or(aidash_application::Error::Forbidden)?
 			.handoff_answer(&self.0.run, task)
 			.await

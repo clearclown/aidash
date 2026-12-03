@@ -270,9 +270,24 @@ impl CreateScope for Creation<'_> {
 		let tenant = self.access.identity.tenant.clone();
 		let thread_id = Uuid::new_v4();
 		let title = input.title.as_deref().unwrap_or("Subnode");
-		let (_, created_by) =
+		let created_by = if run.agent_id == aidash_domain::tool::conductor::ID
+			&& !run.is_local(self.federation.config.deployment.as_str())
+		{
+			let root = crate::apps::workspaces::repositories::conducted::received_root(
+				self.access,
+				run.id,
+			)
+			.await?
+			.ok_or(aidash_application::Error::Forbidden)?;
+			if root.thread_id != run.thread_id || root.id != run.task_id {
+				return Err(aidash_application::Error::Forbidden);
+			}
+			self.access.identity.subject.clone()
+		} else {
 			subnode_scratch_binding(self.access, run, &self.federation.config.scratch_policy)
-				.await?;
+				.await?
+				.1
+		};
 		let scratch_space_id = crate::apps::workspaces::repositories::scratch::default_space_id(
 			&mut **self.access.tx,
 			&tenant,
@@ -354,6 +369,7 @@ impl CreateScope for Creation<'_> {
 /// All management mutations lock creator Run first, then Subnode, matching the
 /// terminal and cancellation cascade's lock order.
 pub(crate) struct Management<'a> {
+	pub draft: Option<crate::authorization::execution::conductor::participants::DraftSeat>,
 	pub access: &'a mut Access,
 	pub federation: &'a Federation,
 	pub creator_authority: Allowance,
@@ -957,7 +973,79 @@ impl Management<'_> {
 		let resource = scope.task_resource(&task).await?;
 		scope.require(&resource, "task.read").await?;
 		scope.require(&resource, "task.delegate").await?;
-		if let Some(existing) = scope.execution_grant(task.id).await? {
+		if let Some(draft) = &self.draft {
+			use aidash_application::ports::generation::assignment::GenerationAssignmentScope;
+			let authority = crate::generation::resource(scope.access, &draft.policy);
+			scope
+				.access
+				.require(&authority, "generation.request")
+				.await?;
+			scope.access.require(&authority, "generation.read").await?;
+			let mut generation =
+				crate::bootstrap::generation_assignment_scope(self.federation, scope.access);
+			let policy = generation.policy(&draft.policy).await?;
+			if let Some(existing) = generation.existing(task.id).await? {
+				if existing.policy_id != draft.policy
+					|| existing.subject_chain != actual.authority.subject_chain
+					|| existing.definition["config"]["instructions"]
+						!= draft.definition.instructions
+				{
+					return Err(aidash_application::Error::Conflict(
+						"Generation request changed.".into(),
+					));
+				}
+			} else {
+				// The first request uses the member id reserved when this draft
+				// was applied. Each further hand-off has its own Task and quota.
+				let leader_used: bool = crate::database::native::query_scalar(
+					&Query::select()
+						.expr(Expr::exists(
+							Query::select()
+								.expr(Expr::value(1))
+								.from(Alias::new("generation_requests"))
+								.and_where(Expr::col("agent_id").eq(agent.id.as_str()))
+								.to_owned(),
+						))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_one(&mut **generation.access.tx)
+				.await?;
+				if !leader_used {
+					generation.reserved_id = Some(
+						agent
+							.id
+							.strip_prefix("generated-")
+							.and_then(|id| Uuid::parse_str(id).ok())
+							.ok_or(aidash_application::Error::Forbidden)?,
+					);
+				}
+				let assigned = aidash_application::generation::assignment::create_in_drafted(
+					&mut generation,
+					&task,
+					policy,
+					&format!("Write the Agent for {}", task.title),
+					None,
+					&crate::bootstrap::registry_validation_for(&self.federation.store),
+					Some(&draft.definition),
+				)
+				.await?;
+				let aidash_domain::generation::requests::Assignment::Generated { generation: job } =
+					assigned
+				else {
+					return Err(aidash_application::Error::Forbidden);
+				};
+				let member = EntityRef {
+					id: job.agent_id,
+					version: job.agent_version,
+				};
+				if &member != agent {
+					aidash_application::ports::subnodes::ManageScope::add_member(
+						self, subnode, &member, run.id,
+					)
+					.await?;
+				}
+			}
+		} else if let Some(existing) = scope.execution_grant(task.id).await? {
 			let mut chain = scope.subjects().to_vec();
 			chain.push(aidash_domain::agent_subject(
 				&subnode.node,

@@ -17,6 +17,7 @@ struct Candidate {
 	closed_at: Option<DateTime<Utc>>,
 	conducted: bool,
 	has_team: bool,
+	from_another_node: bool,
 }
 crate::native_record!(Candidate {
 	id,
@@ -26,6 +27,7 @@ crate::native_record!(Candidate {
 	created_at,
 	closed_at,
 	conducted,
+	from_another_node,
 	has_team
 });
 
@@ -49,6 +51,10 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 					"conducted",
 				]
 				.map(Alias::new),
+			)
+			.expr_as(
+				Expr::col("incoming_admission").is_not_null(),
+				Alias::new("from_another_node"),
 			)
 			.expr_as(root_has_team(), Alias::new("has_team"))
 			.from(Alias::new("threads"))
@@ -234,7 +240,7 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 					Query::select()
 						.column(Alias::new("thread_id"))
 						.from(Alias::new("subnodes"))
-						.and_where(Expr::col("id").eq(Expr::value(team.subnode.0)))
+						.and_where(Expr::col("id").eq(Expr::value(team.subnode.map(|s| s.0))))
 						.to_owned(),
 				),
 			)
@@ -263,7 +269,16 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("human_requests"))
-		.and_where(Expr::col("id").in_subquery(runs))
+		.and_where(
+			Expr::col("id").in_subquery(runs).or(Expr::col("thread_id")
+				.eq(Expr::value(root.thread_id))
+				.and(Expr::col("participant_recipient").eq(access.identity.subject.as_str()))),
+		)
+		.and_where(
+			Expr::col("participant_recipient")
+				.is_null()
+				.or(Expr::col("participant_recipient").eq(access.identity.subject.as_str())),
+		)
 		.and_where(Expr::col("response").is_null())
 		.to_string(PostgresQueryBuilder);
 	let requests: Vec<HumanRequest> = crate::database::query_as(&sql)
@@ -297,7 +312,7 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("task_id").eq(Expr::value(root.id)))
+		.and_where(super::topology::root_execution(root.id))
 		.order_by(Alias::new("created_at"), Order::Desc)
 		.order_by(Alias::new("id"), Order::Desc)
 		.limit(1)
@@ -335,6 +350,7 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 		number: row.card_number,
 		title: row.title,
 		conducted: row.conducted,
+		from_another_node: row.from_another_node,
 		shape: team
 			.as_ref()
 			.map(|t| t.document.shape.operator().name().to_owned()),

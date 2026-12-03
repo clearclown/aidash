@@ -12,6 +12,21 @@ use serde_json::Value;
 use uuid::Uuid;
 
 impl HumanRequest {
+	pub(crate) async fn recipient(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+	) -> Result<Option<String>> {
+		crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("participant_recipient"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(tx)
+		.await
+	}
+
 	/// Serialize admission and answers with Run termination.
 	pub(crate) async fn require_active_run(
 		tx: &mut dyn TransactionExecutor,

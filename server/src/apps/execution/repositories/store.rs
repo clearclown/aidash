@@ -3057,9 +3057,19 @@ impl Store {
 			.and_where(Expr::col("creator_run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.to_owned();
+		let receiving_card = Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.and_where(Expr::col("incoming_admission").eq(Expr::value(run)))
+			.to_owned();
 		let valid: bool = crate::database::native::query_scalar(
 			&Query::select()
-				.expr(Expr::exists(own).or(Expr::exists(subnode)))
+				.expr(
+					Expr::exists(own)
+						.or(Expr::exists(subnode))
+						.or(Expr::exists(receiving_card)),
+				)
 				.to_string(PostgresQueryBuilder),
 		)
 		.scalar_one(&mut **tx)
@@ -3476,6 +3486,13 @@ impl Store {
 			// Closing an open attempt appends an event, so lock first; see `lock_end`.
 			super::subnodes::lock_for_end(tx, saved.id).await?;
 			HumanRequestRecord::close_for_run(tx.as_mut(), saved.id).await?;
+			crate::apps::workspaces::repositories::conducted::stop_received(
+				tx.as_mut(),
+				self,
+				&saved.metadata(),
+				saved.phase(),
+			)
+			.await?;
 		}
 		if kind == "model.completed" {
 			super::source_delivery::accept(self, tx, &saved, worker).await?;
@@ -3955,6 +3972,13 @@ impl Store {
 		})?;
 		if action == RunControlAction::Cancel {
 			HumanRequestRecord::close_for_run(tx, id).await?;
+			crate::apps::workspaces::repositories::conducted::stop_received(
+				tx,
+				self,
+				&r.metadata,
+				RunPhase::Cancelled,
+			)
+			.await?;
 			crate::apps::execution::repositories::live_previews::mark_stopped_for_run(
 				tx,
 				id,

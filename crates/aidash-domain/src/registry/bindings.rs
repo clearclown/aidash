@@ -581,6 +581,8 @@ impl Entry {
 /// rule that a pinned tool does not change. `workspace_wait` 1.0.0 binds as
 /// 1.1.0 on the same grounds: 1.1.0 only adds the optional `on_trigger` and a
 /// longer maximum wait (#1011, lead's call recorded in PR #1014).
+/// `human_request` 1.0.0 binds as 1.1.0 for the same reason: 1.1.0 only adds
+/// the optional person Participant, so an earlier call behaves the same.
 /// `workspace_read` keeps its pins: its versions decide whether an Agent can
 /// select a Thread Attachment at all.
 fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
@@ -592,6 +594,7 @@ fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedB
 				("aidash.workspace_message", "1.0.1")
 					| ("aidash.workspace_search", "1.0.0")
 					| ("aidash.workspace_wait", "1.0.0")
+					| ("aidash.human_request", "1.0.0")
 			) {
 			target.version = "1.1.0".into();
 		}
@@ -671,7 +674,7 @@ impl QualifiedRef {
 				| "file_search" | "task_create" | "task_delegate" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "memory_mutate" | "task_assign" | "workspace_wait"
-				| "duty_create" | "duty_update" => "1.1.0",
+				| "duty_create" | "duty_update" | "human_request" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),
@@ -1382,7 +1385,13 @@ impl BindingSnapshot {
 					"context Bindings cannot declare Tool dispatch fields".into(),
 				));
 			}
-			if binding.excluded_reason.is_some() && binding.origin != BindingOrigin::Default {
+			// A receiving Conductor deliberately excludes goal_propose: it keeps
+			// the Goal the asking Node handed it and must not propose another.
+			if binding.excluded_reason.is_some()
+				&& binding.origin != BindingOrigin::Default
+				&& !(self.agent.id == crate::tool::conductor::ID
+					&& binding.identity.id == "aidash.goal_propose")
+			{
 				return Err(Error::Invalid(
 					"only implicit defaults may be excluded".into(),
 				));

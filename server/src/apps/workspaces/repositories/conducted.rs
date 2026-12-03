@@ -354,3 +354,152 @@ pub(crate) async fn request_references(
 		.ok_or_else(|| Error::NotFound("conducted Thread".into()))?;
 	serde_json::from_value(value).map_err(|error| Error::External(error.to_string()))
 }
+
+/// The Run keeps its Home ids for grant callbacks. Its Card and Root Task have private,
+/// receiver-generated ids and are created once under the admission's activation lock.
+pub(crate) async fn receive(
+	access: &mut Access,
+	f: &crate::federation::Federation,
+	receiver: &aidash_domain::nodes::NodeName,
+	admission: Uuid,
+	description: &aidash_domain::federation::execution::Description,
+) -> Result<()> {
+	use aidash_application::threads::mutations;
+	use aidash_domain::{NewTask, tool::conductor};
+	let Some(handoff) = &description.node_handoff else {
+		return Ok(());
+	};
+	if received_root(access, admission).await?.is_some() {
+		return Ok(());
+	}
+	let mut writes = crate::bootstrap::thread_mutations(access, &f.store);
+	writes.scratch_policy = Some(&f.config.scratch_policy);
+	let thread = mutations::create(
+		&mut writes,
+		Uuid::new_v4(),
+		&description.task.title,
+		Some(receiver),
+	)
+	.await?;
+	let root = mutations::create_task(
+		&mut writes,
+		thread.id,
+		&NewTask {
+			task_model: description.inspection.task_model.clone(),
+			title: description.task.title.clone(),
+			description: description.task.description.clone(),
+			goal: Some(handoff.goal.clone()),
+			requirements: serde_json::json!({}),
+			dependencies: vec![],
+			parent_id: None,
+		},
+		None,
+	)
+	.await?;
+	// Only the requester and recipients admitted under the receiving Node's own policy can read this Card.
+	// An incoming request cannot resolve local Card references or inherit the Home's Scratch Space.
+	crate::database::native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("incoming_admission"), admission)
+			.value(Alias::new("conducted"), true)
+			.value(Alias::new("node_readable"), false)
+			.and_where(Expr::col("id").eq(Expr::value(thread.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await?;
+	access.tx.forget_thread_owner(thread.id);
+	let owner = aidash_domain::qualified_agent(
+		&f.config.deployment.node(receiver.clone()),
+		conductor::ID,
+		conductor::VERSION,
+	);
+	// The grant already creates its one execution. claim_in would start a second Run.
+	crate::database::native::query(
+		&Query::update()
+			.table(Alias::new("tasks"))
+			.value(Alias::new("owner"), owner)
+			.value(Alias::new("status"), "RUNNING")
+			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+			.and_where(Expr::col("id").eq(Expr::value(root.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await?;
+	f.store
+		.event(
+			&mut access.tx,
+			Some(thread.id),
+			"thread.node_handoff_received",
+			serde_json::json!({"source_node":description.source_node,"task_id":root.id}),
+		)
+		.await?;
+	Ok(())
+}
+
+pub(crate) async fn received_root(access: &mut Access, admission: Uuid) -> Result<Option<Task>> {
+	let id: Option<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("incoming_admission").eq(Expr::value(admission)))
+			.and_where(Expr::col("deleted_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	match id {
+		Some(id) => latest_root(access, id).await,
+		None => Ok(None),
+	}
+}
+
+/// The receiver's Run holds Home Task ids. Close its private Root Task in the same
+/// transaction that fails or cancels the Run, including a cancellation before its next step.
+pub(crate) async fn stop_received(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	store: &crate::store::Store,
+	run: &aidash_domain::RunMetadata,
+	phase: aidash_domain::RunPhase,
+) -> Result<()> {
+	if run.agent_id != aidash_domain::tool::conductor::ID || run.is_local(store.deployment.as_str())
+	{
+		return Ok(());
+	}
+	let status = match phase {
+		aidash_domain::RunPhase::Failed => aidash_domain::TaskStatus::Failed,
+		aidash_domain::RunPhase::Cancelled => aidash_domain::TaskStatus::Cancelled,
+		_ => return Ok(()),
+	};
+	let card = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("incoming_admission").eq(Expr::value(run.id)))
+		.to_owned();
+	let task: Option<Task> = crate::database::query_as(
+		&Query::update()
+			.table(Alias::new("tasks"))
+			.value(Alias::new("status"), status.as_str())
+			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+			.and_where(Expr::col("thread_id").in_subquery(card))
+			.and_where(Expr::col("parent_id").is_null())
+			.and_where(Expr::col("owner").eq(run.executor_subject(store.deployment.as_str())))
+			.and_where(Expr::col("status").is_in(["CLAIMED", "RUNNING", "BLOCKED"]))
+			.returning_all()
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut *tx)
+	.await?;
+	if let Some(task) = task {
+		store
+			.event_in_executor(
+				tx,
+				Some(task.thread_id),
+				"task.updated",
+				serde_json::json!(task),
+			)
+			.await?;
+	}
+	Ok(())
+}

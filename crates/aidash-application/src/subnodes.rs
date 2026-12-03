@@ -26,19 +26,26 @@ fn refused(error: subnodes::Refusal) -> Error {
 	Error::Refused(error.to_string())
 }
 
-/// Create under one transaction. The single-subject policy check deliberately
-/// does not intersect the creator's chain; admission still checks the chain.
+/// Create under the creator's policy. A receiving Conductor also needs its mapped person's permission.
 pub async fn create(
 	scope: &mut dyn CreateScope,
 	run: &RunMetadata,
 	key: &str,
 	input: &Create,
 ) -> Result<Subnode> {
-	let creator = if run.agent_id == aidash_domain::tool::conductor::ID
+	let agent =
+		aidash_domain::agent_subject(scope.execution_node(), &run.agent_id, &run.agent_version);
+	let creators = if run.agent_id == aidash_domain::tool::conductor::ID
 		&& run.agent_version == aidash_domain::tool::conductor::VERSION
 	{
-		let [requester] = scope.subjects() else {
-			return Err(Error::Forbidden);
+		let node = aidash_domain::nodes::NodeAddress::parse(scope.execution_node())?;
+		let subjects = scope.subjects();
+		let requester = match subjects {
+			[person] if run.is_local(node.deployment.as_str()) => person,
+			[person, executor] if !run.is_local(node.deployment.as_str()) && executor == &agent => {
+				person
+			}
+			_ => return Err(Error::Forbidden),
 		};
 		if scope
 			.snapshot()
@@ -49,26 +56,30 @@ pub async fn create(
 		{
 			return Err(Error::Forbidden);
 		}
-		requester.clone()
+		subjects.to_vec()
 	} else {
-		let agent =
-			aidash_domain::agent_subject(scope.execution_node(), &run.agent_id, &run.agent_version);
 		if scope.subjects().last() != Some(&agent) {
 			return Err(Error::Forbidden);
 		}
-		agent
+		vec![agent]
 	};
 	let resource = scope.node_resource(run).await?;
-	let evaluation = Evaluation {
-		subject: creator,
-		action: aidash_domain::identity::tenant_administration::SUBNODE_CREATE.into(),
-		resource,
-		environment: scope.environment().clone(),
-	};
-	let mut decision = scope.snapshot().bundle.evaluate(&evaluation);
-	decision.revision = scope.snapshot().revision;
-	let allowed = decision.allowed;
-	scope.record(&[(evaluation, decision)]).await?;
+	let decisions: Vec<_> = creators
+		.into_iter()
+		.map(|subject| {
+			let evaluation = Evaluation {
+				subject,
+				action: aidash_domain::identity::tenant_administration::SUBNODE_CREATE.into(),
+				resource: resource.clone(),
+				environment: scope.environment().clone(),
+			};
+			let mut decision = scope.snapshot().bundle.evaluate(&evaluation);
+			decision.revision = scope.snapshot().revision;
+			(evaluation, decision)
+		})
+		.collect();
+	let allowed = decisions.iter().all(|(_, decision)| decision.allowed);
+	scope.record(&decisions).await?;
 	if !allowed {
 		// This check evaluates the policy itself rather than through `Access::require`.
 		crate::authorization::refusal_note::set(crate::authorization::refusal_note::Note::new(

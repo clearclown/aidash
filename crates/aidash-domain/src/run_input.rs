@@ -5,6 +5,10 @@ use uuid::Uuid;
 /// Reserved executor key prefix for results sent by a Subnode member.
 pub const SUBNODE_RESULT_PREFIX: &str = "subnode-result:";
 
+/// A question sent back to the Run that handed work to another Node. Its reserved key wakes
+/// that Run; the input remains data from an Agent.
+pub const NODE_QUESTION_PREFIX: &str = "node-handoff-question:";
+
 /// A team notice wakes a waiting receiver. Context is read on its next working turn.
 pub const TEAM_NOTICE_PREFIX: &str = "team-notice:";
 pub const TEAM_CONTEXT_PREFIX: &str = "team-context:";
@@ -31,7 +35,9 @@ pub struct RunInput {
 
 impl RunInput {
 	pub fn wakes_team(&self) -> bool {
-		!self.is_data || self.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)
+		!self.is_data
+			|| self.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)
+			|| self.idempotency_key.starts_with(NODE_QUESTION_PREFIX)
 	}
 
 	pub fn is_channel_message(&self) -> bool {

@@ -552,3 +552,36 @@ fn replacing_a_changed_role_needs_its_own_reason() {
 		["participants/a: The requester wants an independent review."]
 	);
 }
+
+#[test]
+fn concurrent_handoffs_to_one_node_keep_their_own_returns() {
+	let mut doc = one();
+	doc["participants"][0] = json!({"id":"a","node":"aidash://peer/brave-otter-k3m9q2xa","role":"Audit","why":"Keeps the receipts."});
+	let doc = parse(&doc.to_string(), &STAGE_THREE).unwrap();
+	let first = uuid::Uuid::from_u128(1);
+	let second = uuid::Uuid::from_u128(2);
+	let mut work = team::Work::default();
+	work.handoff(&doc, "first").unwrap();
+	work.bind_node("a", first).unwrap();
+	work.handoff(&doc, "second").unwrap();
+	work.bind_node("a", second).unwrap();
+	assert!(
+		work.answer_node(&doc, "a", uuid::Uuid::nil(), "wrong")
+			.is_err()
+	);
+	assert!(
+		work.answer_node(&doc, "a", second, "second result")
+			.unwrap()
+			.is_empty()
+	);
+	assert!(work.unfinished("a"));
+	assert!(work.answer_node(&doc, "a", second, "duplicate").is_err());
+	let done = work.answer_node(&doc, "a", first, "first result").unwrap();
+	assert_eq!(
+		done,
+		vec![team::Notice {
+			recipient: None,
+			messages: vec!["second result".into(), "first result".into()]
+		}]
+	);
+}

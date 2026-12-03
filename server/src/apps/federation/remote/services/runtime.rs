@@ -572,6 +572,11 @@ impl Home {
 		&self,
 		search: &Search,
 	) -> Result<aidash_domain::federation::DiscoveryCards> {
+		if let Some((authority, _)) = self.receiving_card().await? {
+			return Ok(aidash_domain::federation::DiscoveryCards::from(
+				&authority.discover(&self.federation, search).await?,
+			));
+		}
 		if crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
 			.await?
 			.is_some()
@@ -744,7 +749,22 @@ impl Home {
 	) -> Result<Option<T>> {
 		self.command(op, data).await.map(Some)
 	}
+	async fn receiving_card(
+		&self,
+	) -> Result<Option<(&crate::authorization::execution::WorkerAuthority, Task)>> {
+		if self.local() || self.run.agent_id != aidash_domain::tool::conductor::ID {
+			return Ok(None);
+		}
+		let authority = self.receiver.as_ref().ok_or(Error::Forbidden)?;
+		Ok(Some((
+			authority,
+			authority.receiving_card(self.run.id).await?,
+		)))
+	}
 	pub async fn snapshot(&self) -> Result<ThreadSnapshot> {
+		if let Some((authority, root)) = self.receiving_card().await? {
+			return authority.snapshot(root.thread_id).await;
+		}
 		let scope = self.tenancy().await?;
 		if crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
 			.await?
@@ -795,6 +815,11 @@ impl Home {
 		limit: usize,
 		exclude_run: Option<Uuid>,
 	) -> Result<Value> {
+		if let Some((authority, root)) = self.receiving_card().await? {
+			return authority
+				.workspace_observation(root.thread_id, offset, limit, exclude_run)
+				.await;
+		}
 		if let Some(authority) = &self.authority {
 			return authority
 				.workspace_observation(self.run.thread_id, offset, limit, exclude_run)
@@ -860,6 +885,16 @@ impl Home {
 		crate::context::observation::fit_projection(&snapshot, offset, limit, fits)
 	}
 	pub async fn read_record(&self, kind: &str, id: &str) -> Result<Value> {
+		if let Some((authority, root)) = self.receiving_card().await? {
+			return authority
+				.thread_record(
+					root.thread_id,
+					kind,
+					id.parse()
+						.map_err(|_| Error::Invalid("invalid record id".into()))?,
+				)
+				.await;
+		}
 		let scope = self.tenancy().await?;
 		if let Some(authority) = &self.authority {
 			let id = id
@@ -903,6 +938,18 @@ impl Home {
 		let id = id
 			.parse::<Uuid>()
 			.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
+		if let Some((authority, root)) = self.receiving_card().await? {
+			let record = authority
+				.tool_thread_record(root.thread_id, kind, id)
+				.await?;
+			return crate::context::observation::chunk_record(
+				record,
+				kind,
+				&id.to_string(),
+				offset,
+				max_chars,
+			);
+		}
 		if kind == "thread" && id != self.run.thread_id && self.tool_authority().is_some() {
 			return self
 				.read_subnode_record_chunk(id, kind, &id.to_string(), offset, max_chars)
@@ -960,6 +1007,14 @@ impl Home {
 		crate::context::observation::chunk_record(record, kind, &id.to_string(), offset, max_chars)
 	}
 	pub(crate) async fn child_summary(&self, parent: Uuid) -> Result<ChildTaskSummary> {
+		if let Some((authority, root)) = self.receiving_card().await? {
+			let parent = if parent == self.run.task_id {
+				root.id
+			} else {
+				parent
+			};
+			return authority.thread_child_summary(root.thread_id, parent).await;
+		}
 		let scope = self.tenancy().await?;
 		if let Some(authority) = &self.authority {
 			return authority
@@ -1090,6 +1145,17 @@ impl Home {
 		&self,
 		verdict: &aidash_domain::goal::VerdictRecord,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
+		if let Some((_, root)) = self.receiving_card().await? {
+			let mut tx = self
+				.federation
+				.store
+				.pool
+				.begin(&self.tenancy().await?)
+				.await?;
+			crate::apps::workspaces::repositories::goals::record(&mut *tx, root.id, verdict)
+				.await?;
+			tx.commit().await?;
+		}
 		if self.local() {
 			let scope = self.tenancy().await?;
 			let mut tx = self.federation.store.pool.begin(&scope).await?;
@@ -1132,6 +1198,28 @@ impl Home {
 				.await
 				.map(|(_, message)| message)
 		} else {
+			let abandon = if let Some((_, root)) = self.receiving_card().await? {
+				// A same-Deployment peer shares Message ids; each Thread owns its own Completion Message.
+				let mut private_completion = completion.clone();
+				private_completion.message_id =
+					uuid::Uuid::new_v5(&root.id, completion.message_id.as_bytes());
+				self.federation
+					.store
+					.complete_from_run(
+						&scope,
+						root.id,
+						&self.owner(),
+						key,
+						&private_completion,
+						crate::store::Publication::by(self.run.id, false),
+						None,
+						abandon,
+					)
+					.await?;
+				&[][..]
+			} else {
+				abandon
+			};
 			let through_seq = self.included_input_seq;
 			let mut data = json!({"run_id":self.run.id,"through_seq":through_seq,"key":key,"completion":completion,"settlement_version":2});
 			// Absent when empty, so an ordinary completion keeps its shape.
@@ -1343,6 +1431,19 @@ impl Home {
 		self.command("delegate", command).await
 	}
 	pub async fn message(&self, key: &str, content: &str) -> Result<()> {
+		if let Some((_, root)) = self.receiving_card().await? {
+			return self
+				.federation
+				.store
+				.message(
+					&self.tenancy().await?,
+					root.thread_id,
+					&self.owner(),
+					content,
+					Some(key),
+				)
+				.await;
+		}
 		let scope = self.tenancy().await?;
 		if self.authority.is_some() || self.local() {
 			let run = match self.authority {
@@ -1373,6 +1474,27 @@ impl Home {
 		key: &str,
 		content: &str,
 	) -> Result<()> {
+		if let Some((_, root)) = self.receiving_card().await? {
+			let mut local = self.execution_run()?.clone();
+			local.thread_id = root.thread_id;
+			local.task_id = root.id;
+			return self
+				.federation
+				.store
+				.response_message_in_run(
+					&self.tenancy().await?,
+					RunResponseMessage {
+						run: &local,
+						worker,
+						included_input_seq,
+						sender: &self.owner(),
+						content,
+						key,
+						track_output: false,
+					},
+				)
+				.await;
+		}
 		let scope = self.tenancy().await?;
 		if self.authority.is_some() || self.local() {
 			self.federation
@@ -1471,7 +1593,7 @@ impl Home {
 		.map_err(Into::into)
 	}
 	pub async fn report(&self, key: &str, kind: &str, data: Value) -> Result<()> {
-		if self.local() {
+		if self.run.agent_id == aidash_domain::tool::conductor::ID || self.local() {
 			return Ok(());
 		}
 		self.command::<Value>("event", json!({"key":key,"kind":kind,"data":data}))

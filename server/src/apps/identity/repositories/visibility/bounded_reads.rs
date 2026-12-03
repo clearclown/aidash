@@ -290,6 +290,12 @@ impl Scope for Reads<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn addressed_to_reader(&mut self, id: Uuid) -> Result<bool> {
+		let recipient =
+			crate::apps::execution::models::HumanRequest::recipient(self.access.tx.as_mut(), id)
+				.await?;
+		Ok(recipient.as_deref() == Some(self.access.identity.subject.as_str()))
+	}
 	async fn thread_allowed(&mut self, id: Uuid) -> Result<bool> {
 		self.access
 			.allowed(id, "thread.read")

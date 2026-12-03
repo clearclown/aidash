@@ -465,6 +465,30 @@ async fn answer_request(
 		let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 			.await?
 			.ok_or(Error::Forbidden)?;
+		// Addressed questions are published on the shared Card by its Conductor or a
+		// linked member. A reply grants no access to the originating member's Run.
+		if let Some(recipient) = HumanRequestRecord::recipient(access.tx.as_mut(), id).await? {
+			if recipient != identity.subject
+				|| !matches!(
+					request.kind.as_str(),
+					"QUESTION" | "INFORMATION_REQUEST" | "CONFIRMATION" | "APPROVAL_REQUIRED"
+				) {
+				return Err(Error::Forbidden);
+			}
+			access
+				.require_thread(request.thread_id, "thread.read")
+				.await?;
+			let resource = access.human_resource(&request).await?;
+			access.require(&resource, "human.read").await?;
+			access.require(&resource, "human.answer").await?;
+			let AnswerInput::Human(response) = input else {
+				return Err(Error::Forbidden);
+			};
+			return f
+				.store
+				.answer_in(access.tx.as_mut(), id, response, &identity.subject)
+				.await;
+		}
 		let run = access.run_for_interaction(request.run_id).await?;
 		if request.thread_id != run.thread_id {
 			return Err(Error::Forbidden);
