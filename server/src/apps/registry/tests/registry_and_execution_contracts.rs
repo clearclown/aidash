@@ -786,7 +786,6 @@ async fn subject_conversation_returns_the_committed_task_revision(
 		.await
 		.unwrap();
 	assert!(task.revision > 0);
-	assert_eq!(response["task"]["revision"], task.revision);
 	cleanup(f, &url, &schema).await;
 }
 

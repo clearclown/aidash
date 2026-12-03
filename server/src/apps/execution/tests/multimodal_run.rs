@@ -139,7 +139,7 @@ async fn verify_audio_batches(
 	let first = upload(
 		app,
 		member,
-		audio_thread,
+		&audio_thread,
 		"first.wav",
 		"audio/wav",
 		&first_audio,
@@ -148,7 +148,7 @@ async fn verify_audio_batches(
 	let second = upload(
 		app,
 		member,
-		audio_thread,
+		&audio_thread,
 		"second.wav",
 		"audio/wav",
 		&second_audio,
@@ -303,8 +303,8 @@ async fn verify_attachment_labels_count_toward_admission(
 		.checked_sub(framing + 16)
 		.unwrap();
 	let audio = wav_bytes(audio_tokens * 16);
-	let long = upload(app, member, thread, &long_name, "audio/wav", &audio).await;
-	let short = upload(app, member, thread, short_name, "audio/wav", &audio).await;
+	let long = upload(app, member, &thread, &long_name, "audio/wav", &audio).await;
+	let short = upload(app, member, &thread, short_name, "audio/wav", &audio).await;
 	let path = format!("/api/executions/{}/message", run.id);
 	let (status, rejected) = common::post(
 		app,
@@ -406,7 +406,7 @@ async fn verify_expired_route_retry(
 	.await;
 	let run = handoff.agent_run;
 	let thread = run.thread_id.to_string();
-	let image = upload(app, member, thread, "retry.png", "image/png", PNG).await;
+	let image = upload(app, member, &thread, "retry.png", "image/png", PNG).await;
 	let key = Uuid::new_v4();
 	let input = json!({"content":"retry", "idempotency_key":key, "attachment_ids":[image["id"]]});
 	let path = format!("/api/executions/{}/message", run.id);
