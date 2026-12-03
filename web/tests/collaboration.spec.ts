@@ -1071,9 +1071,6 @@ test("new request opens a Thread with the Japanese request contract", async ({
 }) => {
   const { errors } = await setup(page, { subject: true, locale: "ja-JP" });
   let payload: unknown;
-  await page.route("**/api/scratch-spaces**", (route) =>
-    route.fulfill({ json: [{ id: "scratch-one", name: "共有領域" }] }),
-  );
   await page.route("**/api/threads", (route) => {
     if (route.request().method() !== "POST") return route.fallback();
     payload = route.request().postDataJSON();
@@ -1082,26 +1079,16 @@ test("new request opens a Thread with the Japanese request contract", async ({
   await page.goto("/");
   await page.getByRole("button", { name: "新しい依頼", exact: true }).click();
   const dialog = page.getByRole("dialog");
-  await dialog.getByLabel("タイトル", { exact: true }).fill("競合調査");
   await dialog
     .getByLabel("依頼", { exact: true })
     .fill("Rustフレームワークを比較して");
-  await dialog
-    .getByRole("combobox", { name: "コーディネーター" })
-    .selectOption("researcher@1.0.0");
-  await dialog
-    .getByRole("combobox", { name: "スクラッチスペース" })
-    .selectOption("scratch-one");
+  await expect(dialog.getByLabel("コーディネーター")).toHaveCount(0);
   await dialog.getByRole("button", { name: "依頼する", exact: true }).click();
   await expect(dialog).toHaveCount(0);
   await expect(page).toHaveURL(/channel=thread-two/);
   expect(payload).toEqual({
     node: defaultNode.name,
-    title: "競合調査",
     request: "Rustフレームワークを比較して",
-    target: { id: "researcher", version: "1.0.0" },
-    target_kind: "agent",
-    scratch_space_id: "scratch-one",
   });
   expect(errors).toEqual([]);
 });
@@ -1155,9 +1142,8 @@ test("a requester sends a model approval request and keeps the new Thread pendin
   await page.goto("/");
   await page.getByRole("button", { name: "新しい依頼", exact: true }).click();
   const form = page.getByRole("dialog");
-  await form.getByLabel("タイトル", { exact: true }).fill("調査");
   await form.getByLabel("依頼", { exact: true }).fill("見積もりを比較");
-  await form.getByLabel("コーディネーター").selectOption("researcher@1.0.0");
+  await form.getByText("コンダクターのモデル（任意）").click();
   await form
     .getByRole("combobox", { name: "プロバイダーのモデルID" })
     .fill("Evidence");

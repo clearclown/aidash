@@ -582,6 +582,31 @@ test("a Tool call approval shows the exact call and is allowed once, for this Ru
     Array.from({ length: 80 }, (_, i) => [`field_${i}`, `value ${i}`]),
   );
   const cards = [
+    toolApproval("team-approval", {
+      tool: "aidash.topology_apply",
+      operation: "topology_apply",
+      call: {
+        id: "team-call",
+        name: "topology_apply",
+        arguments: {
+          document: JSON.stringify({
+            shape: { one: "review", why: "Focused review" },
+            participants: [
+              {
+                id: "review",
+                agent: "reviewer@1",
+                role: "Check",
+                why: "Expertise",
+              },
+            ],
+            threads: [],
+            entry_points: ["review"],
+            exit_points: ["review"],
+            why_entry_exit: "standard",
+          }),
+        },
+      },
+    }),
     toolApproval("tool-once"),
     toolApproval("tool-run", {
       call: { id: "call-1", name: "lookup_account", arguments: { id: "run" } },
@@ -627,6 +652,9 @@ test("a Tool call approval shows the exact call and is allowed once, for this Ru
     name: "Approvals for this Thread",
   });
 
+  await expect(
+    inline.getByRole("list", { name: "Participant lanes" }),
+  ).toContainText("review");
   const once = inline
     .getByRole("article", { name: "Tool call approval" })
     .filter({
@@ -738,7 +766,7 @@ test("a Tool call approval shows the exact call and is allowed once, for this Ru
   });
   await expect(
     inbox.getByRole("article", { name: "Tool call approval" }),
-  ).toHaveCount(4);
+  ).toHaveCount(5);
   await expect(
     page
       .getByRole("region", { name: "Run grants you gave", exact: true })

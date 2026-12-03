@@ -17,6 +17,7 @@ export default defineConfig({
     "inference-progress.spec.ts",
     "core-capabilities.spec.ts",
     "kanban.spec.ts",
+    "topology.spec.ts",
     "agent-graph.spec.ts",
     "agent-skills.spec.ts",
     "entity-configuration.spec.ts",

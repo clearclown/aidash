@@ -13,6 +13,9 @@ export type KanbanCard = {
   thread_id: string;
   number: number;
   title: string;
+  shape?: string;
+  participant_count?: number;
+  why?: string;
   requester: string;
   conducted: boolean;
   column: Column;
@@ -26,7 +29,7 @@ export type KanbanCard = {
 type Board = Record<
   Column,
   { cards: KanbanCard[]; next_cursor: number | null }
->;
+> & { duty_stacks?: Record<string, KanbanCard[]> };
 
 export function readKanban(
   node: string,
