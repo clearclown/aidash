@@ -27,9 +27,15 @@ fn dispatch_fixture(
 		}
 		c.f.store.capabilities = Runtime::new(profile).unwrap();
 		c.app.context.set_singleton(c.f.clone());
-		let bytes = format!("%PDF-{}", "東京\t\u{0001}\n".repeat(2000)).into_bytes();
-		let (status, added) =
-			tus_reference(&c.app, &c.token, "bounded.txt", "text/plain", &bytes).await;
+		let bytes = include_bytes!("../../../tests/fixtures/dispatch.xlsx").to_vec();
+		let (status, added) = tus_reference(
+			&c.app,
+			&c.token,
+			"dispatch.xlsx",
+			"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+			&bytes,
+		)
+		.await;
 		assert_eq!(status, 200, "{added}");
 		let id: Uuid = serde_json::from_value(added["reference"]["reference_id"].clone()).unwrap();
 		let path = format!("/api/references/{id}");
@@ -148,6 +154,10 @@ async fn extraction_requires_current_runner_limits_and_its_text_passes_any_outpu
 			// The text is fetched as a file in parts, so a small command
 			// output budget no longer cuts it (#1168 decision 6).
 			assert_eq!(state["extraction_state"], "ready", "{state}");
+			assert!(
+				state["extraction"]["size"].as_u64().unwrap() >= 12000,
+				"{state}"
+			);
 			break;
 		}
 		assert!(tokio::time::Instant::now() < deadline, "{state}");

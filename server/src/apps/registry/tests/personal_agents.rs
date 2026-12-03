@@ -84,7 +84,7 @@ async fn admitted_large_private_documents_fit_the_execution_soft_window(
 }
 
 /// Upload `bytes` through tus 1.0 (ADR 0168) in one part and return its id.
-async fn upload(client: &APIClient, filename: &str, bytes: &[u8]) -> String {
+async fn upload(client: &APIClient, filename: &str, media_type: &str, bytes: &[u8]) -> String {
 	use base64::Engine as _;
 	let encode = |value: &str| base64::engine::general_purpose::STANDARD.encode(value);
 	let created = client
@@ -96,7 +96,7 @@ async fn upload(client: &APIClient, filename: &str, bytes: &[u8]) -> String {
 			format!(
 				"filename {},filetype {},sha256 {}",
 				encode(filename),
-				encode("text/markdown"),
+				encode(media_type),
 				encode(&aidash_server::capabilities::objects::digest(bytes))
 			),
 		)
@@ -142,8 +142,8 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 	);
 	let plan = "# Plan\nUPLOADED-REFERENCE-456\n";
 	let notes = "# Notes\nSECOND-UPLOADED-DOCUMENT\n";
-	let plan_upload = upload(subject, "plan.md", plan.as_bytes()).await;
-	let notes_upload = upload(subject, "notes.md", notes.as_bytes()).await;
+	let plan_upload = upload(subject, "plan.md", "text/markdown", plan.as_bytes()).await;
+	let notes_upload = upload(subject, "notes.md", "text/markdown", notes.as_bytes()).await;
 	let entry = json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":"Uploaded"},"description":{"en":"Uploaded documents"},"config":{"model":{"id":"model","version":"1.0.0"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"notes","version":"1.0.0"},"narrow":{}}],"remove_default":[]}});
 	let input = json!({"entry":entry,"documents":[
 		{"name":"plan.md","media_type":"text/plain","upload_id":plan_upload},
@@ -481,7 +481,7 @@ async fn reference_document_originals_are_kept_per_version_and_none_for_a_refusa
 		200
 	);
 	let plan = "# Plan\nKEPT-PER-VERSION\n";
-	let plan_upload = upload(subject, "plan.md", plan.as_bytes()).await;
+	let plan_upload = upload(subject, "plan.md", "text/markdown", plan.as_bytes()).await;
 	let entry = |name: &str| json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":name},"description":{"en":"Uploaded documents"},"config":{"model":{"id":"model","version":"1.0.0"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"notes","version":"1.0.0"},"narrow":{}}],"remove_default":[]}});
 	let originals = || async {
 		sqlx::query_scalar::<_, uuid::Uuid>(
@@ -505,6 +505,7 @@ async fn reference_document_originals_are_kept_per_version_and_none_for_a_refusa
 	assert!((400..500).contains(&failed.0), "{failed:?}");
 	assert!(originals().await.is_empty());
 	// The same upload goes into two versions, each with an object of its own.
+	let mut source = Value::Null;
 	for name in ["First", "Second"] {
 		let registered = personal(
 			subject,
@@ -515,13 +516,61 @@ async fn reference_document_originals_are_kept_per_version_and_none_for_a_refusa
 		)
 		.await;
 		assert_eq!(registered.0, 200, "{registered:?}");
+		source = registered.1["config"]["bindings"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|binding| binding["kind"] == "source")
+			.unwrap()["target"]
+			.clone();
 	}
 	let kept = originals().await;
 	assert_eq!(kept.len(), 2, "{kept:?}");
-	// One version's extraction goes, as when its version is purged; its
-	// object is reclaimed and the other's bytes stay.
-	sqlx::query("DELETE FROM agent_knowledge_extractions WHERE object_id = $1")
-		.bind(kept[0])
+	let reference = json!({"id":source["id"],"version":source["version"]});
+	assert_json(
+		subject
+			.post(
+				"/api/authorization/acme/catalog/approvals",
+				&json!({
+					"node":aidash_domain::nodes::NodeName::derived("acme"),
+					"approvals":[{"entry":reference,"enabled":true,"expected_revision":0}]
+				}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	let package = subject.post("/api/marketplace/packages", &json!({
+		"source":reference,"package_id":"document-original","author":"test","idempotency_key":Uuid::new_v4()
+	}),"json").await.unwrap();
+	assert_eq!(package.status_code(), 200, "{:?}", package.body());
+	let package = package.json_value().unwrap();
+	let installed = subject
+		.post(
+			&format!(
+				"/api/marketplace/packages/{}/install",
+				package["key"].as_str().unwrap()
+			),
+			&json!({"digest":package["digest"],"config":{},"idempotency_key":Uuid::new_v4()}),
+			"json",
+		)
+		.await
+		.unwrap();
+	assert_eq!(installed.status_code(), 200, "{:?}", installed.body());
+	let installed = installed.json_value().unwrap();
+	let copy: (Uuid,String) = sqlx::query_as("SELECT object_id, original_sha256 FROM agent_knowledge_extractions WHERE agent_id=$1 AND agent_version=$2")
+		.bind(installed["entry"]["id"].as_str().unwrap()).bind(installed["entry"]["version"].as_str().unwrap())
+		.fetch_one(f.store.pool.fixture_driver()).await.unwrap();
+	assert!(!kept.contains(&copy.0));
+	assert_eq!(
+		copy.1,
+		aidash_server::capabilities::objects::digest(plan.as_bytes())
+	);
+	assert_eq!(originals().await.len(), 3);
+	// Reclaim both registrations. The installed version must still read the bytes.
+	sqlx::query("DELETE FROM agent_knowledge_extractions WHERE object_id = ANY($1)")
+		.bind(&kept)
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
@@ -540,7 +589,7 @@ async fn reference_document_originals_are_kept_per_version_and_none_for_a_refusa
 	}
 	stop.send(true).unwrap();
 	sweep.await.unwrap().unwrap();
-	assert_eq!(originals().await, [kept[1]]);
+	assert_eq!(originals().await, [copy.0]);
 	// The sweep's process also runs the extraction worker, which may have read
 	// the document already; read it again now that the other object is gone.
 	sqlx::query("DELETE FROM agent_knowledge_texts")
@@ -615,7 +664,14 @@ async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
 		)
 		.await
 		.unwrap();
-	let input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Image agent"},"description":{"en":"Fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Use the reference images.","reference_embedding":{"id":"reference-image-test","version":"1.0.0"},"remove_default":[]}},"documents":[{"name":"chart.png","media_type":"image/png","data_base64":"iVBORw0KGgo="}]});
+	let image = upload(
+		&execution.subject,
+		"chart.png",
+		"image/png",
+		b"\x89PNG\r\n\x1a\n",
+	)
+	.await;
+	let input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Image agent"},"description":{"en":"Fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Use the reference images.","reference_embedding":{"id":"reference-image-test","version":"1.0.0"},"remove_default":[]}},"documents":[{"name":"chart.png","media_type":"image/png","upload_id":image}]});
 	let key = Uuid::new_v4();
 	let first = personal(&execution.subject, key, input.clone()).await;
 	assert_eq!(first.0, 200, "{first:?}");
@@ -687,6 +743,45 @@ async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
 		context["snapshot"]["reference_documents"],
 		json!([{"name":"chart.png"}])
 	);
+	// Observe a full collection pass by giving it an unreferenced sibling.
+	let objects = || async {
+		sqlx::query_scalar::<_, Uuid>(
+			"SELECT id FROM core_objects WHERE kind='reference_document' ORDER BY id",
+		)
+		.fetch_all(runtime.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+	let original = objects().await;
+	assert_eq!(original.len(), 1);
+	let mut other = input.clone();
+	other["entry"]["name"]["en"] = json!("Other image agent");
+	other["documents"][0]["name"] = json!("other.png");
+	let registered = personal(&execution.subject, Uuid::new_v4(), other).await;
+	assert_eq!(registered.0, 200, "{registered:?}");
+	let siblings = objects().await;
+	assert_eq!(siblings.len(), 2);
+	let orphan = siblings.into_iter().find(|id| *id != original[0]).unwrap();
+	sqlx::query("DELETE FROM agent_knowledge_extractions WHERE object_id=$1")
+		.bind(orphan)
+		.execute(runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let sweep = tokio::spawn(aidash_server::capabilities::reclamation::run(
+		runtime.store.clone(),
+		stopping,
+	));
+	tokio::time::timeout(std::time::Duration::from_secs(20), async {
+		while objects().await.contains(&orphan) {
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.expect("collection must remove the unnamed image original");
+	stop.send(true).unwrap();
+	sweep.await.unwrap().unwrap();
+	assert_eq!(objects().await, original);
 	let calls = count.load(Ordering::SeqCst);
 	server.abort();
 	assert_replay(&first, personal(&execution.subject, key, input).await);

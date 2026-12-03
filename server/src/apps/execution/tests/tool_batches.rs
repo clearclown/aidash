@@ -246,6 +246,7 @@ async fn scripted_model(
 /// A Node whose research Agent binds the core file Tools, served by the
 /// scripted local model.
 struct Batching {
+	files: Vec<Value>,
 	_runtime: RuntimeFixture,
 	_provider: TestServerGuard,
 	f: Federation,
@@ -257,14 +258,20 @@ struct Batching {
 	root: tempfile::TempDir,
 	responses: Arc<Mutex<VecDeque<Value>>>,
 	requests: Arc<Mutex<Vec<Value>>>,
-	/// The research version `delegate` admits; [`Batching::with_files`] moves it.
-	agent_version: Mutex<String>,
 }
 
 const AGENT_VERSION: &str = "1.0.1";
 
 impl Batching {
 	async fn new(runtime: RuntimeFixture, model: ScriptedModel, slots: usize) -> Self {
+		Self::with_files(runtime, model, slots, &[]).await
+	}
+	async fn with_files(
+		runtime: RuntimeFixture,
+		model: ScriptedModel,
+		slots: usize,
+		texts: &[String],
+	) -> Self {
 		let ScriptedModel {
 			server: provider,
 			responses,
@@ -298,6 +305,38 @@ impl Batching {
 			.unwrap();
 		agent.version = AGENT_VERSION.into();
 		agent.binding_normalization = None;
+		let mut files = Vec::new();
+		let mut references = Vec::new();
+		for (index, text) in texts.iter().enumerate() {
+			let name = format!("note-{index}.txt");
+			let (status, added) =
+				common::tus_reference(&app, &token, &name, "text/plain", text.as_bytes()).await;
+			assert_eq!(status, 200, "{added}");
+			// Bind only what extraction has finished: the Run reads the
+			// Reference set as soon as it is delegated, so an original that is
+			// still extracting would refuse the first file call.
+			let reference = added["reference"]["reference_id"].as_str().unwrap();
+			let path = format!("/api/references/{reference}");
+			let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+			loop {
+				let (_, ready) = common::get(&app, &token, &path).await;
+				if ready["state"] == "ready" && ready["extraction_state"] == "ready" {
+					break;
+				}
+				assert!(tokio::time::Instant::now() < deadline, "{ready}");
+				tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+			}
+			files.push(added["reference"]["original"].clone());
+			references.push(added["attachment"].clone());
+		}
+		if !references.is_empty() {
+			let source = json!({"id":"batch-files","version":"1.0.0","kind":"source","name":{"en":"Batch files"},"description":{"en":"Immutable inputs"},"schema":{},"config":{"schema_version":1,"source":{"adapter":"reference_attachments","references":references}}});
+			let (status, body) = common::post(&app, &token, "/api/registry", source).await;
+			assert_eq!(status, 200, "{body}");
+			let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"batch-files","version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
+			assert_eq!(status, 200, "{body}");
+			agent.config["bindings"].as_array_mut().unwrap().push(json!({"kind":"source","target":{"registry_deployment":f.config.deployment,"id":"batch-files","version":"1.0.0"},"narrow":{}}));
+		}
 		let (status, body) = common::post(&app, &token, "/api/registry", json!(agent)).await;
 		assert_eq!(status, 200, "{body}");
 		let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":AGENT_VERSION},"expected_revision":0,"enabled":true}))
@@ -310,6 +349,7 @@ impl Batching {
 		)] = json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 		common::replace_policy(&f.store, "acme", policy.clone()).await;
 		Self {
+			files,
 			_runtime: runtime,
 			_provider: provider,
 			f,
@@ -321,7 +361,6 @@ impl Batching {
 			root,
 			responses,
 			requests,
-			agent_version: Mutex::new(AGENT_VERSION.into()),
 		}
 	}
 	async fn close(self) {
@@ -334,7 +373,7 @@ impl Batching {
 			&self.app,
 			&self.token,
 			&format!("/api/tasks/{task}/delegate"),
-			json!({"node_id":self.f.config.deployment,"agent":{"id":"research","version":*self.agent_version.lock().unwrap()}}),
+			json!({"node_id":self.f.config.deployment,"agent":{"id":"research","version":AGENT_VERSION}}),
 		)
 		.await;
 		assert_eq!(status, 200, "{body}");
@@ -366,97 +405,6 @@ impl Batching {
 		.await;
 		assert_eq!(status, 200, "{task}");
 		serde_json::from_value(task["id"].clone()).unwrap()
-	}
-	/// Attach text files to a new research version as a Reference set (#719),
-	/// the file source a Run reads without an Execution Pod since the Working
-	/// Area was removed (#1176). Later [`Self::delegate`] calls admit it.
-	async fn with_files(&self, version: &str, files: &[(&str, &str)]) {
-		let mut references = vec![];
-		for (path, text) in files {
-			let upload = common::tus_upload_in_parts(
-				&self.app,
-				&self.token,
-				path.rsplit('/').next().unwrap(),
-				"text/plain",
-				text.as_bytes(),
-				usize::MAX,
-			)
-			.await;
-			let added = loop {
-				let response = self
-					.app
-					.api_http
-					.request(http::Method::POST, "/api/references")
-					.header("Authorization", format!("Bearer {}", self.token))
-					.json(&json!({"upload_id": upload, "path": path}))
-					.send()
-					.await
-					.unwrap();
-				// A refused rate answers in plain text; wait and send again.
-				if response.status_code() == 429 {
-					tokio::time::sleep(Duration::from_millis(200)).await;
-					continue;
-				}
-				let body: Value = serde_json::from_slice(response.body()).unwrap();
-				assert_eq!(response.status_code(), 200, "{body}");
-				break body;
-			};
-			references.push(added["attachment"].clone());
-		}
-		let source = format!("batch-files-{}", version.replace('.', "-"));
-		let node = aidash_domain::nodes::NodeName::derived("acme");
-		let (status, body) = common::post(&self.app, &self.token, "/api/registry", json!({"id":source,"version":"1.0.0","kind":"source","name":{"en":source},"description":{"en":"Batch files"},"schema":{},"config":{"schema_version":1,"source":{"adapter":"reference_attachments","references":references}}})).await;
-		assert_eq!(status, 200, "{body}");
-		let (status, body) = common::post(&self.app, &self.token, "/api/authorization/acme/catalog", json!({"node":node,"entry":{"id":source,"version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
-		assert_eq!(status, 200, "{body}");
-		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-		let mut agent = self
-			.f
-			.registry
-			.get(&tenant, "research", AGENT_VERSION)
-			.await
-			.unwrap();
-		agent.version = version.into();
-		agent.binding_normalization = None;
-		agent.config["bindings"].as_array_mut().unwrap().push(json!({"kind":"source","target":{"registry_deployment":self.f.config.deployment,"id":source,"version":"1.0.0"},"narrow":{}}));
-		let (status, body) =
-			common::post(&self.app, &self.token, "/api/registry", json!(agent)).await;
-		assert_eq!(status, 200, "{body}");
-		let (status, body) = common::post(&self.app, &self.token, "/api/authorization/acme/catalog", json!({"node":node,"entry":{"id":"research","version":version},"expected_revision":0,"enabled":true})).await;
-		assert_eq!(status, 200, "{body}");
-		let snapshot = aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.snapshot("acme")
-		.await
-		.unwrap();
-		let mut policy = serde_json::to_value(&snapshot.bundle).unwrap();
-		policy["subjects"][aidash_server::domain::qualified_agent(
-			&aidash_domain::nodes::NodeAddress::derived(self.f.config.deployment.as_str(), "acme"),
-			"research",
-			version,
-		)] = json!({"kind":"agent", "node": node});
-		common::replace_policy(&self.f.store, "acme", policy).await;
-		*self.agent_version.lock().unwrap() = version.into();
-	}
-	/// The Reference file the Run sees at `path` (mounted under `references/`).
-	async fn file(&self, run: &Run, path: &str) -> Value {
-		let (status, found) = common::post(
-			&self.app,
-			&self.token,
-			&format!("/api/executions/{}/files/search", run.id),
-			json!({"query":"","mode":"path","scope":"references"}),
-		)
-		.await;
-		assert_eq!(status, 200, "{found}");
-		let path = format!("references/{path}");
-		found["matches"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.find(|item| item["path"] == path)
-			.unwrap_or_else(|| panic!("{path} is not mounted: {found}"))
-			.clone()
 	}
 	fn script(&self, calls: &[(&str, &str, Value)]) {
 		let tool_calls = calls
@@ -585,14 +533,12 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
 	// Arrange: a Node ceiling of two, one text file in the Reference set.
-	let b = Batching::new(runtime, scripted_model, 2).await;
-	b.with_files("1.0.2", &[("notes/東京.txt", &"東京の資料\n".repeat(4))])
-		.await;
+	let b = Batching::with_files(runtime, scripted_model, 2, &["東京の資料\n".repeat(4)]).await;
 	let run = b.delegate(b.task).await;
-	let file = b.file(&run, "notes/東京.txt").await;
-	// A search page may return the model's window / 8 (#1168 decision 9), whose
-	// worst-case escaping never fits a batch's budget, so the batch pairs a
-	// metadata read with a bounded text read.
+	let file = &b.files[0];
+	// A search page may return the model's window / 8, whose worst-case
+	// escaping never fits a batch's budget (#1168 decision 9), so this batch
+	// pairs a metadata read with a bounded text read.
 	b.script(&[
 		(
 			"provider-search",
@@ -709,10 +655,9 @@ async fn batched_reads_share_the_working_area_row(
 		QueryStatementBuilder as _,
 	};
 	// Arrange: a Run positioned at a two-read model response.
-	let b = Batching::new(runtime, scripted_model, 2).await;
-	b.with_files("1.0.2", &[("notes/a.txt", "東京\n")]).await;
+	let b = Batching::with_files(runtime, scripted_model, 2, &["東京\n".to_owned()]).await;
 	let run = b.delegate(b.task).await;
-	let file = b.file(&run, "notes/a.txt").await;
+	let file = &b.files[0];
 	b.script(&[
 		(
 			"provider-search",
@@ -788,7 +733,7 @@ fn batch_calls(run: &Run) -> (Vec<String>, Vec<Value>) {
 		.map(|index| format!("{}:7:{index}", run.id))
 		.collect();
 	let inputs = vec![
-		json!({"query":"東京","mode":"literal","scope":"working"}),
+		json!({"query":"東京","mode":"literal","scope":"references"}),
 		json!({"file_id":Uuid::new_v4(),"representation":"text"}),
 	];
 	(keys, inputs)
@@ -1108,16 +1053,15 @@ async fn tool_batch_latency_benchmark(
 ) {
 	const ITERATIONS: usize = 10;
 	const READS: usize = 4;
-	let b = Batching::new(runtime, scripted_model, 4).await;
-	let text = "東京の資料 with a few searchable words\n".repeat(16);
-	let paths: Vec<String> = (0..READS)
-		.map(|index| format!("bench/{index}.txt"))
+	let texts: Vec<_> = (0..READS)
+		.map(|index| {
+			format!(
+				"{index} {}",
+				"東京の資料 with a few searchable words\n".repeat(16)
+			)
+		})
 		.collect();
-	let files: Vec<(&str, &str)> = paths
-		.iter()
-		.map(|path| (path.as_str(), text.as_str()))
-		.collect();
-	b.with_files("1.0.2", &files).await;
+	let b = Batching::with_files(runtime, scripted_model, 4, &texts).await;
 	let first = b.delegate(b.task).await;
 	complete(&b.f, first.id).await;
 	let mut sequential = b.f.clone();
@@ -1130,12 +1074,8 @@ async fn tool_batch_latency_benchmark(
 			for iteration in 0..ITERATIONS {
 				let task = b.new_task().await;
 				let run = b.delegate(task).await;
-				let mut files = Vec::new();
-				for path in &paths {
-					files.push(b.file(&run, path).await);
-				}
 				let mut calls = Vec::new();
-				for (index, file) in files.iter().enumerate() {
+				for (index, file) in b.files.iter().enumerate() {
 					if writes && index == READS / 2 {
 						calls.push((
 							"write".to_owned(),
@@ -1303,13 +1243,17 @@ async fn offloaded_result_enqueues_while_the_next_worker_step_runs(
 				.build()
 				.unwrap()
 				.block_on(async move {
-					let b = Batching::new(runtime, scripted_model, 1).await;
+					let b = Batching::with_files(
+						runtime,
+						scripted_model,
+						1,
+						&["\u{0001}".repeat(7000)],
+					)
+					.await;
+					let run = b.delegate(b.task).await;
 					// JSON escaping makes this result exceed a quarter of the model window
 					// while remaining within the file tool's admitted byte limit.
-					b.with_files("1.0.2", &[("notes/large.txt", &"\u{0001}".repeat(7000))])
-						.await;
-					let run = b.delegate(b.task).await;
-					let file = b.file(&run, "notes/large.txt").await;
+					let file = &b.files[0];
 					b.script(&[(
 						"large-read",
 						"file_read",
@@ -1552,7 +1496,7 @@ async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
 					b.script(&[(
 						"before",
 						"file_search",
-						json!({"query":"absent","mode":"literal","scope":"working"}),
+						json!({"query":"absent","mode":"literal","scope":"references"}),
 					)]);
 					let worker = Harness {
 						federation: b.f.clone(),
@@ -1601,7 +1545,7 @@ async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
 					b.script(&[(
 						"after",
 						"file_search",
-						json!({"query":"absent","mode":"literal","scope":"working"}),
+						json!({"query":"absent","mode":"literal","scope":"references"}),
 					)]);
 					complete(&b.f, reader.id).await;
 
@@ -1771,7 +1715,7 @@ async fn narrowing_the_scope_stops_a_run_that_recalled_a_changed_foreign_fact(
 					b.script(&[(
 						"before",
 						"file_search",
-						json!({"query":"absent","mode":"literal","scope":"working"}),
+						json!({"query":"absent","mode":"literal","scope":"references"}),
 					)]);
 					let worker = Harness {
 						federation: b.f.clone(),
@@ -1808,7 +1752,7 @@ async fn narrowing_the_scope_stops_a_run_that_recalled_a_changed_foreign_fact(
 					b.script(&[(
 						"after",
 						"file_search",
-						json!({"query":"absent","mode":"literal","scope":"working"}),
+						json!({"query":"absent","mode":"literal","scope":"references"}),
 					)]);
 					for _ in 0..16 {
 						let phase =

@@ -1218,6 +1218,7 @@ pub type DatabaseFuture = Shared<BoxFuture<'static, Arc<ExecutionDatabase>>>;
 pub type RuntimeFuture = Shared<BoxFuture<'static, RuntimeFixture>>;
 
 pub struct ExecutionDatabase {
+	storage: tempfile::TempDir,
 	/// The server role's pool, which row-level security binds.
 	pub pool: sqlx::PgPool,
 	/// The server role's URL.
@@ -1322,6 +1323,7 @@ pub fn execution_database(
 			.await
 			.unwrap();
 		Arc::new(ExecutionDatabase {
+			storage: tempfile::tempdir().unwrap(),
 			pool,
 			url,
 			owner_url: logins.owner_url,
@@ -1345,7 +1347,7 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 		)
 		.unwrap();
 
-		let store = database
+		let mut store = database
 			.environment
 			.bounded_setup(
 				format!("open the Store on {}", database.schema),
@@ -1357,6 +1359,11 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 			.await
 			.unwrap()
 			.with_cache_salt(Some(fixture_cache_salt()));
+		// A digest lock protects one database. Independent databases using the
+		// same Tenant and digest must not publish or reclaim each other's bytes.
+		let mut profile = (*store.capabilities.0).clone();
+		profile.storage = database.storage.path().to_owned();
+		store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
 		// Fixtures permit their origins on the Store after startup.
 		let registry = Registry::new(database.pool.clone(), &store.deployment)
 			.unwrap()
