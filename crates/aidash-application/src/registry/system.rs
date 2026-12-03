@@ -261,7 +261,10 @@ pub fn legacy_file_entries(validation: &DefinitionValidation, node: &str) -> Res
 			entry.schema = spec.parameters.clone();
 		}
 		if operation == "file_search"
-			&& let Some(scopes) = entry.schema["properties"]["scope"]["enum"].as_array_mut()
+			&& let Some(scopes) = entry
+				.schema
+				.pointer_mut("/properties/scope/enum")
+				.and_then(serde_json::Value::as_array_mut)
 		{
 			scopes.retain(|scope| scope != "reference_documents");
 		}
