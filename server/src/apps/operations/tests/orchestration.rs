@@ -391,6 +391,17 @@ async fn e2e_knowledge_management_startup_rejects_invalid_deployment_settings(
 		"/settings/base.example.toml"
 	)))
 	.unwrap();
+	// The example leaves `core.secret_key` commented out, and startup refuses a
+	// missing key before it reads `[deployment]`.
+	settings
+		.get_mut("core")
+		.unwrap()
+		.as_table_mut()
+		.unwrap()
+		.insert(
+			"secret_key".into(),
+			toml::Value::String("deployment-validation-fixture-only".into()),
+		);
 	let deployment = settings
 		.get_mut("deployment")
 		.unwrap()
