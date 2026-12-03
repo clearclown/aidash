@@ -266,7 +266,7 @@ function rateLimitDelay(response: Response): number {
   if (header === null) return 1000;
   if (/^\d+$/.test(header)) {
     const seconds = Number(header);
-    return Number.isFinite(seconds) ? 1000 * seconds : 1000;
+    return Number.isFinite(seconds * 1000) ? 1000 * seconds : 1000;
   }
   const date = Date.parse(header);
   return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 1000;
@@ -277,9 +277,12 @@ async function dashboardRead(
   path: string,
   options: RequestInit,
 ): Promise<Response> {
-  const signal = options.signal
-    ? AbortSignal.any([lifetime.signal, options.signal])
-    : lifetime.signal;
+  const connection = lifetime.signal;
+  const request = options.signal;
+  const assertActive = () => {
+    if (connection.aborted || request?.aborted)
+      throw new DOMException("Aborted", "AbortError");
+  };
   const wait = async () => {
     while (readRetryAt > Date.now()) {
       // Spread requests from separate views that receive the same server deadline.
@@ -288,23 +291,33 @@ async function dashboardRead(
         60_000,
       );
       await new Promise<void>((resolve, reject) => {
-        signal.throwIfAborted();
+        assertActive();
+        const cleanup = () => {
+          connection.removeEventListener("abort", abort);
+          request?.removeEventListener("abort", abort);
+        };
         const abort = () => {
           clearTimeout(timer);
-          reject(signal.reason);
+          cleanup();
+          reject(new DOMException("Aborted", "AbortError"));
         };
         const timer = setTimeout(() => {
-          signal.removeEventListener("abort", abort);
+          cleanup();
           resolve();
         }, delay);
-        signal.addEventListener("abort", abort, { once: true });
+        connection.addEventListener("abort", abort, { once: true });
+        request?.addEventListener("abort", abort, { once: true });
       });
     }
-    signal.throwIfAborted();
   };
   for (let attempt = 0; ; attempt++) {
     await wait();
-    const response = await sessionFetch(path, { ...options, signal });
+    assertActive();
+    const response = await sessionFetch(path, options);
+    if (connection.aborted || request?.aborted) {
+      await response.body?.cancel();
+      assertActive();
+    }
     if (response.status !== 429) return response;
     readRetryAt = Math.max(readRetryAt, Date.now() + rateLimitDelay(response));
     if (attempt > 0) return response;
