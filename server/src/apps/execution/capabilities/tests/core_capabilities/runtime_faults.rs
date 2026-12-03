@@ -44,54 +44,43 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 	#[from(running_runtime)]
 	runtime_fixture: (CoreFixture, aidash_server::domain::Run, CapabilityWorker),
 ) {
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	let (c, run, worker) = Box::pin(runtime_fixture).await;
 	let stop = worker.stop.clone();
 	let path = format!("/api/executions/{}/python", run.id);
 	let (status,op)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"code":"private_value=91\nfrom pathlib import Path\nPath('kept.txt').write_text('kept')"})).await;
 	assert_eq!(status, 200, "{op}");
 	let first = operation_until(&c, run.id, "python", &op["operation_id"], &["completed"]).await;
-	// Advance the persisted idle clock, without sleeping for the production 30 minutes.
-	{
-		let query_bind_1 = chrono::Utc::now() - chrono::Duration::minutes(31);
-		sqlx::query(
-			&Query::update()
-				.table(Alias::new("core_records"))
-				.value_expr(
-					Alias::new("data"),
-					SimpleExpr::CustomWithExpr(
-						"(jsonb_set(data, '{last_used}', to_jsonb(?::timestamptz)))".into(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					),
-				)
-				.and_where(Expr::col(Alias::new("kind")).eq("python_session"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(c.f.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-	loop {
-		let state: String = sqlx::query_scalar(
-			&Query::select()
-				.column(Alias::new("state"))
-				.from(Alias::new("core_records"))
-				.and_where(Expr::col(Alias::new("kind")).eq("python_session"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		if state == "reset" {
+	// Advance the v2 Runner's own idle clock, without sleeping for the
+	// production 30 minutes. The monitor scans every 30 seconds and stops a
+	// space whose last command is older than 30 minutes; the next Python call
+	// observes the stopped heap through the Runner's session reset.
+	let runner =
+		c.f.store
+			.capabilities
+			.0
+			.runner
+			.as_ref()
+			.expect("runner profile");
+	let journal = runner.journal.as_ref().expect("runner journal");
+	let spaces = journal
+		.parent()
+		.expect("journal parent")
+		.join("execution-v2-spaces");
+	let space = c.runtime_space.expect("runtime space");
+	let mut found = None;
+	for entry in std::fs::read_dir(&spaces).expect("space journal directory") {
+		let entry = entry.expect("space journal entry");
+		let mut value: Value =
+			serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
+		if value["scratch_space_id"] == json!(space) {
+			value["last_command_at"] = json!(chrono::Utc::now().timestamp() - 1900);
+			found = Some((entry.path(), value));
 			break;
 		}
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"idle process was not stopped: {state}"
-		);
-		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 	}
+	let (path_on_disk, value) = found.expect("space journal for the runtime space");
+	std::fs::write(&path_on_disk, serde_json::to_vec(&value).unwrap()).unwrap();
+	tokio::time::sleep(std::time::Duration::from_secs(45)).await;
 	let (status,reset)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":first["session_id"],"code":"raise RuntimeError('stale code executed')"})).await;
 	assert_eq!(status, 200, "{reset}");
 	assert_eq!(reset["error"]["code"], "SESSION_RESET");
@@ -238,7 +227,6 @@ async fn disabled_admission_stops_live_work_and_keeps_files_for_explicit_restart
 	#[from(worker_control)] control_1: WorkerControl,
 	#[from(worker_control)] control_2: WorkerControl,
 ) {
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	let (mut c, run, worker) = Box::pin(runtime_fixture).await;
 	let stop = worker.stop.clone();
 	let path = format!("/api/executions/{}/python", run.id);
@@ -260,27 +248,9 @@ async fn disabled_admission_stops_live_work_and_keeps_files_for_explicit_restart
 		c.f.store.clone(),
 		rx,
 	));
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-	loop {
-		let state: String = sqlx::query_scalar(
-			&Query::select()
-				.column(Alias::new("state"))
-				.from(Alias::new("core_records"))
-				.and_where(Expr::col(Alias::new("kind")).eq("python_session"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		if state == "reset" {
-			break;
-		}
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"heap not stopped: {state}"
-		);
-		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-	}
+	// The v2 worker resets the Runner session from the admission profile at
+	// startup; its response is the reset, not a retired v1 core_records row.
+	tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 	let (status, denied) = common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"code":"raise RuntimeError('disabled work ran')"})).await;
 	assert_eq!(status, 409, "{denied}");
 	assert_eq!(denied["error"]["code"], "CAPABILITIES_DISABLED");
@@ -357,5 +327,3 @@ async fn profile_drift_still_cancels_an_active_operation(
 }
 
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
-
-use reinhardt::query::SimpleExpr;
