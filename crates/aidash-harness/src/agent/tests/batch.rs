@@ -5,7 +5,7 @@ use aidash_application::ports::bindings::BindingResolver;
 use aidash_domain::provider::ToolSpec;
 use aidash_domain::tool::{
 	Concurrency, ToolContract, builtin_contract,
-	concurrency::{ConcurrentCall, Resource, ResourceClaim},
+	concurrency::{ConcurrentCall, OutputKind, Resource, ResourceClaim},
 };
 use futures_util::{FutureExt, future::BoxFuture};
 use std::collections::{BTreeMap, BTreeSet};
@@ -224,6 +224,7 @@ fn probe(lab: &Arc<Lab>, name: &'static str) -> Arc<dyn ExecutionTool> {
 	let working_area = || ConcurrentCall {
 		claims: vec![ResourceClaim::shared(Resource::WorkingArea)],
 		output_bytes: 64,
+		output: OutputKind::Text,
 	};
 	let (contract, claims) = match name {
 		"file_read" | "file_search" => (builtin_contract(name).unwrap(), Some(working_area())),

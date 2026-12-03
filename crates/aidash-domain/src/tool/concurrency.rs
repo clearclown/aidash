@@ -71,12 +71,24 @@ impl ResourceClaim {
 	}
 }
 
+/// How the bounded result reaches the model: free text or a JSON value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputKind {
+	/// Free text; the planner reserves the worst JSON escaping of its bytes.
+	#[default]
+	Text,
+	/// A structured JSON value; its bytes are already the encoded result.
+	Json,
+}
+
 /// What trusted provider code derived for one call that may join a Tool Batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConcurrentCall {
 	pub claims: Vec<ResourceClaim>,
 	/// Upper bound on result content bytes, excluding the fixed result envelope.
 	pub output_bytes: usize,
+	/// Whether `output_bytes` is free text or an already encoded JSON value.
+	pub output: OutputKind,
 }
 impl ConcurrentCall {
 	pub fn conflicts(&self, other: &Self) -> bool {
@@ -151,6 +163,7 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 			Some(ConcurrentCall {
 				claims: vec![ResourceClaim::shared(Resource::WorkingArea)],
 				output_bytes,
+				output: OutputKind::Text,
 			})
 		}
 		"file_search" => {
@@ -158,6 +171,7 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 			Some(ConcurrentCall {
 				claims: vec![ResourceClaim::shared(Resource::WorkingArea)],
 				output_bytes: ceilings.search_bytes,
+				output: OutputKind::Json,
 			})
 		}
 		"skill_list" => {
@@ -166,6 +180,7 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 			Some(ConcurrentCall {
 				claims: vec![ResourceClaim::shared(Resource::PinnedSkills)],
 				output_bytes: entries * SKILL_METADATA_BYTES,
+				output: OutputKind::Json,
 			})
 		}
 		"skill_load" => {
@@ -181,6 +196,7 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 				output_bytes: SKILL_INSTRUCTION_BYTES
 					+ SKILL_METADATA_BYTES
 					+ SKILL_PACKAGE_FILES * SKILL_INVENTORY_ENTRY_BYTES,
+				output: OutputKind::Json,
 			})
 		}
 		_ => None,

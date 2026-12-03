@@ -536,16 +536,14 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 	let b = Batching::with_files(runtime, scripted_model, 2, &["東京の資料\n".repeat(4)]).await;
 	let run = b.delegate(b.task).await;
 	let file = &b.files[0];
-	// #1168 decision 9: a `file_search` page may return up to the model
-	// window / 8, and the batch planner must reserve that worst case, so a
-	// search is admitted alone and its read follows in the next step. This
-	// batch therefore pairs a metadata read with a bounded text read; that is
-	// the decided budget rule, not a regression.
+	// A search page is a JSON result bounded by the Node's search-page limit
+	// (#1168 decision 10), not free text: the planner charges its encoded
+	// bytes, so the page and the bounded read share one batch.
 	b.script(&[
 		(
 			"provider-search",
-			"file_read",
-			json!({"file_id":file["file_id"],"representation":"metadata"}),
+			"file_search",
+			json!({"query":"東京","mode":"literal","scope":"references"}),
 		),
 		(
 			"provider-read",
@@ -580,7 +578,7 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 			))
 			.collect::<Vec<_>>(),
 		vec![
-			(keys[0].as_str(), "file_read", "COMPLETED", true),
+			(keys[0].as_str(), "file_search", "COMPLETED", true),
 			(keys[1].as_str(), "file_read", "COMPLETED", true),
 		]
 	);
@@ -604,13 +602,13 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 			.map(|(id, name, _)| (id.as_str(), name.as_str()))
 			.collect::<Vec<_>>(),
 		vec![
-			("provider-search", "file_read"),
+			("provider-search", "file_search"),
 			("provider-read", "file_read")
 		]
 	);
 	let (_, _, search) = &observed[0];
 	let (_, _, read) = &observed[1];
-	assert_eq!(search["metadata"]["file_id"], file["file_id"], "{search}");
+	assert_eq!(search["matches"][0]["file_id"], file["file_id"], "{search}");
 	assert!(
 		read["content"].as_str().unwrap().starts_with("東京"),
 		"{read}"
@@ -656,16 +654,16 @@ async fn batched_reads_share_the_working_area_row(
 		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
 		QueryStatementBuilder as _,
 	};
-	// Arrange: a Run positioned at a two-read model response. Both reads are
-	// bounded by the batch budget; a `file_search` worst case is not.
+	// Arrange: a Run positioned at a search plus read response. The search page
+	// is JSON-bounded and the read is bounded, so both share one batch.
 	let b = Batching::with_files(runtime, scripted_model, 2, &["東京\n".to_owned()]).await;
 	let run = b.delegate(b.task).await;
 	let file = &b.files[0];
 	b.script(&[
 		(
 			"provider-search",
-			"file_read",
-			json!({"file_id":file["file_id"],"representation":"metadata"}),
+			"file_search",
+			json!({"query":"東京","mode":"literal","scope":"references"}),
 		),
 		(
 			"provider-read",
