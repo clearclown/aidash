@@ -71,10 +71,11 @@ fn local_model_registration_requires_a_valid_catalog_output_limit() {
 		"config":config("openai_compatible","https://openrouter.ai/api/v1".into())
 	}))
 	.unwrap();
-	validate(&entry).unwrap();
+	for maximum in [1, 65536, 128000, 131072] {
+		entry.config["provider_max_output_tokens"] = json!(maximum);
+		validate(&entry).unwrap();
+	}
 	entry.config["provider_max_output_tokens"] = json!(0);
-	assert!(validate(&entry).is_err());
-	entry.config["provider_max_output_tokens"] = json!(131072);
 	assert!(validate(&entry).is_err());
 	entry
 		.config

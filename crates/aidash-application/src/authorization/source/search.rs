@@ -172,12 +172,6 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 					},
 				)
 				.await?;
-				if embedding
-					.tokens
-					.is_some_and(|n| n > (input.query.len() + 1024) as u64)
-				{
-					return Err(Error::RemoteSemantic(Failure::ProviderContract));
-				}
 				access.finish_search(prepared, &embedding.vector).await?
 			};
 			let mut receipt = Receipt {
