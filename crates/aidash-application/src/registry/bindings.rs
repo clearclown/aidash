@@ -679,79 +679,6 @@ pub async fn resolve_with_model(
 		}
 	}
 	validate_bundle_graph(&definitions)?;
-	for (identity, definition) in &definitions {
-		if definition.kind == "cluster" {
-			let cluster: aidash_domain::registry::ClusterConfig =
-				serde_json::from_value(definition.config.clone())?;
-			let coordinator = QualifiedRef {
-				registry_deployment: identity.registry_deployment.clone(),
-				id: cluster.coordinator.id,
-				version: cluster.coordinator.version,
-			};
-			let entry = &definitions[&coordinator];
-			let configured: AgentBindings = serde_json::from_value(entry.config.clone())?;
-			let mut pending = configured
-				.normalize(&coordinator.registry_deployment)?
-				.into_iter()
-				.map(|n| n.binding)
-				.collect::<Vec<_>>();
-			let mut operations = BTreeSet::new();
-			let mut seen = BTreeSet::new();
-			while let Some(binding) = pending.pop() {
-				if !seen.insert(binding.target.clone()) {
-					continue;
-				}
-				let entry = &definitions[&binding.target];
-				match binding.kind {
-					BindingKind::Bundle => {
-						let bundle: BundleConfig = serde_json::from_value(entry.config.clone())?;
-						bundle.validate()?;
-						if binding
-							.members
-							.iter()
-							.any(|id| !bundle.members.iter().any(|member| &member.id == id))
-						{
-							return Err(Error::Invalid(
-								"bundle member selection names an undeclared operation".into(),
-							));
-						}
-						for member in bundle.members.into_iter().filter(|r| {
-							binding.members.is_empty() || binding.members.contains(&r.id)
-						}) {
-							let kind = if definitions[&member].kind == "bundle" {
-								BindingKind::Bundle
-							} else {
-								BindingKind::Tool
-							};
-							pending.push(Binding {
-								kind,
-								target: member,
-								alias: None,
-								narrow: Default::default(),
-								members: vec![],
-								exposure: None,
-							});
-						}
-					}
-					BindingKind::Tool => {
-						let descriptor: ToolDescriptor =
-							serde_json::from_value(entry.config.clone())?;
-						providers.contract(&descriptor, &binding.target)?;
-						operations.insert(descriptor.operation);
-					}
-					_ => {}
-				}
-			}
-			if COORDINATOR_TOOLS
-				.iter()
-				.any(|operation| !operations.contains(*operation))
-			{
-				return Err(Error::Invalid(
-					"cluster coordinator lacks required coordination operations".into(),
-				));
-			}
-		}
-	}
 	let definitions = definitions
 		.into_iter()
 		.map(|(identity, definition)| ResolvedDefinition::new(identity, definition))
@@ -828,7 +755,6 @@ pub fn component_action(kind: &str) -> &'static str {
 		"model" => "model.infer",
 		"tool" => "tool.invoke",
 		"skill" => "skill.use",
-		"cluster" => "cluster.execute",
 		"memory" | "source" => "registry.read",
 		_ => "registry.read",
 	}

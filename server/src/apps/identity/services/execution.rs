@@ -1,5 +1,8 @@
 #[path = "execution/conductor.rs"]
 pub(crate) mod conductor;
+#[doc(hidden)]
+#[path = "execution/testing.rs"]
+pub mod testing;
 use super::{access::Access, catalog, identity::SubjectIdentity};
 use crate::apps::identity::repositories::execution::Grant;
 use crate::{
@@ -470,13 +473,12 @@ mod image_search_tests {
 }
 
 impl WorkerAuthority {
-	pub(crate) async fn conductor_references(
+	pub(crate) async fn conductor_context(
 		&self,
 		thread: Uuid,
-	) -> Result<Vec<aidash_domain::threads::references::Reference>> {
+	) -> Result<crate::apps::workspaces::repositories::conducted::RequestContext> {
 		let mut access = self.access.write().await;
-		crate::apps::workspaces::repositories::conducted::request_references(&mut access, thread)
-			.await
+		crate::apps::workspaces::repositories::conducted::request_context(&mut access, thread).await
 	}
 	pub(crate) async fn subnode_coordination(
 		&self,
@@ -2068,15 +2070,6 @@ impl WorkerAuthority {
 				f.store.provider_credentials.is_some(),
 			)
 			.await?;
-			if snapshot
-				.definitions
-				.iter()
-				.any(|definition| definition.definition.kind == "cluster")
-			{
-				return Err(Error::Refused(
-					"Subnode members cannot bind a Cluster".into(),
-				));
-			}
 			if !snapshot.agent_plugins.is_empty() {
 				return Err(Error::Refused(
 					"Agent Plugin tools cannot be constrained by a Subnode allowance".into(),
@@ -2194,15 +2187,6 @@ impl WorkerAuthority {
 				f.store.provider_credentials.is_some(),
 			)
 			.await?;
-			if snapshot
-				.definitions
-				.iter()
-				.any(|definition| definition.definition.kind == "cluster")
-			{
-				return Err(Error::Refused(
-					"Subnode members cannot bind a Cluster".into(),
-				));
-			}
 			if !snapshot.agent_plugins.is_empty() {
 				return Err(Error::Refused(
 					"Agent Plugin tools cannot be constrained by a Subnode allowance".into(),

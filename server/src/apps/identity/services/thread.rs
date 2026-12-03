@@ -667,8 +667,9 @@ impl Threads {
 	) -> Result<Vec<aidash_domain::threads::references::Reference>> {
 		let mut access = Access::begin(&self.store, &self.identity).await?;
 		let result =
-			crate::apps::workspaces::repositories::conducted::request_references(&mut access, id)
-				.await;
+			crate::apps::workspaces::repositories::conducted::request_context(&mut access, id)
+				.await
+				.map(|context| context.references);
 		access.finish(result).await
 	}
 }

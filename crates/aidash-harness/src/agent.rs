@@ -3620,13 +3620,14 @@ connection: None,
 					return Ok(());
 				}
 				if let FrameworkResult::Wait(seconds) = framework && !resumed_operation {
-					let seconds = if output["team_wait"] == true && (call.name=="work_handoff" || aidash_domain::topology::team::TOOLS.contains(&call.name.as_str())) {
+					let handoff = run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(), "work_handoff" | "goal_propose");
+					let seconds = if output["team_wait"] == true && (handoff || aidash_domain::topology::team::TOOLS.contains(&call.name.as_str())) {
                         run.recovery.team_wait = true;
-                        if call.name == "work_handoff" {
+                        if handoff {
                             run.recovery.team_tasks = serde_json::from_value(output["team_tasks"].clone())?;
                         }
                         3600
-                    } else if run.agent_id == aidash_domain::tool::conductor::ID && call.name == "work_handoff" {
+                    } else if handoff {
 						run.recovery.handoff_task = Some(serde_json::from_value(output["task_id"].clone())?);
 						3600
 					} else if call.arguments.get("seconds").is_none() {
@@ -3877,7 +3878,7 @@ connection: None,
                         }
 						if let Some(child) = run.recovery.handoff_task {
 							let latest = events.last().map_or(cursor, |e| e.generation);
-							events.retain(|event| event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
+							events.retain(|event| event.duty_event.is_some() || event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
 							let person_input = inputs.iter().any(|msg| msg.seq > observed && msg.wakes_team());
 							if !person_input && events.is_empty() {
 								if let ResumeState::ToolCall(state) = &mut resume {
@@ -3888,7 +3889,7 @@ connection: None,
 								store.save_run(run,token,"execution.waiting_for_handoff").await?;
 								return Ok(());
 							}
-							if !events.is_empty() {
+							if events.iter().any(|event| event.task_id == child && event.duty_event.is_none()) {
 								returned = home.handoff_answer(child).await?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
 							}
 							run.recovery.handoff_task = None;
@@ -3947,6 +3948,10 @@ connection: None,
 							// Tasks nobody will run, so the model can hand them over or let them go.
 							if !unassigned_tasks.is_empty() { result["unassigned_tasks"] = json!(unassigned_tasks); }
 							state.wait_result = Some(result);
+						} else if matches!(resume, ResumeState::Ready(_)) && !changes.is_empty() {
+							run.context.push(ContextEvent::Evidence {
+								items: vec![aidash_domain::context::EvidenceItem::new("thread_events", None, false, json!(changes))],
+							});
 						}
 						run.recovery.home_poll.observe(true);
 						resume.into_state()

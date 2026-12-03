@@ -3,6 +3,7 @@ pub const ID: &str = "aidash.conductor";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const TOOLS: &[&str] = &[
 	"goal_propose",
+	"topology_search",
 	"topology_check",
 	"topology_apply",
 	"work_handoff",

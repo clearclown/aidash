@@ -89,20 +89,20 @@ impl ExecutionStore for RunStore {
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
+		let task_events = match run.recovery.handoff_task {
+			Some(task) => format!("thread_task:{task}:%"),
+			None => "thread_task:%".to_owned(),
+		};
+		let reasons = reinhardt::query::Condition::any()
+			.add(Expr::col("reason").like(task_events))
+			.add(Expr::col("reason").like("duty_event:%"));
 		let mut query = Query::select();
 		query
 			.columns([Alias::new("generation"), Alias::new("reason")])
 			.from(Alias::new("run_activations"))
 			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 			.and_where(Expr::col("generation").gt(Expr::value(after)))
-			.cond_where(
-				reinhardt::query::Condition::any()
-					.add(Expr::col("reason").like("thread_task:%"))
-					.add(Expr::col("reason").like("duty_event:%")),
-			);
-		if let Some(task) = run.recovery.handoff_task {
-			query.and_where(Expr::col("reason").like(format!("thread_task:{task}:%")));
-		}
+			.cond_where(reasons.clone());
 		let (sql, values) = query
 			.order_by(Alias::new("generation"), Order::Desc)
 			.limit(THREAD_EVENT_WINDOW)
@@ -189,11 +189,7 @@ impl ExecutionStore for RunStore {
 				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 				.and_where(Expr::col("generation").gt(Expr::value(after)))
 				.and_where(Expr::col("generation").lt(Expr::value(oldest.generation)))
-				.cond_where(
-					reinhardt::query::Condition::any()
-						.add(Expr::col("reason").like("thread_task:%"))
-						.add(Expr::col("reason").like("duty_event:%")),
-				)
+				.cond_where(reasons)
 				.build(PostgresQueryBuilder);
 			let row = tx
 				.fetch_one(&sql, convert_values(values))
@@ -705,9 +701,12 @@ impl ExecutionHome for NativeHome {
 				.authority
 				.as_ref()
 				.ok_or(aidash_application::Error::Forbidden)?;
-			let refs = authority.conductor_references(task.thread_id).await?;
-			if !refs.is_empty() {
-				task.requirements["referenced_threads"] = serde_json::to_value(refs)?;
+			let context = authority.conductor_context(task.thread_id).await?;
+			if !context.references.is_empty() {
+				task.requirements["referenced_threads"] = serde_json::to_value(context.references)?;
+			}
+			if let Some(choice) = context.saved_topology {
+				task.requirements["saved_topology"] = choice;
 			}
 		}
 		Ok(task)

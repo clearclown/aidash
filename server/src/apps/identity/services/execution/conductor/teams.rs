@@ -539,6 +539,35 @@ async fn park(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
 	Ok(())
 }
 
+/// A Router or Watcher has exactly one script invocation. The Duty's business
+/// event reaches all Entry Points after the Router decides to start work.
+pub(super) async fn start_script(
+	access: &mut Access,
+	f: &Federation,
+	state: &Saved,
+	run: &Run,
+	description: &str,
+	key: &str,
+) -> Result<Value> {
+	let entry = state
+		.document
+		.entry_points
+		.first()
+		.ok_or(Error::Forbidden)?;
+	let task = state
+		.runtime
+		.members
+		.get(entry)
+		.ok_or(Error::Forbidden)?
+		.task;
+	let notice = Notice {
+		recipient: Some(entry.clone()),
+		messages: vec![description.to_owned()],
+	};
+	deliver(access, f, state, run, key, vec![notice], true).await?;
+	Ok(json!({"task_id":task,"wait_seconds":3600}))
+}
+
 async fn deliver(
 	access: &mut Access,
 	f: &Federation,

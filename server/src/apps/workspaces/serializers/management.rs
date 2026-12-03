@@ -27,6 +27,9 @@ pub(crate) struct ThreadInput {
 	pub(crate) goal: Option<String>,
 	#[serde(default)]
 	pub(crate) target: Option<EntityRef>,
+	/// Approved Registry Topology to apply when the Conductor settles the Goal.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) saved_topology: Option<EntityRef>,
 	#[serde(default)]
 	pub(crate) target_kind: Option<aidash_domain::threads::ThreadTargetKind>,
 	/// The Node the Thread belongs to. The Tenant's default Node when absent.
@@ -66,4 +69,12 @@ pub struct ThreadSnapshotQuery {
 #[serde(deny_unknown_fields)]
 pub struct ThreadVisibility {
 	pub node_readable: bool,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SaveTopology {
+	pub revision: i64,
+	pub name: String,
+	pub description: String,
 }

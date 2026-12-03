@@ -223,6 +223,17 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.request::<_, ThreadInput>(document, views::management::thread_create)?;
+	contracts.path(document, views::management::save_topology, &["Uuid"])?;
+	contracts.request::<_, super::management::SaveTopology>(
+		document,
+		views::management::save_topology,
+	)?;
+	contracts.response::<_, crate::apps::registry::serializers::contracts::RegistryCreateResult>(
+		document,
+		views::management::save_topology,
+		200,
+		"application/json",
+	)?;
 	use super::super::repositories::{
 		topology_history::{HistoryPage, HistoryQuery},
 		topology_requests::{EditRequest, PostedRequest},

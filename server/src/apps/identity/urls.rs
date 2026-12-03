@@ -143,6 +143,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(super::views::execution_settings::conductor_update)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(super::views::execution_settings::configurator_thread)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(super::views::execution_settings::update)
 			.with_route_middleware(AccessBoundary::authenticated())
 			.endpoint(super::views::standing_instructions::tenant)

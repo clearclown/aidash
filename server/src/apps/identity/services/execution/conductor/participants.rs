@@ -37,10 +37,14 @@ async fn reader(access: &mut Access, f: &Federation, thread: Uuid, person: &str)
 	}
 }
 
+/// The Federation and Run a document is being applied under. A saved
+/// Topology is checked with none, so the checks that need a live Thread (who
+/// can read it, which Nodes consent) wait for the moment it is applied.
+pub(super) type Live<'a> = Option<(&'a Federation, &'a aidash_domain::Run)>;
+
 pub(super) async fn check(
 	access: &mut Access,
-	f: &Federation,
-	run: &aidash_domain::Run,
+	live: Live<'_>,
 	p: &Participant,
 	i: usize,
 	violations: &mut Vec<Violation>,
@@ -69,18 +73,20 @@ pub(super) async fn check(
 					"People receive questions and approvals under their own authority.",
 				);
 			}
-			if !run.is_local(f.config.deployment.as_str()) {
-				issue(
-					"person",
-					"node_question_recipient",
-					"The receiving Conductor asks the Participant who handed it the work.",
-				);
-			} else if !reader(access, f, run.thread_id, person).await? {
-				issue(
-					"person",
-					"person_unavailable",
-					"Choose a person who can already read this Thread.",
-				);
+			if let Some((f, run)) = live {
+				if !run.is_local(f.config.deployment.as_str()) {
+					issue(
+						"person",
+						"node_question_recipient",
+						"The receiving Conductor asks the Participant who handed it the work.",
+					);
+				} else if !reader(access, f, run.thread_id, person).await? {
+					issue(
+						"person",
+						"person_unavailable",
+						"Choose a person who can already read this Thread.",
+					);
+				}
 			}
 		}
 		Participant::Draft { draft, model, .. } => {
@@ -154,18 +160,23 @@ pub(super) async fn check(
 			"receiving_authority",
 			"The receiving Node chooses its own model, tools and Secrets.",
 		),
-		Participant::Node { node, .. } => match NodeAddress::parse(node) {
-			Ok(address) if address == f.config.deployment.node(run.node.clone()) => issue(
-				"node",
-				"node_cycle",
-				"Work cannot return to a Node it has passed through.",
-			),
-			Err(_) => issue(
+		Participant::Node { node, .. } => match (NodeAddress::parse(node), live) {
+			(Err(_), _) => issue(
 				"node",
 				"invalid_node",
 				"Name the receiving Node by its full Node address.",
 			),
-			Ok(target) => {
+			(Ok(_), None) => {}
+			(Ok(address), Some((f, run)))
+				if address == f.config.deployment.node(run.node.clone()) =>
+			{
+				issue(
+					"node",
+					"node_cycle",
+					"Work cannot return to a Node it has passed through.",
+				)
+			}
+			(Ok(target), Some((f, run))) => {
 				let prior = super::nodes::arrival(access, run.thread_id).await?;
 				if prior.is_some_and(|r| r.path.contains(&target)) {
 					issue(

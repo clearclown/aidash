@@ -11,6 +11,13 @@ use std::{
 };
 use uuid::Uuid;
 
+enum Start {
+	Design,
+	Configurator,
+	Requester(Value),
+	Conductor(Value),
+}
+
 struct Scenario {
 	runtime: Federation,
 	app: common::TestApplication,
@@ -49,6 +56,15 @@ impl Scenario {
 		fixture: &common::ApplicationFixture,
 		tenant_default: bool,
 		script: Vec<Value>,
+	) -> Self {
+		Self::start(fixture, tenant_default, script, Start::Design).await
+	}
+
+	async fn start(
+		fixture: &common::ApplicationFixture,
+		tenant_default: bool,
+		script: Vec<Value>,
+		topology: Start,
 	) -> Self {
 		let (runtime, _, _) = fixture.runtime.parts();
 		Self::open_on(
@@ -114,7 +130,52 @@ impl Scenario {
 		} else {
 			start["task_model"] = model;
 		}
-		let (status, opened) = common::post(&app, &token, "/api/threads", start).await;
+		if let Start::Requester(doc) | Start::Conductor(doc) = &topology {
+			let picked = matches!(topology, Start::Requester(_));
+			let reference = json!({"id":"report-team","version":"1.0.0"});
+			let entry = json!({"id":"report-team","version":"1.0.0","kind":"topology","name":{"en":"Review"},
+				"description":{"en":"Check a report"},"config":doc});
+			let (status, registered) = common::post(&app, &token, "/api/registry", entry).await;
+			assert_eq!(status, 200, "{registered}");
+			start["saved_topology"] = reference.clone();
+			let (status, denied) = common::post(&app, &token, "/api/threads", start.clone()).await;
+			assert_eq!(status, 403, "{denied}");
+			let (status, approved) = common::post(&app,&token,"/api/authorization/acme/catalog/approvals",
+				json!({"node":node.node,"approvals":[{"entry":reference,"expected_revision":0,"enabled":true}]})).await;
+			assert_eq!(status, 200, "{approved}");
+			let (status, found) =
+				common::get(&app, &token, "/api/registry?kind=topology&query=standard").await;
+			assert_eq!(status, 200, "{found}");
+			assert_eq!(found[0]["id"], "report-team");
+			if !picked {
+				start.as_object_mut().unwrap().remove("saved_topology");
+			}
+		}
+		let (status, opened) = if matches!(topology, Start::Configurator) {
+			let admin = common::BrowserMapping::new(&runtime, "acme", "alice").await;
+			let reference = json!({"id":"settings-model","version":"1.0.0"});
+			let entry = json!({"id":reference["id"],"version":reference["version"],"kind":"model",
+				"name":{"en":"Settings model"},"description":{"en":"Model for the Configurator"},
+				"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{}/v1",provider.url),
+					"context_window":262144,"max_output_tokens":4096,"modalities":["text"],"cost":{}}});
+			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+			runtime
+				.registry
+				.register(&tenant, serde_json::from_value(entry).unwrap())
+				.await
+				.unwrap();
+			let (status, result) = admin.send("POST","/api/authorization/acme/catalog/approvals",
+				json!({"node":node.node,"approvals":[{"entry":reference,"expected_revision":0,"enabled":true}]})).await;
+			assert_eq!(status, 200, "{result}");
+			start["task_model"] = json!({"model":reference});
+			start["request"] = json!("Show the settings for this Tenant.");
+			let path = "/api/tenants/acme/configurator/threads";
+			let (status, denied) = common::post(&app, &token, path, start.clone()).await;
+			assert_eq!(status, 403, "{denied}");
+			admin.send("POST", path, start).await
+		} else {
+			common::post(&app, &token, "/api/threads", start).await
+		};
 		assert_eq!(status, 200, "{opened}");
 		assert_eq!(
 			opened["delegation"]["agent_id"],
@@ -1294,6 +1355,218 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 	let (status, answer) = common::post(&scenario.app, token, &path, json!({"answer":"Yes"})).await;
 	assert_eq!(status, 200, "{answer}");
 	assert_eq!(answer["answered_by"], "bob");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_saved_parallel_team_receives_the_same_request_and_goal_at_both_entry_points(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut doc = document(&[]);
+	let mut second = doc["participants"][0].clone();
+	second["id"] = json!("reviewer");
+	doc["participants"].as_array_mut().unwrap().push(second);
+	doc["shape"] = json!({"parallel":[{"one":"worker","why":"independent review"},{"one":"reviewer","why":"independent review"}],"why":"Check in parallel"});
+	doc["entry_points"] = json!(["worker", "reviewer"]);
+	doc["exit_points"] = doc["entry_points"].clone();
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![call(
+			"goal_propose",
+			json!({"goal":"Identify every inconsistency."}),
+		)],
+		Start::Requester(doc),
+	)
+	.await;
+	let waiting = scenario.advance_until(|run| run.recovery.team_wait).await;
+	assert_eq!(scenario.attempts().await, 1);
+	assert_eq!(waiting.recovery.team_tasks.len(), 2);
+	let members = scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+	let mut copies = Vec::new();
+	for id in &waiting.recovery.team_tasks {
+		let member = members.iter().find(|run| run.task_id == *id).unwrap();
+		let inputs = scenario
+			.runtime
+			.store
+			.run_inputs(&TEST_FIXTURE, member.id)
+			.await
+			.unwrap();
+		let handoffs: Vec<_> = inputs
+			.iter()
+			.filter(|input| input.idempotency_key.starts_with("team-notice:"))
+			.collect();
+		assert_eq!(handoffs.len(), 1);
+		copies.push(handoffs[0].content.clone());
+	}
+	assert_eq!(copies[0], copies[1]);
+	assert!(copies[0].contains("Check the report."));
+	assert!(copies[0].contains("Identify every inconsistency."));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let doc = document(&[]);
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![call(
+			"goal_propose",
+			json!({"goal":"Identify every inconsistency."}),
+		)],
+		Start::Requester(doc.clone()),
+	)
+	.await;
+	assert!(scenario.card().await["topology"].is_null());
+	let run = scenario
+		.advance_until(|r| r.recovery.handoff_task.is_some())
+		.await;
+	let card = scenario.card().await;
+	assert_eq!(
+		card["participants"][0]["current_work"]["id"],
+		json!(run.recovery.handoff_task.unwrap())
+	);
+	assert_eq!(scenario.attempts().await, 1);
+	assert!(
+		scenario.requests.lock().unwrap()[0]["messages"]
+			.to_string()
+			.contains("report-team")
+	);
+
+	assert_eq!(card["topology"]["document"]["shape"], doc["shape"]);
+	let (status, draft) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/topology/drafts", scenario.thread),
+		json!({"revision":1,"name":"Review copy","description":"Inspect reports."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{draft}");
+	assert_eq!(draft["kind"], "topology");
+	assert_eq!(draft["config"], card["topology"]["document"]);
+	let (status, hidden) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/registry/{}/1.0.0", draft["id"].as_str().unwrap()),
+	)
+	.await;
+	assert_eq!(status, 403, "{hidden}");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administrator(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![
+			call(
+				"goal_propose",
+				json!({"goal":"List the settings for this Tenant."}),
+			),
+			call("tenant_overview", json!({})),
+		],
+		Start::Configurator,
+	)
+	.await;
+	let team = scenario.card().await;
+	let doc = &team["topology"]["document"];
+	let configurator = format!(
+		"{}@{}",
+		aidash_application::registry::system::configurator::ID,
+		aidash_application::registry::system::configurator::VERSION
+	);
+	assert_eq!(doc["participants"].as_array().unwrap().len(), 1);
+	assert_eq!(doc["participants"][0]["agent"], configurator);
+	assert_eq!(doc["entry_points"], doc["exit_points"]);
+	assert_eq!(doc["shape"]["one"], doc["participants"][0]["id"]);
+	assert!(team["participants"][0]["current_work"].is_null());
+	let root = scenario
+		.advance_until(|run| run.recovery.handoff_task.is_some())
+		.await;
+	let task = root.recovery.handoff_task.unwrap();
+	let member = scenario
+		.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task)
+		.unwrap();
+	assert_eq!(
+		member.agent_id,
+		aidash_application::registry::system::configurator::ID
+	);
+	scenario.run = member.id;
+	use aidash_domain::context::ContextEvent;
+	let checked = scenario
+		.advance_until(|run| {
+			run.context.events().any(
+				|event| matches!(event, ContextEvent::Tool { call, .. } if call.name=="tenant_overview"),
+			)
+		})
+		.await;
+	let overview = checked
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { call, result } if call.name == "tenant_overview" => Some(result),
+			_ => None,
+		})
+		.unwrap();
+	let node = NodeAddress::derived(scenario.runtime.config.deployment.as_str(), "acme");
+	assert!(
+		overview["nodes"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|entry| entry["name"] == json!(node.node)),
+		"{overview}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![
+			call("topology_search", json!({"query":"standard"})),
+			call(
+				"goal_propose",
+				json!({"goal":"Explain the report.","saved_topology":{"id":"report-team","version":"1.0.0"}}),
+			),
+		],
+		Start::Conductor(document(&[])),
+	)
+	.await;
+	let run = scenario
+		.advance_until(|r| r.recovery.handoff_task.is_some())
+		.await;
+	assert_eq!(scenario.attempts().await, 2);
+	assert_eq!(
+		scenario.card().await["participants"][0]["current_work"]["id"],
+		json!(run.recovery.handoff_task.unwrap())
+	);
+	let requests = scenario.requests.lock().unwrap();
+	assert!(requests[1]["messages"].to_string().contains("report-team"));
 }
 
 #[rstest::rstest]

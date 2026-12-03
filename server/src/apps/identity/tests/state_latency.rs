@@ -151,15 +151,14 @@ async fn state_latency_with_665_threads_and_670_runs(
 	claim(first_task.to_string()).await;
 	// A few Conversations first; they may add Threads or Runs of their own.
 	for index in 0..3 {
-		let (status, body) = common::request(
-			&app,
+		common::start_research_handoff(
+			&f,
 			&token,
-			"POST",
-			"/api/threads",
-			json!({"title":format!("Conversation {index}"),"request":"Measure","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}),
+			&format!("Conversation {index}"),
+			"Measure",
+			"Measure",
 		)
 		.await;
-		assert_eq!(status, 200, "{body}");
 	}
 	let count = |table: &'static str| async move {
 		sqlx::query_scalar::<_, i64>(&format!(

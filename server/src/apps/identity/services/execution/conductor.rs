@@ -81,15 +81,15 @@ pub(crate) const SUPPORTED: topology::Support<'static> = topology::STAGE_THREE;
 
 async fn check(
 	access: &mut Access,
-	f: &Federation,
+	store: &crate::store::Store,
 	doc: &Topology,
-	run: &Run,
+	live: participants::Live<'_>,
 	previous: Option<&Saved>,
 ) -> Result<(Vec<Violation>, BTreeMap<String, Team>)> {
 	let mut violations = topology::validate(doc, &SUPPORTED);
 	let mut team = BTreeMap::new();
 	for (i, p) in doc.participants.iter().enumerate() {
-		let template = participants::check(access, f, run, p, i, &mut violations).await?;
+		let template = participants::check(access, live, p, i, &mut violations).await?;
 		let (agent_ref, model, tools, secrets, role, draft) = match p {
 			Participant::Agent {
 				agent,
@@ -228,15 +228,9 @@ async fn check(
 		}
 		if let (Some(agent), Some(selection)) = (&entry, &selection) {
 			let subjects = access.subjects.clone();
-			if let Err(e) = bindings::check_task_model(
-				&f.store,
-				false,
-				access,
-				agent,
-				Some(selection),
-				&subjects,
-			)
-			.await
+			if let Err(e) =
+				bindings::check_task_model(store, false, access, agent, Some(selection), &subjects)
+					.await
 			{
 				match e {
 					Error::TaskModel(_)
@@ -257,7 +251,7 @@ async fn check(
 		let mut aliases = std::collections::BTreeMap::new();
 		if let Some(entry) = entry {
 			let deployment = access.node_id.clone();
-			let configured = f.store.provider_credentials.is_some();
+			let configured = store.provider_credentials.is_some();
 			let snapshot = if draft.is_some() {
 				match bindings::preview(access.tx.as_mut(), &deployment, &entry, configured).await {
 					Ok(snapshot) => snapshot,
@@ -288,12 +282,7 @@ async fn check(
 				.await?
 			};
 			let config = AgentConfig::from_snapshot(&snapshot)?;
-			if !snapshot.agent_plugins.is_empty()
-				|| snapshot
-					.definitions
-					.iter()
-					.any(|d| d.definition.kind == "cluster")
-			{
+			if !snapshot.agent_plugins.is_empty() {
 				issue(
 					Rule::Authority,
 					"unbounded_member",
@@ -352,6 +341,171 @@ async fn check(
 		}
 	}
 	Ok((violations, team))
+}
+
+/// Build the fixed one-Agent team from the caller's currently usable bindings.
+pub(crate) async fn agent_document(
+	access: &mut Access,
+	f: &Federation,
+	agent: &EntityRef,
+	selection: Option<&TaskModel>,
+	reason: &str,
+) -> Result<Topology> {
+	let entry = catalog::entry(access, agent, "agent.execute").await?;
+	if entry.kind != "agent" {
+		return Err(Error::Invalid("Expected an Agent.".into()));
+	}
+	let snapshot = bindings::snapshot_mode(
+		&mut access.tx,
+		&access.node_id,
+		&entry,
+		false,
+		false,
+		f.store.provider_credentials.is_some(),
+		None,
+	)
+	.await?;
+	let config = AgentConfig::from_snapshot(&snapshot)?;
+	let usable = usable_tool_bindings(access, &snapshot, &config).await?;
+	let allowance = binding_authority(&usable, &config)?;
+	let model = selection.map(|s| format!("{}@{}", s.model.id, s.model.version));
+	Ok(serde_json::from_value(json!({
+		"participants":[{"id":"worker","agent":format!("{}@{}",agent.id,agent.version),"role":reason,
+			"model":model,"tools":allowance.tools,"secrets":allowance.secrets,"why":reason}],
+		"shape":{"one":"worker","why":reason},"threads":[],
+		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":reason
+	}))?)
+}
+
+pub(crate) async fn approved_document(
+	access: &mut Access,
+	reference: &EntityRef,
+) -> Result<Topology> {
+	let entry = catalog::entry(access, reference, "registry.read").await?;
+	if entry.kind != "topology" {
+		return Err(Error::Invalid("Choose a saved Topology version.".into()));
+	}
+	Ok(serde_json::from_value(entry.config)?)
+}
+
+pub(crate) const FIXED_CONFIGURATOR: &str = "tenant_configurator";
+
+pub(crate) async fn install_configurator(
+	access: &mut Access,
+	f: &Federation,
+	task: &aidash_domain::Task,
+) -> Result<()> {
+	use aidash_application::registry::system::configurator::{ID, VERSION};
+	let agent = EntityRef {
+		id: ID.into(),
+		version: VERSION.into(),
+	};
+	let doc = agent_document(
+		access,
+		f,
+		&agent,
+		task.task_model.as_ref(),
+		"The Tenant Configurator carries out the administrator's settings request.",
+	)
+	.await?;
+	let run =
+		crate::apps::execution::capabilities::services::endpoints::run_of_task(access, task.id)
+			.await?;
+	let applied = team_operation(
+		access,
+		f,
+		&run,
+		task,
+		TeamCall::Tool("topology_apply"),
+		json!({"document":serde_json::to_string(&doc)?}),
+		FIXED_CONFIGURATOR,
+	)
+	.await?;
+	if applied.get("revision").is_none() {
+		return Err(Error::Refused(applied.to_string()));
+	}
+	set_participant_mode(
+		access,
+		run.thread_id,
+		aidash_domain::approval_rules::ApprovalMode::Bypass,
+	)
+	.await?;
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("saved_topology"), json!(FIXED_CONFIGURATOR))
+			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await?;
+	Ok(())
+}
+
+pub(crate) async fn set_participant_mode(
+	access: &mut Access,
+	root: Uuid,
+	mode: aidash_domain::approval_rules::ApprovalMode,
+) -> Result<()> {
+	use crate::apps::identity::repositories::approval_preferences;
+	let state = saved(access, root).await?.ok_or(Error::Forbidden)?;
+	let thread: Uuid = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("thread_id"))
+			.from(Alias::new("subnodes"))
+			.and_where(Expr::col("id").eq(Expr::value(state.subnode.0)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await?;
+
+	let identity = &access.identity;
+	approval_preferences::lock_owner(&mut *access.tx, &identity.tenant, &identity.subject).await?;
+	approval_preferences::set_thread_mode(
+		&mut *access.tx,
+		&identity.tenant,
+		&identity.subject,
+		thread,
+		Some(mode),
+	)
+	.await?;
+	Ok(())
+}
+
+pub(crate) async fn validated_document(
+	access: &mut Access,
+	store: &crate::store::Store,
+	reference: &EntityRef,
+) -> Result<Topology> {
+	let doc = approved_document(access, reference).await?;
+	let (errors, _) = check(access, store, &doc, None, None).await?;
+	if errors.is_empty() {
+		Ok(doc)
+	} else {
+		Err(Error::Invalid(json!(errors).to_string()))
+	}
+}
+
+pub(crate) async fn pin(
+	access: &mut Access,
+	f: &Federation,
+	thread: Uuid,
+	reference: &EntityRef,
+) -> Result<Topology> {
+	let doc = validated_document(access, &f.store, reference).await?;
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(
+				Alias::new("saved_topology"),
+				serde_json::to_value(reference)?,
+			)
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await?;
+	Ok(doc)
 }
 
 impl WorkerAuthority {
@@ -540,10 +694,62 @@ async fn invoke(
 	{
 		return Err(Error::Forbidden);
 	}
+	if op == "topology_search" {
+		let query = input["query"]
+			.as_str()
+			.ok_or_else(|| Error::Invalid("A search query is required.".into()))?;
+		let search = aidash_domain::registry::Search {
+			kind: Some("topology".into()),
+			query: Some(query.into()),
+			..Default::default()
+		};
+		let entries = catalog::list_in(access, &search).await?;
+		let total = entries.len();
+		let results = entries
+			.into_iter()
+			.take(20)
+			.map(|entry| {
+				json!({
+					"id":entry.id, "version":entry.version, "name":entry.name, "description":entry.description,
+					"why_entry_exit":entry.config["why_entry_exit"]
+				})
+			})
+			.collect::<Vec<_>>();
+		return Ok(json!({"topologies":results,"total":total}));
+	}
+	let mut selected: Option<Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("saved_topology"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await?;
+	if selected.as_ref().and_then(Value::as_str) == Some(FIXED_CONFIGURATOR)
+		&& op == "topology_apply"
+	{
+		return Err(Error::Refused(
+			"The Tenant Configurator has a fixed Topology.".into(),
+		));
+	}
 	if op == "goal_propose" {
 		let goal = input["goal"]
 			.as_str()
 			.ok_or_else(|| Error::Invalid("A Goal is required".into()))?;
+		if let Some(choice) = input.get("saved_topology") {
+			if let Some(existing) = &selected {
+				if existing != choice {
+					return Err(Error::Refused(
+						"The requester already chose this Thread's Topology.".into(),
+					));
+				}
+			} else {
+				let reference: EntityRef = serde_json::from_value(choice.clone())?;
+				pin(access, f, run.thread_id, &reference).await?;
+				selected = Some(serde_json::to_value(reference)?);
+			}
+		}
 		let (detail, _) = goals::change(
 			&mut **access.tx,
 			&task,
@@ -555,6 +761,17 @@ async fn invoke(
 			},
 		)
 		.await?;
+		if let Some(reference) = selected {
+			let mut output = if reference.as_str() == Some(FIXED_CONFIGURATOR) {
+				handoff_goal(access, f, run, &task, goal, key, task.task_model.as_ref()).await?
+			} else {
+				let document =
+					approved_document(access, &serde_json::from_value(reference)?).await?;
+				handoff_document(access, f, run, &task, &document, Handoff::Work(goal), key).await?
+			};
+			output["goal"] = json!(detail.goal);
+			return Ok(output);
+		}
 		return Ok(json!({"goal":detail.goal}));
 	}
 	if op != "topology_check" && task.goal.is_none() {
@@ -562,6 +779,119 @@ async fn invoke(
 			"Agree the Goal with the requester first.".into(),
 		));
 	}
+
+	team_operation(access, f, run, &task, TeamCall::Tool(op), input, key).await
+}
+
+pub(crate) enum Handoff<'a> {
+	Work(&'a str),
+	Duty {
+		goal: &'a str,
+		script: Option<aidash_domain::duties::scripts::Role>,
+		agent_model: Option<&'a TaskModel>,
+	},
+}
+
+pub(crate) async fn handoff_document(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	task: &aidash_domain::Task,
+	document: &Topology,
+	handoff: Handoff<'_>,
+	key: &str,
+) -> Result<Value> {
+	let state = saved(access, run.thread_id).await?;
+	let matches = state
+		.as_ref()
+		.map(|state| serde_json::to_value(&state.document))
+		.transpose()?
+		== Some(serde_json::to_value(document)?);
+	if !matches {
+		let mut input = json!({"document":serde_json::to_string(document)?});
+		if let Some(state) = state {
+			input["revision"] = json!(state.revision);
+		}
+		let applied = team_operation(
+			access,
+			f,
+			run,
+			task,
+			TeamCall::Tool("topology_apply"),
+			input,
+			&format!("{key}:apply"),
+		)
+		.await?;
+		if applied.get("revision").is_none() {
+			return Err(Error::Refused(applied.to_string()));
+		}
+	}
+	let (goal, agent_model) = match handoff {
+		Handoff::Work(goal) => (goal, None),
+		Handoff::Duty {
+			goal,
+			script: None,
+			agent_model,
+		} => (goal, agent_model),
+		Handoff::Duty {
+			goal,
+			script: Some(_),
+			agent_model,
+		} => {
+			let state = saved(access, run.thread_id)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			if !state.runtime.members.is_empty() {
+				return teams::start_script(access, f, &state, run, &task.description, key).await;
+			}
+			(goal, agent_model)
+		}
+	};
+	handoff_goal(access, f, run, task, goal, key, agent_model).await
+}
+
+async fn handoff_goal(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	task: &aidash_domain::Task,
+	goal: &str,
+	key: &str,
+	agent_model: Option<&TaskModel>,
+) -> Result<Value> {
+	let handoff_key = format!("{key}:handoff");
+	let instruction = format!("{}\n\nGoal: {}", task.description, goal);
+	team_operation(
+		access,
+		f,
+		run,
+		task,
+		TeamCall::Handoff(agent_model),
+		json!({"instruction":instruction}),
+		&handoff_key,
+	)
+	.await
+}
+
+enum TeamCall<'a> {
+	Tool(&'a str),
+	Handoff(Option<&'a TaskModel>),
+}
+
+async fn team_operation(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	task: &aidash_domain::Task,
+	call: TeamCall<'_>,
+	input: Value,
+	key: &str,
+) -> Result<Value> {
+	let (op, agent_model) = match call {
+		TeamCall::Tool(op) => (op, None),
+		TeamCall::Handoff(model) => ("work_handoff", model),
+	};
+
 	if matches!(op, "topology_apply" | "work_handoff") {
 		let signature = crate::registry::digest(&json!([run.id, op, input]));
 		if let Some(result) =
@@ -614,6 +944,7 @@ async fn invoke(
 			Err(errors) => return Ok(json!({"violations":errors})),
 		}
 	};
+
 	// Stage-one receipts issued before team operation receipts existed kept the last key on the Card.
 	if op == "topology_apply"
 		&& let Some(old) = &saved
@@ -626,7 +957,7 @@ async fn invoke(
 		}
 		return Ok(json!({"revision":old.revision,"violations":[]}));
 	}
-	let (violations, team) = check(access, f, &doc, run, saved.as_ref()).await?;
+	let (violations, team) = check(access, &f.store, &doc, Some((f, run)), saved.as_ref()).await?;
 	if op == "topology_check" || !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}
@@ -709,7 +1040,7 @@ async fn invoke(
 		.count()
 		> 1 || saved.as_ref().is_some_and(|s| s.is_team())
 	{
-		return teams::conduct(access, f, run, &task, doc, team, op, &input, key).await;
+		return teams::conduct(access, f, run, task, doc, team, op, &input, key).await;
 	}
 	let team = team.into_values().next().ok_or(Error::Forbidden)?;
 	let draft_member = team.draft.as_ref().map(|_| team.agent.clone());
@@ -735,7 +1066,7 @@ async fn invoke(
 			&task.title,
 			&request,
 			None,
-			team.model,
+			agent_model.cloned().or(team.model),
 		)
 		.await?;
 		let result = json!({"task_id":child,"wait_seconds":3600});
