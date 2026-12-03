@@ -1096,7 +1096,9 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	let mut asked = false;
 	for _ in 0..30 {
 		let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
-		if run.phase() == RunPhase::Waiting {
+		// The run is created waiting for its admission; only a wait after the
+		// receiving Conductor has taken a model step is the question wait.
+		if run.phase() == RunPhase::Waiting && !receiver_requests.lock().unwrap().is_empty() {
 			asked = true;
 			break;
 		}
