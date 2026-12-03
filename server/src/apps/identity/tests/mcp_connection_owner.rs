@@ -14,7 +14,7 @@ async fn mcp_connection_owner_is_only_the_local_runs_chain_root_person(
 	fixture: common::ApplicationFixture,
 ) {
 	let (f, _, _) = fixture.runtime.parts();
-	let (_, token, handoff) =
+	let (_, _token, handoff) =
 		common::bootstrap_conducted(&f, &fixture.application, "http://127.0.0.1:9", None, None)
 			.await;
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();

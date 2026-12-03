@@ -588,7 +588,7 @@ async fn oauth_connections_refusal_checkpoint_is_lease_fenced_and_preserves_othe
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) =
+	let (_, _token, _) =
 		common::bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let worker = Uuid::now_v7();

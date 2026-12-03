@@ -1076,6 +1076,7 @@ async fn bootstrap_with_policy(
 }
 
 /// The fixture policy and a subject token, without opening a Thread.
+#[allow(dead_code)]
 pub async fn bootstrap_subject(
 	f: &Federation,
 	app: &TestApplication,
@@ -1094,6 +1095,7 @@ pub async fn bootstrap_subject(
 }
 
 /// Start the retirement path for an Agent the caller already registered.
+#[allow(dead_code)]
 pub async fn start_conducted_handoff(
 	f: &Federation,
 	token: &str,
@@ -1121,6 +1123,7 @@ pub async fn start_conducted_handoff(
 
 /// The fallible form of [`start_research_handoff`], for the tests that
 /// assert a refused admission leaves no Thread behind.
+#[allow(dead_code)]
 pub async fn try_start_research_handoff(
 	f: &Federation,
 	token: &str,
@@ -1167,6 +1170,7 @@ pub async fn try_start_research_handoff(
 
 /// Start the retirement path for the fixture's `research@1.0.0` and
 /// `model@1.0.0`, which `bootstrap` registered and approved.
+#[allow(dead_code)]
 pub async fn start_research_handoff(
 	f: &Federation,
 	token: &str,
@@ -1181,6 +1185,7 @@ pub async fn start_research_handoff(
 
 /// The one-Agent Topology the retirement fixture starts from, registered and
 /// approved on the fixture Node.
+#[allow(dead_code)]
 pub async fn fixture_topology(f: &Federation, agent: &EntityRef) -> EntityRef {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	// A fresh id per call: a test may start twice, and each start approves its
@@ -1219,6 +1224,7 @@ pub async fn fixture_topology(f: &Federation, agent: &EntityRef) -> EntityRef {
 
 /// Start the retirement path: a conducted Thread from the fixture's saved
 /// one-Agent Topology, its Goal written, and the Agent handed the work.
+#[allow(dead_code)]
 pub async fn bootstrap_conducted(
 	f: &Federation,
 	app: &TestApplication,

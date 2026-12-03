@@ -300,6 +300,7 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 		receiver,
 		upstream,
 	));
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let context = ToolContext {
 		home: Home::new(f.clone(), run.clone()),
 		store: f.store.clone(),
