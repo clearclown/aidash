@@ -1,5 +1,5 @@
 use aidash_server::{
-	authorization::Authorization,
+	authorization::{Authorization, identity::Actor},
 	config::Config,
 	domain::qualified_agent,
 	federation::Federation,
@@ -934,7 +934,7 @@ pub async fn decide_tool_call(
 	)
 	.await
 }
-async fn bootstrap_with_policy(
+async fn bootstrap_environment(
 	f: &Federation,
 	app: &TestApplication,
 	endpoint: &str,
@@ -942,7 +942,7 @@ async fn bootstrap_with_policy(
 	files: bool,
 	read_only_tool: bool,
 	policy: Value,
-) -> (Value, String, Uuid) {
+) -> (Value, String) {
 	let deployment_administrator = &f.config.api_token;
 	tenant_root(f, "acme").await;
 	// A fixture that already wrote the Tenant's policy, such as a federated
@@ -953,6 +953,15 @@ async fn bootstrap_with_policy(
 			.await
 			.unwrap()
 			.unwrap_or(0);
+	// The conducted path runs the built-in Conductor, whose subject the policy
+	// must install before its delegation can be admitted.
+	let mut bundle: aidash_domain::policy::PolicyBundle =
+		serde_json::from_value(policy.clone()).unwrap();
+	aidash_application::registry::system::install_subjects(
+		&mut bundle,
+		&tenant_roots::fixture_node(f.config.deployment.as_str(), "acme"),
+	);
+	let policy = serde_json::to_value(bundle).unwrap();
 	let (status, snapshot) = request(
 		app,
 		deployment_administrator,
@@ -1042,29 +1051,235 @@ async fn bootstrap_with_policy(
 	// The first Subject Credential of a Tenant comes from the host, never from
 	// administrator authority over HTTP (#484, #301).
 	let token = subject_credential(&f.store, "acme", "alice").await;
-	let (status, thread) = request(
-		app,
+	(policy, token)
+}
+async fn bootstrap_with_policy(
+	f: &Federation,
+	app: &TestApplication,
+	endpoint: &str,
+	semantic: bool,
+	files: bool,
+	read_only_tool: bool,
+	policy: Value,
+) -> (Value, String, Uuid) {
+	let (policy, token) =
+		bootstrap_environment(f, app, endpoint, semantic, files, read_only_tool, policy).await;
+	let handoff = start_research_handoff(
+		f,
 		&token,
-		"POST",
-		"/api/threads",
-		json!({"title":"Approved task"}),
+		"Approved task",
+		"Use approved tools",
+		"Use approved tools",
 	)
 	.await;
-	assert_eq!(status, 200);
-	let (status, task) = request(
+	(policy, token, handoff.agent_task)
+}
+
+/// The fixture policy and a subject token, without opening a Thread.
+#[allow(dead_code)]
+pub async fn bootstrap_subject(
+	f: &Federation,
+	app: &TestApplication,
+	endpoint: &str,
+) -> (Value, String) {
+	bootstrap_environment(
+		f,
 		app,
-		&token,
-		"POST",
-		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-		json!({"title":"Research","description":"Use approved tools"}),
+		endpoint,
+		false,
+		false,
+		false,
+		policy(f.config.deployment.as_str()),
+	)
+	.await
+}
+
+/// Start the retirement path for an Agent the caller already registered.
+#[allow(dead_code)]
+pub async fn start_conducted_handoff(
+	f: &Federation,
+	token: &str,
+	agent: &EntityRef,
+	task_model: Option<aidash_server::domain::TaskModel>,
+	title: &str,
+	request: &str,
+	goal: &str,
+) -> aidash_server::authorization::services::execution::testing::ConductedHandoff {
+	let reference = fixture_topology(f, agent).await;
+	let Actor::Subject(identity) = (Authorization {
+		pool: f.store.pool.clone(),
+	})
+	.authenticate(token)
+	.await
+	.unwrap() else {
+		panic!("the fixture token is not a subject");
+	};
+	aidash_server::authorization::services::execution::testing::start_conducted_handoff(
+		f, &identity, title, request, goal, &reference, task_model, None,
+	)
+	.await
+	.unwrap()
+}
+
+/// The fallible form of [`start_research_handoff`], for the tests that
+/// assert a refused admission leaves no Thread behind.
+#[allow(dead_code)]
+pub async fn try_start_research_handoff(
+	f: &Federation,
+	token: &str,
+	title: &str,
+	request: &str,
+	goal: &str,
+) -> aidash_server::Result<
+	aidash_server::authorization::services::execution::testing::ConductedHandoff,
+> {
+	let reference = fixture_topology(
+		f,
+		&EntityRef {
+			id: "research".into(),
+			version: "1.0.0".into(),
+		},
 	)
 	.await;
-	assert_eq!(status, 200);
-	(
-		policy,
-		token,
-		Uuid::parse_str(task["id"].as_str().unwrap()).unwrap(),
+	let Actor::Subject(identity) = (Authorization {
+		pool: f.store.pool.clone(),
+	})
+	.authenticate(token)
+	.await
+	.unwrap() else {
+		panic!("the fixture token is not a subject");
+	};
+	aidash_server::authorization::services::execution::testing::start_conducted_handoff(
+		f,
+		&identity,
+		title,
+		request,
+		goal,
+		&reference,
+		Some(aidash_server::domain::TaskModel {
+			model: EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			reasoning_effort: None,
+		}),
+		None,
 	)
+	.await
+}
+
+/// Start the retirement path for the fixture's `research@1.0.0` and
+/// `model@1.0.0`, which `bootstrap` registered and approved.
+#[allow(dead_code)]
+pub async fn start_research_handoff(
+	f: &Federation,
+	token: &str,
+	title: &str,
+	request: &str,
+	goal: &str,
+) -> aidash_server::authorization::services::execution::testing::ConductedHandoff {
+	try_start_research_handoff(f, token, title, request, goal)
+		.await
+		.unwrap()
+}
+
+/// The one-Agent Topology the retirement fixture starts from, registered and
+/// approved on the fixture Node.
+#[allow(dead_code)]
+pub async fn fixture_topology(f: &Federation, agent: &EntityRef) -> EntityRef {
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	// A fresh id per call: a test may start twice, and each start approves its
+	// own topology at catalog revision zero.
+	let reference = EntityRef {
+		id: format!("fixture-team-{}-{}", agent.id, Uuid::new_v4().simple()),
+		version: "1.0.0".into(),
+	};
+	let document = json!({
+		"participants":[{"id":"worker","agent":format!("{}@{}",agent.id,agent.version),
+			"role":"Carry out the request","why":"The fixture's one-Agent team","tools":[],"secrets":[]}],
+		"shape":{"one":"worker","why":"The fixture uses one Agent"},"threads":[],
+		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"The one Agent is the whole team"
+	});
+	let entry = json!({"id":reference.id,"version":reference.version,"kind":"topology",
+		"name":{"en":reference.id},"description":{"en":"Fixture team"},"config":document});
+	f.registry
+		.register(&tenant, serde_json::from_value(entry).unwrap())
+		.await
+		.unwrap();
+	Authorization {
+		pool: f.store.pool.clone(),
+	}
+	.set_catalog(
+		"acme",
+		&tenant_roots::fixture_node_name("acme"),
+		&reference,
+		0,
+		true,
+		"deployment_administrator",
+	)
+	.await
+	.unwrap();
+	reference
+}
+
+/// Start the retirement path: a conducted Thread from the fixture's saved
+/// one-Agent Topology, its Goal written, and the Agent handed the work.
+#[allow(dead_code)]
+pub async fn bootstrap_conducted(
+	f: &Federation,
+	app: &TestApplication,
+	endpoint: &str,
+	agent: Option<&EntityRef>,
+	task_model: Option<aidash_server::domain::TaskModel>,
+) -> (
+	Value,
+	String,
+	aidash_server::authorization::services::execution::testing::ConductedHandoff,
+) {
+	let (policy, token) = bootstrap_environment(
+		f,
+		app,
+		endpoint,
+		false,
+		false,
+		false,
+		policy(f.config.deployment.as_str()),
+	)
+	.await;
+	let agent = agent.cloned().unwrap_or(EntityRef {
+		id: "research".into(),
+		version: "1.0.0".into(),
+	});
+	let reference = fixture_topology(f, &agent).await;
+	let Actor::Subject(identity) = (Authorization {
+		pool: f.store.pool.clone(),
+	})
+	.authenticate(&token)
+	.await
+	.unwrap() else {
+		panic!("the fixture token is not a subject");
+	};
+	let task_model = task_model.or(Some(aidash_server::domain::TaskModel {
+		model: EntityRef {
+			id: "model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	}));
+	let handoff =
+		aidash_server::authorization::services::execution::testing::start_conducted_handoff(
+			f,
+			&identity,
+			"Approved task",
+			"Use approved tools",
+			"Use approved tools",
+			&reference,
+			task_model,
+			None,
+		)
+		.await
+		.unwrap_or_else(|error| panic!("conducted handoff failed: {error:?}"));
+	(policy, token, handoff)
 }
 
 /// Explicit native process settings for the fixture's isolated database.

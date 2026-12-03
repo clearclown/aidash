@@ -270,9 +270,24 @@ impl CreateScope for Creation<'_> {
 		let tenant = self.access.identity.tenant.clone();
 		let thread_id = Uuid::new_v4();
 		let title = input.title.as_deref().unwrap_or("Subnode");
-		let (_, created_by) =
+		let created_by = if run.agent_id == aidash_domain::tool::conductor::ID
+			&& !run.is_local(self.federation.config.deployment.as_str())
+		{
+			let root = crate::apps::workspaces::repositories::conducted::received_root(
+				self.access,
+				run.id,
+			)
+			.await?
+			.ok_or(aidash_application::Error::Forbidden)?;
+			if root.thread_id != run.thread_id || root.id != run.task_id {
+				return Err(aidash_application::Error::Forbidden);
+			}
+			self.access.identity.subject.clone()
+		} else {
 			subnode_scratch_binding(self.access, run, &self.federation.config.scratch_policy)
-				.await?;
+				.await?
+				.1
+		};
 		let scratch_space_id = crate::apps::workspaces::repositories::scratch::default_space_id(
 			&mut **self.access.tx,
 			&tenant,
@@ -285,6 +300,8 @@ impl CreateScope for Creation<'_> {
 			.create_thread_in(
 				&mut self.access.tx,
 				crate::apps::execution::repositories::store::ThreadInsert {
+					card_thread_id: (run.agent_id == aidash_domain::tool::conductor::ID)
+						.then_some(run.thread_id),
 					id: thread_id,
 					tenant: &tenant,
 					node: &run.node,
@@ -352,6 +369,7 @@ impl CreateScope for Creation<'_> {
 /// All management mutations lock creator Run first, then Subnode, matching the
 /// terminal and cancellation cascade's lock order.
 pub(crate) struct Management<'a> {
+	pub draft: Option<crate::authorization::execution::conductor::participants::DraftSeat>,
 	pub access: &'a mut Access,
 	pub federation: &'a Federation,
 	pub creator_authority: Allowance,
@@ -559,137 +577,20 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 		journal_range: Option<aidash_domain::subnodes::JournalRange>,
 		task_model: Option<aidash_domain::TaskModel>,
 	) -> Result<Uuid> {
-		use aidash_application::ports::authorization::worker_tasks::WorkerTaskScope;
-		if let Some(range) = journal_range {
-			if range.from_seq > range.through_seq || range.through_seq > i64::MAX as u64 {
-				return Err(aidash_application::Error::Invalid(
-					"invalid journal range".into(),
-				));
-			}
-			let count: i64 = crate::database::native::query_scalar(
-				&Query::select()
-					.expr(Expr::cust("COUNT(*)"))
-					.from(Alias::new("run_context_events"))
-					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-					.and_where(
-						Expr::col("seq").is_in([range.from_seq as i64, range.through_seq as i64]),
-					)
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_one(&mut **self.access.tx.native_mut())
-			.await?;
-			let expected = if range.from_seq == range.through_seq {
-				1
-			} else {
-				2
-			};
-			if count != expected {
-				return Err(aidash_application::Error::Invalid(
-					"journal range is outside the creating Run's Context Journal".into(),
-				));
-			}
-		}
-		// tasks_parent_thread requires a same-Thread parent. Provenance
-		// instead records the creator Run in authorization_task_origins.
-		let input = aidash_domain::NewTask {
+		self.task_for(
+			subnode,
+			subnode
+				.leader
+				.as_ref()
+				.ok_or(aidash_application::Error::Forbidden)?,
+			run,
+			key,
+			title,
+			request,
+			journal_range,
 			task_model,
-			title: title.into(),
-			description: request.into(),
-			goal: None,
-			requirements: json!({}),
-			dependencies: vec![],
-			parent_id: None,
-		};
-		self.access.context = json!({"thread_id":subnode.thread_id});
-		let thread = self.access.thread(subnode.thread_id).await?;
-		self.access.require(&thread, "task.create").await?;
-		let creator = self
-			.access
-			.subjects
-			.last()
-			.cloned()
-			.ok_or(aidash_application::Error::Forbidden)?;
-		let task = self
-			.federation
-			.store
-			.create_task_in(
-				&mut self.access.tx,
-				subnode.thread_id,
-				&input,
-				&creator,
-				Some(key),
-			)
-			.await?;
-		if let Some(range) = journal_range {
-			let (sql, values) = Query::update()
-				.table(Alias::new("tasks"))
-				.value_expr(
-					Alias::new("journal_range"),
-					Expr::value(serde_json::to_value(range)?),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(task.id)))
-				.build(PostgresQueryBuilder);
-			self.access
-				.tx
-				.as_mut()
-				.execute(&sql, convert_values(values))
-				.await
-				.map_err(crate::Error::from)?;
-			crate::apps::identity::models::AuthorizationRunRead::record_sources(
-				self.access.tx.as_mut(),
-				run.id,
-				run.thread_id,
-				&[("run".into(), run.id)],
-			)
-			.await?;
-		}
-		let mut scope = super::worker_tasks::WorkerTasks {
-			federation: self.federation,
-			access: &mut *self.access,
-		};
-		scope.insert_origin(task.id, run.id).await?;
-		let actual = scope.created_origin(task.id).await?;
-		let identity = scope.identity();
-		if actual.source_run_id != run.id
-			|| actual.authority.tenant != identity.tenant
-			|| actual.authority.root_subject != identity.subject
-			|| actual.authority.subject_chain != scope.subjects()
-		{
-			// The call caused this, as for `task_create`: the model hears it instead of the Run
-			// failing, and a new call creates a new task.
-			return Err(aidash_application::Error::Refused(
-				"a task from an earlier attempt of this call has a different origin, so it cannot be reused; calling subnode_task again creates a new task".into(),
-			));
-		}
-		let resource = scope.task_resource(&task).await?;
-		scope.require(&resource, "task.read").await?;
-		scope.require(&resource, "task.delegate").await?;
-		if let Some(existing) = scope.execution_grant(task.id).await? {
-			let mut chain = scope.subjects().to_vec();
-			chain.push(aidash_domain::agent_subject(
-				&subnode.node,
-				&subnode.leader.id,
-				&subnode.leader.version,
-			));
-			if existing.subject_chain != chain || existing.credential_id != identity.credential_id {
-				return Err(aidash_application::Error::Refused(
-					"the task was already delegated under a different authority".into(),
-				));
-			}
-		} else {
-			scope.delegate(task.id, &subnode.leader).await?;
-		}
-		self.federation
-			.store
-			.record_output_in(
-				&mut self.access.tx,
-				Some(run.id),
-				subnode.thread_id,
-				"task",
-				task.id,
-			)
-			.await?;
-		Ok(task.id)
+		)
+		.await
 	}
 	async fn dissolve(
 		&mut self,
@@ -876,6 +777,12 @@ pub(crate) async fn require_admission(
 	target: &EntityRef,
 ) -> crate::Result<()> {
 	use crate::apps::execution::models::subnodes::SubnodeMemberRecord;
+	if target.id == aidash_domain::tool::conductor::ID
+		&& !crate::apps::workspaces::models::Thread::lock_for_task(&mut **access.tx, task.thread_id)
+			.await?
+	{
+		return Err(crate::Error::Forbidden);
+	}
 	let tenant = access.identity.tenant.clone();
 	let rows = SubnodeRecord::objects()
 		.filter(SubnodeRecord::field_tenant().eq(tenant.clone()))
@@ -946,4 +853,223 @@ pub(crate) async fn require_admission(
 		return Err(crate::Error::Forbidden);
 	}
 	Ok(())
+}
+
+impl Management<'_> {
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn task_for(
+		&mut self,
+		subnode: &Subnode,
+		agent: &EntityRef,
+		run: &RunMetadata,
+		key: &str,
+		title: &str,
+		request: &str,
+		journal_range: Option<aidash_domain::subnodes::JournalRange>,
+		task_model: Option<aidash_domain::TaskModel>,
+	) -> Result<Uuid> {
+		use aidash_application::ports::authorization::worker_tasks::WorkerTaskScope;
+		if let Some(range) = journal_range {
+			if range.from_seq > range.through_seq || range.through_seq > i64::MAX as u64 {
+				return Err(aidash_application::Error::Invalid(
+					"invalid journal range".into(),
+				));
+			}
+			let count: i64 = crate::database::native::query_scalar(
+				&Query::select()
+					.expr(Expr::cust("COUNT(*)"))
+					.from(Alias::new("run_context_events"))
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(
+						Expr::col("seq").is_in([range.from_seq as i64, range.through_seq as i64]),
+					)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut **self.access.tx.native_mut())
+			.await?;
+			let expected = if range.from_seq == range.through_seq {
+				1
+			} else {
+				2
+			};
+			if count != expected {
+				return Err(aidash_application::Error::Invalid(
+					"journal range is outside the creating Run's Context Journal".into(),
+				));
+			}
+		}
+		// tasks_parent_thread requires a same-Thread parent. Provenance
+		// instead records the creator Run in authorization_task_origins.
+		let input = aidash_domain::NewTask {
+			task_model,
+			title: title.into(),
+			description: request.into(),
+			goal: None,
+			requirements: json!({}),
+			dependencies: vec![],
+			parent_id: None,
+		};
+		self.access.context = json!({"thread_id":subnode.thread_id});
+		let thread = self.access.thread(subnode.thread_id).await?;
+		self.access.require(&thread, "task.create").await?;
+		let creator = self
+			.access
+			.subjects
+			.last()
+			.cloned()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		let task = self
+			.federation
+			.store
+			.create_task_in(
+				&mut self.access.tx,
+				subnode.thread_id,
+				&input,
+				&creator,
+				Some(key),
+			)
+			.await?;
+		if let Some(range) = journal_range {
+			let (sql, values) = Query::update()
+				.table(Alias::new("tasks"))
+				.value_expr(
+					Alias::new("journal_range"),
+					Expr::value(serde_json::to_value(range)?),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(task.id)))
+				.build(PostgresQueryBuilder);
+			self.access
+				.tx
+				.as_mut()
+				.execute(&sql, convert_values(values))
+				.await
+				.map_err(crate::Error::from)?;
+			crate::apps::identity::models::AuthorizationRunRead::record_sources(
+				self.access.tx.as_mut(),
+				run.id,
+				run.thread_id,
+				&[("run".into(), run.id)],
+			)
+			.await?;
+		}
+		let mut scope = super::worker_tasks::WorkerTasks {
+			federation: self.federation,
+			access: &mut *self.access,
+		};
+		scope.insert_origin(task.id, run.id).await?;
+		let actual = scope.created_origin(task.id).await?;
+		let identity = scope.identity();
+		if actual.source_run_id != run.id
+			|| actual.authority.tenant != identity.tenant
+			|| actual.authority.root_subject != identity.subject
+			|| actual.authority.subject_chain != scope.subjects()
+		{
+			// The call caused this, as for `task_create`: the model hears it instead of the Run
+			// failing, and a new call creates a new task.
+			return Err(aidash_application::Error::Refused(
+				"a task from an earlier attempt of this call has a different origin, so it cannot be reused; calling subnode_task again creates a new task".into(),
+			));
+		}
+		let resource = scope.task_resource(&task).await?;
+		scope.require(&resource, "task.read").await?;
+		scope.require(&resource, "task.delegate").await?;
+		if let Some(draft) = &self.draft {
+			use aidash_application::ports::generation::assignment::GenerationAssignmentScope;
+			let authority = crate::generation::resource(scope.access, &draft.policy);
+			scope
+				.access
+				.require(&authority, "generation.request")
+				.await?;
+			scope.access.require(&authority, "generation.read").await?;
+			let mut generation =
+				crate::bootstrap::generation_assignment_scope(self.federation, scope.access);
+			let policy = generation.policy(&draft.policy).await?;
+			if let Some(existing) = generation.existing(task.id).await? {
+				if existing.policy_id != draft.policy
+					|| existing.subject_chain != actual.authority.subject_chain
+					|| existing.definition["config"]["instructions"]
+						!= draft.definition.instructions
+				{
+					return Err(aidash_application::Error::Conflict(
+						"Generation request changed.".into(),
+					));
+				}
+			} else {
+				// The first request uses the member id reserved when this draft
+				// was applied. Each further hand-off has its own Task and quota.
+				let leader_used: bool = crate::database::native::query_scalar(
+					&Query::select()
+						.expr(Expr::exists(
+							Query::select()
+								.expr(Expr::value(1))
+								.from(Alias::new("generation_requests"))
+								.and_where(Expr::col("agent_id").eq(agent.id.as_str()))
+								.to_owned(),
+						))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_one(&mut **generation.access.tx)
+				.await?;
+				if !leader_used {
+					generation.reserved_id = Some(
+						agent
+							.id
+							.strip_prefix("generated-")
+							.and_then(|id| Uuid::parse_str(id).ok())
+							.ok_or(aidash_application::Error::Forbidden)?,
+					);
+				}
+				let assigned = aidash_application::generation::assignment::create_in_drafted(
+					&mut generation,
+					&task,
+					policy,
+					&format!("Write the Agent for {}", task.title),
+					None,
+					&crate::bootstrap::registry_validation_for(&self.federation.store),
+					Some(&draft.definition),
+				)
+				.await?;
+				let aidash_domain::generation::requests::Assignment::Generated { generation: job } =
+					assigned
+				else {
+					return Err(aidash_application::Error::Forbidden);
+				};
+				let member = EntityRef {
+					id: job.agent_id,
+					version: job.agent_version,
+				};
+				if &member != agent {
+					aidash_application::ports::subnodes::ManageScope::add_member(
+						self, subnode, &member, run.id,
+					)
+					.await?;
+				}
+			}
+		} else if let Some(existing) = scope.execution_grant(task.id).await? {
+			let mut chain = scope.subjects().to_vec();
+			chain.push(aidash_domain::agent_subject(
+				&subnode.node,
+				&agent.id,
+				&agent.version,
+			));
+			if existing.subject_chain != chain || existing.credential_id != identity.credential_id {
+				return Err(aidash_application::Error::Refused(
+					"the task was already delegated under a different authority".into(),
+				));
+			}
+		} else {
+			scope.delegate(task.id, agent).await?;
+		}
+		self.federation
+			.store
+			.record_output_in(
+				&mut self.access.tx,
+				Some(run.id),
+				subnode.thread_id,
+				"task",
+				task.id,
+			)
+			.await?;
+		Ok(task.id)
+	}
 }

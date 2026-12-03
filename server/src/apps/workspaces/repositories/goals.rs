@@ -105,8 +105,21 @@ pub(crate) async fn record(
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(tx)
+	.execute(&mut *tx)
 	.await?;
+	let conducted: bool = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("conducted"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(task.thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await?;
+	if conducted && task.parent_id.is_none() {
+		crate::apps::execution::models::event_records::append(tx,Some(task.thread_id),"topology.verdict",serde_json::json!({"task_id":id,"run_id":verdict.run_id,"summary":verdict.judgment.reason,"verdict":verdict})).await?;
+	}
+
 	Ok(verdict.clone())
 }
 
@@ -122,6 +135,41 @@ pub(crate) async fn change(
 	input: Change,
 ) -> Result<(Detail, Option<RemoteResume>)> {
 	validate_goal(input.goal.as_deref())?;
+	if input.goal != task.goal {
+		let pinned: bool = native::query_scalar(
+			&Query::select()
+				.expr(Expr::exists(
+					Query::select()
+						.expr(Expr::value(1))
+						.from(Alias::new("tasks"))
+						.and_where(Expr::col("id").eq(Expr::value(task.id)))
+						.and_where(
+							Expr::col("node_handoff")
+								.is_not_null()
+								.or(Expr::col("parent_id").is_null().and(
+									Expr::col("thread_id").in_subquery(
+										Query::select()
+											.column(Alias::new("id"))
+											.from(Alias::new("threads"))
+											.and_where(
+												Expr::col("incoming_admission").is_not_null(),
+											)
+											.to_owned(),
+									),
+								)),
+						)
+						.to_owned(),
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await?;
+		if pinned {
+			return Err(Error::Conflict(
+				"The Node handoff keeps its agreed Goal.".into(),
+			));
+		}
+	}
 	if task.created_by != actor {
 		return Err(Error::Forbidden);
 	}

@@ -2,15 +2,35 @@
 use super::Builtin;
 use serde_json::json;
 
+fn node_question() -> serde_json::Value {
+	json!({"type":"object","properties":{"task":{"type":"string","format":"uuid"},"grant":{"type":"string","format":"uuid"},"request":{"type":"string","format":"uuid"}},"required":["task","grant","request"],"additionalProperties":false})
+}
+
 pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 	aidash_domain::tool::conductor::TOOLS.iter().map(|&name| {
 		let (description, properties, required) = match name {
-			"goal_propose" => ("Propose the completion conditions for this Root Task.",json!({"goal":{"type":"string","minLength":1,"maxLength":4000}}),"goal"),
+			"goal_propose" => ("Propose the completion conditions for this Root Task.",json!({"goal":{"type":"string","minLength":1,"maxLength":4000}, "saved_topology":{"type":"object","properties":{"id":{"type":"string"},"version":{"type":"string"}},"required":["id","version"],"additionalProperties":false}}),"goal"),
+			"topology_search" => ("Find approved saved Topologies by the requests their reasons describe.",json!({"query":{"type":"string"}}),"query"),
 			"topology_check" => ("Check the Topology document against this Node and requester's authority.",json!({"document":{"type":"string"}}),"document"),
-			"topology_apply" => ("Replace the whole team using the checked document. Supply its current revision on replacement.",json!({"document":{"type":"string"},"revision":{"type":"integer","minimum":1}}),"document"),
-			"work_handoff" => ("Hand the instruction to the team's Entry Point and wait for its return.",json!({"instruction":{"type":"string","minLength":1}}),"instruction"),
+			"topology_apply" => ("Replace the whole team using the checked document. Supply its current revision on replacement.",json!({"document":{"type":"string"},"revision":{"type":"integer","minimum":0},"request":{"type":"string","description":"Message id of the Topology Request behind this replacement."}}),"document"),
+			"work_handoff" => ("Hand work to the Entry Point. To answer a receiving Node, copy the question identifiers it supplied and put the answer in instruction.",json!({"instruction":{"type":"string","minLength":1},"question":node_question()}),"instruction"),
 			_ => unreachable!()
 		};
 		Builtin{name,description,contract:aidash_domain::tool::builtin_contract(name).expect("declared Conductor tool"),schema:json!({"type":"object","properties":properties,"required":[required],"additionalProperties":false})}
 	})
+}
+
+pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
+	aidash_domain::topology::team::TOOLS.iter().map(|&name|{
+        let text=json!({"type":"string","minLength":1});
+        let (description,properties,required)=match name {
+            "ask"=>("Ask a Participant on a declared Thread and wait for the result.",json!({"thread":text,"to":text,"content":text}),vec!["thread","to","content"]),
+            "pass"=>("Pass every piece held to all available pass targets.",json!({"content":text}),vec!["content"]),
+            "work_return"=>("Return held work, or answer the named question from a receiving Node.",json!({"content":text,"question":node_question()}),vec!["content"]),
+            "write_note"=>("Write in a team Thread. Name the recipients on a named board.",json!({"thread":text,"named":{"type":"array","items":text},"content":text}),vec!["thread","content"]),
+            "topology_request"=>("Ask the Conductor to change the Topology and give the reason.",json!({"reason":text}),vec!["reason"]),
+            _=>unreachable!()
+        };
+        Builtin{name,description,contract:aidash_domain::tool::builtin_contract(name).expect("team operation"),schema:json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})}
+    })
 }

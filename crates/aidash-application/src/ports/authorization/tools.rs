@@ -15,12 +15,15 @@ use uuid::Uuid;
 pub struct MemberAuthority {
 	pub allowance: aidash_domain::subnodes::Allowance,
 	pub conducted: bool,
+	pub routed: Option<Vec<&'static str>>,
 }
 
 impl MemberAuthority {
-	pub fn coordination(&self) -> &'static [&'static str] {
-		if self.conducted {
-			&["subnode_message", "thread_message"]
+	pub fn coordination(&self) -> &[&'static str] {
+		if let Some(tools) = &self.routed {
+			tools
+		} else if self.conducted {
+			&["topology_request"]
 		} else {
 			aidash_domain::subnodes::COORDINATION_TOOLS
 		}

@@ -1199,12 +1199,22 @@ pub async fn tool_call(
 	let destination = tool_target(&request.tool, &request.operation, request.host.as_deref());
 	let target = tool_resource(scope, &request.tool, &request.operation, run.id);
 	let direct = match ordinary(scope, &target, CALL_UNAPPROVED) {
+		// The Conductor's whole-team replacement is decided by the requester's
+		// confirmation or by an approval, so a structural request that adds no
+		// authority is not refused here.
+		Err(Error::Forbidden) if requester_only => false,
 		Err(Error::Forbidden) => return Ok(ToolCallApproval::Refused(Refusal::Forbidden)),
 		other => other?,
 	};
 	// A Read-only operation needs no approval and leaves no record; only the
 	// Tenant's policy can still forbid the call.
-	if request.read_only && !requester_only {
+	if (request.read_only && !requester_only)
+		|| (requester_only
+			&& eligible(scope, scope.principal(), scope.principal(), &target)
+			&& scope
+				.confirmed_team_edit(run, &request.call.arguments)
+				.await?)
+	{
 		return Ok(ToolCallApproval::Approved { approval_id: None });
 	}
 	// A tool grant outlives new user input: the tool's destination is fixed by

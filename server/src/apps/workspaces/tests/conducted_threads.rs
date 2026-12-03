@@ -222,6 +222,18 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 		.open_conducted("Private", "Secret request", None, policy)
 		.await
 		.unwrap();
+	let (status, body) = request(
+		&app,
+		&bob,
+		"GET",
+		&format!("/api/threads/{}/topology/history", private.id),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 404, "{body}");
+	let (status,body)=request(&app,&bob,"POST",&format!("/api/threads/{}/topology/requests",private.id),
+        json!({"expected_revision":0,"document":{},"changes":[],"reason":"Edit","summary":"Change the team"})).await;
+	assert!(matches!(status, 403 | 404), "{body}");
 	let path = format!("/api/nodes/{}/kanban", private.node);
 	let (_, own) = request(&app, &token, "GET", &path, Value::Null).await;
 	let hidden = own["planning"]["cards"][0]["number"].as_i64().unwrap();
@@ -652,4 +664,37 @@ async fn a_request_only_start_needs_a_task_model_before_creating_a_card(
 	.await;
 	assert!((400..500).contains(&status), "{body}");
 	assert!(body.to_string().contains("task_model_required"), "{body}");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_cluster_is_refused_as_a_registry_kind(#[future] endpoint: EndpointFixture) {
+	let app = endpoint.await;
+	let token = node_owner(&app).await;
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/registry",
+		json!({
+			"id":"retired-cluster","version":"1.0.0","kind":"cluster",
+			"name":{"en":"Retired cluster"},"description":{"en":"A Coordinator with members"},
+			"config":{"coordinator":{"id":"research","version":"1.0.0"}}
+		}),
+	)
+	.await;
+	assert!((400..500).contains(&status), "{body}");
+	assert!(
+		body.to_string().contains("unsupported Registry kind"),
+		"{body}"
+	);
+	let (status, get) = request(
+		&app,
+		&token,
+		"GET",
+		"/api/registry/retired-cluster/1.0.0",
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 404, "{get}");
 }

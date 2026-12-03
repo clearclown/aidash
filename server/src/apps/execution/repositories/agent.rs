@@ -89,20 +89,20 @@ impl ExecutionStore for RunStore {
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
+		let task_events = match run.recovery.handoff_task {
+			Some(task) => format!("thread_task:{task}:%"),
+			None => "thread_task:%".to_owned(),
+		};
+		let reasons = reinhardt::query::Condition::any()
+			.add(Expr::col("reason").like(task_events))
+			.add(Expr::col("reason").like("duty_event:%"));
 		let mut query = Query::select();
 		query
 			.columns([Alias::new("generation"), Alias::new("reason")])
 			.from(Alias::new("run_activations"))
 			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 			.and_where(Expr::col("generation").gt(Expr::value(after)))
-			.cond_where(
-				reinhardt::query::Condition::any()
-					.add(Expr::col("reason").like("thread_task:%"))
-					.add(Expr::col("reason").like("duty_event:%")),
-			);
-		if let Some(task) = run.recovery.handoff_task {
-			query.and_where(Expr::col("reason").like(format!("thread_task:{task}:%")));
-		}
+			.cond_where(reasons.clone());
 		let (sql, values) = query
 			.order_by(Alias::new("generation"), Order::Desc)
 			.limit(THREAD_EVENT_WINDOW)
@@ -189,11 +189,7 @@ impl ExecutionStore for RunStore {
 				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 				.and_where(Expr::col("generation").gt(Expr::value(after)))
 				.and_where(Expr::col("generation").lt(Expr::value(oldest.generation)))
-				.cond_where(
-					reinhardt::query::Condition::any()
-						.add(Expr::col("reason").like("thread_task:%"))
-						.add(Expr::col("reason").like("duty_event:%")),
-				)
+				.cond_where(reasons)
 				.build(PostgresQueryBuilder);
 			let row = tx
 				.fetch_one(&sql, convert_values(values))
@@ -697,15 +693,18 @@ impl ExecutionHome for NativeHome {
 
 	async fn task(&self) -> Result<Task> {
 		let mut task = Home::task(&self.0).await?;
-		if self.0.run.agent_id == aidash_domain::tool::conductor::ID {
+		if self.0.run.agent_id == aidash_domain::tool::conductor::ID && self.0.local() {
 			let authority = self
 				.0
 				.authority
 				.as_ref()
 				.ok_or(aidash_application::Error::Forbidden)?;
-			let refs = authority.conductor_references(task.thread_id).await?;
-			if !refs.is_empty() {
-				task.requirements["referenced_threads"] = serde_json::to_value(refs)?;
+			let context = authority.conductor_context(task.thread_id).await?;
+			if !context.references.is_empty() {
+				task.requirements["referenced_threads"] = serde_json::to_value(context.references)?;
+			}
+			if let Some(choice) = context.saved_topology {
+				task.requirements["saved_topology"] = choice;
 			}
 		}
 		Ok(task)
@@ -780,6 +779,7 @@ impl ExecutionHome for NativeHome {
 		self.0
 			.authority
 			.as_ref()
+			.or(self.0.receiver.as_ref())
 			.ok_or(aidash_application::Error::Forbidden)?
 			.handoff_answer(&self.0.run, task)
 			.await
@@ -1915,7 +1915,7 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 			.subnode_tool_filter(&mut tools)
 			.await?
 		{
-			for name in coordination {
+			for name in &coordination {
 				if let Some(existing) = tools.get(*name) {
 					// Only the matching builtin may occupy a mandatory alias.
 					let is_matching = match existing.contract().identity {

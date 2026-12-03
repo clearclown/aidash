@@ -189,6 +189,7 @@ impl ToolOperations for Operations {
 		let home = &self.0.home;
 		home.authority
 			.as_ref()
+			.or(home.receiver.as_ref())
 			.ok_or(aidash_application::Error::Forbidden)?
 			.conduct(&home.federation, &self.0.run, op, input, key)
 			.await
@@ -497,21 +498,38 @@ impl ToolOperations for Operations {
 	}
 	async fn thread_search(&self, input: Value) -> Result<Value> {
 		let ctx = &self.0;
-		if !ctx.run.is_local(ctx.store.deployment.as_str()) {
-			// The Home searches its own Thread by text.
+		let local;
+		let (authority, run) = if ctx.run.is_local(ctx.store.deployment.as_str()) {
+			(
+				ctx.home
+					.authority
+					.as_ref()
+					.ok_or(aidash_application::Error::Forbidden)?,
+				&ctx.run,
+			)
+		} else if ctx.run.agent_id == aidash_domain::tool::conductor::ID {
+			let authority = ctx
+				.home
+				.receiver
+				.as_ref()
+				.ok_or(aidash_application::Error::Forbidden)?;
+			let root = authority.receiving_card(ctx.run.id).await?;
+			local = {
+				let mut copy = ctx.run.clone();
+				copy.task_id = root.id;
+				copy.thread_id = root.thread_id;
+				copy
+			};
+			(authority, &local)
+		} else {
 			return ctx
 				.home
 				.forward_thread_search(input)
 				.await
 				.map_err(Into::into);
-		}
-		let authority = ctx
-			.home
-			.authority
-			.as_ref()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		};
 		authority
-			.thread_search(&ctx.store, &ctx.run, input)
+			.thread_search(&ctx.store, run, input)
 			.await
 			.map_err(Into::into)
 	}
@@ -595,6 +613,28 @@ impl ToolOperations for Operations {
 		.await;
 		Ok(json!(lease.finish(result).await?))
 	}
+	async fn ask_participant(
+		&self,
+		participant: &str,
+		kind: &str,
+		prompt: &str,
+		key: &str,
+	) -> Result<HumanRequest> {
+		let home = &self.0.home;
+		home.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?
+			.ask_participant(
+				&home.federation,
+				&self.0.run,
+				participant,
+				kind,
+				prompt,
+				key,
+			)
+			.await
+			.map_err(operation_error)
+	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
 		// A connection request of a Run executing for another Home asks the Home's person
 		// under the `connection_request` tool, not under `human_request`.
@@ -655,7 +695,7 @@ impl ToolOperations for Operations {
 		let Some(coordination) = authority.subnode_coordination(&self.0.run).await? else {
 			return Ok(specifications);
 		};
-		for name in coordination {
+		for name in &coordination {
 			specifications.insert(
 				(*name).to_owned(),
 				providers

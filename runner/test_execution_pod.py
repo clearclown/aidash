@@ -4317,6 +4317,19 @@ class RootAdmissionTest(unittest.TestCase):
                  patch.object(node_guard, 'binding', return_value={}), \
                  patch.object(node_guard, 'scratch_capacity', return_value=99 << 30):
                 self.assertEqual(node_guard.handle(request)['host_tasks'], 512)
+                (cgroups / 'pids.max').write_text('512')
+                read_text = Path.read_text
+
+                def limits_file(path):
+                    if path in (Path('/proc/sys/kernel/threads-max'), Path('/proc/sys/kernel/pid_max')):
+                        return '4552'
+                    return read_text(path)
+
+                with patch.object(Path, 'read_text', limits_file):
+                    limits = node_guard.handle(dict(request, node_allocatable_bytes=8 << 30))
+                self.assertEqual(limits['host_tasks'], 512)
+                self.assertEqual(limits['guest_processes'], 149)
+                self.assertEqual((sentry / 'pids.max').read_text(), '512')
                 (guard / (area + '.json')).write_text(json.dumps(dict(previous, sentry_pid=99)))
                 with self.assertRaisesRegex(ValueError, 'stale'):
                     node_guard.handle(request)
@@ -4642,6 +4655,27 @@ class StartupAdmissionTest(unittest.TestCase):
         self.assertIsNone(runner.execution_pods.admission_error)
         self.assertEqual(runner.execution_pods.ensure.call_count, 2)
         self.assertEqual(runner.execution_pods.delete.call_count, 2)
+
+    def test_startup_wait_retries_the_same_probe_before_cleanup(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from control import Runner
+        from execution_pod import PodStartupWait
+
+        runner = object.__new__(Runner)
+        runner.config = {'image': 'image@sha256:' + 'a' * 64}
+        runner.execution_pods = SimpleNamespace(
+            config={'enabled': True}, admitted=False, sweep_canaries=Mock(),
+            ensure=Mock(side_effect=[PodStartupWait('startup_timeout', 'image root pending'), None]),
+            delete=Mock(),
+        )
+        with patch('control.time.sleep'):
+            runner.activate_execution_pods()
+        probes = [call.args[0]['scratch_space_id'] for call in runner.execution_pods.ensure.call_args_list]
+        self.assertTrue(runner.execution_pods.admitted)
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(probes[0], probes[1])
+        runner.execution_pods.delete.assert_called_once_with(probes[0])
 
     def test_self_test_enables_only_after_success_and_cleanup(self):
         from types import SimpleNamespace

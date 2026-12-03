@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 struct Candidate {
+	duty_id: Option<Uuid>,
 	id: Uuid,
 	title: String,
 	created_by: String,
@@ -17,8 +18,10 @@ struct Candidate {
 	closed_at: Option<DateTime<Utc>>,
 	conducted: bool,
 	has_team: bool,
+	from_another_node: bool,
 }
 crate::native_record!(Candidate {
+	duty_id,
 	id,
 	title,
 	created_by,
@@ -26,6 +29,7 @@ crate::native_record!(Candidate {
 	created_at,
 	closed_at,
 	conducted,
+	from_another_node,
 	has_team
 });
 
@@ -37,42 +41,12 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 		let page = board.page_mut(column);
 		let mut before = column.cursor(cursors);
 		'scan: loop {
-			let mut q = Query::select();
-			q.columns(
-				[
-					"id",
-					"title",
-					"created_by",
-					"card_number",
-					"created_at",
-					"closed_at",
-					"conducted",
-				]
-				.map(Alias::new),
-			)
-			.expr_as(root_has_team(), Alias::new("has_team"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
-			.and_where(Expr::col("node").eq(node.as_str()))
-			.and_where(Expr::col("deleted_at").is_null())
-			.and_where(Expr::col("archived_at").is_null())
-			.and_where(column_candidates(column))
-			.and_where(
-				Expr::col("conducted")
-					.eq(false)
-					.or(Expr::col("node_readable").eq(true))
-					.or(Expr::col("created_by").eq(access.identity.subject.as_str())),
-			)
-			.and_where(
-				Expr::col("id").not_in_subquery(
-					Query::select()
-						.column(Alias::new("thread_id"))
-						.from(Alias::new("subnodes"))
-						.to_owned(),
-				),
-			)
-			.order_by(Alias::new("card_number"), Order::Desc)
-			.limit(CARD_WINDOW as u64 + 1);
+			let mut q = candidates(access, &node);
+			q.and_where(Expr::col("archived_at").is_null())
+				.and_where(card_duty().is_null())
+				.and_where(column_candidates(column))
+				.order_by(Alias::new("card_number"), Order::Desc)
+				.limit(CARD_WINDOW as u64 + 1);
 			if let Some(n) = before {
 				q.and_where(Expr::col("card_number").lt(Expr::value(n)));
 			}
@@ -100,7 +74,132 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 			}
 		}
 	}
+	let mut open = candidates(access, &node);
+	open.and_where(card_duty().is_not_null())
+		.and_where(Expr::col("closed_at").is_null())
+		.order_by(Alias::new("card_number"), Order::Desc);
+	let rows: Vec<Candidate> = native::query_as(&open.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut **access.tx)
+		.await?;
+	for row in rows {
+		push_duty_card(access, &mut board, row).await?;
+	}
+
+	let mut ended = BTreeMap::<Uuid, usize>::new();
+	let mut cursor = None;
+	loop {
+		let mut closed = candidates(access, &node);
+		closed
+			.and_where(card_duty().is_not_null())
+			.and_where(Expr::col("closed_at").is_not_null())
+			.order_by(Alias::new("closed_at"), Order::Desc)
+			.order_by(Alias::new("card_number"), Order::Desc)
+			.limit(CARD_WINDOW as u64);
+		if let Some((at, number)) = cursor {
+			closed.and_where(
+				Expr::col("closed_at")
+					.lt(Expr::value(at))
+					.or(Expr::col("closed_at")
+						.eq(Expr::value(at))
+						.and(Expr::col("card_number").lt(Expr::value(number)))),
+			);
+		}
+		let full: Vec<_> = ended
+			.iter()
+			.filter(|(_, n)| **n >= 5)
+			.map(|(id, _)| Expr::value(*id))
+			.collect();
+		if !full.is_empty() {
+			closed.and_where(card_duty().is_not_in(full));
+		}
+		let rows: Vec<Candidate> = native::query_as(&closed.to_string(PostgresQueryBuilder))
+			.fetch_all(&mut **access.tx)
+			.await?;
+		let more = rows.len() == CARD_WINDOW;
+		for row in rows {
+			cursor = row.closed_at.map(|at| (at, row.card_number));
+			let Some(duty) = row.duty_id else { continue };
+			if ended.get(&duty).copied().unwrap_or_default() < 5
+				&& push_duty_card(access, &mut board, row).await?
+			{
+				*ended.entry(duty).or_default() += 1;
+			}
+		}
+		if !more {
+			break;
+		}
+	}
 	Ok(board)
+}
+
+async fn push_duty_card(access: &mut Access, board: &mut Board, row: Candidate) -> Result<bool> {
+	let Some(duty) = row.duty_id else {
+		return Ok(false);
+	};
+	if access.allowed(row.id, "thread.read").await?
+		&& let Some(card) = card(access, row, DateTime::<Utc>::MIN_UTC).await?
+	{
+		board.duty_stacks.entry(duty).or_default().push(card);
+		return Ok(true);
+	}
+	Ok(false)
+}
+
+fn card_duty() -> Expr {
+	Expr::subquery(
+		Query::select()
+			.column(Alias::new("duty_id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("thread_id").equals((Alias::new("threads"), Alias::new("id"))))
+			.and_where(Expr::col("parent_id").is_null())
+			.and_where(Expr::col((Alias::new("threads"), Alias::new("conducted"))).eq(true))
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.order_by(Alias::new("id"), Order::Desc)
+			.limit(1)
+			.to_owned(),
+	)
+}
+
+fn candidates(access: &Access, node: &NodeName) -> reinhardt::query::SelectStatement {
+	let mut q = Query::select();
+	q.columns(
+		[
+			"id",
+			"title",
+			"created_by",
+			"card_number",
+			"created_at",
+			"closed_at",
+			"conducted",
+		]
+		.map(Alias::new),
+	)
+	.expr_as(
+		Expr::col("incoming_admission").is_not_null(),
+		Alias::new("from_another_node"),
+	)
+	.expr_as(root_has_team(), Alias::new("has_team"))
+	.expr_as(card_duty(), Alias::new("duty_id"))
+	.from(Alias::new("threads"))
+	.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+	.and_where(Expr::col("node").eq(node.as_str()))
+	.and_where(Expr::col("card_thread_id").is_null())
+	.and_where(Expr::col("deleted_at").is_null())
+	.and_where(
+		Expr::col("conducted")
+			.eq(false)
+			.or(Expr::col("node_readable").eq(true))
+			.or(Expr::col("created_by").eq(access.identity.subject.as_str())),
+	)
+	.and_where(
+		Expr::col("id").not_in_subquery(
+			Query::select()
+				.column(Alias::new("thread_id"))
+				.from(Alias::new("subnodes"))
+				.to_owned(),
+		),
+	);
+	q
 }
 
 // The Conductor stage supplies the team for the latest Root Task here.
@@ -233,7 +332,7 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 					Query::select()
 						.column(Alias::new("thread_id"))
 						.from(Alias::new("subnodes"))
-						.and_where(Expr::col("id").eq(Expr::value(team.subnode.0)))
+						.and_where(Expr::col("id").eq(Expr::value(team.subnode.map(|s| s.0))))
 						.to_owned(),
 				),
 			)
@@ -262,7 +361,16 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("human_requests"))
-		.and_where(Expr::col("id").in_subquery(runs))
+		.and_where(
+			Expr::col("id").in_subquery(runs).or(Expr::col("thread_id")
+				.eq(Expr::value(root.thread_id))
+				.and(Expr::col("participant_recipient").eq(access.identity.subject.as_str()))),
+		)
+		.and_where(
+			Expr::col("participant_recipient")
+				.is_null()
+				.or(Expr::col("participant_recipient").eq(access.identity.subject.as_str())),
+		)
 		.and_where(Expr::col("response").is_null())
 		.to_string(PostgresQueryBuilder);
 	let requests: Vec<HumanRequest> = crate::database::query_as(&sql)
@@ -296,7 +404,7 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("task_id").eq(Expr::value(root.id)))
+		.and_where(super::topology::root_execution(root.id))
 		.order_by(Alias::new("created_at"), Order::Desc)
 		.order_by(Alias::new("id"), Order::Desc)
 		.limit(1)
@@ -334,6 +442,7 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 		number: row.card_number,
 		title: row.title,
 		conducted: row.conducted,
+		from_another_node: row.from_another_node,
 		shape: team
 			.as_ref()
 			.map(|t| t.document.shape.operator().name().to_owned()),

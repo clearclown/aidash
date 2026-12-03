@@ -243,6 +243,33 @@ fn people_nodes_and_board_rules_use_the_written_relations() {
 }
 
 #[test]
+fn agent_only_stage_refuses_people_nodes_and_drafts() {
+	for participant in [
+		json!({"id":"a","person":"requester","role":"Approve","why":"standard"}),
+		json!({"id":"a","node":"remote","role":"Answer","why":"standard"}),
+		json!({
+			"id":"a",
+			"draft":{"policy":"standard","instructions":"Answer"},
+			"role":"Answer",
+			"why":"standard"
+		}),
+	] {
+		let mut doc = one();
+		doc["participants"] = json!([participant]);
+		let violations = parse(&doc.to_string(), &STAGE_THREE_AGENTS).unwrap_err();
+		let refusal = violations
+			.iter()
+			.find(|violation| violation.code == "not_supported_yet")
+			.unwrap_or_else(|| panic!("{violations:?}"));
+		assert_eq!(refusal.path, "/participants/0");
+		assert!(
+			refusal.message.contains("is not supported yet"),
+			"{refusal:?}"
+		);
+	}
+}
+
+#[test]
 fn malformed_objects_report_the_independent_field_paths() {
 	let mut doc = one();
 	doc["participants"][0]
@@ -353,4 +380,208 @@ fn composition_arity_matches_the_guide_and_schema() {
 			}
 		}
 	}
+}
+
+#[test]
+fn routed_star_returns_to_each_asker_and_chain_keeps_the_conductors_address() {
+	for star in [true, false] {
+		let ids = ["lead", "second", "third"];
+		let mut doc = one();
+		doc["participants"] = json!(ids.map(agent));
+		doc["entry_points"] = json!(["lead"]);
+		doc["exit_points"] = if star {
+			json!(["lead"])
+		} else {
+			json!(["third"])
+		};
+		doc["shape"] = if star {
+			json!({"star":{"hub":"lead","spokes":["second","third"]},"why":"standard"})
+		} else {
+			json!({"chain":ids,"why":"standard"})
+		};
+		doc["threads"] = json!(
+			(1..3)
+				.map(|i| {
+					let a = if star { "lead" } else { ids[i - 1] };
+					let b = ids[i];
+					let mut l = link();
+					l["id"] = json!(format!("to-{b}"));
+					l["participants"] = json!([a, b]);
+					l["writers"] = json!([a, b]);
+					l[if star { "ask" } else { "pass" }] = json!([[a, b]]);
+					l
+				})
+				.collect::<Vec<_>>()
+		);
+		let doc = parse(&doc.to_string(), &STAGE_TWO).unwrap();
+		let mut work = team::Work::default();
+		let wake = work.handoff(&doc, "request").unwrap();
+		assert_eq!(wake[0].recipient.as_deref(), Some("lead"));
+		assert!(work.ask(&doc, "lead", "absent", "third", "bypass").is_err());
+		if star {
+			for id in &ids[1..] {
+				assert_eq!(
+					work.ask(&doc, "lead", &format!("to-{id}"), id, "research")
+						.unwrap()[0]
+						.recipient
+						.as_deref(),
+					Some(*id)
+				);
+				assert!(work.answer(&doc, "lead", "too early").is_err());
+				assert_eq!(
+					work.answer(&doc, id, "found").unwrap()[0]
+						.recipient
+						.as_deref(),
+					Some("lead")
+				);
+			}
+			assert_eq!(
+				work.answer(&doc, "lead", "combined").unwrap()[0].recipient,
+				None
+			);
+		} else {
+			assert!(work.answer(&doc, "lead", "too early").is_err());
+			assert_eq!(
+				work.pass(&doc, "lead", "draft").unwrap()[0]
+					.recipient
+					.as_deref(),
+				Some("second")
+			);
+			assert_eq!(
+				work.pass(&doc, "second", "edited").unwrap()[0]
+					.recipient
+					.as_deref(),
+				Some("third")
+			);
+			assert_eq!(
+				work.answer(&doc, "third", "complete").unwrap()[0].recipient,
+				None
+			);
+		}
+	}
+}
+
+#[test]
+fn routed_fixtures_deliver_every_copy_and_join_once() {
+	use std::collections::VecDeque;
+	let cases: Vec<Value> = serde_json::from_str(include_str!("tests/runtime_cases.json")).unwrap();
+	for case in cases {
+		let name = case["name"].as_str().unwrap();
+		let doc = parse(&case["document"].to_string(), &STAGE_THREE)
+			.unwrap_or_else(|v| panic!("{name}: {v:?}"));
+		let mut work = team::Work::default();
+		let mut ready: VecDeque<_> = work.handoff(&doc, "Check the report.").unwrap().into();
+		for step in case["steps"].as_array().unwrap() {
+			let from = ready
+				.pop_front()
+				.unwrap_or_else(|| panic!("{name}: no ready participant at {step}"))
+				.recipient
+				.unwrap();
+			let fields: Vec<_> = step.as_str().unwrap().split(':').collect();
+			let notices = match fields.as_slice() {
+				["ask", link, to] => work.ask(&doc, &from, &format!("link-{link}"), to, "Review"),
+				["pass"] => work.pass(&doc, &from, "Draft"),
+				["return"] => {
+					if name == "ring" {
+						assert!(work.pass(&doc, &from, "extra round").is_err());
+					}
+					work.answer(&doc, &from, "Checked")
+				}
+				_ => panic!("Invalid step {step}"),
+			}
+			.unwrap_or_else(|error| panic!("{name} {step}: {error}"));
+			ready.extend(notices);
+		}
+		assert_eq!(ready.len(), 1, "{name}");
+		assert!(ready[0].recipient.is_none(), "{name}");
+	}
+}
+
+#[test]
+fn board_posts_wake_the_declared_readers() {
+	let cases: Vec<Value> = serde_json::from_str(include_str!("tests/runtime_cases.json")).unwrap();
+	let doc = &cases.iter().find(|c| c["name"] == "board").unwrap()["document"];
+	for (wake, from, named, expected) in [
+		(json!("named"), "a", vec!["c"], vec!["c"]),
+		(json!("all"), "a", vec![], vec!["b", "c"]),
+		(json!({"moderator":"b"}), "a", vec!["c"], vec!["b"]),
+		(json!({"moderator":"b"}), "b", vec!["c"], vec!["c"]),
+	] {
+		let mut doc = doc.clone();
+		doc["shape"]["board"]["wake"] = wake.clone();
+		doc["threads"][0]["wake"] = wake;
+		let doc = parse(&doc.to_string(), &STAGE_THREE).unwrap();
+		let named: Vec<String> = named.into_iter().map(str::to_owned).collect();
+		assert_eq!(
+			team::note_recipients(&doc.threads[0], from, &named).unwrap(),
+			expected
+		);
+		assert!(team::note_recipients(&doc.threads[0], "outside", &named).is_err());
+		assert!(team::note_recipients(&doc.threads[0], from, &["outside".into()]).is_err());
+	}
+}
+
+#[test]
+fn a_second_handoff_waits_for_the_other_handoffs_copies() {
+	let d = parse(&one().to_string(), &STAGE_THREE).unwrap();
+	let mut work = team::Work::default();
+	assert_eq!(work.handoff(&d, "first").unwrap().len(), 1);
+	assert_eq!(work.handoff(&d, "second").unwrap().len(), 1);
+	assert!(work.unfinished("a"));
+	let notices = work.answer(&d, "a", "both checked").unwrap();
+	assert_eq!(notices.len(), 1);
+	assert!(notices[0].recipient.is_none());
+	assert!(!work.unfinished("a"));
+}
+
+#[test]
+fn replacing_a_changed_role_needs_its_own_reason() {
+	let original = parse(&one().to_string(), &STAGE_THREE).unwrap();
+	let mut edited = one();
+	edited["participants"][0]["role"] = json!("Review this draft.");
+	let changed = parse(&edited.to_string(), &STAGE_THREE).unwrap();
+	assert_eq!(
+		team::stale_reason(&original, &changed).as_deref(),
+		Some("participants/a")
+	);
+	edited["participants"][0]["why"] = json!("The requester wants an independent review.");
+	let changed = parse(&edited.to_string(), &STAGE_THREE).unwrap();
+	assert!(team::stale_reason(&original, &changed).is_none());
+	assert_eq!(
+		team::change_reasons(Some(&original), &changed),
+		["participants/a: The requester wants an independent review."]
+	);
+}
+
+#[test]
+fn concurrent_handoffs_to_one_node_keep_their_own_returns() {
+	let mut doc = one();
+	doc["participants"][0] = json!({"id":"a","node":"aidash://peer/brave-otter-k3m9q2xa","role":"Audit","why":"Keeps the receipts."});
+	let doc = parse(&doc.to_string(), &STAGE_THREE).unwrap();
+	let first = uuid::Uuid::from_u128(1);
+	let second = uuid::Uuid::from_u128(2);
+	let mut work = team::Work::default();
+	work.handoff(&doc, "first").unwrap();
+	work.bind_node("a", first).unwrap();
+	work.handoff(&doc, "second").unwrap();
+	work.bind_node("a", second).unwrap();
+	assert!(
+		work.answer_node(&doc, "a", uuid::Uuid::nil(), "wrong")
+			.is_err()
+	);
+	assert!(
+		work.answer_node(&doc, "a", second, "second result")
+			.unwrap()
+			.is_empty()
+	);
+	assert!(work.unfinished("a"));
+	assert!(work.answer_node(&doc, "a", second, "duplicate").is_err());
+	let done = work.answer_node(&doc, "a", first, "first result").unwrap();
+	assert_eq!(
+		done,
+		vec![team::Notice {
+			recipient: None,
+			messages: vec!["second result".into(), "first result".into()]
+		}]
+	);
 }

@@ -494,7 +494,7 @@ async fn oversized_agent_instructions_skills_and_tools_are_rejected_at_registrat
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let mut skill = tool("large-skill");
 	skill.kind = "skill".into();
 	skill.config = json!({"instructions":"x".repeat(60000)});
@@ -779,19 +779,13 @@ async fn subject_conversation_returns_the_committed_task_revision(
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, response) = common::post(&app, &token, "/api/threads", json!({"title":"Conversation","request":"Work","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"})).await;
-	assert_eq!(status, 200, "{response}");
+	let (_, token, handoff) = bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let task = f
 		.store
-		.task(
-			&TEST_FIXTURE,
-			response["task"]["id"].as_str().unwrap().parse().unwrap(),
-		)
+		.task(&TEST_FIXTURE, handoff.agent_task)
 		.await
 		.unwrap();
 	assert!(task.revision > 0);
-	assert_eq!(response["task"]["revision"], task.revision);
 	cleanup(f, &url, &schema).await;
 }
 

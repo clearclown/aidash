@@ -16,7 +16,9 @@ use uuid::Uuid;
 pub(crate) struct ThreadDetail {
 	#[serde(flatten)]
 	pub snapshot: ThreadSnapshot,
-	pub card_number: i64,
+	#[schemars(required)]
+	pub card_number: Option<i64>,
+	pub from_another_node: bool,
 	pub conducted: bool,
 }
 
@@ -24,6 +26,10 @@ pub(crate) async fn detail(access: &mut Access, snapshot: ThreadSnapshot) -> Res
 	let row = native::query(
 		&Query::select()
 			.columns(["card_number", "conducted"].map(Alias::new))
+			.expr_as(
+				Expr::col("incoming_admission").is_not_null(),
+				Alias::new("from_another_node"),
+			)
 			.from(Alias::new("threads"))
 			.and_where(Expr::col("id").eq(Expr::value(snapshot.thread.id)))
 			.to_string(PostgresQueryBuilder),
@@ -33,6 +39,7 @@ pub(crate) async fn detail(access: &mut Access, snapshot: ThreadSnapshot) -> Res
 	Ok(ThreadDetail {
 		snapshot,
 		card_number: row.try_get("card_number")?,
+		from_another_node: row.try_get("from_another_node")?,
 		conducted: row.try_get("conducted")?,
 	})
 }
@@ -112,11 +119,31 @@ pub(crate) struct CardTopology {
 	pub participants: Vec<ParticipantActivity>,
 }
 
-async fn runs(access: &mut Access, task: Uuid) -> Result<Vec<RunMetadata>> {
+pub(super) fn root_execution(task: Uuid) -> reinhardt::query::SimpleExpr {
+	Expr::col("task_id")
+		.eq(Expr::value(task))
+		.or(Expr::col("id").in_subquery(
+			Query::select()
+				.column(Alias::new("incoming_admission"))
+				.from(Alias::new("threads"))
+				.and_where(
+					Expr::col("id").in_subquery(
+						Query::select()
+							.column(Alias::new("thread_id"))
+							.from(Alias::new("tasks"))
+							.and_where(Expr::col("id").eq(Expr::value(task)))
+							.and_where(Expr::col("parent_id").is_null())
+							.to_owned(),
+					),
+				)
+				.to_owned(),
+		))
+}
+pub(super) async fn runs(access: &mut Access, task: Uuid) -> Result<Vec<RunMetadata>> {
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("task_id").eq(Expr::value(task)))
+		.and_where(root_execution(task))
 		.order_by(Alias::new("created_at"), Order::Desc)
 		.order_by(Alias::new("id"), Order::Desc)
 		.to_string(PostgresQueryBuilder);
@@ -165,29 +192,39 @@ async fn state(access: &mut Access, run: Option<&RunMetadata>) -> Result<State> 
 }
 
 async fn cost(access: &mut Access, ids: Vec<Uuid>) -> Result<Option<i64>> {
+	cost_at(access, ids, None).await
+}
+
+pub(super) async fn cost_at(
+	access: &mut Access,
+	ids: Vec<Uuid>,
+	at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Option<i64>> {
 	if ids.is_empty() {
 		return Ok(Some(0));
 	}
-	let row = native::query(
-		&Query::select()
-			.expr_as(
-				Func::count(Expr::col("attempt_id").into()),
-				Alias::new("calls"),
-			)
-			.expr_as(
-				Func::count(Expr::col("cost_nanocredits").into()),
-				Alias::new("priced"),
-			)
-			.expr_as(
-				Func::sum(Expr::col("cost_nanocredits").into()).cast_as("int8"),
-				Alias::new("cost"),
-			)
-			.from(Alias::new("inference_usage"))
-			.and_where(Expr::col("run_id").is_in(ids.into_iter().map(Expr::value)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut **access.tx)
-	.await?;
+	let mut query = Query::select();
+	query
+		.expr_as(
+			Func::count(Expr::col("attempt_id").into()),
+			Alias::new("calls"),
+		)
+		.expr_as(
+			Func::count(Expr::col("cost_nanocredits").into()),
+			Alias::new("priced"),
+		)
+		.expr_as(
+			Func::sum(Expr::col("cost_nanocredits").into()).cast_as("int8"),
+			Alias::new("cost"),
+		)
+		.from(Alias::new("inference_usage"))
+		.and_where(Expr::col("run_id").is_in(ids.into_iter().map(Expr::value)));
+	if let Some(at) = at {
+		query.and_where(Expr::col("completed_at").lte(Expr::value(at)));
+	}
+	let row = native::query(&query.to_string(PostgresQueryBuilder))
+		.fetch_one(&mut **access.tx)
+		.await?;
 	let calls: i64 = row.try_get("calls")?;
 	if calls == 0 {
 		Ok(Some(0))
@@ -210,9 +247,15 @@ struct AppliedTeam {
 #[derive(Default, Deserialize)]
 struct TeamRuntime {
 	#[serde(default)]
+	conductor: Option<Uuid>,
+	#[serde(default)]
+	work: aidash_domain::topology::team::Work,
+	#[serde(default)]
 	links: BTreeMap<String, Uuid>,
 	#[serde(default)]
 	members: BTreeMap<String, MemberTask>,
+	#[serde(default)]
+	node_tasks: BTreeMap<Uuid, String>,
 }
 
 #[derive(Deserialize)]
@@ -241,20 +284,37 @@ pub(crate) async fn visible_return(access: &mut Access, task: &Task) -> Result<O
 	Ok(None)
 }
 
-async fn node_activity(access: &mut Access, root: &Task, node: &str) -> Result<NodeActivity> {
+async fn node_activity(
+	access: &mut Access,
+	root: &Task,
+	node: &str,
+	runtime: &TeamRuntime,
+	seat: &str,
+) -> Result<NodeActivity> {
 	// The Home owns the delegated Task and its returned Message. The peer's
 	// internal Thread, Runs and costs are outside the Card's read boundary.
 	let delegated = Query::select()
 		.column(Alias::new("task_id"))
 		.from(Alias::new("authorization_remote_grants"))
-		.and_where(Expr::col("thread_id").eq(Expr::value(root.thread_id)))
 		.and_where(Expr::col("node_id").eq(node))
 		.to_owned();
+	let handoffs = if runtime.conductor.is_none() {
+		Expr::col("parent_id").eq(Expr::value(root.id))
+	} else {
+		Expr::col("id").is_in(
+			runtime
+				.node_tasks
+				.iter()
+				.filter(|(_, owner)| owner.as_str() == seat)
+				.map(|(id, _)| Expr::value(*id)),
+		)
+	};
 	let matching: Option<Task> = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("tasks"))
-			.and_where(Expr::col("parent_id").eq(Expr::value(root.id)))
+			.and_where(handoffs)
+			.and_where(Expr::col("node_handoff").is_not_null())
 			.and_where(Expr::col("id").in_subquery(delegated))
 			.order_by(Alias::new("created_at"), Order::Desc)
 			.order_by(Alias::new("id"), Order::Desc)
@@ -380,6 +440,7 @@ async fn local_activity(
 	access: &mut Access,
 	id: String,
 	tasks: Vec<Task>,
+	has_work: bool,
 ) -> Result<ParticipantActivity> {
 	let mut current = None;
 	let mut latest_state = None;
@@ -390,7 +451,7 @@ async fn local_activity(
 			if latest_state.is_none() || (current.is_none() && !task.status.is_terminal()) {
 				latest_state = Some(state(access, work.first()).await?);
 			}
-			if current.is_none() && !task.status.is_terminal() {
+			if has_work && current.is_none() && !task.status.is_terminal() {
 				current = Some(Work {
 					id: task.id,
 					title: task.title,
@@ -507,7 +568,7 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		for person in &saved.document.participants {
 			let id = person.id().to_owned();
 			if let aidash_domain::topology::Participant::Node { node, .. } = person {
-				let activity = node_activity(access, &task, node).await?;
+				let activity = node_activity(access, &task, node, &saved.runtime, &id).await?;
 				card.participants
 					.push(ParticipantActivity::Remote { id, activity });
 				continue;
@@ -519,13 +580,19 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 			}
 			let tasks = if let Some(member) = saved.runtime.members.get(&id) {
 				vec![super::goals::task(&mut **access.tx, member.task, false).await?]
-			} else if matches!(person, aidash_domain::topology::Participant::Agent { .. }) {
+			} else if matches!(
+				person,
+				aidash_domain::topology::Participant::Agent { .. }
+					| aidash_domain::topology::Participant::Draft { .. }
+			) {
 				std::mem::take(&mut stage_one)
 			} else {
 				continue;
 			};
+			let has_work =
+				!saved.runtime.members.contains_key(&id) || saved.runtime.work.unfinished(&id);
 			card.participants
-				.push(local_activity(access, id, tasks).await?);
+				.push(local_activity(access, id, tasks, has_work).await?);
 		}
 		card.thread_ids = Some(links);
 		card.topology = Some(TeamDocument {

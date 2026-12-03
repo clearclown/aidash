@@ -335,6 +335,9 @@ let (mut policy, token, task) = bootstrap(&f, &app, &endpoint).await;
 		[aidash_server::domain::qualified_agent(&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"), "research", "1.1.0")] =
 		json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 	policy["subjects"]["bob"] = json!({"kind":"user"});
+	let mut bundle = serde_json::from_value(policy).unwrap();
+	aidash_application::registry::system::install_subjects(&mut bundle, &aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(),"acme"));
+	let policy = json!(bundle);
 	let (status, response) = request(
 		&app,
 		&f.config.api_token,

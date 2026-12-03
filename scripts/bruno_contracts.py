@@ -1007,6 +1007,25 @@ def render():
             add(endpoint, "Deployment Administrator cannot administer a Tenant's Conductor model", 403,
                 path=uri, headers=DEPLOYMENT_ADMINISTRATOR, body=body)
             continue
+        if route["name"] == "thread-topology-history":
+            uri = path.replace("{id}", "{{thread_id}}")
+            add(endpoint, "Anonymous replay is rejected", 401, path=uri)
+            add(endpoint, "An unavailable Card has no visible replay", 404,
+                path=path.replace("{id}", MISSING), headers=SUBJECT)
+            add(endpoint, "A direct Thread has an empty team history", 200, path=uri, headers=SUBJECT,
+                checks="expect(res.getBody().initial.conducted).to.equal(false); expect(res.getBody().events).to.deep.equal([]);")
+            add(endpoint, "A replay page must have a positive limit", 400, path=uri + "?limit=0", headers=SUBJECT)
+            continue
+        if route["name"] == "thread-topology-request":
+            uri = path.replace("{id}", "{{thread_id}}")
+            body = json.dumps({"expected_revision": 0, "document": {}, "changes": [],
+                               "summary": "Add review", "reason": "Check the result"})
+            add(endpoint, "Anonymous Topology Request is rejected", 401, path=uri, body=body)
+            add(endpoint, "A direct Thread has no Conductor to receive an edit", 403,
+                path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "A Topology Request requires a base revision and reason", 422,
+                path=uri, headers=SUBJECT, body="{}")
+            continue
         if route["name"] == "thread-topology":
             uri = path.replace("{id}", MISSING)
             add(endpoint, "Anonymous Card read is rejected", 401, path=uri)

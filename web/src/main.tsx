@@ -43,7 +43,6 @@ import {
 } from "./transport";
 import { ConnectionGate } from "./connection-gate";
 import { LocaleContext, useI18n, type Locale } from "./ui";
-import { TENANT_CONFIGURATOR } from "./tenant-administration";
 import type { KanbanCard } from "./collaboration/kanban-api";
 import { Kanban } from "./collaboration/kanban";
 import { Channel } from "./collaboration/channel";
@@ -1133,9 +1132,6 @@ function Dashboard({
     : undefined;
   const thread =
     selectedRef && data?.threads.find((value) => value.id === selectedRef.id);
-  const configurator = data?.registry.find(
-    (entry) => entry.id === TENANT_CONFIGURATOR,
-  );
   const currentChannel = thread?.id ?? route.channel;
   const runs = data
     ? data.runs.map((run) => ({ run, node: data.node.id }))
@@ -1461,11 +1457,8 @@ function Dashboard({
                         />
                       ) : (
                         <TrustTools
-                          configure={
-                            configurator
-                              ? () =>
-                                  open({ kind: "goal", entity: configurator })
-                              : undefined
+                          configure={() =>
+                            open({ kind: "goal", configurator: true })
                           }
                           offering={data.offering}
                           deploymentAdministrator={deploymentAdministrator}

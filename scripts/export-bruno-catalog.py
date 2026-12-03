@@ -27,7 +27,11 @@ REGISTRATION_KEYS = NODE_PATH + "/registration-keys"
 # These entries cannot include a route absent from the saved native inventory.
 ADDITIONS = {
     ("GET", "/api/scratch-spaces/{id}/system-changes"): ("scratch-system-changes", "workspaces/scratch"),
+    ("GET", "/api/threads/{id}/topology/history"): ("thread-topology-history", "workspaces/management"),
+    ("POST", "/api/threads/{id}/topology/requests"): ("thread-topology-request", "workspaces/management"),
+    ("POST", "/api/threads/{id}/topology/drafts"): ("thread-topology-save", "workspaces/management"),
     ("GET", "/api/threads/{id}/topology"): ("thread-topology", "workspaces/management"),
+    ("POST", "/api/tenants/{tenant}/configurator/threads"): ("tenant-configurator-thread", "execution_settings"),
     ("GET", "/api/tenants/{tenant}/conductor-model"): ("tenant-conductor-model", "execution_settings"),
     ("PUT", "/api/tenants/{tenant}/conductor-model"): ("tenant-conductor-model-update", "execution_settings"),
     ("GET", "/api/nodes/{node}/kanban"): ("node-kanban", "workspaces/management"),

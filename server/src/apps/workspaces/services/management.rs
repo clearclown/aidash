@@ -76,8 +76,17 @@ impl CollaborationManagement {
 				request,
 				input.node.as_ref(),
 				input.task_model,
+				input.saved_topology.as_ref().map_or(
+					interaction::StartTopology::Design,
+					interaction::StartTopology::Saved,
+				),
 			)
 			.await;
+		}
+		if input.saved_topology.is_some() {
+			return Err(Error::Invalid(
+				"A saved Topology requires a conducted request.".into(),
+			));
 		}
 		if input.title.is_empty() {
 			return Err(Error::Invalid("Thread title is required".into()));
@@ -107,36 +116,41 @@ impl CollaborationManagement {
 				.await?
 				.into())
 			}
-			(None, None) => {
-				// A request is the description of a Root Task for an Agent or
-				// Node; a Thread opened without one has no request.
-				if input.request.is_some() || input.goal.is_some() {
-					return Err(Error::Invalid(
-						"a request names the Agent or Node it is for".into(),
-					));
-				}
-				let Some(scope) = scoped(&f, actor) else {
-					return Err(Error::Forbidden);
-				};
-				let thread = scope
-					.create(
-						&input.title,
-						input.node.as_ref(),
-						input.scratch_space_id,
-						&f.config.scratch_policy,
-					)
-					.await?;
-				Ok(aidash_domain::threads::ThreadOpened {
-					thread,
-					conversation: None,
-					task: None,
-					delegation: None,
-				})
-			}
+			(None, None) => Err(Error::Invalid(
+				"A Thread starts from a request, a saved Topology or a Node.".into(),
+			)),
 			_ => Err(Error::Invalid(
 				"target and target_kind are given together".into(),
 			)),
 		}
+	}
+	pub(crate) async fn save_topology(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		headers: HeaderMap,
+		input: super::super::serializers::management::SaveTopology,
+	) -> Result<crate::apps::registry::serializers::contracts::RegistryCreateResult> {
+		let team = self
+			.topology(actor.clone(), id)
+			.await?
+			.topology
+			.ok_or_else(|| Error::Conflict("The Thread has no Topology yet.".into()))?;
+		if team.revision != input.revision {
+			return Err(Error::Conflict(
+				"Read the current Topology before saving.".into(),
+			));
+		}
+		let entry = serde_json::from_value(serde_json::json!({
+			"id":"","version":"1.0.0","kind":"topology",
+			"name":{"en":input.name}, "description":{"en":input.description},
+			"config":team.document
+		}))?;
+		crate::apps::registry::services::management::RegistryManagement {
+			runtime: self.runtime.clone(),
+		}
+		.registry_create(actor, headers, entry)
+		.await
 	}
 	pub(crate) async fn topology(
 		&self,
@@ -179,6 +193,11 @@ impl CollaborationManagement {
 		headers: HeaderMap,
 		input: NewTask,
 	) -> Result<Task> {
+		if input.parent_id.is_none() {
+			return Err(Error::Invalid(
+				"A top-level Thread starts from a request, not from a Root Task.".into(),
+			));
+		}
 		let f = self.runtime.clone();
 		let Some(scope) = scoped(&f, actor) else {
 			return Err(Error::Forbidden);
@@ -207,7 +226,7 @@ impl CollaborationManagement {
 			return Err(Error::Forbidden);
 		};
 		scope
-			.message_keyed(id, &input.content, input.idempotency_key)
+			.message_with_team(id, &input.content, input.idempotency_key, Some(&f))
 			.await?;
 		Ok(SentResponse { sent: true })
 	}
@@ -290,6 +309,42 @@ impl CollaborationManagement {
 			Ok(input)
 		}
 		.await;
+		access.finish(result).await
+	}
+}
+
+impl CollaborationManagement {
+	pub(crate) async fn topology_request(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		headers: HeaderMap,
+		input: super::super::repositories::topology_requests::EditRequest,
+	) -> Result<super::super::repositories::topology_requests::PostedRequest> {
+		let key = match headers.get("idempotency-key") {
+			None => Uuid::new_v4(),
+			Some(value) => value
+				.to_str()
+				.ok()
+				.and_then(|s| s.parse().ok())
+				.ok_or_else(|| Error::Invalid("Idempotency-Key must be a UUID.".into()))?,
+		};
+		super::super::repositories::topology_requests::post(&self.runtime, actor, id, key, input)
+			.await
+	}
+	pub(crate) async fn topology_history(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		input: super::super::repositories::topology_history::HistoryQuery,
+	) -> Result<super::super::repositories::topology_history::HistoryPage> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::NotFound("Thread".into()));
+		};
+		let mut access =
+			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
+		let result =
+			super::super::repositories::topology_history::history(&mut access, id, input).await;
 		access.finish(result).await
 	}
 }

@@ -22,6 +22,9 @@ const card = (
   column,
   ending,
   conducted: false,
+  shape: "chain",
+  participant_count: 3,
+  why: "Independent review",
   requester: "Alice",
   open_questions: 2,
   open_approvals: 1,
@@ -40,6 +43,7 @@ test("five named columns show Card facts and page independently", async ({
     requests.push(search);
     return route.fulfill({
       json: {
+        duty_stacks: { "daily-report": [card(20, "Daily report", "doing")] },
         planning: { cards: [], next_cursor: null },
         your_turn: { cards: [], next_cursor: null },
         doing: searchParams.has("doing")
@@ -67,9 +71,15 @@ test("five named columns show Card facts and page independently", async ({
     await region.focus();
     await expect(region).toBeFocused();
   }
+  await page.getByText(/daily-report \(1\)/).click();
+  await expect(
+    page.getByRole("button", { name: "T-20 Daily report" }),
+  ).toBeVisible();
   const doing = page.getByRole("region", { name: "Doing" });
   for (const text of [
     "T-12",
+    "chain · Participants · 3",
+    "Independent review",
     "Requester · Alice",
     "Open questions · 2",
     "Open approvals · 1",
@@ -121,6 +131,16 @@ for (const conducted of [false, true]) {
         },
       }),
     );
+    await page.route("**/api/threads/thread-one/topology", (route) =>
+      route.fulfill({
+        json: {
+          conducted: true,
+          conductor: null,
+          topology: null,
+          participants: [],
+        },
+      }),
+    );
     await page.goto("/kanban");
     await page.getByRole("button", { name: "T-24 Research" }).click();
     await expect(page).toHaveURL(/collaboration\?channel=thread-one/);
@@ -129,11 +149,7 @@ for (const conducted of [false, true]) {
     ).toBeVisible();
     await page.getByRole("tab", { name: "Graph View" }).click();
     await expect(
-      page.getByText(
-        conducted
-          ? "The graph for this conducted Thread will be available in the next stage."
-          : "This Thread has no Conductor.",
-      ),
+      page.getByText(conducted ? "Conductor" : "This Thread has no Conductor."),
     ).toBeVisible();
     await page.getByRole("button", { name: "Copy reference" }).click();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(

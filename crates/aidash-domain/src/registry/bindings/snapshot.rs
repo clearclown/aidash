@@ -372,6 +372,14 @@ impl BindingSnapshot {
 					memory_provider,
 				)? {
 					Some(reason) => Some(reason),
+					// The receiving Conductor keeps the Goal it was handed, so its
+					// goal_propose is excluded rather than refused as a Never tool.
+					None if self.remote
+						&& self.agent.id == crate::tool::conductor::ID
+						&& descriptor.operation == "goal_propose" =>
+					{
+						Some("The receiving Conductor keeps the agreed Goal.".into())
+					}
 					None if self.remote => remote_exclusion(expected.origin, &pinned)?,
 					None => None,
 				};

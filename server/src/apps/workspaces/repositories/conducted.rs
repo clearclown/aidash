@@ -36,6 +36,7 @@ async fn reference(access: &mut Access, thread: &Thread, number: i64) -> Result<
 		.and_where(Expr::col("node").eq(Expr::value(thread.node.as_str())))
 		.and_where(Expr::col("tenant").eq(Expr::value(&access.identity.tenant)))
 		.and_where(Expr::col("card_number").eq(Expr::value(number)))
+		.and_where(Expr::col("card_thread_id").is_null())
 		.and_where(Expr::col("deleted_at").is_null())
 		.and_where(Expr::col("id").ne(Expr::value(thread.id)))
 		.and_where(
@@ -143,10 +144,14 @@ pub(crate) async fn closed(
 	thread: Uuid,
 ) -> Result<bool> {
 	let sql = Query::select()
-		.columns(["closed_at", "archived_at", "deleted_at"].map(Alias::new))
+		.columns(["closed_at", "archived_at", "deleted_at", "card_thread_id"].map(Alias::new))
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("id").eq(Expr::value(thread)))
-		.and_where(Expr::col("conducted").eq(true))
+		.and_where(
+			Expr::col("conducted")
+				.eq(true)
+				.or(Expr::col("card_thread_id").is_not_null()),
+		)
 		.lock(reinhardt::query::LockType::NoKeyUpdate)
 		.to_string(PostgresQueryBuilder);
 	let Some(row) = crate::database::native::query(&sql)
@@ -162,7 +167,11 @@ pub(crate) async fn closed(
 	if row.try_get::<Time>("archived_at")?.is_some() {
 		return Err(Error::Conflict("thread is archived".into()));
 	}
-	Ok(row.try_get::<Time>("closed_at")?.is_some())
+	let closed = row.try_get::<Time>("closed_at")?.is_some();
+	if closed && row.try_get::<Option<Uuid>>("card_thread_id")?.is_some() {
+		return Err(Error::Conflict("This nested Thread is read-only.".into()));
+	}
+	Ok(closed)
 }
 
 /// Some metadata writes share the message.create permission. Only the message
@@ -324,14 +333,16 @@ pub(crate) async fn settle_pending(
 	Ok(())
 }
 
-/// Supply the requester's captured context to the Conductor on their behalf.
-pub(crate) async fn request_references(
-	access: &mut Access,
-	thread: Uuid,
-) -> Result<Vec<Reference>> {
+pub(crate) struct RequestContext {
+	pub references: Vec<Reference>,
+	pub saved_topology: Option<serde_json::Value>,
+}
+
+/// Supply the requester's captured context and team choice to the Conductor.
+pub(crate) async fn request_context(access: &mut Access, thread: Uuid) -> Result<RequestContext> {
 	access.require_thread(thread, "thread.read").await?;
 	let sql = Query::select()
-		.column(Alias::new("reference_snapshots"))
+		.columns(["reference_snapshots", "saved_topology"].map(Alias::new))
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("id").eq(Expr::value(thread)))
 		.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
@@ -339,9 +350,161 @@ pub(crate) async fn request_references(
 		.and_where(Expr::col("conducted").eq(true))
 		.and_where(Expr::col("deleted_at").is_null())
 		.to_string(PostgresQueryBuilder);
-	let value: serde_json::Value = crate::database::native::query_scalar(&sql)
-		.scalar_optional(&mut **access.tx)
+	let row = crate::database::native::query(&sql)
+		.fetch_optional(&mut **access.tx)
 		.await?
 		.ok_or_else(|| Error::NotFound("conducted Thread".into()))?;
-	serde_json::from_value(value).map_err(|error| Error::External(error.to_string()))
+	Ok(RequestContext {
+		references: serde_json::from_value(row.try_get("reference_snapshots")?)?,
+		saved_topology: row.try_get("saved_topology")?,
+	})
+}
+
+/// The Run keeps its Home ids for grant callbacks. Its Card and Root Task have private,
+/// receiver-generated ids and are created once under the admission's activation lock.
+pub(crate) async fn receive(
+	access: &mut Access,
+	f: &crate::federation::Federation,
+	receiver: &aidash_domain::nodes::NodeName,
+	admission: Uuid,
+	description: &aidash_domain::federation::execution::Description,
+) -> Result<()> {
+	use aidash_application::threads::mutations;
+	use aidash_domain::{NewTask, tool::conductor};
+	let Some(handoff) = &description.node_handoff else {
+		return Ok(());
+	};
+	if received_root(access, admission).await?.is_some() {
+		return Ok(());
+	}
+	let mut writes = crate::bootstrap::thread_mutations(access, &f.store);
+	writes.scratch_policy = Some(&f.config.scratch_policy);
+	let thread = mutations::create(
+		&mut writes,
+		Uuid::new_v4(),
+		&description.task.title,
+		Some(receiver),
+	)
+	.await?;
+	let root = mutations::create_task(
+		&mut writes,
+		thread.id,
+		&NewTask {
+			task_model: description.inspection.task_model.clone(),
+			title: description.task.title.clone(),
+			description: description.task.description.clone(),
+			goal: Some(handoff.goal.clone()),
+			requirements: serde_json::json!({}),
+			dependencies: vec![],
+			parent_id: None,
+		},
+		None,
+	)
+	.await?;
+	// Only the requester and recipients admitted under the receiving Node's own policy can read this Card.
+	// An incoming request cannot resolve local Card references or inherit the Home's Scratch Space.
+	crate::database::native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("incoming_admission"), admission)
+			.value(Alias::new("conducted"), true)
+			.value(Alias::new("node_readable"), false)
+			.and_where(Expr::col("id").eq(Expr::value(thread.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await?;
+	access.tx.forget_thread_owner(thread.id);
+	let owner = aidash_domain::qualified_agent(
+		&f.config.deployment.node(receiver.clone()),
+		conductor::ID,
+		conductor::VERSION,
+	);
+	// The grant already creates its one execution. claim_in would start a second Run.
+	crate::database::native::query(
+		&Query::update()
+			.table(Alias::new("tasks"))
+			.value(Alias::new("owner"), owner)
+			.value(Alias::new("status"), "RUNNING")
+			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+			.and_where(Expr::col("id").eq(Expr::value(root.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await?;
+	f.store
+		.event(
+			&mut access.tx,
+			Some(thread.id),
+			"thread.node_handoff_received",
+			serde_json::json!({"source_node":description.source_node,"task_id":root.id}),
+		)
+		.await?;
+	Ok(())
+}
+
+pub(crate) async fn received_root(access: &mut Access, admission: Uuid) -> Result<Option<Task>> {
+	let id: Option<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("incoming_admission").eq(Expr::value(admission)))
+			.and_where(Expr::col("deleted_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	match id {
+		Some(id) => latest_root(access, id).await,
+		None => Ok(None),
+	}
+}
+
+/// The receiver's Run holds Home Task ids. Close its private Root Task in the same
+/// transaction that fails or cancels the Run, including a cancellation before its next step.
+pub(crate) async fn stop_received(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	store: &crate::store::Store,
+	run: &aidash_domain::RunMetadata,
+	phase: aidash_domain::RunPhase,
+) -> Result<()> {
+	if run.agent_id != aidash_domain::tool::conductor::ID || run.is_local(store.deployment.as_str())
+	{
+		return Ok(());
+	}
+	let status = match phase {
+		aidash_domain::RunPhase::Failed => aidash_domain::TaskStatus::Failed,
+		aidash_domain::RunPhase::Cancelled => aidash_domain::TaskStatus::Cancelled,
+		_ => return Ok(()),
+	};
+	let card = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("incoming_admission").eq(Expr::value(run.id)))
+		.to_owned();
+	let task: Option<Task> = crate::database::query_as(
+		&Query::update()
+			.table(Alias::new("tasks"))
+			.value(Alias::new("status"), status.as_str())
+			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+			.and_where(Expr::col("thread_id").in_subquery(card))
+			.and_where(Expr::col("parent_id").is_null())
+			.and_where(Expr::col("owner").eq(run.executor_subject(store.deployment.as_str())))
+			.and_where(Expr::col("status").is_in(["CLAIMED", "RUNNING", "BLOCKED"]))
+			.returning_all()
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut *tx)
+	.await?;
+	if let Some(task) = task {
+		store
+			.event_in_executor(
+				tx,
+				Some(task.thread_id),
+				"task.updated",
+				serde_json::json!(task),
+			)
+			.await?;
+	}
+	Ok(())
 }

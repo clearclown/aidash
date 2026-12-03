@@ -67,6 +67,8 @@ pub struct Card {
 	pub thread_id: uuid::Uuid,
 	/// Node-local Card number, displayed as T-<number>.
 	pub number: i64,
+	#[serde(default)]
+	pub from_another_node: bool,
 	pub title: String,
 	pub conducted: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +97,8 @@ pub struct Page {
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "Kanban")]
 pub struct Board {
+	#[serde(default)]
+	pub duty_stacks: std::collections::BTreeMap<uuid::Uuid, Vec<Card>>,
 	pub planning: Page,
 	pub your_turn: Page,
 	pub doing: Page,

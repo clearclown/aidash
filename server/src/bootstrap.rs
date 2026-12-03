@@ -1451,6 +1451,7 @@ pub(crate) fn generation_assignment_scope<'a>(
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::execution::generation::repositories::assignment::NativeAssignment<'a> {
 	crate::apps::execution::generation::repositories::assignment::NativeAssignment {
+		reserved_id: None,
 		runtime,
 		access,
 	}
@@ -1792,6 +1793,7 @@ pub(crate) fn thread_mutations<'a>(
 	store: &'a Store,
 ) -> crate::apps::workspaces::repositories::mutations::NativeMutations<'a> {
 	crate::apps::workspaces::repositories::mutations::NativeMutations {
+		federation: None,
 		access,
 		store,
 		scratch_policy: None,
