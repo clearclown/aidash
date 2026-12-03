@@ -41,8 +41,9 @@ pub struct Conversation {
 impl Conversation {
 	/// Archived conversations can still carry a retired target after migration 0091.
 	pub(crate) fn current_target(column: Expr) -> SimpleExpr {
-		use aidash_domain::threads::ThreadTargetKind::{Agent, Node};
-		column.is_in([Agent.as_str(), Node.as_str()])
+		// `agent` is a retired target that archived conversations can still
+		// carry after migration 0091.
+		column.is_in(["agent", "node"])
 	}
 }
 
