@@ -433,7 +433,7 @@
           "why": "standard"
         },
         {
-          "id": "link-ab-pass",
+          "id": "link-pass",
           "participants": ["a", "b"],
           "writers": ["a", "b"],
           "ask": [],
