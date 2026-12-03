@@ -1350,6 +1350,38 @@ async fn a_pending_invitation_request_keeps_the_display_attributes_its_administr
 
 #[rstest::rstest]
 #[tokio::test]
+async fn registration_status_coexists_with_an_identity_read_lease(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let person = d.person("registration-status-reader").await;
+	let mut lease = d
+		.federation
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SELECT id FROM dashboard_identities WHERE id = $1 FOR SHARE")
+		.bind(person.identity)
+		.execute(&mut *lease)
+		.await
+		.unwrap();
+	let (status, body) = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		d.as_person(&person, "GET", "/auth/registration", None, Value::Null),
+	)
+	.await
+	.expect("reading registration status must not wait for the identity's read lease");
+	assert_eq!(status, 200, "{body}");
+	assert!(body.is_null(), "{body}");
+	lease.rollback().await.unwrap();
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn display_retention_follows_the_request_that_ended_last(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {

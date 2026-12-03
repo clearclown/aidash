@@ -17,7 +17,7 @@ use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, IntoIden, JoinType, LockType, OnConflict,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, TableRef,
 };
-use std::result::Result as StdResult;
+use std::{result::Result as StdResult, time::Instant};
 use uuid::Uuid;
 
 impl DashboardLoginTransaction {
@@ -113,6 +113,7 @@ impl DashboardIdentity {
 
 	/// Preserve the authentication server's original source UUID. Existing
 	/// issuer/subject rows are never re-keyed during the common-auth cutover.
+	#[tracing::instrument(skip_all)]
 	pub(crate) async fn register_source(
 		db: &Pool,
 		sign_in: &aidash_domain::identity::dashboard::SignIn,
@@ -152,6 +153,7 @@ impl DashboardIdentity {
 				)
 				.build(PostgresQueryBuilder);
 			TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
+			let lock_started = Instant::now();
 			let mut identity = Self::objects()
 				.filter(Self::field_issuer().eq(issuer.clone()))
 				.filter(Self::field_subject().eq(subject.clone()))
@@ -161,6 +163,10 @@ impl DashboardIdentity {
 				.map_err(FrameworkError::from)?
 				.pop()
 				.ok_or_else(|| Error::NotFound("identity".into()))?;
+			tracing::debug!(
+				wait_ms = lock_started.elapsed().as_millis() as u64,
+				"dashboard identity register lock acquired"
+			);
 			// Under the identity lock. Display Erasure is permanent, so an erased
 			// External Identity never records Display Attributes again. A disabled
 			// one has no retention basis and its sign-in is rejected, so it neither
@@ -365,6 +371,7 @@ impl DashboardSession {
 			.ok_or(Error::Unauthorized)
 	}
 
+	#[tracing::instrument(skip_all)]
 	pub(crate) async fn start(
 		db: &Pool,
 		identity: Uuid,
@@ -375,19 +382,32 @@ impl DashboardSession {
 		previous: Option<Vec<u8>>,
 	) -> Result<()> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
-			let identity_row = DashboardIdentity::objects()
-				.filter(DashboardIdentity::field_id().eq(identity))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop()
-				.ok_or(Error::Forbidden)?;
-			if identity_row.disabled_at.is_some()
-				|| aidash_domain::identity::dashboard::session_revoked(
-					auth_time,
-					identity_row.valid_since,
-				) {
+			// Session creation does not change identity state. Share the row with
+			// existing requests, while still serializing with disable and logout-all.
+			let (sql, values) = Query::select()
+				.columns(["disabled_at", "valid_since"].map(Alias::new))
+				.from(Alias::new(DashboardIdentity::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(identity)))
+				.lock(LockType::Share)
+				.build(PostgresQueryBuilder);
+			let lock_started = Instant::now();
+			let identity_row =
+				TransactionExecutor::fetch_optional(tx, &sql, convert_values(values))
+					.await?
+					.ok_or(Error::Forbidden)?;
+			tracing::debug!(
+				wait_ms = lock_started.elapsed().as_millis() as u64,
+				"dashboard identity session lock acquired"
+			);
+			let disabled: Option<DateTime<Utc>> = identity_row
+				.get("disabled_at")
+				.map_err(FrameworkError::from)?;
+			let valid_since = identity_row
+				.get("valid_since")
+				.map_err(FrameworkError::from)?;
+			if disabled.is_some()
+				|| aidash_domain::identity::dashboard::session_revoked(auth_time, valid_since)
+			{
 				return Err(Error::Forbidden);
 			}
 			let now = database_time(tx).await?;
