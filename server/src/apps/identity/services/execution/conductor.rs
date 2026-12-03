@@ -1016,7 +1016,7 @@ async fn team_operation(
 				.as_str()
 				.ok_or_else(|| Error::Invalid("A work instruction is required".into()))?;
 			let (child, selection) =
-				nodes::handoff(access, f, run, &task, &target, key, instruction, role).await?;
+				nodes::handoff(access, f, run, task, &target, key, instruction, role).await?;
 			let result = json!({"task_id":child.id,"wait_seconds":3600,"dispatch":[{"task_id":child.id,"node":target,"model":selection}]});
 			return record_receipt(access, run, op, &input, key, result).await;
 		}
@@ -1043,11 +1043,11 @@ async fn team_operation(
 			}
 			aidash_application::subnodes::dissolve(&mut manager, &run.metadata(), old).await?;
 		}
-		nodes::require_idle_on_change(access, &task, saved.as_ref(), &doc).await?;
+		nodes::require_idle_on_change(access, task, saved.as_ref(), &doc).await?;
 		let result = nodes::apply(access, f, run, saved.as_ref(), &input, doc, key).await?;
 		return record_receipt(access, run, op, &input, key, result).await;
 	}
-	nodes::require_idle_on_change(access, &task, saved.as_ref(), &doc).await?;
+	nodes::require_idle_on_change(access, task, saved.as_ref(), &doc).await?;
 	if doc
 		.participants
 		.iter()
