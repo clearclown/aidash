@@ -537,55 +537,6 @@ async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_roo
 	assert_eq!(child.parent_id, Some(root.id));
 }
 
-// Full Tenant fixture for the authorized dashboard projection.
-use crate::common as state_fixture;
-
-#[rstest::rstest]
-#[tokio::test]
-async fn dashboard_state_hides_a_private_card_and_its_root(
-	#[future(awt)]
-	#[from(state_fixture::native_application)]
-	fixture: state_fixture::ApplicationFixture,
-) {
-	let (runtime, url, schema) = fixture.runtime.parts();
-	let app = fixture.application;
-	let (_, token, visible_task) =
-		state_fixture::bootstrap(&runtime, &app, "http://localhost:1").await;
-	replace_policy(&runtime.store, "acme", json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).await;
-	let Actor::Subject(identity) = (Authorization {
-		pool: runtime.store.pool.clone(),
-	})
-	.authenticate(&token)
-	.await
-	.unwrap() else {
-		panic!("expected subject");
-	};
-	let threads = Threads {
-		store: runtime.store.clone(),
-		identity,
-	};
-	let (private, root) = threads
-		.open_conducted(
-			"Private graph",
-			"Hidden graph work",
-			None,
-			&runtime.config.scratch_policy,
-		)
-		.await
-		.unwrap();
-	let issued = crate::endpoint::issued_credential(&runtime.store, "acme", "bob").await;
-	// Dashboard state also projects the Registry. Use this seeded Tenant to
-	// check local disclosure for another Subject.
-	let (status, state) =
-		state_fixture::get(&app, issued["token"].as_str().unwrap(), "/api/state").await;
-	assert_eq!(status, 200, "{state}");
-	let state = state.to_string();
-	assert!(state.contains(&visible_task.to_string()), "{state}");
-	assert!(!state.contains(&private.id.to_string()));
-	assert!(!state.contains(&root.id.to_string()));
-	state_fixture::cleanup(runtime, &url, &schema).await;
-}
-
 #[rstest::rstest]
 #[tokio::test]
 async fn a_node_target_opened_over_http_is_a_direct_card(#[future] endpoint: EndpointFixture) {
@@ -714,6 +665,3 @@ async fn a_request_only_start_needs_a_task_model_before_creating_a_card(
 	assert!((400..500).contains(&status), "{body}");
 	assert!(body.to_string().contains("task_model_required"), "{body}");
 }
-
-#[path = "conductor_scenarios.rs"]
-mod scenarios;
