@@ -544,17 +544,18 @@ async fn park(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
 pub(super) async fn start_script(
 	access: &mut Access,
 	f: &Federation,
-	state: &Saved,
+	state: &mut Saved,
 	run: &Run,
-	description: &str,
+	task: &Task,
 	key: &str,
 ) -> Result<Value> {
+	let description = task.description.as_str();
 	let entry = state
 		.document
 		.entry_points
 		.first()
 		.ok_or(Error::Forbidden)?;
-	let task = state
+	let member_task = state
 		.runtime
 		.members
 		.get(entry)
@@ -564,8 +565,9 @@ pub(super) async fn start_script(
 		recipient: Some(entry.clone()),
 		messages: vec![description.to_owned()],
 	};
-	deliver(access, f, state, run, key, vec![notice], true).await?;
-	Ok(json!({"task_id":task,"wait_seconds":3600}))
+	deliver(access, f, state, run, task, key, vec![notice]).await?;
+	persist(access, run.thread_id, state).await?;
+	Ok(json!({"task_id":member_task,"wait_seconds":3600}))
 }
 
 async fn deliver(

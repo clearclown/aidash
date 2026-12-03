@@ -73,6 +73,7 @@ impl Scenario {
 			tenant_default,
 			false,
 			script,
+			topology,
 		)
 		.await
 	}
@@ -83,6 +84,7 @@ impl Scenario {
 		tenant_default: bool,
 		node_readable: bool,
 		script: Vec<Value>,
+		topology: Start,
 	) -> Self {
 		let responses = Arc::new(Mutex::new(VecDeque::from(script)));
 		let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -983,7 +985,8 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			json!({"thread":"audit","to":"auditor","content":"Audit the twelve receipts."}),
 		));
 	}
-	let scenario = Scenario::open_on(a.clone(), aa.clone(), false, false, script).await;
+	let scenario =
+		Scenario::open_on(a.clone(), aa.clone(), false, false, script, Start::Design).await;
 	// The receiving Conductor needs its own scripted queue: the two Nodes'
 	// model requests must not consume each other's responses.
 	let receiver_responses = Arc::new(Mutex::new(VecDeque::<Value>::new()));
@@ -1295,6 +1298,7 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 				json!({"participant":"reviewer","kind":"QUESTION","prompt":"Is the total twelve?"}),
 			),
 		],
+		Start::Design,
 	)
 	.await;
 	let approval = scenario.until(RunPhase::Waiting).await;

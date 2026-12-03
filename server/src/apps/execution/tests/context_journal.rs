@@ -12,8 +12,7 @@ use aidash_domain::context::{
 };
 use aidash_server::{domain::Run, federation::Federation, store::Store};
 use common::{
-	ApplicationFixture, TestApplication, bootstrap, bootstrap_subject, cleanup, native_application,
-	request,
+	ApplicationFixture, TestApplication, bootstrap_subject, cleanup, native_application, request,
 };
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -32,7 +31,7 @@ fn event(n: u64) -> ContextEvent {
 
 /// A leased Run whose projection holds `1..=head`, with `1..=imported` recovered
 /// from a pre-journal projection.
-async fn leased(f: &Federation, app: &TestApplication, token: &str) -> (Run, Uuid) {
+async fn leased(f: &Federation, _app: &TestApplication, token: &str) -> (Run, Uuid) {
 	common::start_research_handoff(f, token, "Journal", "Reply", "Reply").await;
 	let worker = Uuid::new_v4();
 	let run = f

@@ -9,7 +9,7 @@ mod common;
 
 use aidash_server::{domain::qualified_agent, federation::Home, harness::Harness};
 
-use common::{bootstrap, bootstrap_conducted, bootstrap_subject, cleanup};
+use common::{bootstrap_conducted, bootstrap_subject, cleanup};
 use serde_json::{Value, json};
 use std::sync::{
 	Arc,
@@ -27,7 +27,8 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, handoff) = bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let (_, _token, handoff) =
+		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let run = handoff.agent_run;
 	let old_worker = Uuid::new_v4();
 	let old_lease = reinhardt::query::Query::update()
@@ -280,7 +281,8 @@ async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenc
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, handoff) = bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let (_, _token, handoff) =
+		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let run = handoff.agent_run;
 	let old_worker = Uuid::new_v4();
 	{
@@ -349,7 +351,8 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, handoff) = bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let (_, _token, handoff) =
+		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let run = handoff.agent_run;
 	let pending = common::tool_pending(json!({
 		"included_input_seq":1,

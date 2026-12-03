@@ -449,15 +449,21 @@ pub(crate) async fn set_participant_mode(
 ) -> Result<()> {
 	use crate::apps::identity::repositories::approval_preferences;
 	let state = saved(access, root).await?.ok_or(Error::Forbidden)?;
-	let thread: Uuid = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("thread_id"))
-			.from(Alias::new("subnodes"))
-			.and_where(Expr::col("id").eq(Expr::value(state.subnode.0)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **access.tx)
-	.await?;
+	// A team without its own Subnode lives in the Thread itself.
+	let thread: Uuid = match state.subnode {
+		Some(subnode) => {
+			native::query_scalar(
+				&Query::select()
+					.column(Alias::new("thread_id"))
+					.from(Alias::new("subnodes"))
+					.and_where(Expr::col("id").eq(Expr::value(subnode.0)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut **access.tx)
+			.await?
+		}
+		None => root,
+	};
 
 	let identity = &access.identity;
 	approval_preferences::lock_owner(&mut *access.tx, &identity.tenant, &identity.subject).await?;
@@ -838,11 +844,11 @@ pub(crate) async fn handoff_document(
 			script: Some(_),
 			agent_model,
 		} => {
-			let state = saved(access, run.thread_id)
+			let mut state = saved(access, run.thread_id)
 				.await?
 				.ok_or(Error::Forbidden)?;
 			if !state.runtime.members.is_empty() {
-				return teams::start_script(access, f, &state, run, &task.description, key).await;
+				return teams::start_script(access, f, &mut state, run, task, key).await;
 			}
 			(goal, agent_model)
 		}
@@ -1001,7 +1007,7 @@ async fn team_operation(
 				.as_str()
 				.ok_or_else(|| Error::Invalid("A work instruction is required".into()))?;
 			let (child, selection) =
-				nodes::handoff(access, f, run, &task, &target, key, instruction, role).await?;
+				nodes::handoff(access, f, run, task, &target, key, instruction, role).await?;
 			let result = json!({"task_id":child.id,"wait_seconds":3600,"dispatch":[{"task_id":child.id,"node":target,"model":selection}]});
 			return record_receipt(access, run, op, &input, key, result).await;
 		}
@@ -1028,11 +1034,11 @@ async fn team_operation(
 			}
 			aidash_application::subnodes::dissolve(&mut manager, &run.metadata(), old).await?;
 		}
-		nodes::require_idle_on_change(access, &task, saved.as_ref(), &doc).await?;
+		nodes::require_idle_on_change(access, task, saved.as_ref(), &doc).await?;
 		let result = nodes::apply(access, f, run, saved.as_ref(), &input, doc, key).await?;
 		return record_receipt(access, run, op, &input, key, result).await;
 	}
-	nodes::require_idle_on_change(access, &task, saved.as_ref(), &doc).await?;
+	nodes::require_idle_on_change(access, task, saved.as_ref(), &doc).await?;
 	if doc
 		.participants
 		.iter()

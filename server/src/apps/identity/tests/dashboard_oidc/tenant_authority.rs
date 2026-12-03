@@ -2321,7 +2321,6 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 async fn configurator_typed_tools_act_through_the_root_mapping(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
-	use aidash_application::registry::system::configurator::{ID, VERSION};
 	use aidash_server::tool::builtins;
 	let mut t = Team::new(runtime).await;
 	crate::personal_credentials::configure(&mut t.d.federation).await;

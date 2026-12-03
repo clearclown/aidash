@@ -4,7 +4,7 @@ mod common;
 
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::{domain::NewTask, harness::Harness};
-use common::{bootstrap_conducted, cleanup, request};
+use common::{bootstrap_conducted, cleanup};
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use serde_json::json;
 use uuid::Uuid;
@@ -18,7 +18,8 @@ async fn committed_fence_survives_delayed_release_and_terminal_transition_is_ato
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, handoff) = bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let (_, _token, handoff) =
+		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let run = handoff.agent_run;
 	assert!(
 		(Harness {
@@ -212,7 +213,8 @@ async fn remote_history_references_can_span_multiple_inference_pages(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, handoff) = bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let (_, _token, handoff) =
+		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let run = handoff.agent_run;
 	let mut history = Vec::new();
 	for index in 0..20 {

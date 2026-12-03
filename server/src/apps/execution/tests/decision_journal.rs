@@ -31,9 +31,7 @@ use aidash_server::{
 };
 use async_trait::async_trait;
 use chrono::Utc;
-use common::{
-	ApplicationFixture, TestApplication, bootstrap_subject, cleanup, native_application, request,
-};
+use common::{ApplicationFixture, TestApplication, bootstrap_subject, cleanup, native_application};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
@@ -246,7 +244,7 @@ impl DecisionAuthority for Authority<'_> {
 }
 
 /// A leased Run whose journaled context holds ten large tool results.
-async fn leased(f: &Federation, app: &TestApplication, token: &str) -> (Run, Uuid) {
+async fn leased(f: &Federation, _app: &TestApplication, token: &str) -> (Run, Uuid) {
 	common::start_research_handoff(f, token, "Decisions", "Reply", "Reply").await;
 	let worker = Uuid::new_v4();
 	let mut run = f
