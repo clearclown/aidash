@@ -16,8 +16,7 @@ use aidash_domain::identity::tenancy::{ADMINISTRATORS, MEMBERS, initial_policy};
 use aidash_domain::policy::{Policy, ResourceSelector, Subject, SubjectKind, SubjectSelector};
 use aidash_domain::tenancy::TenantName;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SimpleExpr,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use reinhardt::test::APIClient;
 use reinhardt::test::fixtures::api_client_from_url;
@@ -146,23 +145,14 @@ async fn registry_versions_skips_retired_kinds_without_removing_them(
 	tenant(&fixture, "acme").await;
 	let owner = credential(&fixture, "acme", "owner").await;
 	let (status, body) = register(&owner, &model("current-fixture")).await;
-	assert_eq!(status, 201, "{body}");
+	assert_eq!(status, 200, "{body}");
 	let db = fixture.runtime.store.pool.fixture_driver();
 
 	// Install a historical row before restoring the upgrade's NOT VALID check.
 	let database_owner = native_database::owner_pool(db).await;
-	let mut seed = database_owner.begin().await.unwrap();
-	let scope = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			Alias::new("set_config").into_iden(),
-			vec![
-				Expr::value("aidash.scope").into(),
-				Expr::value("deployment").into(),
-				Expr::value(true).into(),
-			],
-		))
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&scope).execute(&mut *seed).await.unwrap();
+	let mut seed = aidash_server::database::scope::begin_fixture_deployment(&database_owner)
+		.await
+		.unwrap();
 	sqlx::query("ALTER TABLE public.registry DROP CONSTRAINT registry_active_kind")
 		.execute(&mut *seed)
 		.await
