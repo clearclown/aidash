@@ -7,6 +7,9 @@ async fn shared_retry_survives_restart_and_releases_provider_runs_in_waves(
 	#[future] database: DatabaseFixture,
 ) {
 	let database = database.await;
+	// An outage row references its Tenant.
+	database.tenant("acme").await;
+	database.tenant("another").await;
 	let pool = database.pool().await;
 	let restarted = database.pool().await;
 	let first = Gate::new(
@@ -168,6 +171,7 @@ async fn an_idle_confirmation_slot_and_a_prevented_retry_do_not_stall_the_next_g
 	#[future] database: DatabaseFixture,
 ) {
 	let database = database.await;
+	database.tenant("acme").await;
 	let pool = database.pool().await;
 	let representative = Gate::new(
 		&pool,
