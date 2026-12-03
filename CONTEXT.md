@@ -675,9 +675,23 @@ _Avoid_: cache key, salt secret, Master Key
 The inputs that determine one Run's semantic retrieval: query inputs, the Run-fixed retrieval budget, binding digest, authorization scope and the authority, index and memory-binding revisions. While it is unchanged and current authority still permits the result, later steps reuse the same Source observation.
 _Avoid_: cache key, retrieval cache key, boundary
 
+**Outage**:
+A shared dependency failure. The affected Runs elect one representative to retry the dependency and wait for its result.
+
 **Outage Wait**:
-A Run waiting, without holding a worker, for a service it needs that does not answer: the database, the Approval Judge, an embedding or vector service, an index still being built, another Node, or a used-up plan allowance. Attempts made while waiting count against no limit and no charge. The Run goes on by itself once the service answers; after 24 hours it pauses until a person resumes it. A confirmed Authority Change is never an Outage Wait.
-_Avoid_: outage pause, dependency wait, service wait
+A Run waiting without a worker for a dependency to recover. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it.
+
+**Command Admission**:
+The check that an Execution Pod has a foreground command slot and enough free memory and threads to start work.
+
+**System Change**:
+An observed addition, modification or removal in an Execution Pod's writable system files. The record names the active command or lists candidates when commands overlap.
+
+**Repeat Pause**:
+A Run pause after three consecutive identical calls return the same Agent-fixable error. The second result warns the Agent; resuming clears the count.
+
+**Input Correction**:
+A harmless adjustment the tool makes when the intended input is clear. The tool reports what it changed.
 
 **Degraded context**:
 Optional Workspace semantic context that a local Run step went without, wholly or in part, because its retrieval stayed unavailable after the bounded retry or its index was not yet complete, and no source feeding it chose to wait instead; a typed unavailable marker naming the cause stands in for what is missing. A later step never reuses it. Required-Home semantic context and native memory never degrade.

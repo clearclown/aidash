@@ -65592,5 +65592,50 @@
     },
     "source": "server/src/apps/registry/views/personal_agents.rs",
     "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "deployment-outages",
+    "path": "/api/deployment/outages",
+    "query_parameters": [],
+    "source": "server/src/apps/execution/capabilities/views/capacity.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "deployment-allocations",
+    "path": "/api/deployment/allocations",
+    "query_parameters": [],
+    "source": "server/src/apps/execution/capabilities/views/capacity.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "scratch-system-changes",
+    "path": "/api/scratch-spaces/{id}/system-changes",
+    "query_parameters": ["generation", "offset"],
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "scratch-allocation",
+    "path": "/api/scratch-spaces/{id}/allocation",
+    "query_parameters": ["generation"],
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "scratch-system-reset",
+    "path": "/api/scratch-spaces/{id}/system-reset",
+    "query_parameters": [],
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id"]
   }
 ]

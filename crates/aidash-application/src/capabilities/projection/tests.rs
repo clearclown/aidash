@@ -246,7 +246,7 @@ async fn utf8_output_pages_preserve_complete_character_boundaries() {
 }
 #[rstest::rstest]
 #[tokio::test]
-async fn an_offset_inside_a_character_is_rejected() {
+async fn an_offset_inside_a_character_reads_from_its_start() {
 	let data = json!({"output_file":output_file()});
 	let input = json!({});
 	let mut reader = Reader {
@@ -254,9 +254,11 @@ async fn an_offset_inside_a_character_is_rejected() {
 		limit: 3,
 		reads: 0,
 	};
-	assert!(
-		matches!(result(&mut reader,&view("completed",&input,&data),1).await,Err(Error::Invalid(code)) if code=="INVALID_READ_RANGE")
-	);
+	let page = result(&mut reader, &view("completed", &input, &data), 1)
+		.await
+		.unwrap();
+	assert_eq!(page.corrected_offset, Some(0));
+	assert_eq!(page.output, "é");
 }
 #[rstest::rstest]
 #[case("prepared",json!({}),false)]
@@ -305,4 +307,25 @@ async fn polling_exposes_preview_age_and_the_runners_error_message() {
 		projected.error.unwrap().message,
 		"File changes were not saved."
 	);
+}
+
+#[tokio::test]
+async fn polling_after_the_available_output_returns_the_observed_end() {
+	let input = json!({});
+	let data = json!({"preview":"output"});
+	let mut reader = Reader {
+		bytes: vec![],
+		limit: 16,
+		reads: 0,
+	};
+	// The nine rejected polls used five offsets. Their wait duration affects
+	// scheduling, while projection always reads the same durable byte range.
+	for offset in [23, 4091, 4096, 8192, 12288] {
+		let page = result(&mut reader, &view("running", &input, &data), offset)
+			.await
+			.unwrap();
+		assert_eq!(page.corrected_offset, Some(6));
+		assert_eq!(page.next_offset, Some(6));
+		assert!(page.output_unchanged);
+	}
 }

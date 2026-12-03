@@ -275,9 +275,9 @@ async fn exhausted_semantic_retries_enter_outage_wait(repository: Repository, no
 #[rstest]
 #[case(1, None, 2)]
 #[case(2, Some(12), 12)]
-#[case(5, Some(90), 32)]
+#[case(5, Some(90), 90)]
 #[tokio::test]
-async fn tool_retry_uses_invocation_count_and_bounded_retry_after(
+async fn tool_retry_jitters_local_backoff_and_honors_the_service_minimum(
 	repository: Repository,
 	now: DateTime<Utc>,
 	#[case] count: u32,
@@ -301,7 +301,11 @@ async fn tool_retry_uses_invocation_count_and_bounded_retry_after(
 	let run = repository.run.lock().unwrap();
 	let retry = run.as_ref().unwrap().recovery.retry.as_ref().unwrap();
 	assert_eq!(retry.count, count);
-	assert_eq!(retry.at, now + chrono::Duration::seconds(seconds));
+	if retry_after.is_some() {
+		assert_eq!(retry.at, now + chrono::Duration::seconds(seconds));
+	} else {
+		assert!((seconds * 800..=seconds * 1200).contains(&(retry.at - now).num_milliseconds()));
+	}
 }
 
 #[rstest]

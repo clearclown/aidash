@@ -133,8 +133,20 @@ pub(crate) fn pod_settings(
 			"Execution Pod requires at least 1000 millicores".into(),
 		));
 	}
+	let mut fallback_images = policy
+		.tenant_images
+		.get(tenant)
+		.cloned()
+		.unwrap_or_default();
+	fallback_images.push(default_image.to_owned());
+	fallback_images.sort();
+	fallback_images.dedup();
 	Ok(ExecutionPodSettings {
-		command_slots: if space.is_default { 32 } else { 8 },
+		fallback_images,
+		command_slots: cpu
+			.saturating_mul(2)
+			.min(u32::try_from(settings.memory_bytes / (512 << 20)).unwrap_or(u32::MAX))
+			.clamp(1, 32),
 		scratch_space_id: space.id.to_string(),
 		image: settings
 			.execution_image
@@ -281,6 +293,7 @@ mod tests {
 			credentials: Arc::new(Keys),
 		};
 		let settings = ExecutionPodSettings {
+			fallback_images: Vec::new(),
 			command_slots: 8,
 			scratch_space_id: id.to_string(),
 			image: "image".into(),

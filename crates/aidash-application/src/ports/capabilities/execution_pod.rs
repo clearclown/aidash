@@ -27,6 +27,14 @@ pub enum ExecutionPodErrorCode {
 	SettingsMismatch,
 	StartupFailed,
 	StartupTimeout,
+	VolumeAttachFailed,
+	VolumeMountFailed,
+	ImageMissing,
+	ImageUnauthorized,
+	ImagePull,
+	CrashLoop,
+	Unschedulable,
+	NodeLost,
 	StopFailed,
 	CommandInterrupted,
 	RequestRejected,
@@ -41,8 +49,153 @@ pub enum ExecutionPodErrorCode {
 	PodProcessLimit,
 	/// The operation id was refused before the Runner accepted it.
 	CommandRefused,
+	FileNotFound,
+	InvalidFileRequest,
+	ScratchDiskFull,
+	FileTimeLimit,
+	FileIoUnavailable,
+	FileProtocolMismatch,
+	RunnerProtocolMismatch,
+	FileHelperFailed,
+	PatchReceiptUnavailable,
+	PodUpdating,
+	BrowserBusy,
+	BrowserCallFailed,
+	BrowserNotStarted,
+	BrowserStartFailed,
+	BrowserStarting,
+	BrowserStateFailed,
+	BrowserUnavailable,
+	ImageStatusUnavailable,
+	LogUnavailable,
+	McpBusy,
+	McpCallFailed,
+	McpStartFailed,
+	McpUnavailable,
+	PurgeInProgress,
+	SessionInterrupted,
+	/// A completed Python cell published a result the helper could not decode.
+	PythonResultInvalid,
+	/// A file helper hit an unexpected error that is not the caller's to fix.
+	RunnerInternalError,
 	Unknown(String),
 }
+#[derive(Debug, PartialEq, Eq)]
+pub enum RecoveryOwner {
+	Agent(&'static str),
+	Environment,
+	Person,
+}
+
+impl ExecutionPodErrorCode {
+	pub fn recovery_owner(&self) -> RecoveryOwner {
+		use ExecutionPodErrorCode::*;
+		match self {
+			InvalidPath => RecoveryOwner::Agent(
+				"Allowed: a relative Scratch Space path without '..'. Example: notes/report.txt.",
+			),
+			FileNotFound => RecoveryOwner::Agent(
+				"Allowed: an existing path in this Scratch Space. Example: run shell ls -la . and choose a listed name.",
+			),
+			InvalidRequest | RequestRejected | InvalidFileRequest => RecoveryOwner::Agent(
+				"Allowed: the fields and limits in the tool schema. Example: for a file read start with offset 0 and max_bytes 65536.",
+			),
+			ScratchDiskFull => RecoveryOwner::Agent(
+				"Allowed: a write that fits the remaining Scratch Space. Example: inspect du -sh ./build, remove unneeded files, then retry the same write.",
+			),
+			CommandConflict => RecoveryOwner::Agent(
+				"Allowed: one argument set per operation ID. Example: poll the existing ID with shell_poll instead of resubmitting different work.",
+			),
+			CommandNotFound | NotBackground => RecoveryOwner::Agent(
+				"Allowed: an operation ID from this Run of the required kind. Example: select an ID from process_list before polling or stopping it.",
+			),
+			CommandRefused => RecoveryOwner::Agent(
+				"Allowed: a new command only while the Run is active. Example: check Run control, then submit the command again.",
+			),
+			PodProcessLimit => RecoveryOwner::Agent(
+				"Allowed: fewer simultaneous processes than the limit above. Example: run make -j4 instead of make -j16.",
+			),
+			PythonUnavailable => RecoveryOwner::Agent(
+				"Allowed: an interpreter installed in this Scratch Space. Example: run shell command command -v python3, then use code_interpreter.",
+			),
+			BrowserNotStarted => RecoveryOwner::Agent(
+				"Allowed: browser calls after browser_start succeeds. Example: call browser_start, then retry the browser call.",
+			),
+			PythonResultInvalid => RecoveryOwner::Agent(
+				"Allowed: a cell result that fits the output budget. Example: print at most 100 lines, then rerun the cell.",
+			),
+			FileHelperFailed => RecoveryOwner::Agent(
+				"Allowed: retry the same patch with the same idempotency key to read the helper's receipt. Example: inspect the files before sending a different patch.",
+			),
+
+			SettingsMismatch | CapacityMismatch | VolumeUnprovisionable | PurgeUnsupported => {
+				RecoveryOwner::Person
+			}
+			TerminationUnconfirmed
+			| PodUnavailable
+			| Timeout
+			| Interrupted
+			| QueueFull
+			| AdmissionFailed
+			| AdmissionUnverified
+			| ChangeLogUnavailable
+			| PodIdentityMissing
+			| PodInterrupted
+			| PurgeUnconfirmed
+			| StartupFailed
+			| VolumeAttachFailed
+			| VolumeMountFailed
+			| ImageMissing
+			| ImageUnauthorized
+			| ImagePull
+			| CrashLoop
+			| Unschedulable
+			| NodeLost
+			| StartupTimeout
+			| StopFailed
+			| CommandInterrupted
+			| RunnerUnavailable
+			| SessionReset
+			| PreviewStartFailed
+			| WatcherStartFailed
+			| WheelDiskFull
+			| RunnerDiskFull
+			| FileTimeLimit
+			| FileIoUnavailable
+			| RunnerProtocolMismatch
+			| FileProtocolMismatch
+			| PatchReceiptUnavailable
+			| PodUpdating
+			| BrowserBusy
+			| BrowserCallFailed
+			| BrowserStartFailed
+			| BrowserStarting
+			| BrowserStateFailed
+			| BrowserUnavailable
+			| ImageStatusUnavailable
+			| LogUnavailable
+			| McpBusy
+			| McpCallFailed
+			| McpStartFailed
+			| McpUnavailable
+			| PurgeInProgress
+			| SessionInterrupted
+			| RunnerInternalError
+			| Unknown(_) => RecoveryOwner::Environment,
+		}
+	}
+}
+
+/// A Runner dependency prevented the request from completing. A failure seen
+/// after dispatch must reconcile the durable invocation before retry.
+#[derive(Debug, thiserror::Error)]
+#[error("{code}: {message}")]
+pub struct PodOutage {
+	pub code: ExecutionPodErrorCode,
+	pub message: String,
+	pub may_have_run: bool,
+}
+
 impl From<&str> for ExecutionPodErrorCode {
 	fn from(value: &str) -> Self {
 		match value {
@@ -66,6 +219,14 @@ impl From<&str> for ExecutionPodErrorCode {
 			"purge_unsupported" => Self::PurgeUnsupported,
 			"settings_mismatch" => Self::SettingsMismatch,
 			"startup_failed" => Self::StartupFailed,
+			"volume_attach_failed" => Self::VolumeAttachFailed,
+			"volume_mount_failed" => Self::VolumeMountFailed,
+			"image_missing" => Self::ImageMissing,
+			"image_unauthorized" => Self::ImageUnauthorized,
+			"image_pull" => Self::ImagePull,
+			"crash_loop" => Self::CrashLoop,
+			"unschedulable" => Self::Unschedulable,
+			"node_lost" => Self::NodeLost,
 			"startup_timeout" => Self::StartupTimeout,
 			"stop_failed" => Self::StopFailed,
 			"command_interrupted" => Self::CommandInterrupted,
@@ -80,6 +241,33 @@ impl From<&str> for ExecutionPodErrorCode {
 			"wheel_disk_full" => Self::WheelDiskFull,
 			"watcher_start_failed" => Self::WatcherStartFailed,
 			"command_refused" => Self::CommandRefused,
+			"file_not_found" => Self::FileNotFound,
+			"invalid_file_request" => Self::InvalidFileRequest,
+			"scratch_disk_full" => Self::ScratchDiskFull,
+			"file_time_limit" => Self::FileTimeLimit,
+			"file_io_unavailable" => Self::FileIoUnavailable,
+			"runner_protocol_mismatch" => Self::RunnerProtocolMismatch,
+			"file_protocol_mismatch" => Self::FileProtocolMismatch,
+			"file_helper_failed" => Self::FileHelperFailed,
+			"patch_receipt_unavailable" => Self::PatchReceiptUnavailable,
+			"pod_updating" => Self::PodUpdating,
+			"browser_busy" => Self::BrowserBusy,
+			"browser_call_failed" => Self::BrowserCallFailed,
+			"browser_not_started" => Self::BrowserNotStarted,
+			"browser_start_failed" => Self::BrowserStartFailed,
+			"browser_starting" => Self::BrowserStarting,
+			"browser_state_failed" => Self::BrowserStateFailed,
+			"browser_unavailable" => Self::BrowserUnavailable,
+			"image_status_unavailable" => Self::ImageStatusUnavailable,
+			"log_unavailable" => Self::LogUnavailable,
+			"mcp_busy" => Self::McpBusy,
+			"mcp_call_failed" => Self::McpCallFailed,
+			"mcp_start_failed" => Self::McpStartFailed,
+			"mcp_unavailable" => Self::McpUnavailable,
+			"purge_in_progress" => Self::PurgeInProgress,
+			"session_interrupted" => Self::SessionInterrupted,
+			"python_result_invalid" => Self::PythonResultInvalid,
+			"runner_internal_error" => Self::RunnerInternalError,
 			other => Self::Unknown(other.into()),
 		}
 	}
@@ -107,6 +295,14 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::PurgeUnsupported => "purge_unsupported",
 			Self::SettingsMismatch => "settings_mismatch",
 			Self::StartupFailed => "startup_failed",
+			Self::VolumeAttachFailed => "volume_attach_failed",
+			Self::VolumeMountFailed => "volume_mount_failed",
+			Self::ImageMissing => "image_missing",
+			Self::ImageUnauthorized => "image_unauthorized",
+			Self::ImagePull => "image_pull",
+			Self::CrashLoop => "crash_loop",
+			Self::Unschedulable => "unschedulable",
+			Self::NodeLost => "node_lost",
 			Self::StartupTimeout => "startup_timeout",
 			Self::StopFailed => "stop_failed",
 			Self::CommandInterrupted => "command_interrupted",
@@ -121,6 +317,33 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::WheelDiskFull => "wheel_disk_full",
 			Self::WatcherStartFailed => "watcher_start_failed",
 			Self::CommandRefused => "command_refused",
+			Self::FileNotFound => "file_not_found",
+			Self::InvalidFileRequest => "invalid_file_request",
+			Self::ScratchDiskFull => "scratch_disk_full",
+			Self::FileTimeLimit => "file_time_limit",
+			Self::FileIoUnavailable => "file_io_unavailable",
+			Self::RunnerProtocolMismatch => "runner_protocol_mismatch",
+			Self::FileProtocolMismatch => "file_protocol_mismatch",
+			Self::FileHelperFailed => "file_helper_failed",
+			Self::PatchReceiptUnavailable => "patch_receipt_unavailable",
+			Self::BrowserBusy => "browser_busy",
+			Self::BrowserCallFailed => "browser_call_failed",
+			Self::BrowserNotStarted => "browser_not_started",
+			Self::BrowserStartFailed => "browser_start_failed",
+			Self::BrowserStarting => "browser_starting",
+			Self::BrowserStateFailed => "browser_state_failed",
+			Self::BrowserUnavailable => "browser_unavailable",
+			Self::ImageStatusUnavailable => "image_status_unavailable",
+			Self::LogUnavailable => "log_unavailable",
+			Self::McpBusy => "mcp_busy",
+			Self::McpCallFailed => "mcp_call_failed",
+			Self::McpStartFailed => "mcp_start_failed",
+			Self::McpUnavailable => "mcp_unavailable",
+			Self::PurgeInProgress => "purge_in_progress",
+			Self::SessionInterrupted => "session_interrupted",
+			Self::PythonResultInvalid => "python_result_invalid",
+			Self::RunnerInternalError => "runner_internal_error",
+			Self::PodUpdating => "pod_updating",
 			Self::Unknown(value) => value,
 		};
 		f.write_str(value)
@@ -153,6 +376,9 @@ pub type Result<T> = std::result::Result<T, ExecutionPodError>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExecutionPodSettings {
+	/// Images the Deployment currently authorizes for this Tenant, including its default.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub fallback_images: Vec<String>,
 	pub command_slots: u32,
 	pub scratch_space_id: String,
 	pub image: String,
@@ -253,7 +479,7 @@ pub struct PythonSession {
 	pub run_id: String,
 	pub socket_path: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct ChangeLogChunk {
 	pub data: String,
 	pub next_offset: u64,
@@ -701,7 +927,7 @@ mod tests {
 
 #[cfg(test)]
 mod egress_credential_tests {
-	use super::EgressCredential;
+	use super::{EgressCredential, ExecutionPodErrorCode};
 
 	#[test]
 	fn it_reaches_the_runner_but_not_a_debug_line() {
@@ -720,5 +946,52 @@ mod egress_credential_tests {
 		let value = serde_json::to_value(&request).unwrap();
 		assert_eq!(value["proxy_credential"], "canary");
 		assert!(!format!("{request:?}").contains("canary"));
+	}
+
+	#[test]
+	fn every_literal_runner_error_code_is_known() {
+		let sources = [
+			(
+				"control.py",
+				include_str!("../../../../../runner/control.py"),
+			),
+			(
+				"execution_pod.py",
+				include_str!("../../../../../runner/execution_pod.py"),
+			),
+			(
+				"files_v2.py",
+				include_str!("../../../../../runner/files_v2.py"),
+			),
+			(
+				"mcp_session.py",
+				include_str!("../../../../../runner/mcp_session.py"),
+			),
+			(
+				"sandbox_v2.py",
+				include_str!("../../../../../runner/sandbox_v2.py"),
+			),
+			(
+				"system_changes.py",
+				include_str!("../../../../../runner/system_changes.py"),
+			),
+		];
+		let pattern = regex::Regex::new(r"ExecutionPodError\(\s*'([a-z_]+)'").unwrap();
+		let mut missing = Vec::new();
+		for (name, source) in sources {
+			for capture in pattern.captures_iter(source) {
+				let code = &capture[1];
+				if matches!(
+					ExecutionPodErrorCode::from(code),
+					ExecutionPodErrorCode::Unknown(_)
+				) {
+					missing.push(format!("{name}: {code}"));
+				}
+			}
+		}
+		assert!(
+			missing.is_empty(),
+			"Runner error codes missing from ExecutionPodErrorCode: {missing:?}"
+		);
 	}
 }

@@ -218,6 +218,7 @@ struct State {
 	tools_by_alias: BTreeMap<String, Arc<dyn ExecutionTool>>,
 	/// Journaled invocations by key: status and result.
 	invocations: Mutex<BTreeMap<String, (String, Option<Value>)>>,
+	agent_refusals: Mutex<std::collections::BTreeSet<String>>,
 	invocation_reasons: Mutex<BTreeMap<String, String>>,
 	invocation_delivery_counts: Mutex<BTreeMap<String, u32>>,
 	invocation_delivery_pending: Mutex<std::collections::BTreeSet<String>>,
@@ -611,6 +612,7 @@ impl ExecutionStore for Backend {
 			.or_insert_with(|| ("STARTED".into(), None))
 			.clone();
 		Ok(InvocationOutcome {
+			agent_refusal: self.0.agent_refusals.lock().unwrap().contains(key),
 			status,
 			result,
 			uncertain_reason: self.0.invocation_reasons.lock().unwrap().get(key).cloned(),
@@ -623,13 +625,7 @@ impl ExecutionStore for Backend {
 				.remove(key),
 		})
 	}
-	async fn invocation_not_delivered(
-		&self,
-		_run: &Run,
-		token: Uuid,
-		key: &str,
-		failure: &Value,
-	) -> Result<u32> {
+	async fn invocation_not_delivered(&self, _run: &Run, token: Uuid, key: &str) -> Result<u32> {
 		assert_eq!(token, self.0.token);
 		self.0
 			.invocation_delivery_pending
@@ -639,13 +635,6 @@ impl ExecutionStore for Backend {
 		let mut counts = self.0.invocation_delivery_counts.lock().unwrap();
 		let count = counts.entry(key.into()).or_default();
 		*count += 1;
-		if *count > aidash_domain::semantic::OUTAGE_RETRIES {
-			self.0
-				.invocations
-				.lock()
-				.unwrap()
-				.insert(key.into(), ("COMPLETED".into(), Some(failure.clone())));
-		}
 		Ok(*count)
 	}
 	async fn invocation_answer_lost(&self, _run: &Run, token: Uuid, key: &str) -> Result<()> {
@@ -698,13 +687,17 @@ impl ExecutionStore for Backend {
 		self.save_run(run, token, "execution.connection_refused")
 			.await
 	}
-	async fn invocation_finish(
+	async fn finish_tool_result(
 		&self,
 		run: &Run,
 		token: Uuid,
 		key: &str,
 		output: &Value,
+		agent_refusal: bool,
 	) -> Result<Value> {
+		if agent_refusal {
+			self.0.agent_refusals.lock().unwrap().insert(key.into());
+		}
 		let _ = run;
 		assert_eq!(token, self.0.token);
 		self.record("invocation.finish");
@@ -1954,6 +1947,7 @@ fn fixture() -> Fixture {
 		custom: BTreeMap::new(),
 		tools_by_alias: BTreeMap::new(),
 		invocations: Mutex::new(BTreeMap::new()),
+		agent_refusals: Mutex::default(),
 		invocation_reasons: Mutex::new(BTreeMap::new()),
 		invocation_delivery_counts: Mutex::new(BTreeMap::new()),
 		invocation_delivery_pending: Mutex::new(Default::default()),
@@ -2063,16 +2057,14 @@ async fn refused_tool_call_is_a_model_correctable_result(fixture: Fixture) {
 
 #[rstest]
 #[tokio::test]
-async fn a_node_that_did_not_answer_before_the_effect_is_retried_then_returned_to_the_model(
-	fixture: Fixture,
-) {
+async fn a_node_that_did_not_answer_before_the_effect_remains_retryable(fixture: Fixture) {
 	let node = "aidash://other/sibling";
 	let unreachable = || Error::NodeUnreachable {
 		node: node.into(),
 		after_effect: false,
 	};
-	// Arrange / Act: five retries, each journaled like a request not delivered.
-	for count in 1..=aidash_domain::semantic::OUTAGE_RETRIES {
+	// The call remains pending beyond the five short retries.
+	for count in 1..=6 {
 		let retry = Executor::tool_delivery_result(
 			&fixture.backend,
 			&fixture.run,
@@ -2100,27 +2092,6 @@ async fn a_node_that_did_not_answer_before_the_effect_is_retried_then_returned_t
 		assert_eq!(seen, count);
 		assert!(message.contains(node), "{message}");
 	}
-	// The sixth failure goes back to the model, naming the Node.
-	let result = Executor::tool_delivery_result(
-		&fixture.backend,
-		&fixture.run,
-		fixture.backend.0.token,
-		"call",
-		DeliveredTool {
-			name: "task_delegate",
-			arguments: &Value::Null,
-			index: 0,
-			replay_safe: true,
-		},
-		(Err(unreachable()), None),
-	)
-	.await
-	.unwrap();
-	assert_eq!(result["error"]["kind"], "not_delivered");
-	assert!(
-		result["error"]["message"].as_str().unwrap().contains(node),
-		"{result}"
-	);
 }
 
 #[rstest]
@@ -7721,4 +7692,27 @@ async fn arguments_outside_the_schema_are_a_rejected_call(
 	);
 	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
 	assert_ne!(fixture.run.phase(), RunPhase::Failed);
+}
+
+#[rstest]
+fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fixture) {
+	let run = &mut fixture.run;
+	let call = ToolCall {
+		id: "1".into(),
+		name: "file_read".into(),
+		arguments: json!({"offset":-1}),
+	};
+	let error = json!({"error":"offset must be positive"});
+	for trusted in [true, false, true] {
+		let mut output = error.clone();
+		observe_tool_result(run, &call, &mut output, trusted);
+		assert!(output.get("warning").is_none());
+	}
+	let mut second = error.clone();
+	observe_tool_result(run, &call, &mut second, true);
+	assert!(second.get("warning").is_some());
+	assert_eq!(run.control, RunControl::Active);
+	observe_tool_result(run, &call, &mut error.clone(), true);
+	assert_eq!(run.control, RunControl::Paused);
+	assert!(run.error.as_deref().unwrap().contains("Repeat Pause"));
 }
