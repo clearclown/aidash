@@ -591,9 +591,12 @@ pub async fn seed(
 	validation: &DefinitionValidation,
 	node: &str,
 ) -> Result<()> {
-	let offered = packages::offered(validation, validation, node)?
-		.into_iter()
-		.flat_map(|group| group.operations.into_iter().chain([group.bundle]));
+	let mut offered = Vec::new();
+	for group in packages::offered(validation, validation, node)? {
+		offered.extend(packages::legacy_entries(node, &group)?);
+		offered.extend(group.operations);
+		offered.push(group.bundle);
+	}
 	let entries: Vec<_> = entries(validation, node)?
 		.into_iter()
 		.chain(legacy_workspace_entries(validation, node)?)
