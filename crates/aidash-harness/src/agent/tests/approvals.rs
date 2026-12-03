@@ -907,7 +907,6 @@ async fn the_decider_is_told_what_people_wrote_and_the_call_it_judges(mut fixtur
 	ApprovalDecider::flagging(BlockReason::Destructive),
 	BlockReason::Destructive
 )]
-#[case::no_verdict(ApprovalDecider::unavailable(), BlockReason::Unavailable)]
 #[tokio::test]
 async fn a_blocked_call_is_refused_with_a_typed_message_and_the_run_continues(
 	mut fixture: Fixture,
@@ -956,6 +955,37 @@ async fn a_blocked_call_is_refused_with_a_typed_message_and_the_run_continues(
 			evidence: decision.id
 		}]
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_unavailable_decider_leaves_the_call_to_an_outage_wait(mut fixture: Fixture) {
+	// Arrange
+	let tool = tenant_tool(&mut fixture);
+	auto(
+		&mut fixture,
+		ApprovalDecider::unavailable(),
+		1,
+		ApprovalKind::ToolCall,
+	);
+	approvals(&fixture, [pending(Uuid::from_u128(0xa1))]);
+	respond(
+		&mut fixture.run,
+		vec![call("call-0", "crm", json!({"customer":"c-1"}))],
+	);
+
+	// Act
+	let result = advance_sources(&mut fixture).await;
+
+	// Assert: every Decider Route being down is an environment outage the Run
+	// waits out (#1189, #1232), so the call is neither run nor blocked.
+	assert!(
+		matches!(result, Err(aidash_application::Error::DeciderOutage)),
+		"{result:?}"
+	);
+	assert_eq!(tool.invocations(), 0);
+	assert!(evidence(&fixture).is_empty());
+	assert!(settlements(&fixture).is_empty());
 }
 
 #[rstest]
