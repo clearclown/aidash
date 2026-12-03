@@ -41,9 +41,7 @@ pub struct Conversation {
 impl Conversation {
 	/// Archived conversations can still carry a retired target after migration 0091.
 	pub(crate) fn current_target(column: Expr) -> SimpleExpr {
-		// `agent` is a retired target that archived conversations can still
-		// carry after migration 0091.
-		column.is_in(["agent", "node"])
+		column.eq("node")
 	}
 }
 
