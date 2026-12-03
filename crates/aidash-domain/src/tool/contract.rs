@@ -606,7 +606,7 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		// Site Sign-in is never loaded for a Federation-delegated Run (ADR 0163, 0164).
 		op if crate::browser::is_browser_tool(op) => ToolReach::Never,
 		op if crate::topology::team::TOOLS.contains(&op) => ToolReach::ReceiverAgents,
-		"goal_propose" => ToolReach::Never,
+		"goal_propose" | "topology_search" => ToolReach::Never,
 		op if super::configurator::TOOLS.contains(&op) => ToolReach::Never,
 		_ => return None,
 	})
@@ -1339,7 +1339,7 @@ mod tests {
 				.chain(crate::browser::FORWARDED_TOOLS.iter().copied())
 				.chain([crate::browser::HANDOVER_TOOL])
 				.chain(crate::tool::configurator::TOOLS.iter().copied())
-				.chain(["goal_propose"])
+				.chain(["goal_propose", "topology_search"])
 				.collect()
 			)
 		);
