@@ -88,14 +88,15 @@ impl HttpTransport {
 			// receipt is finalized; the outer request must allow those calls to finish.
 			let timeout = if path == "/scoped/semantic/query" {
 				Duration::from_secs(120)
+			} else if let Some(budget) =
+				aidash_application::federation::authority::home_request_timeout(path).or_else(
+					|| aidash_application::federation::authority::peer_discovery_timeout(path),
+				) {
+				budget
 			} else if matches!(
 				path,
-				"/scoped/execution/commands"
-					| "/scoped/execution/inspect"
-					| "/scoped/generation/prepare"
-			) || path.starts_with("/scoped/execution/deliveries/")
-				|| path.starts_with("/scoped/execution/grants/")
-				|| path.starts_with("/scoped/execution/admissions")
+				"/scoped/execution/inspect" | "/scoped/generation/prepare"
+			) || path.starts_with("/scoped/execution/admissions")
 				|| path.starts_with("/scoped/usage/")
 			{
 				aidash_application::federation::authority::HOME_REQUEST_TIMEOUT
