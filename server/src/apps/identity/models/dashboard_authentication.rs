@@ -12,7 +12,7 @@ use chrono::{DateTime, Duration, Utc};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
-use reinhardt::db::orm::{Model, OrmExecutor};
+use reinhardt::db::orm::{Model, OrmExecutor, QueryRow};
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, IntoIden, JoinType, LockType, OnConflict,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, TableRef,
@@ -399,12 +399,10 @@ impl DashboardSession {
 				wait_ms = lock_started.elapsed().as_millis() as u64,
 				"dashboard identity session lock acquired"
 			);
-			let disabled: Option<DateTime<Utc>> = identity_row
-				.get("disabled_at")
-				.map_err(FrameworkError::from)?;
-			let valid_since = identity_row
-				.get("valid_since")
-				.map_err(FrameworkError::from)?;
+			let state = QueryRow::from_backend_row(identity_row).data;
+			let disabled: Option<DateTime<Utc>> =
+				serde_json::from_value(state["disabled_at"].clone())?;
+			let valid_since = serde_json::from_value(state["valid_since"].clone())?;
 			if disabled.is_some()
 				|| aidash_domain::identity::dashboard::session_revoked(auth_time, valid_since)
 			{

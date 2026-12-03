@@ -115,6 +115,68 @@ impl Team {
 	}
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn state_projects_node_conversations_alongside_archived_agent_rows(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let mut ids = Vec::new();
+	for (kind, target) in [("agent", "old-agent@1.0.0"), ("node", t.node.as_str())] {
+		let (status, thread) =
+			t.d.as_person(
+				&t.alice,
+				"POST",
+				"/api/threads",
+				Some(&t.alice_context),
+				json!({"title":format!("{kind} conversation fixture")}),
+			)
+			.await;
+		assert_eq!(status, 200, "{thread}");
+		let thread: Uuid = serde_json::from_value(thread["id"].clone()).unwrap();
+		let id = Uuid::new_v4();
+		if kind == "agent" {
+			sqlx::query("UPDATE threads SET archived_at = clock_timestamp() WHERE id = $1")
+				.bind(thread)
+				.execute(t.d.federation.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		}
+		sqlx::query(
+			"INSERT INTO conversations (id,tenant,thread_id,scratch_space_id,target,target_kind,created_by) \
+			 SELECT $1,tenant,id,scratch_space_id,$2,$3,created_by FROM threads WHERE id=$4",
+		)
+		.bind(id)
+		.bind(target)
+		.bind(kind)
+		.bind(thread)
+		.execute(t.d.federation.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		ids.push(id);
+	}
+	let (status, state) =
+		t.d.as_person(
+			&t.alice,
+			"GET",
+			"/api/state",
+			Some(&t.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{state}");
+	let conversations = state["conversations"].as_array().unwrap();
+	assert!(
+		conversations.iter().any(|row| row["id"] == json!(ids[1])),
+		"{state}"
+	);
+	assert!(
+		!conversations.iter().any(|row| row["id"] == json!(ids[0])),
+		"{state}"
+	);
+	t.finish().await;
+}
+
 fn simulation(tenant: &str, subject: &str) -> Value {
 	json!({
 		"subject":subject,"action":"thread.read",
