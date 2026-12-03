@@ -47,8 +47,9 @@ fn fill_descriptor_table() -> Vec<File> {
 	}
 }
 
-/// A viewer request for a preview the store does not know. The gateway asks
-/// the store, so a 403 rather than a 500 shows the database answered.
+/// A viewer request for a preview the store does not know. File previews are
+/// retired, so the gateway asks the store and answers 404 rather than a 500:
+/// the database answered and the request reached it through the gateway.
 async fn status_line(mut stream: TcpStream, host: &str) -> String {
 	stream
 		.write_all(
@@ -86,11 +87,11 @@ async fn the_preview_gateway_outlives_running_out_of_descriptors(
 		stopping,
 	));
 	let host = format!("{}.localhost", PreviewLabel::generate().unwrap().as_str());
-	let refused = "HTTP/1.1 403 Forbidden";
+	let unavailable = "HTTP/1.1 404 Not Found";
 
 	// Arrange: an answer means the gateway and its store opened what they open.
 	let first = TcpStream::connect(address).await.unwrap();
-	assert_eq!(status_line(first, &host).await, refused);
+	assert_eq!(status_line(first, &host).await, unavailable);
 	lower_descriptor_limit();
 	// A socket made now can connect later without needing a new descriptor.
 	let socket = TcpSocket::new_v4().unwrap();
@@ -110,10 +111,10 @@ async fn the_preview_gateway_outlives_running_out_of_descriptors(
 	drop(held);
 	// A failed accept leaves the connection queued on Linux; macOS drops it.
 	if cfg!(target_os = "linux") {
-		assert_eq!(status_line(waiting, &host).await, refused);
+		assert_eq!(status_line(waiting, &host).await, unavailable);
 	}
 	let after = TcpStream::connect(address).await.unwrap();
-	assert_eq!(status_line(after, &host).await, refused);
+	assert_eq!(status_line(after, &host).await, unavailable);
 	stop.send_replace(true);
 	gateway.await.unwrap().unwrap();
 	common::cleanup(f, &url, &schema).await;
