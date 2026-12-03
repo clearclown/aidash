@@ -427,6 +427,49 @@ test("failed-extraction originals stay private and downloadable", async ({
   expect(errors).toEqual([]);
 });
 
+test("a capacity refusal ends the upload before a new status or data request", async ({
+  page,
+}) => {
+  await core(page);
+  const methods: string[] = [];
+  const upload = "11111111-1111-4111-8111-111111111111";
+  await page.route("**/api/uploads**", (route) => {
+    const method = route.request().method();
+    methods.push(method);
+    if (method === "POST")
+      return route.fulfill({
+        status: 201,
+        headers: {
+          "Tus-Resumable": "1.0.0",
+          Location: `/api/uploads/${upload}`,
+          "Upload-Offset": "0",
+        },
+      });
+    if (method === "HEAD")
+      return route.fulfill({
+        status: 200,
+        headers: {
+          "Tus-Resumable": "1.0.0",
+          "Upload-Offset": "0",
+          "Upload-Length": "7",
+        },
+      });
+    return route.fulfill({
+      status: 409,
+      headers: { "Tus-Resumable": "1.0.0" },
+      json: { error: "object_storage_full: Deployment limit reached" },
+    });
+  });
+  await page.goto("/settings?view=agents");
+  await page.getByLabel("Add PDF, Excel or text").setInputFiles({
+    name: "sample.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("example"),
+  });
+  await expect(page.getByText(/object_storage_full/)).toBeVisible();
+  expect(methods).toEqual(["POST", "PATCH"]);
+});
+
 /** Opens the Agent work of the Thread `thread-one`, which #1008 moved from
  *  the reply-thread pane to the Thread's Results tab. */
 async function openThread(page: Page) {
