@@ -620,9 +620,10 @@ pub async fn seed(
 		match scope.definition(&entry.id, &entry.version).await {
 			Ok(saved) if saved == entry => continue,
 			Ok(_) => {
-				return Err(crate::Error::Conflict(
-					"system declaration bytes changed".into(),
-				));
+				return Err(crate::Error::Conflict(format!(
+					"system declaration bytes changed for {}@{}",
+					entry.id, entry.version
+				)));
 			}
 			Err(crate::Error::NotFound(_)) => {}
 			Err(error) => return Err(error),
