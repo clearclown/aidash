@@ -546,15 +546,16 @@ pub(super) async fn start_script(
 	f: &Federation,
 	state: &mut Saved,
 	run: &Run,
-	root: &Task,
+	task: &Task,
 	key: &str,
 ) -> Result<Value> {
+	let description = task.description.as_str();
 	let entry = state
 		.document
 		.entry_points
 		.first()
 		.ok_or(Error::Forbidden)?;
-	let task = state
+	let member_task = state
 		.runtime
 		.members
 		.get(entry)
@@ -562,11 +563,11 @@ pub(super) async fn start_script(
 		.task;
 	let notice = Notice {
 		recipient: Some(entry.clone()),
-		messages: vec![root.description.clone()],
+		messages: vec![description.to_owned()],
 	};
-	deliver(access, f, state, run, root, key, vec![notice]).await?;
+	deliver(access, f, state, run, task, key, vec![notice]).await?;
 	persist(access, run.thread_id, state).await?;
-	Ok(json!({"task_id":task,"wait_seconds":3600}))
+	Ok(json!({"task_id":member_task,"wait_seconds":3600}))
 }
 
 async fn deliver(

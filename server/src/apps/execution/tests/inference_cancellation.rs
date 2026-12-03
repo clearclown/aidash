@@ -253,7 +253,8 @@ async fn model_completion_save_cannot_overwrite_a_committed_cancellation(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, handoff) = bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let (_, _token, handoff) =
+		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let harness = Harness {
 		federation: f.clone(),
 	};
@@ -314,7 +315,7 @@ async fn credential_revocation_can_finish_during_inference_and_blocks_result(
 	let (f, url, schema) = fixture.runtime.parts();
 	let mut server = releasable_provider;
 	let app = fixture.application;
-	let (_, token, handoff) = bootstrap_conducted(&f, &app, &server.endpoint, None, None).await;
+	let (_, _token, handoff) = bootstrap_conducted(&f, &app, &server.endpoint, None, None).await;
 	let harness = Harness {
 		federation: f.clone(),
 	};
@@ -455,7 +456,7 @@ async fn model_infer_policy_revocation_during_inference_blocks_result(
 	let (f, url, schema) = fixture.runtime.parts();
 	let mut server = releasable_provider;
 	let app = fixture.application;
-	let (mut policy, token, handoff) =
+	let (mut policy, _token, handoff) =
 		bootstrap_conducted(&f, &app, &server.endpoint, None, None).await;
 	let deployment_administrator_token = f.config.api_token.clone();
 	let harness = Harness {
@@ -522,7 +523,7 @@ async fn inference_completion_waits_for_visibility_gate_reacquisition(
 	let (f, url, schema) = fixture.runtime.parts();
 	let mut server = releasable_provider;
 	let app = fixture.application;
-	let (_, token, handoff) = bootstrap_conducted(&f, &app, &server.endpoint, None, None).await;
+	let (_, _token, handoff) = bootstrap_conducted(&f, &app, &server.endpoint, None, None).await;
 	let harness = Harness {
 		federation: f.clone(),
 	};
@@ -595,7 +596,7 @@ async fn inference_result_is_retried_after_atomic_commit_during_provider_wait(
 	let (f, url, schema) = fixture.runtime.parts();
 	let mut server = releasable_provider;
 	let app = fixture.application;
-	let (_, token, handoff) = bootstrap_conducted(&f, &app, &server.endpoint, None, None).await;
+	let (_, _token, handoff) = bootstrap_conducted(&f, &app, &server.endpoint, None, None).await;
 	let harness = Harness {
 		federation: f.clone(),
 	};

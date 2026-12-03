@@ -38,6 +38,7 @@ pub struct ConductedHandoff {
 /// first. This is the seam the retirement uses to replace `target_kind: agent`
 /// in the server tests.
 #[doc(hidden)]
+#[allow(clippy::too_many_arguments)] // a test seam that mirrors the start request's fields one to one
 pub async fn start_conducted_handoff(
 	f: &Federation,
 	identity: &SubjectIdentity,

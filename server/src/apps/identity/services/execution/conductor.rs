@@ -462,6 +462,8 @@ pub(crate) async fn set_participant_mode(
 			.scalar_one(&mut **access.tx)
 			.await?;
 			threads.insert(thread);
+		} else {
+			threads.insert(root);
 		}
 	} else {
 		for member in state.runtime.members.values() {

@@ -25,7 +25,6 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 		"Complete approved work",
 	)
 	.await;
-	let thread = created.thread.id;
 	let run = created.conductor_run;
 	assert_eq!(created.root.status, aidash_domain::TaskStatus::Claimed);
 	assert_eq!(

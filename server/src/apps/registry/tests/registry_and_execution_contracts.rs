@@ -779,7 +779,8 @@ async fn subject_conversation_returns_the_committed_task_revision(
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
-	let (_, token, handoff) = bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let (_, _token, handoff) =
+		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let task = f
 		.store
 		.task(&TEST_FIXTURE, handoff.agent_task)
