@@ -1197,8 +1197,10 @@ pub async fn start_research_handoff(
 /// approved on the fixture Node.
 pub async fn fixture_topology(f: &Federation, agent: &EntityRef) -> EntityRef {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	// A fresh id per call: a test may start twice, and each start approves its
+	// own topology at catalog revision zero.
 	let reference = EntityRef {
-		id: format!("fixture-team-{}", agent.id),
+		id: format!("fixture-team-{}-{}", agent.id, Uuid::new_v4().simple()),
 		version: "1.0.0".into(),
 	};
 	let document = json!({
