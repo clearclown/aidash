@@ -22,39 +22,13 @@ impl SubnodeRig {
 		app: &common::TestApplication,
 		files: bool,
 	) -> Self {
-		let (mut policy, token, node, _) =
+		let (mut policy, token, node, task_id) =
 			Self::register(f, app, &MEMBERS, true, files, "http://127.0.0.1:9").await;
 		policy["policies"][0]["actions"] = json!(aidash_domain::identity::tenancy::MEMBER_ACTIONS);
 		set_policy(f, app, &policy).await;
-		let handoff = common::start_conducted_handoff(
-			f,
-			&token,
-			&aidash_server::registry::EntityRef {
-				id: "subnode-creator".into(),
-				version: "1.0.0".into(),
-			},
-			Some(aidash_server::domain::TaskModel {
-				model: aidash_server::registry::EntityRef {
-					id: "model".into(),
-					version: "1.0.0".into(),
-				},
-				reasoning_effort: None,
-			}),
-			"Coordinate",
-			"Coordinate the work",
-			"Coordinate the work",
-		)
-		.await;
-		let creator_run = handoff.agent_run.id;
-		Self {
-			f: f.clone(),
-			app: app.clone(),
-			token,
-			node,
-			creator_run,
-			policy,
-			epoch: std::cell::Cell::new(0),
-		}
+		// The bootstrap Node conversation has an unassigned Task. Claim it
+		// under the member policy, which includes the Subnode operations.
+		Self::claim_registered(f, app, policy, token, node, task_id).await
 	}
 
 	/// Run a tool call that is expected to succeed.
