@@ -138,6 +138,10 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 		client: runtime_controls.client,
 		notify: runtime_controls.notify,
 	};
+	let target = aidash_domain::registry::EntityRef {
+		id: node.node.to_string(),
+		version: "1".into(),
+	};
 	let conversation = aidash_server::authorization::interaction::conversation(
 		&f,
 		identity,
@@ -146,11 +150,20 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 			title: "Conversation",
 			request: "Delegate research",
 			goal: None,
-			target: &reference("coordinator"),
-			target_kind: "agent",
+			target: &target,
+			target_kind: "node",
 			node: None,
 			scratch_space_id: None,
 		},
+	)
+	.await
+	.unwrap();
+	aidash_server::authorization::execution::delegate(
+		&f,
+		identity,
+		conversation.task.id,
+		&node.to_string(),
+		&reference("coordinator"),
 	)
 	.await
 	.unwrap();

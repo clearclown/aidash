@@ -59,14 +59,14 @@ async fn task_dependencies_are_projected_once_and_cycles_are_rejected_over_http(
 		member
 			.post(
 				&path,
-				&json!({"title":"Ancestor","description":"Root"}),
+				&json!({"title":"Ancestor","description":"Root","parent_id":thread["task"]["id"]}),
 				"json",
 			)
 			.await
 			.unwrap(),
 		200,
 	);
-	let dependent_input = json!({"title":"Dependent","description":"Wait for ancestor","dependencies":[ancestor["id"],ancestor["id"]]});
+	let dependent_input = json!({"title":"Dependent","description":"Wait for ancestor","dependencies":[ancestor["id"],ancestor["id"]],"parent_id":thread["task"]["id"]});
 	// Act
 	let dependent = assert_json(
 		member
@@ -108,7 +108,7 @@ async fn task_dependencies_are_projected_once_and_cycles_are_rejected_over_http(
 			.unwrap(),
 		200,
 	);
-	assert_eq!(snapshot["tasks"].as_array().unwrap().len(), 2);
+	assert_eq!(snapshot["tasks"].as_array().unwrap().len(), 3);
 }
 
 #[rstest]
@@ -164,7 +164,8 @@ async fn thread_and_task_content_reject_unicode_blank_strings_over_http(
 	blanks.extend([whitespace.iter().collect(), String::new()]);
 	for blank in blanks {
 		for field in ["title"] {
-			let mut input = json!({"title":"Thread"});
+			let mut input = json!({"title":"Thread","request":"Validate the title",
+				"target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("endpoint"),"version":"1"}});
 			input[field] = json!(blank);
 			let response = member.post("/api/threads", &input, "json").await.unwrap();
 			assert_eq!(
@@ -175,7 +176,8 @@ async fn thread_and_task_content_reject_unicode_blank_strings_over_http(
 			);
 		}
 		for field in ["title", "description"] {
-			let mut input = json!({"title":"Task", "description":"Work"});
+			let mut input =
+				json!({"title":"Task","description":"Work","parent_id":home["task"]["id"]});
 			input[field] = json!(blank);
 			let response = member.post(&path, &input, "json").await.unwrap();
 			assert_eq!(
@@ -195,20 +197,19 @@ async fn thread_and_task_content_reject_unicode_blank_strings_over_http(
 			.len(),
 		1
 	);
-	assert!(
-		Task::objects()
-			.all()
-			.all_with_db(&mut app.database.lease.handle())
-			.await
-			.unwrap()
-			.is_empty()
-	);
+	let saved = Task::objects()
+		.all()
+		.all_with_db(&mut app.database.lease.handle())
+		.await
+		.unwrap();
+	assert_eq!(saved.len(), 1);
+	assert_eq!(json!(saved[0].id), home["task"]["id"]);
 	for content in ["\t\u{a0}content\u{3000}\n", "\u{200b}"] {
 		let created = assert_json(
 			member
 				.post(
 					&path,
-					&json!({"title":content,"description":content}),
+					&json!({"title":content,"description":content,"parent_id":home["task"]["id"]}),
 					"json",
 				)
 				.await

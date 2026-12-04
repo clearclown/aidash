@@ -164,6 +164,8 @@ For another Node, give its full Node address in `node`. Its Conductor chooses it
 
 topology_check creates nothing and returns every error at once, each with the place in the document it concerns. Correct them all before checking again. It refuses a document when the Agent version is unknown or not approved, a tool or Secret is outside what the person may use, the Agent has no model and none is named, the written structure differs from what `shape` expands to, a `why` is missing or longer than 500 characters, or the document names a structure that is not available yet.
 
+To check a draft Task plan (ADR 0177), set `task_plan` to true and pass the plan as JSON text in `document`. Write a `tasks` array. Each Task names its plan-local `id`, `deliverable` and `completion_criteria`. Include `parent` for a Task nested under another Task in the plan and `topology` for a Task with a team. A `dependencies` entry names the `producer` Task and the `result` this Task needs, such as a particular file or an approval. Set `confirmed_by` to `"conductor"` or `{"exit_point":"participant-id"}` for an Exit Point of the producer. The host checks the draft and reports errors under `/tasks`.
+
 If the document hands out tools or Secrets, topology_apply asks the person first. Say in one sentence why the Agent needs them.
 
 ## Hand over, sleep, judge

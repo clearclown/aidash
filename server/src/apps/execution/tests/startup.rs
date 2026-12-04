@@ -26,7 +26,8 @@ async fn manage_runserver_initializes_routes_authentication_and_persistence(
 	// Act
 	let response = app
 		.client
-		.post("/api/threads", &json!({"title":"Native startup"}), "json")
+			.post("/api/threads", &json!({"title":"Native startup","request":"Verify native startup",
+			"target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}), "json")
 		.await
 		.unwrap();
 	assert_eq!(response.status_code(), 200, "{}", response.text());

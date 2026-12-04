@@ -2818,7 +2818,7 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 	assert!(refused.to_string().contains("403"), "{refused}");
 
 	let api = &tools["aidash_api"];
-	let thread = api.invoke(&context, json!({"method":"POST","path":"/api/threads","body":{"title":"Prepared workspace","scratch_space_id":id}}),"thread").await.unwrap();
+	let thread = api.invoke(&context, json!({"method":"POST","path":"/api/threads","body":{"title":"Prepared workspace","request":"Use the prepared workspace","scratch_space_id":id,"target_kind":"node","target":{"id":t.node,"version":"1"}}}),"thread").await.unwrap();
 	assert_eq!(&thread["scratch_space_id"], id);
 	for (kind, name, config) in [
 		(

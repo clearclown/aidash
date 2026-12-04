@@ -301,8 +301,9 @@ async fn attachments_cannot_be_rebound_or_linked_from_another_channel(
 ) {
 	let app = endpoint.await;
 	let token = crate::endpoint::tenant_token(&app.runtime.store, "acme").await;
-	let (_, a) = request(&app, &token, "POST", "/api/threads", json!({"title":"A"})).await;
-	let (_, b) = request(&app, &token, "POST", "/api/threads", json!({"title":"B"})).await;
+	let client = client_for(&app.server.url, &token).await;
+	let a = crate::endpoint::node_thread(&client, "acme", "A").await;
+	let b = crate::endpoint::node_thread(&client, "acme", "B").await;
 	let a = a["id"].as_str().unwrap();
 	let b = b["id"].as_str().unwrap();
 	let (status, file) = upload(&app, &token, a, b"one").await;

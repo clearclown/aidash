@@ -433,6 +433,21 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 	let mut bad = document(&["not_bound"]);
 	bad["participants"][0]["secrets"] = json!(["not_available"]);
 	bad["shape"]["why"] = json!("");
+	let plan = json!({"tasks":[
+		{
+			"id":"produce",
+			"deliverable":"Report",
+			"completion_criteria":"Report cites its sources",
+			"topology":document(&[])
+		},
+		{
+			"id":"verify",
+			"deliverable":"Verification",
+			"completion_criteria":"Report matches its sources",
+			"topology":bad,
+			"dependencies":[{"producer":"produce","result":"Report","confirmed_by":{"exit_point":"worker"}}]
+		}
+	]});
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -442,6 +457,10 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 				json!({"goal":"Check the report.","saved_topology":null}),
 			),
 			call("topology_check", json!({"document":bad.to_string()})),
+			call(
+				"topology_check",
+				json!({"document":plan.to_string(),"task_plan":true}),
+			),
 			call("topology_apply", json!({"document":team.to_string()})),
 			call(
 				"work_handoff",
@@ -485,6 +504,12 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 	assert!(
 		checked.contains("tool_unavailable") && checked.contains("secret_unavailable"),
 		"{checked}"
+	);
+	let checked_plan = scenario.requests.lock().unwrap()[3]["messages"].to_string();
+	assert!(
+		checked_plan.contains("/tasks/1/topology/participants/0/tools")
+			&& checked_plan.contains("/tasks/1/topology/participants/0/secrets"),
+		"{checked_plan}"
 	);
 	let (status, approved) =
 		common::decide_tool_call(&scenario.app, &scenario.token, id, "allow_once").await;

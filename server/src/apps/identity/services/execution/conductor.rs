@@ -709,6 +709,9 @@ async fn invoke(
 	{
 		return Err(Error::Forbidden);
 	}
+	if op == "topology_check" && input["task_plan"] == true {
+		return check_task_plan(access, f, run, input["document"].as_str().unwrap_or("")).await;
+	}
 	if op == "topology_search" {
 		let query = input["query"]
 			.as_str()
@@ -796,6 +799,29 @@ async fn invoke(
 	}
 
 	team_operation(access, f, run, &task, TeamCall::Tool(op), input, key).await
+}
+
+async fn check_task_plan(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	document: &str,
+) -> Result<Value> {
+	let plan = match topology::task_plan::decode(document) {
+		Ok(plan) => plan,
+		Err(violation) => return Ok(json!({"violations":[violation]})),
+	};
+	let mut violations = topology::task_plan::validate(&plan);
+	for (index, task) in plan.tasks.iter().enumerate() {
+		if let Some(topology) = &task.topology {
+			let (errors, _) = check(access, &f.store, topology, Some((f, run)), None).await?;
+			violations.extend(errors.into_iter().map(|mut violation| {
+				violation.path = format!("/tasks/{index}/topology{}", violation.path);
+				violation
+			}));
+		}
+	}
+	Ok(json!({"violations":violations}))
 }
 
 pub(crate) enum Handoff<'a> {
