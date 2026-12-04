@@ -23,13 +23,14 @@ def run_admission_probe(root, docker_enabled, kind, targets):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import user_probe
     import network_probe
-    enter_user_root(root, '.', docker_enabled)
+    ceiling = user_probe.FORK_PROBE_LIMIT if kind == 'user-fork' else None
+    enter_user_root(root, '.', docker_enabled, probe_ceiling=ceiling)
     # Re-admission can meet live user processes with the same credentials, so
     # they must not be able to ptrace this process and rewrite its evidence.
     if ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), 'prctl')
-    if kind == 'user':
-        return user_probe.probe()
+    if kind in ('user', 'user-fork'):
+        return user_probe.probe(check_forks=not docker_enabled)
     if kind == 'network':
         return network_probe.probe(json.loads(targets), docker_enabled)
     raise ValueError('invalid probe kind')

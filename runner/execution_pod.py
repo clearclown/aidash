@@ -1094,12 +1094,24 @@ class ExecutionPodController:
         limit = verified_guest_limit(evidence)
         self._record_guard(pod, 'execution', container_id, epoch, host_evidence=evidence)
         mode = 'docker' if settings['docker_enabled'] else 'normal'
-        result = self.backend.kube(['exec', name, '-c', 'execution', '--'] +
-            helper_command('probe', mode, '/scratch-system/image-root/rootfs', 'user'))
+        from user_probe import FORK_PROBE_LIMIT
+        root = '/scratch-system/image-root/rootfs'
+        def probe(kind):
+            result = self.backend.kube(['exec', name, '-c', 'execution', '--'] +
+                                       helper_command('probe', mode, root, kind))
+            return json.loads(result.stdout)
+
         try:
-            report = json.loads(result.stdout)
+            report = probe('user')
+            bounded = not settings['docker_enabled'] and limit > FORK_PROBE_LIMIT
             verify_user_probe(report, docker=settings['docker_enabled'],
-                              processes=limit)
+                              processes=limit, check_forks=not bounded)
+            if bounded:
+                # Exercise fork denial with the same sealed launch path and a
+                # lower ceiling. The main report attests the actual guest limit.
+                fork_report = probe('user-fork')
+                verify_user_probe(fork_report, docker=False, processes=FORK_PROBE_LIMIT)
+                report['bounded_fork_probe'] = fork_report
         except (ValueError, KeyError, TypeError) as error:
             raise ExecutionPodError('admission_failed', 'User isolation probe failed: ' + str(error)) from error
         self._record_guard(pod, 'execution', container_id, epoch, host_evidence=evidence, user_evidence=report)
@@ -4579,7 +4591,7 @@ def verified_guest_limit(evidence):
     raise ExecutionPodError('admission_unverified', 'Node guard did not verify the Sentry task limits')
 
 
-def verify_user_probe(report, *, docker, processes):
+def verify_user_probe(report, *, docker, processes, check_forks=True):
     """Fail closed unless a real user child has the expected isolation profile."""
     if report.get('uid') != 0 or 'gvisor' not in str(report.get('kernel', '')).lower():
         raise ValueError('gVisor root user required')
@@ -4588,7 +4600,7 @@ def verify_user_probe(report, *, docker, processes):
     if not docker and (report.get('process_limit') != [processes, processes]
                        or report.get('process_limit_locked') is not True
                        or report.get('process_limit_unraiseable') is not True
-                       or report.get('fork_denied') is not True):
+                       or (check_forks and report.get('fork_denied') is not True)):
         raise ValueError('user process ceiling is not enforced')
     if any(report.get(key) is not True for key in ('system_absent', 'user_namespace_blocked', 'proc_root_blocked')):
         raise ValueError('chroot isolation evidence is incomplete')

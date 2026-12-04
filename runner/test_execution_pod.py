@@ -4290,6 +4290,50 @@ class RootAdmissionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'process'):
             verify_user_probe(dict(report, fork_denied=False), docker=False, processes=128)
 
+    def test_admission_verifies_the_derived_ceiling_and_a_bounded_fork_probe(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController, ExecutionPodError
+
+        pod = {'metadata': {'uid': 'uid', 'annotations': {'aidash.run/epoch': '1'}},
+               'status': {'containerStatuses': [
+                   {'name': 'execution', 'state': {'running': {}}, 'containerID': 'a' * 64}]}}
+        from user_probe import FORK_PROBE_LIMIT
+
+        fork_limit = FORK_PROBE_LIMIT
+        user = {'uid': 0, 'kernel': 'gvisor', 'no_new_privs': 1,
+                'caps': {name: 0 for name in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')},
+                'process_limit_locked': True, 'process_limit_unraiseable': True,
+                'system_absent': True, 'user_namespace_blocked': True, 'proc_root_blocked': True,
+                'service_account_absent': True, 'raw_socket': False,
+                'root_writable': True, 'helpers_read_only': True}
+        for ceiling in (fork_limit, 4096, 4903):
+            with self.subTest(ceiling=ceiling):
+                actual = dict(user, process_limit=[ceiling, ceiling],
+                              fork_denied=True if ceiling == fork_limit else None)
+                fork = dict(user, process_limit=[fork_limit, fork_limit], fork_denied=True)
+                backend = Mock()
+                backend.guard_execution_pod.return_value = {'host_tasks': 64 + ceiling * 3, 'guest_processes': ceiling, 'swap_bytes': 0}
+                backend.kube.side_effect = [
+                    SimpleNamespace(stdout=json.dumps(report)) for report in (actual, fork)]
+                controller = ExecutionPodController(backend, {})
+                controller._get = Mock(return_value=pod)
+                controller._record_guard = Mock()
+                controller._verify_network_pod = Mock()
+                self.assertEqual(controller._verify_running_pod('pod', {'docker_enabled': False}), 'uid')
+                self.assertEqual([call.args[0][-1] for call in backend.kube.call_args_list],
+                                 ['user'] if ceiling == fork_limit else ['user', 'user-fork'])
+                backend.kube.side_effect = [SimpleNamespace(stdout=json.dumps(
+                    dict(actual, process_limit=[ceiling - 1, ceiling - 1])))]
+                with self.assertRaisesRegex(ExecutionPodError, 'process ceiling is not enforced'):
+                    controller._verify_running_pod('pod', {'docker_enabled': False})
+                backend.kube.side_effect = [
+                    SimpleNamespace(stdout=json.dumps(report))
+                    for report in (dict(actual, fork_denied=False), dict(fork, fork_denied=False))]
+                with self.assertRaisesRegex(ExecutionPodError, 'process ceiling is not enforced'):
+                    controller._verify_running_pod('pod', {'docker_enabled': False})
+
     def test_guard_allows_only_same_sentry_to_transition_from_init_to_execution(self):
         import json
         import tempfile
@@ -4368,10 +4412,11 @@ class TrustedProbeRegressionTest(unittest.TestCase):
              patch('user_probe.probe', return_value={'evidence': True}), \
              patch('os.execvp', side_effect=AssertionError('untrusted exec')):
             self.assertEqual(run_admission_probe('/rootfs', False, 'user', None), {'evidence': True})
-            enter.assert_called_once_with('/rootfs', '.', False)
+            enter.assert_called_once_with('/rootfs', '.', False, probe_ceiling=None)
 
 
 class ExecProcessLimitTest(unittest.TestCase):
+    @unittest.skipUnless(__import__('sys').platform == 'linux', 'requires Linux seccomp')
     def test_chroot_exec_applies_limit_to_new_process(self):
         import os
         import subprocess
