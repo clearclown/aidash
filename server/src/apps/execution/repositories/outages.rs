@@ -267,7 +267,13 @@ impl Gate {
 						));
 					}
 					let lease = Uuid::new_v4();
-					open.lease = Some((lease, now + self.lease_span()));
+					let span = if self.kind == "Provider" {
+						// The configured request may outlast the normal recovery lease.
+						self.lease_span().max(timeout + Duration::seconds(5))
+					} else {
+						self.lease_span()
+					};
+					open.lease = Some((lease, now + span));
 					open.representative = self.run;
 					return Ok(Ticket {
 						generation: state.generation,

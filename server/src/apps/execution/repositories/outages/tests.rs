@@ -89,7 +89,14 @@ async fn shared_retry_survives_restart_and_releases_provider_runs_in_waves(
 		.iter()
 		.find(|gate| gate.run == rows[0].representative)
 		.unwrap();
-	let elected = next.admit(timeout).await.unwrap();
+	let started = Utc::now();
+	let long_request = Duration::hours(1);
+	let elected = next.admit(long_request).await.unwrap();
+	let expires = next
+		.change(|state| state.open.as_ref().unwrap().lease.unwrap().1)
+		.await
+		.unwrap();
+	assert!(expires >= started + long_request);
 	assert!(
 		first
 			.failed(cancelled, "unavailable", Duration::hours(8))

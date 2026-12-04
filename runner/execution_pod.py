@@ -700,11 +700,10 @@ class ExecutionPodController:
             state['admitted_pod_uid'] = uid
             if image:
                 state['last_good_image'] = image
-            if state.get('system_reset_uid'):
-                state.pop('system_reset_uid')
-            # The shown crash cause belongs to the failed Pod; a healthy allocation
-            # with the same UID clears it.
-            if state.get('crash_action', {}).get('uid') == uid:
+            reset_uid = state.pop('system_reset_uid', None)
+            crash_uid = state.get('crash_action', {}).get('uid')
+            # A healthy allocation resolves its own crash or the authorized reset.
+            if crash_uid is not None and crash_uid in (uid, reset_uid):
                 state.pop('crash_action')
             state.pop('startup_problem', None)
             save(path, state)

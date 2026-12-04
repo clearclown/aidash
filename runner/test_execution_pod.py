@@ -4851,6 +4851,30 @@ class ReviewRegressionTest(unittest.TestCase):
             later = read_chunk(state, gap['next_offset'], CHANGE_RECORD_BYTES)
             self.assertEqual(json.loads(base64.b64decode(later['data']))['changes']['added'], ['later'])
 
+    def test_admitted_replacement_clears_the_reset_health_action(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from control import save, scratch_resource_name
+        from execution_pod import ExecutionPodController, ExecutionPodError
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            name = scratch_resource_name('scratch')
+            state = root / 'execution-v2-spaces' / (name + '.json')
+            state.parent.mkdir()
+            save(state, {'scratch_space_id': 'scratch',
+                         'crash_action': {'uid': 'old', 'cause': 'broken_system', 'asked': 'manager'}})
+            controller = ExecutionPodController(SimpleNamespace(root=root), {}, admitted=True)
+            controller.request_system_reset('scratch', 'old')
+            controller._set_admitted_uid('scratch', 'replacement')
+            health = controller.allocation_health('scratch')
+            self.assertEqual(health['pod_uid'], 'replacement')
+            self.assertIsNone(health['cause'])
+            self.assertIsNone(health['asked'])
+            with self.assertRaises(ExecutionPodError):
+                controller.request_system_reset('scratch', 'old')
+
     def test_nul_is_rejected_before_kubernetes_and_journal(self):
         import tempfile
         from pathlib import Path
