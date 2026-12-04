@@ -118,7 +118,6 @@ nodes:
   kubeadmConfigPatches:
   - |
     kind: KubeletConfiguration
-    podPidsLimit: 1024
     containerLogMaxSize: 10Mi
     containerLogMaxFiles: 2
 """)

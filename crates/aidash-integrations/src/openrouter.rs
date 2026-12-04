@@ -7,16 +7,25 @@ use std::time::Duration;
 
 pub struct OpenRouterCatalog {
 	client: reqwest::Client,
+	base_url: String,
 }
 
 impl OpenRouterCatalog {
 	pub fn new(client: reqwest::Client) -> Self {
-		Self { client }
+		Self {
+			client,
+			base_url: "https://openrouter.ai/api/v1".into(),
+		}
+	}
+	#[cfg(feature = "test-support")]
+	pub fn with_base_url_for_test(mut self, base_url: String) -> Self {
+		self.base_url = base_url;
+		self
 	}
 	async fn zdr(&self) -> Result<Vec<serde_json::Value>> {
 		let response = self
 			.client
-			.get("https://openrouter.ai/api/v1/endpoints/zdr")
+			.get(format!("{}/endpoints/zdr", self.base_url))
 			.timeout(Duration::from_secs(15))
 			.send()
 			.await
@@ -43,7 +52,7 @@ impl ModelCatalog for OpenRouterCatalog {
 	async fn models(&self) -> Result<Vec<CatalogModel>> {
 		let response = self
 			.client
-			.get("https://openrouter.ai/api/v1/models")
+			.get(format!("{}/models", self.base_url))
 			.timeout(Duration::from_secs(15))
 			.send()
 			.await

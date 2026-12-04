@@ -114,28 +114,49 @@ async fn run(tenant: &str, provider: &str, target: Target, key: SecretString) ->
 		max_per_tenant: settings.provider_credentials.max_per_tenant,
 		supplied_keys: true,
 	};
-	let stored = async {
-		let validated = service
-			.supply(tenant, provider, target, key, KeyOrigin::HostAccess, ACTOR)
-			.await?;
-		let bound = match target {
-			Target::Connect { id } => bind_if_unbound(&service, tenant, provider, id).await?,
-			Target::Reconnect { id, .. } => {
-				let mut scope = service.repository.begin(tenant).await?;
-				let bound = scope
-					.bindings()
-					.await?
-					.iter()
-					.any(|b| b.provider == provider && b.provider_credential_id == Some(id));
-				scope.commit().await?;
-				bound
-			}
-		};
-		Ok::<_, Error>(Stored { validated, bound })
-	}
-	.await;
+	let stored = store_key(&service, tenant, provider, target, key).await;
 	pool.close().await;
 	stored
+}
+
+async fn store_key(
+	service: &Service,
+	tenant: &str,
+	provider: Provider,
+	target: Target,
+	key: SecretString,
+) -> Result<Stored> {
+	let validated = service
+		.supply(tenant, provider, target, key, KeyOrigin::HostAccess, ACTOR)
+		.await?;
+	let bound = match target {
+		Target::Connect { id } => bind_if_unbound(service, tenant, provider, id).await?,
+		Target::Reconnect { id, .. } => {
+			let mut scope = service.repository.begin(tenant).await?;
+			let bound = scope
+				.bindings()
+				.await?
+				.iter()
+				.any(|b| b.provider == provider && b.provider_credential_id == Some(id));
+			scope.commit().await?;
+			bound
+		}
+	};
+	Ok(Stored { validated, bound })
+}
+
+/// Runs the command's write and binding transaction sequence with the fixture's key validator.
+#[doc(hidden)]
+pub async fn store_key_for_test(
+	service: &Service,
+	tenant: &str,
+	provider: Provider,
+	target: Target,
+	key: SecretString,
+) -> Result<serde_json::Value> {
+	Ok(serde_json::to_value(
+		store_key(service, tenant, provider, target, key).await?,
+	)?)
 }
 
 /// Reads one key from standard input, dropping a trailing newline.

@@ -8,6 +8,25 @@ use std::sync::{
 	atomic::{AtomicBool, Ordering},
 };
 
+fn runner_health(profile: &Profile) -> Value {
+	json!({"protocol":"aidash-runner/1","verified":true,"python_verified":true,
+		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		"runtime_class":"fixture","instance":"runner-one","probe":{"resources":{
+		"cpu":profile.cpu,"memory_bytes":profile.memory_bytes,"swap_bytes":0,"processes":profile.processes,
+		"working_bytes":profile.working_bytes,"temporary_bytes":profile.temporary_bytes}}})
+}
+
+fn set_runner(profile: &mut Profile, endpoint: &str) {
+	profile.runner = Some(
+		serde_json::from_value(
+			json!({"endpoint":endpoint,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		"runtime_class":"fixture","namespace":"fixture"}),
+		)
+		.unwrap(),
+	);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn builtin_sends_the_current_journal_to_the_same_run_session(
@@ -39,11 +58,7 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let driver = c.f.store.pool.fixture_driver().clone();
 	let run_id = run.id;
 	let profile = (*c.f.store.capabilities.0).clone();
-	let health = json!({"protocol":"aidash-runner/1","verified":true,"python_verified":true,
-		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-		"runtime_class":"fixture","instance":"runner-one","probe":{"resources":{
-		"cpu":profile.cpu,"memory_bytes":profile.memory_bytes,"swap_bytes":0,"processes":profile.processes,
-		"working_bytes":profile.working_bytes,"temporary_bytes":profile.temporary_bytes}}});
+	let health = runner_health(&profile);
 	let router = reinhardt::ServerRouter::new().handler("/{*rest}", upstream_fixtures::any_handler(move |request: reinhardt::Request| {
 		assert_eq!(request.headers.get("authorization").unwrap(), "Bearer aidash-command-cleanup-fixture");
 		let path = request.uri.path().to_owned();
@@ -102,14 +117,7 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	profile.operation_seconds = 1;
 	profile.maximum_seconds = 1;
 	profile.admission = true;
-	profile.runner = Some(
-		serde_json::from_value(
-			json!({"endpoint":runner.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
-		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-		"runtime_class":"fixture","namespace":"fixture"}),
-		)
-		.unwrap(),
-	);
+	set_runner(&mut profile, &runner.url);
 	c.f.store.capabilities = Runtime::new(profile).unwrap();
 	let tool = aidash_server::tool::builtins()
 		.remove("journal_query")
@@ -564,4 +572,134 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	);
 	c.close().await;
 	drop(runner);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn journal_pages_and_cells_export_only_the_selected_public_event(
+	#[future] capability_fixture: CoreFixture,
+) {
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+	let mut c = Box::pin(capability_fixture).await;
+	let admitted = admit(&c).await;
+	let worker = Uuid::new_v4();
+	let mut run = c.f.store.lease_run(worker, 300).await.unwrap().unwrap();
+	assert_eq!(run.id, admitted.id);
+	run.context.push(ContextEvent::ModelMediaObservation {
+		text: "outside the selected range".repeat(100),
+		through_seq: None,
+		truncated: false,
+	});
+	run.context.push(ContextEvent::Assistant {
+		epoch: 1,
+		text: "東京の調査".into(),
+		calls: vec![],
+		reasoning: Some(aidash_domain::provider::reasoning::Reasoning::ChatDetails {
+			details: vec![json!({"type":"reasoning.text","text":"private thought"})],
+		}),
+		provider_activity: vec![],
+	});
+	let seq = run.context.journal.head;
+	c.f.store
+		.for_run(TEST_FIXTURE)
+		.journal_context(&run, worker)
+		.await
+		.unwrap();
+	let mut profile = (*c.f.store.capabilities.0).clone();
+	profile.working_bytes = 1024;
+	profile.output_bytes = 2048 + 6 * 5;
+	let runner = MockServiceWorker::new();
+	let health = runner_health(&profile);
+	let unavailable = AtomicBool::new(true);
+	runner.handle(rest::get("/v1/health").respond_with(move |_| {
+		if unavailable.swap(false, Ordering::SeqCst) {
+			MockResponse::text("maintenance").with_status(503)
+		} else {
+			MockResponse::json(health.clone())
+		}
+	}));
+	runner.handle(
+		rest::post("/v1/operations")
+			.expect(1)
+			.respond(MockResponse::json(json!({"status":"awaiting_files"}))),
+	);
+	runner.handle(
+		rest::post("/v1/operations/:op/inputs/:file")
+			.expect(1)
+			.respond(MockResponse::json(json!({"received":true}))),
+	);
+	runner.handle(rest::post("/v1/operations/:op/start").expect(1).respond(MockResponse::json(json!({
+		"status":"completed","writer_frozen":true,"stdout":STANDARD.encode("東京の調査"),"truncated":false
+	}))));
+	runner.start().await;
+	set_runner(&mut profile, &runner.url());
+	c.f.store.capabilities = Runtime::new(profile).unwrap();
+	let context = aidash_server::tool::ToolContext {
+		home: aidash_server::federation::Home::new(c.f.clone(), run.clone()),
+		store: c.f.store.clone(),
+		run: run.clone(),
+		scope: TEST_FIXTURE,
+	};
+	let mut tools = aidash_server::tool::builtins();
+	let query = tools.remove("journal_query").unwrap();
+	let read = tools.remove("journal_read").unwrap();
+	let range = json!({"from_seq":seq,"through_seq":seq});
+	let bounded = json!({"code":"journal()","journal_range":range});
+	let outage = query
+		.invoke(&context, bounded.clone(), "bounded")
+		.await
+		.unwrap_err();
+	assert!(
+		outage.to_string().contains("RUNTIME_UNAVAILABLE"),
+		"{outage}"
+	);
+	let refused = query
+		.invoke(&context, json!({"code":"journal()"}), "oversize")
+		.await
+		.unwrap_err();
+	assert!(
+		refused.to_string().contains("JOURNAL_EXPORT_LIMIT"),
+		"{refused}"
+	);
+	assert_eq!(runner.calls_to("/v1/operations").count(), 0);
+	let result = query.invoke(&context, bounded, "bounded").await.unwrap();
+	assert_eq!(result["stdout"], "東");
+	assert_eq!(result["truncated"], true);
+	runner.verify();
+	let uploaded = runner
+		.all_calls()
+		.into_iter()
+		.find(|call| call.url.contains("/inputs/"))
+		.unwrap();
+	let payload: Value = uploaded.body_json().unwrap();
+	let bytes = STANDARD.decode(payload["data"].as_str().unwrap()).unwrap();
+	let expected: Value = serde_json::from_slice(&bytes).unwrap();
+	assert_eq!(expected["seq"], seq);
+	assert_eq!(expected["text"], "東京の調査");
+	assert!(expected.get("reasoning").is_none());
+	let mut text = String::new();
+	let mut offset = 0;
+	loop {
+		let page = read
+			.invoke(
+				&context,
+				json!({"from_seq":seq,"through_seq":seq,"max_chars":11,"offset":offset}),
+				"read",
+			)
+			.await
+			.unwrap();
+		assert_eq!(page["offset"], offset);
+		let part = page["text"].as_str().unwrap();
+		text.push_str(part);
+		if page["next_offset"].is_null() {
+			break;
+		}
+		assert_eq!(part.chars().count(), 11);
+		offset += 11;
+		assert_eq!(page["next_offset"], offset);
+		assert!(offset <= bytes.len());
+	}
+	assert_eq!(text.as_bytes(), bytes);
+	c.close().await;
 }

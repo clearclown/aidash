@@ -205,6 +205,66 @@ pub(crate) struct Sessions {
 	pub stdio: Option<Arc<dyn aidash_application::ports::tools::StdioPluginSessions>>,
 }
 impl Sessions {
+	async fn endpoint_call<T>(
+		&self,
+		server: &PluginServer,
+		config: &RemoteServer,
+		auth: Option<&CallSecret>,
+		timeout: chrono::Duration,
+		operation: impl std::future::Future<Output = Result<T>> + Send,
+	) -> Result<T> {
+		let tenant = self.scope.tenant_name().ok_or(Error::Forbidden)?;
+		let credential = match auth {
+			Some(
+				CallSecret::Connection { record, .. }
+				| CallSecret::BrokeredConnection { record, .. },
+			) => record.id.to_string(),
+			Some(CallSecret::Value { record, .. } | CallSecret::Brokered { record, .. }) => {
+				record.id.to_string()
+			}
+			None => String::new(),
+		};
+		let gate = super::outages::Gate::new(
+			&self.store.pool,
+			tenant.as_str(),
+			"MCP endpoint",
+			&[config.url.as_str(), &server.digest, &credential],
+			self.run.id,
+		);
+		let ticket = gate.admit(timeout).await?;
+		let result = operation.await;
+		let failure = match &result {
+			Err(Error::ToolNotDelivered {
+				retry_after: Some(delay),
+				..
+			}) => Some((
+				"rate_limit",
+				chrono::Duration::from_std(*delay)
+					.unwrap_or(chrono::Duration::days(2))
+					.min(chrono::Duration::days(2)),
+			)),
+			Err(Error::Port(source))
+				if matches!(
+					source.downcast_ref::<ListFailure>(),
+					Some(ListFailure::Unreachable | ListFailure::ListingTimeout)
+				) =>
+			{
+				Some(("unavailable", chrono::Duration::zero()))
+			}
+			_ => None,
+		};
+		if let Some((reason, minimum)) = failure {
+			if let Some(wait) = gate.failed(ticket, reason, minimum).await? {
+				return Err(Error::Port(Box::new(wait)));
+			}
+		} else if result.is_ok() {
+			gate.answered(ticket).await;
+		} else {
+			gate.yield_retry(ticket).await;
+		}
+		result
+	}
+
 	fn local_sessions(&self) -> Result<aidash_integrations::plugin_sessions::McpPluginSessions> {
 		let tenant = self.scope.tenant_name().ok_or(Error::Forbidden)?;
 		Ok(session_manager(&self.store).scoped(tenant.as_str()))
@@ -404,9 +464,15 @@ impl PluginSessions for Sessions {
 			return Ok(serde_json::from_value(value)?);
 		}
 		let (auth, config) = self.auth(run, server, config, "").await?;
-		self.local_sessions()?
-			.list(run, server, &config, auth.as_ref())
-			.await
+		let sessions = self.local_sessions()?;
+		self.endpoint_call(
+			server,
+			&config,
+			auth.as_ref(),
+			chrono::Duration::seconds(15),
+			sessions.list(run, server, &config, auth.as_ref()),
+		)
+		.await
 	}
 	async fn call(
 		&self,
@@ -439,8 +505,13 @@ impl PluginSessions for Sessions {
 			Ok(auth) => auth,
 			Err(error) => return secret_refusal(error),
 		};
-		self.local_sessions()?
-			.call(
+		let sessions = self.local_sessions()?;
+		self.endpoint_call(
+			server,
+			&config,
+			auth.as_ref(),
+			chrono::Duration::minutes(5),
+			sessions.call(
 				run,
 				server,
 				&config,
@@ -450,8 +521,9 @@ impl PluginSessions for Sessions {
 				arguments,
 				key,
 				auth.as_ref(),
-			)
-			.await
+			),
+		)
+		.await
 	}
 	async fn round(
 		&self,
@@ -493,21 +565,32 @@ impl PluginSessions for Sessions {
 			Ok(auth) => auth,
 			Err(error) => return secret_refusal(error).map(ToolRound::Complete),
 		};
-		self.local_sessions()?
-			.round(
-				run,
-				server,
-				&config,
-				tool,
-				schema_digest,
-				replay_safe,
-				arguments,
-				key,
-				checkpoint,
-				inputs,
-				auth.as_ref(),
-			)
-			.await
+		let sessions = self.local_sessions()?;
+		let operation = sessions.round(
+			run,
+			server,
+			&config,
+			tool,
+			schema_digest,
+			replay_safe,
+			arguments,
+			key,
+			checkpoint,
+			inputs,
+			auth.as_ref(),
+		);
+		// A continuing server request already owns an effect and its checkpoint.
+		if checkpoint.is_some() {
+			return operation.await;
+		}
+		self.endpoint_call(
+			server,
+			&config,
+			auth.as_ref(),
+			chrono::Duration::minutes(5),
+			operation,
+		)
+		.await
 	}
 	async fn close(&self, run: Uuid) {
 		// The browser first: the stdio close stops every Runner MCP session, the browser's too.

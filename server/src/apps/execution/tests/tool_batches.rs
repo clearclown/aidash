@@ -822,6 +822,25 @@ async fn batch_admission_journals_every_call_with_the_run_and_replays_unchanged(
 			("tool.completed".to_owned(), keys[0].clone()),
 		]
 	);
+	// A crash between journaling an Agent refusal and advancing the Run cursor
+	// must preserve its trusted classification. It never becomes tool-supplied data.
+	let refusal = json!({"error": "offset must be nonnegative"});
+	b.f.store
+		.finish_invocation(&TEST_FIXTURE, &run, worker, &keys[1], &refusal, None, true)
+		.await
+		.unwrap();
+	let recovered = admit(&b.f.store, &run, worker, &keys, &inputs)
+		.await
+		.unwrap();
+	assert!(!recovered[0].agent_refusal);
+	assert!(recovered[1].agent_refusal);
+	assert_eq!(recovered[1].result.as_ref(), Some(&refusal));
+	assert!(
+		serde_json::to_value(&recovered[1])
+			.unwrap()
+			.get("agent_refusal")
+			.is_none()
+	);
 	b.close().await;
 }
 

@@ -222,6 +222,38 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 		assert_eq!(status, 400, "{path}: {body}");
 	}
 	assert_eq!(acme_admin.send("POST", path, mapping.clone()).await.0, 409);
+	// ADR 0064 binds the signature to the request bytes. A rejected body
+	// must not consume the token. The admitted request does consume it.
+	let receiver = crate::endpoint::default_node(&f.store, "acme").await;
+	let body = json!({"search":{}});
+	let headers = remote
+		.headers(
+			&sender(),
+			&receiver.to_string(),
+			"bob",
+			("POST", "/scoped/discover", body.to_string().as_bytes()),
+		)
+		.await;
+	let send = |payload: &Value| {
+		let mut request = app
+			.anonymous
+			.request(http::Method::POST, "/federation/v0.1/scoped/discover")
+			.body(bytes::Bytes::from(payload.to_string()))
+			.header(http::header::CONTENT_TYPE, "application/json");
+		for (name, value) in &headers {
+			request = request.header(*name, value.as_str());
+		}
+		request.send()
+	};
+	let refused = endpoint::assert_json(
+		send(&json!({"search":{"query":"changed"}})).await.unwrap(),
+		401,
+	);
+	let admitted = endpoint::assert_json(send(&body).await.unwrap(), 200);
+	assert_eq!(admitted[0]["id"], "research");
+	let repeated = endpoint::assert_json(send(&body).await.unwrap(), 401);
+	assert_eq!(refused, repeated);
+
 	let stranger = Remote::start(SOURCE).await;
 	let unregistered = aidash_domain::nodes::NodeName::derived("forged").to_string();
 	for (bearer, subject, expected) in [

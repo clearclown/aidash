@@ -6,9 +6,10 @@ mod common;
 
 use aidash_server::{federation::Federation, registry::Registry};
 use common::{bootstrap, request};
+use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use serde_json::{Value, json};
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 struct Node {
 	f: Federation,
@@ -396,4 +397,151 @@ async fn three_databases_enforce_two_subjects_and_no_transitive_graph(
 	a.close().await;
 	b.close().await;
 	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn graph_expansion_discards_a_peers_out_of_scope_projection_and_can_retry(
+	#[future(awt)]
+	#[from(graph_node)]
+	#[with("a")]
+	a: Node,
+) {
+	let (_, alice, _) = bootstrap(&a.f, &a.app, "http://localhost:1").await;
+	let source = common::default_node(&a.f.store, "acme").await;
+	let deployment = "aidash://graph-peer";
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let target = format!("{deployment}/{node}");
+	let key = common::peering::KeyFile::generate();
+	let key_id = key.key_id();
+	let worker = MockServiceWorker::new();
+	worker.start().await;
+	worker.handle(
+		rest::get("/.well-known/aidash").respond(MockResponse::json(json!({
+			"id": deployment, "endpoint": worker.url(),
+			"protocol_version": aidash_server::config::PROTOCOL_VERSION,
+			"key": {"id": key_id, "public_key_pem": key.public_key_pem()}
+		}))),
+	);
+	common::peering::permit(&a.f, &worker.url());
+	let (status, registered) = common::BrowserMapping::new(&a.f, "acme", "alice")
+		.await
+		.send(
+			"POST",
+			&common::peering::registration_path("acme", source.node.as_str()),
+			common::peering::registration(&target, Some((&worker.url(), &key_id))),
+		)
+		.await;
+	assert_eq!(status, 200, "{registered}");
+
+	let thread = uuid::Uuid::new_v4();
+	let id = json!(["resource", target, "thread", thread]).to_string();
+	let task = uuid::Uuid::new_v4();
+	let task_id = json!(["resource", target, "task", task]).to_string();
+	let at = chrono::Utc::now();
+	let good = json!({
+		"node_id": target, "generation": format!("sha256:{}", "a".repeat(64)),
+		"checked_at": at,
+		"nodes": [{"id":id,"node_id":target,"kind":"thread","name":{"en":"Peer thread"},
+			"resource_id":thread,"version":null,"thread_id":thread,"status":null,"at":at},
+			{"id":task_id,"node_id":target,"kind":"task","name":{"en":"Peer task"},
+			"resource_id":task,"version":null,"thread_id":thread,"status":"OPEN","at":at}],
+		"edges":[{"source":id,"target":task_id,"relation":"contains","layer":"configuration"}],
+		"activity":[{"kind":"task.created","at":at,"reference":task_id}],
+		"activity_more":false,"activity_cursor":null,
+		"unconfirmed":[{"node":target,"kind":"task","thread_id":thread,"count":1}],
+		"next_cursor":null
+	});
+	let current = Arc::new(Mutex::new((200, good.clone())));
+	let reply = current.clone();
+	let path = "/federation/v0.1/scoped/graph";
+	worker.handle(rest::post(path).respond_with(move |_| {
+		let (status, page) = &*reply.lock().unwrap();
+		MockResponse::json(page.clone()).with_status(*status)
+	}));
+
+	let kinds = ["thread", "task"];
+	let (status, page) = expand(&a, &target, &alice, None, &kinds).await;
+	assert_eq!(status, 200, "{page}");
+	assert_eq!(page["nodes"], good["nodes"]);
+	assert_eq!(page["edges"], good["edges"]);
+	assert_eq!(page["activity"], good["activity"]);
+	assert_eq!(page["unconfirmed"], good["unconfirmed"]);
+
+	for (case, pointer, invalid) in [
+		(
+			"third Node in an outage marker",
+			"/unconfirmed/0/node",
+			json!("aidash://other"),
+		),
+		("zero unconfirmed count", "/unconfirmed/0/count", json!(0)),
+		(
+			"unbounded unconfirmed count",
+			"/unconfirmed/0/count",
+			json!(4097),
+		),
+		(
+			"third Node in a graph node",
+			"/nodes/0/node_id",
+			json!("aidash://other"),
+		),
+		(
+			"unrequested graph kind",
+			"/nodes/0/kind",
+			json!("conversation"),
+		),
+		("forged identity", "/nodes/0/id", json!("foreign-key")),
+		(
+			"duplicate identity",
+			"/nodes",
+			json!([good["nodes"][0], good["nodes"][0]]),
+		),
+		(
+			"dangling activity",
+			"/activity",
+			json!([{"kind":"thread.updated","at":at,"reference":"absent"}]),
+		),
+		(
+			"dangling edge",
+			"/edges",
+			json!([{"source":id,"target":"absent","relation":"contains","layer":"activity"}]),
+		),
+		(
+			"unrequested edge",
+			"/edges",
+			json!([{"source":id,"target":id,"relation":"hosts","layer":"activity"}]),
+		),
+		(
+			"invalid edge layer",
+			"/edges",
+			json!([{"source":id,"target":id,"relation":"contains","layer":"unknown"}]),
+		),
+		(
+			"missing activity continuation",
+			"/activity_more",
+			json!(true),
+		),
+		("invalid generation", "/generation", json!("sha256:bad")),
+	] {
+		let mut page = good.clone();
+		*page.pointer_mut(pointer).unwrap() = invalid;
+		*current.lock().unwrap() = (200, page);
+		let (status, body) = expand(&a, &target, &alice, None, &kinds).await;
+		assert_eq!(status, 500, "{case}: {body}");
+		assert_eq!(
+			body,
+			json!({"error":"operation failed; see server logs"}),
+			"{case}"
+		);
+	}
+
+	*current.lock().unwrap() = (503, Value::Null);
+	let (status, outage) = expand(&a, &target, &alice, None, &kinds).await;
+	assert_eq!(status, 500, "{outage}");
+	*current.lock().unwrap() = (200, good.clone());
+	let (status, retried) = expand(&a, &target, &alice, None, &kinds).await;
+	assert_eq!(status, 200, "{retried}");
+	assert_eq!(retried, page);
+	worker.calls_to(path).assert_count(16);
+	a.close().await;
 }

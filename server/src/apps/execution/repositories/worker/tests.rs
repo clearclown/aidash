@@ -41,3 +41,25 @@ fn a_refused_authority_change_never_fails_a_run() {
 		ExecutionFailure::Deferred
 	));
 }
+
+#[test]
+fn queue_full_is_a_short_command_admission_wait() {
+	let error = NativeError::PodOutage(
+		aidash_application::ports::capabilities::execution_pod::PodOutage {
+			code: PodCode::QueueFull,
+			message: "Scratch Space busy: 2/2 commands, memory 70%, threads 40%".into(),
+			may_have_run: false,
+		},
+	);
+	match classify_failure(&error) {
+		ExecutionFailure::DependencyWait(wait) => {
+			assert_eq!(wait.service, "Scratch Space");
+			assert!(wait.reason.contains("Scratch Space busy"));
+			assert_eq!(
+				wait.next_try - wait.started_at,
+				chrono::Duration::seconds(10)
+			);
+		}
+		other => panic!("queue_full became {other:?}"),
+	}
+}

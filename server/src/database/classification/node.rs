@@ -225,7 +225,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "atomic_subjects"
 		| "atomic_votes"
 		| "deployment_key_rollovers"
-		| "runner_allocation_journals" => Recovery,
+		| "runner_allocation_journals" | "dependency_outages" => Recovery,
 		"activation_quarantine"
 		| "approval_observer_settings"
 		| "core_quotas"

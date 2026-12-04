@@ -13,6 +13,12 @@
     "sse"
   ],
   "properties": {
+    "executionAlerts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "enabled": { "type": "boolean" } },
+      "required": ["enabled"]
+    },
     "metadataServerEgress": {
       "type": "object",
       "properties": {
@@ -183,11 +189,6 @@
               "type": "integer",
               "minimum": 16,
               "maximum": 4096
-            },
-            "host_tasks": {
-              "description": "Sentry pids.max. The chart requires at least max(4 * processes, processes + 384), the headroom of the verified 128/512 profile: the Sentry's own host threads share this ceiling with the admission probe's processes - 16 guest children.",
-              "type": "integer",
-              "minimum": 1
             },
             "working_bytes": {
               "description": "Writable working quota. The node guard exports at most 1 GiB, and the application capability profile accepts at most 1 GiB.",

@@ -334,8 +334,21 @@ async fn a_page_too_small_for_the_next_character_fails_without_a_stalled_cursor(
 	);
 }
 #[tokio::test]
-async fn an_offset_inside_a_character_cannot_disclose_corrupted_text() {
+async fn an_offset_inside_a_character_snaps_back_and_never_discloses_corrupted_text() {
 	let (mut scope, area, file) = fixture("界".as_bytes());
+	// A budget for the whole character reports the boundary it used.
+	let result = read(
+		&mut scope,
+		&area,
+		selection(&file, Representation::Text, Some(1), Some(3)),
+	)
+	.await
+	.unwrap();
+	assert_eq!(result["content"], "界");
+	assert_eq!(result["input_correction"]["field"], "offset");
+	assert_eq!(result["input_correction"]["requested"], 1);
+	assert_eq!(result["input_correction"]["used"], 0);
+	// A budget too small for the character still fails instead of returning bytes.
 	let error = read(
 		&mut scope,
 		&area,
@@ -345,7 +358,7 @@ async fn an_offset_inside_a_character_cannot_disclose_corrupted_text() {
 	.unwrap_err();
 	assert_eq!(
 		error.to_string(),
-		"REPRESENTATION_UNAVAILABLE_OR_INVALID_UTF8_OFFSET"
+		"READ_BUDGET: max_bytes cannot contain the next UTF-8 character"
 	);
 }
 #[tokio::test]
@@ -1173,4 +1186,67 @@ async fn reference_documents_are_searched_and_listed_by_name() {
 	.unwrap();
 	assert_eq!(listed.result["matches"][0]["path"], "Strategy.pdf");
 	assert_eq!(scope.reference_queries, 0);
+}
+
+/// Preserve the observed offsets, limits, nulls and selectors. All file contents,
+/// paths and search strings in this fixture are synthetic.
+#[tokio::test]
+async fn rejected_file_arguments_get_a_page_or_an_actionable_scope_refusal() {
+	let runtime = Arc::new(Runtime::default());
+	let (mut reads, read_run, _) = invoke_fixture("file_read", json!({}));
+	let (mut searches, search_run, _) = invoke_fixture("file_search", json!({}));
+	for line in include_str!("tests/file-argument-cases.jsonl").lines() {
+		let row: Value = serde_json::from_str(line).unwrap();
+		let name = row["tool"].as_str().unwrap();
+		let input = &row["input"];
+		let (scope, run) = if name == "file_read" {
+			(&mut reads, &read_run)
+		} else {
+			(&mut searches, &search_run)
+		};
+		let offset = input["offset"].as_u64().unwrap_or(0) as usize;
+		let mid_character = row["code"] == "REPRESENTATION_UNAVAILABLE_OR_INVALID_UTF8_OFFSET";
+		let mut bytes = vec![b'x'; if mid_character { offset - 1 } else { 20 }];
+		if mid_character {
+			bytes.extend_from_slice("界".as_bytes());
+		}
+		runtime.file("sample.txt", &bytes);
+		scope.pod = Some(context(runtime.clone()));
+		let reply = super::invoke(scope, run, name, input.clone(), "test").await;
+		if input["scope"] == "working" {
+			assert!(
+				matches!(reply, Err(Error::Invalid(message)) if message.contains("scratch") && message.contains("references"))
+			);
+			continue;
+		}
+		let Invocation::Pod(call) = reply.unwrap() else {
+			panic!("expected a Scratch Space request")
+		};
+		let page = call
+			.execute(run)
+			.await
+			.unwrap()
+			.settle(scope, run, name, "test")
+			.await
+			.unwrap()
+			.result;
+		if mid_character {
+			assert_eq!(page["content"], "界");
+			assert_eq!(page["input_correction"]["used"], offset - 1);
+		} else if input["representation"] == "metadata" {
+			assert_eq!(page["metadata"]["size"], bytes.len());
+			assert_eq!(
+				page["input_correction"]["ignored"]["max_bytes"],
+				input["max_bytes"]
+			);
+		} else if name == "file_read" && offset > 0 {
+			assert_eq!(page["content"], "");
+			assert_eq!(page["input_correction"]["used"], bytes.len());
+		} else if name == "file_read" {
+			assert_eq!(page["next_offset"], 16);
+			assert_eq!(page["content"], "xxxxxxxxxxxxxxxx");
+		} else {
+			assert!(page["matches"].is_array());
+		}
+	}
 }

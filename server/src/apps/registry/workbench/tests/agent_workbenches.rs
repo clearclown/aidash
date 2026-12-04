@@ -376,6 +376,17 @@ async fn draft_conflict_register_and_factual_inspection(
 	let mut changed = draft["entry"].clone();
 	changed["config"]["instructions"] = json!("Summarize accurately and cite sources");
 	let path = format!("/api/workbench/drafts/{draft_id}");
+	let validate_path = format!("{path}/validate");
+	let (status, validation) = common::post(
+		&app,
+		alice_token,
+		&validate_path,
+		json!({"expected_revision":1}),
+	)
+	.await;
+	assert_eq!(status, 200, "validation: {validation}");
+	assert_eq!(validation["revision"], 1);
+	assert_eq!(validation["valid"], true);
 	let (status, saved) = request(
 		&app,
 		alice_token,
@@ -401,13 +412,29 @@ async fn draft_conflict_register_and_factual_inspection(
 	let (status, validated) = common::post(
 		&app,
 		alice_token,
-		&format!("{path}/validate"),
+		&validate_path,
 		json!({"expected_revision":2}),
 	)
 	.await;
 	assert_eq!(status, 200, "validation: {validated}");
 	assert_eq!(validated["valid"], true, "validation: {validated}");
+	assert_eq!(validated["revision"], 2);
 	let register_path = format!("{path}/register");
+	let (status, registration) = common::post(
+		&app,
+		alice_token,
+		&register_path,
+		json!({"expected_revision":1}),
+	)
+	.await;
+	assert_eq!(status, 409, "stale registration: {registration}");
+	assert_eq!(
+		registration["error"],
+		"draft revision changed or is archived"
+	);
+	let (status, versions) = common::get(&app, alice_token, &format!("{path}/versions")).await;
+	assert_eq!(status, 200, "versions: {versions}");
+	assert_eq!(versions, json!([]));
 	let (status, registration) = common::post(
 		&app,
 		alice_token,

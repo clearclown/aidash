@@ -250,6 +250,26 @@ class FullDiskRegressionTest(unittest.TestCase):
                                                  expected_pod_uid='uid')
             self.assertEqual([path.name for path in Path(directory).iterdir()], [operation + '.started'])
 
+    def test_supervisor_checks_durable_stop_before_launch(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import sandbox_v2
+        operation = 'e6ded09d-f783-4ce8-98e9-dbfca68884f1'
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / (operation + '.stop')).touch()
+            with patch.object(sandbox_v2, 'OPERATION_DIRECTORY', directory), \
+                 patch.dict('os.environ', {'AIDASH_POD_UID': 'uid'}), \
+                 patch.object(sandbox_v2, 'process_start_time', return_value=42), \
+                 patch('signal.signal'), patch.object(sandbox_v2, 'run_supervised') as launch:
+                result = sandbox_v2.supervise_command(operation, 'run', '.', 'true', 5, True,
+                                                     expected_pod_uid='uid', record_changes=False)
+            launch.assert_not_called()
+            self.assertEqual(result['status'], 'stopped')
+            self.assertEqual(json.loads((state / (operation + '.json')).read_text()), result)
+
     def test_completed_operation_bookkeeping_is_released(self):
         import tempfile
         from pathlib import Path
@@ -288,24 +308,40 @@ class FullDiskRegressionTest(unittest.TestCase):
                 initialize_system_root(image, store, reset=True)
             self.assertTrue((store / 'rootfs' / 'new').exists())
 
-    def test_full_disk_releases_reserve_and_retries_tracking(self):
+    def test_full_disk_releases_reserve_and_retries_recording(self):
         import errno
+        import json
+        import os
         import tempfile
         from pathlib import Path
-        from sandbox_v2 import disk_tolerant_track
+        from unittest.mock import patch
+        from system_changes import log
         with tempfile.TemporaryDirectory() as directory:
-            reserve = Path(directory) / 'reserve'
+            state = Path(directory)
+            reserve = state / '.space-reserve'
             reserve.write_bytes(b'space')
-            calls = []
-            def tracker():
-                calls.append(1)
+            original = os.open
+            def open_log(*args):
                 if reserve.exists():
                     raise OSError(errno.ENOSPC, 'full')
-            self.assertTrue(disk_tolerant_track(tracker, reserve))
-            self.assertEqual(len(calls), 2)
+                return original(*args)
+            with patch('system_changes.os.open', side_effect=open_log):
+                log(state, gap='overflow')
+            self.assertEqual(json.loads((state / 'changes.jsonl').read_text())['gap'], 'overflow')
             self.assertFalse(reserve.exists())
-            self.assertFalse(disk_tolerant_track(lambda: (_ for _ in ()).throw(OSError(errno.ENOSPC, 'full')), reserve))
-            self.assertFalse(disk_tolerant_track(lambda: (_ for _ in ()).throw(OSError(errno.EDQUOT, 'quota')), reserve))
+
+    def test_gap_lines_are_rate_limited(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        import system_changes
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            system_changes._last_gap.clear()
+            system_changes.log(state, gap='repeated')
+            system_changes.log(state, gap='repeated')
+            lines = (state / 'changes.jsonl').read_text().splitlines()
+            self.assertEqual([json.loads(line)['gap'] for line in lines], ['repeated'])
 
 
 class ImageEnvironmentRegressionTest(unittest.TestCase):
@@ -395,21 +431,51 @@ class StartupStorageRegressionTest(unittest.TestCase):
             self.assertFalse(initialize_system_root(image, store))
             self.assertFalse(stale.exists())
 
-    def test_v2_process_limit_is_independent_of_legacy_limit(self):
-        from execution_pod import execution_manifests
+    def test_reopening_a_completed_system_reset_preserves_later_edits(self):
+        import tempfile
+        from pathlib import Path
+        from pod_base import initialize_system_root
+        with tempfile.TemporaryDirectory() as directory:
+            image, store = Path(directory) / 'image', Path(directory) / 'store'
+            image.mkdir()
+            self.assertTrue(initialize_system_root(image, store, reset=True, image_identity='digest', reset_request='failed-uid'))
+            edit = store / 'rootfs' / 'edit'
+            edit.write_text('after reset')
+            self.assertFalse(initialize_system_root(image, store, reset=True, image_identity='digest', reset_request='failed-uid'))
+            self.assertEqual(edit.read_text(), 'after reset')
+
+    def test_v2_uses_node_share_for_process_limits(self):
+        from execution_pod import execution_manifests, verified_guest_limit, ExecutionPodError
+        from node_guard import derived_task_limits
         settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
                     'memory_bytes': 2 << 30, 'capacity_bytes': 2 << 30, 'docker_enabled': False}
         config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
                   'namespace': 'sandbox', 'processes': 128}
         _, pod = execution_manifests(settings, config)
-        env = {item['name']: item.get('value') for item in pod['spec']['containers'][0]['env']}
-        self.assertEqual(env['AIDASH_PROCESS_LIMIT'], '128')
-        _, small = execution_manifests(dict(settings, memory_bytes=1 << 30), config)
-        small_env = {item['name']: item.get('value') for item in small['spec']['containers'][0]['env']}
-        self.assertEqual(small_env['AIDASH_PROCESS_LIMIT'], '64')
-        _, overridden = execution_manifests(settings, dict(config, v2_processes=200))
-        override_env = {item['name']: item.get('value') for item in overridden['spec']['containers'][0]['env']}
-        self.assertEqual(override_env['AIDASH_PROCESS_LIMIT'], '200')
+        self.assertNotIn('AIDASH_PROCESS_LIMIT', [item['name'] for item in pod['spec']['containers'][0]['env']])
+        for threads, pids in [(4096, 9999), (9999, 4096)]:
+            host, guest = derived_task_limits(2 << 30, 8 << 30, threads, pids)
+            self.assertEqual((host, guest), (921, 285))
+            self.assertEqual(verified_guest_limit(dict(host_tasks=host, guest_processes=guest, swap_bytes=0)), guest)
+        with self.assertRaises(ValueError):
+            derived_task_limits(64 << 20, 8 << 30, 4096, 9999)
+        with self.assertRaises(ExecutionPodError):
+            verified_guest_limit(dict(host_tasks=512, swap_bytes=0))
+
+    def test_apt_config_replaces_guest_link_on_reuse(self):
+        import tempfile
+        from pathlib import Path
+        from pod_base import initialize_system_root
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory)
+            apt = store / 'rootfs/etc/apt/apt.conf.d'
+            apt.mkdir(parents=True)
+            outside = store / 'outside'
+            outside.write_text('untouched')
+            (apt / '99-aidash-sandbox').symlink_to(outside)
+            self.assertFalse(initialize_system_root('/', store))
+            self.assertEqual(outside.read_text(), 'untouched')
+            self.assertEqual((apt / '99-aidash-sandbox').read_text(), 'APT::Sandbox::User "root";\n')
 
     def test_tmp_is_memory_bounded_and_ephemeral_storage_has_a_limit(self):
         from execution_pod import execution_manifests
@@ -504,7 +570,7 @@ class PodManifestTest(unittest.TestCase):
         self.assertEqual(pod['spec']['tolerations'], tolerations)
 
     def test_docker_requires_operator_authority_and_dedicated_tenant(self):
-        from execution_pod import execution_manifests
+        from execution_pod import ExecutionPodController, ExecutionPodError, execution_manifests
 
         settings = {'scratch_space_id': 'id', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
                     'memory_bytes': 1 << 30, 'capacity_bytes': 1 << 30, 'docker_enabled': True,
@@ -515,6 +581,16 @@ class PodManifestTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             execution_manifests(settings, config)
         config['allow_docker'] = True
+        with self.assertRaisesRegex(ExecutionPodError, 'node guard'):
+            execution_manifests(settings, config)
+        from unittest.mock import Mock
+        backend = Mock()
+        controller = ExecutionPodController(backend, config, admitted=True)
+        with self.assertRaisesRegex(ExecutionPodError, 'operator action required') as refused:
+            controller.ensure(settings)
+        self.assertEqual(refused.exception.code, 'admission_unverified')
+        backend.kube.assert_not_called()
+        config['node_guard_enabled'] = True
         _, pod = execution_manifests(settings, config)
         caps = pod['spec']['containers'][0]['securityContext']['capabilities']['add']
         self.assertEqual(pod['spec']['runtimeClassName'], 'aidash-gvisor-docker')
@@ -720,7 +796,7 @@ class ExecutionPodControllerTest(unittest.TestCase):
         pod['status'] = {'phase': 'Pending'}
         waits = [args for args in backend.calls if args[0] == 'wait']
         self.assertEqual(len(waits), 4)
-        self.assertIn('--timeout=1800s', waits[0])
+        self.assertTrue(all('--timeout=5s' in args for args in waits))
         controller.stop('id')
         self.assertIn(('pvc', resource['claim']), backend.objects)
         self.assertNotIn(('pod', resource['pod']), backend.objects)
@@ -851,6 +927,133 @@ class ScratchCapacityTest(unittest.TestCase):
         controller._admit_pod = Mock()
         controller._verify_running_pod = Mock()
         return controller
+
+    def test_mount_recovery_uses_one_uid_fenced_recreate_and_persists_the_escalation(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from execution_pod import PodStartupWait
+
+        issued = []
+        pod = {'metadata': {'uid': 'first'}, 'status': {'phase': 'Pending'}}
+        def kube(args, data=None, **kwargs):
+            if args[:2] == ['get', 'events']:
+                event = {'involvedObject': {'uid': pod['metadata']['uid']}, 'type': 'Warning',
+                         'reason': 'FailedMount', 'message': 'Mount failed', 'count': 2}
+                return SimpleNamespace(stdout=json.dumps({'items': [event]}).encode(), returncode=0)
+            issued.append(json.loads(data))
+            return SimpleNamespace(stdout=b'', returncode=0)
+
+        controller = self._controller(kube)
+        controller.touch_space('s')
+        name = scratch_resource_name('s')
+        for uid, now, asked in [('first', 1, False), ('replacement', 602, True)]:
+            pod['metadata']['uid'] = uid
+            with patch('time.time', return_value=now), self.assertRaises(PodStartupWait) as caught:
+                controller._check_startup_problem(name, pod, self.SETTINGS)
+            self.assertEqual(caught.exception.code, 'volume_mount_failed')
+            self.assertEqual('operator' in caught.exception.message, asked)
+        self.assertEqual(issued, [{'preconditions': {'uid': 'first'}}])
+
+    def test_lost_node_requires_a_portable_claim_and_guard_proof(self):
+        import json
+        from unittest.mock import Mock
+        from control import save
+        backend = Mock()
+        controller = self._controller(backend)
+        controller.touch_space('s')
+        name = scratch_resource_name('s')
+        state = {'scratch_space_id': 's', 'volume': {'name': 'pv', 'uid': 'volume'},
+                 'guard': {'pod_uid': 'old', 'cluster_node': 'n'}}
+        path = controller.backend.root / 'execution-v2-spaces' / (name + '.json')
+        save(path, state)
+        pod = {'metadata': {'uid': 'old'}, 'spec': {'nodeName': 'n'}}
+        pv = {'metadata': {'uid': 'volume'}, 'spec': {'claimRef': {'uid': 'claim'}, 'csi': {'driver': 'local'}}}
+        claim = {'metadata': {'uid': 'claim'}, 'spec': {'volumeName': 'pv'}}
+        controller._get = lambda kind, name: claim if kind == 'pvc' else pv
+        guard = controller.backend.terminate_execution_pod = Mock(return_value={'termination_confirmed': False})
+        controller._interrupt_space_commands = Mock()
+        controller._retire_lost_node('s', name, pod, state)
+        guard.assert_not_called()
+        pv['spec']['csi']['driver'] = 'pd.csi.storage.gke.io'
+        controller._retire_lost_node('s', name, pod, state)
+        backend.assert_not_called()
+        guard.return_value = {'termination_confirmed': True}
+        controller._retire_lost_node('s', name, pod, state)
+        self.assertEqual(backend.call_args.args[0][:2], ['delete', '--raw'])
+        self.assertEqual(json.loads(backend.call_args.args[1]), {'preconditions': {'uid': 'old'}})
+        controller._interrupt_space_commands.assert_called_once_with('s', 'pod_lost', confirmed=True)
+
+    def test_repeated_image_root_failure_retires_only_the_failed_uid(self):
+        import json
+        from types import SimpleNamespace
+        from execution_pod import PodStartupWait
+        image = self.SETTINGS['image']
+        pod = dict(metadata={'uid': 'pending'}, spec={'initContainers': [dict(name='image-root', image=image)]},
+                   status={'initContainerStatuses': [dict(name='image-root', state={'waiting': {'reason': 'ErrImagePull'}})]})
+        event = dict(type='Warning', involvedObject={'uid': 'pending', 'fieldPath': 'spec.initContainers{image-root}'},
+                     reason='Failed', message='manifest unknown', count=1)
+        deletions = []
+        def kube(args, data=None, **kwargs):
+            if args[0] == 'get':
+                return SimpleNamespace(returncode=0, stdout=json.dumps({'items': [event]}).encode())
+            deletions.append(json.loads(data))
+        controller = self._controller(kube)
+        controller.touch_space('s')
+        good = 'image@sha256:' + 'c' * 64
+        controller._set_admitted_uid('s', 'previous', good)
+        controller._clear_admitted_uid('s')
+        name = scratch_resource_name('s')
+        for count in (1, 2):
+            event['count'] = count
+            with self.assertRaises(PodStartupWait):
+                controller._check_startup_problem(name, pod, dict(self.SETTINGS, fallback_images=[good]))
+            self.assertEqual(len(deletions), count - 1)
+        self.assertEqual(deletions, [{'preconditions': {'uid': 'pending'}}])
+        state = json.loads((controller.backend.root / 'execution-v2-spaces' / (name + '.json')).read_text())
+        self.assertEqual(state['image_fallback']['image'], good)
+        self.assertEqual(state['image_fallback']['requested'], image)
+        self.assertEqual(state['image_fallback']['asked'], 'manager')
+
+    def test_oom_recovery_halves_the_live_cap_once_per_allocation(self):
+        from unittest.mock import patch
+        controller = self._controller(None)
+        controller.touch_space('s')
+        pod = {'metadata': {'uid': 'one'}, 'status': {'containerStatuses': [
+            {'name': 'execution', 'state': {'terminated': {'reason': 'OOMKilled', 'exitCode': 137}}}]}}
+        with patch('time.time', return_value=100):
+            for _ in range(2):
+                reduced = controller._crash_capacity(self.SETTINGS, pod, 8)
+                self.assertEqual(reduced['aidash.run/oom-slots'], '4')
+        with patch('time.time', return_value=700):
+            pod['metadata']['uid'] = 'two'
+            reduced = controller._crash_capacity(self.SETTINGS, pod, 8)
+            self.assertEqual(reduced['aidash.run/oom-slots'], '3')
+        with patch('time.time', return_value=2200):
+            self.assertEqual(controller._crash_capacity(self.SETTINGS, None, 8), {})
+
+    def test_host_task_limit_halves_the_live_cap_like_oom(self):
+        from unittest.mock import patch
+        controller = self._controller(None)
+        controller.touch_space('s')
+        pod = {'metadata': {'uid': 'one'}, 'status': {'containerStatuses': [
+            {'name': 'execution', 'state': {'terminated': {
+                'exitCode': 137, 'message': 'pids.max reached in sentry: resource temporarily unavailable'}}}]}}
+        with patch('time.time', return_value=100):
+            for uid in ('one', 'two', 'three'):
+                pod['metadata']['uid'] = uid
+                reduced = controller._crash_capacity(self.SETTINGS, pod, 8)
+        self.assertEqual(reduced['aidash.run/oom-slots'], '1')
+        from control import scratch_resource_name
+        state = __import__('json').loads(
+            (controller.backend.root / 'execution-v2-spaces' / (scratch_resource_name('s') + '.json')).read_text())
+        self.assertEqual(state['crash_action']['cause'], 'host_task_limit')
+        self.assertEqual(state['crash_action']['asked'], 'operator')
+
+    def test_admission_ignores_events_for_an_old_allocation(self):
+        from execution_pod import startup_problem
+        stale = [{'type': 'Warning', 'involvedObject': {'uid': 'old'}, 'reason': 'FailedMount'}]
+        self.assertIsNone(startup_problem({'metadata': {'uid': 'new'}, 'status': {'phase': 'Pending'}}, stale))
 
     def test_a_claim_over_the_cluster_quota_is_refused_with_its_reason(self):
         from types import SimpleNamespace
@@ -1175,7 +1378,7 @@ class ReconnectedCommandRegressionTest(unittest.TestCase):
                       'pod_uid':'uid', 'docker_enabled':False, 'background':False, 'timeout_seconds':5,
                       'cwd':'.', 'code':'true', 'status':'queued'}
             controller._command_path(operation).write_text(json.dumps(record))
-            def result_arrived(*_):
+            def result_arrived(*_, **_options):
                 controller._update_command(operation, status='interrupted', outcome='unknown')
                 controller._update_command(operation, allow_late=True, status='completed', outcome='known', exit_code=0)
                 return None
@@ -1303,6 +1506,41 @@ class ReconnectedCommandRegressionTest(unittest.TestCase):
             self.assertFalse(first.is_alive() or second.is_alive())
             backend.kube.assert_called_once()
             self.assertFalse(controller._read_command(record['operation_id'])['stop_pending'])
+
+    def test_running_command_outlives_the_start_limit_until_its_time_limit(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from execution_pod import ExecutionPodController
+        operation = 'e6ded09d-f783-4ce8-98e9-dbfca68884f1'
+        with tempfile.TemporaryDirectory() as directory:
+            clock = [0.0]
+            class Backend:
+                root = Path(directory)
+                def kube(self, args, **kwargs):
+                    if 'result' in args:
+                        if clock[0] < 200:
+                            return SimpleNamespace(returncode=1, stdout=b'')
+                        return SimpleNamespace(returncode=0, stdout=json.dumps(
+                            {'operation_id':operation, 'run_id':'r', 'status':'completed'}).encode())
+                    return SimpleNamespace(returncode=0, stdout=b'{"running":true}')
+            controller = ExecutionPodController(Backend(), {}, admitted=True)
+            controller._get = Mock(return_value={'metadata':{'uid':'uid'}, 'status':{'phase':'Running'}})
+            record = {'operation_id':operation, 'run_id':'r', 'status':'running', 'pod':'pod',
+                      'pod_uid':'uid', 'timeout_seconds':300}
+            controller._command_path(operation).write_text(json.dumps(record))
+            def advance(_):
+                clock[0] += 10
+                if clock[0] > 400:
+                    raise AssertionError('a running command was declared lost at START_LIMIT')
+            with patch('time.monotonic', side_effect=lambda: clock[0]), \
+                 patch('time.time', side_effect=lambda: clock[0]), \
+                 patch('time.sleep', side_effect=advance):
+                result = controller._await_normal_result(record, 120)
+            self.assertEqual(result['status'], 'completed')
+            self.assertGreaterEqual(clock[0], 200)
 
     def test_result_wait_survives_a_45_second_kubernetes_timeout(self):
         import json
@@ -1506,12 +1744,14 @@ class ReconnectedCommandRegressionTest(unittest.TestCase):
     def test_lost_stream_waits_for_supervisor_result_without_stopping_pod(self):
         import json
         import tempfile
+        from subprocess import TimeoutExpired
         from pathlib import Path
         from types import SimpleNamespace
         from unittest.mock import patch
         from execution_pod import ExecutionPodController
         operation = 'e6ded09d-f783-4ce8-98e9-dbfca68884f1'
         with tempfile.TemporaryDirectory() as directory:
+            clock = [0.0]
             class Backend:
                 root, command, environment = Path(directory), ['kubectl'], {}
                 attempts = 0
@@ -1521,7 +1761,8 @@ class ReconnectedCommandRegressionTest(unittest.TestCase):
                     if 'result' in args:
                         self.attempts += 1
                         if self.attempts == 1:
-                            return SimpleNamespace(stdout=b'', returncode=1)
+                            clock[0] += 45
+                            raise TimeoutExpired('kubectl', 45)
                         return SimpleNamespace(stdout=json.dumps({'operation_id': operation, 'run_id': 'r',
                             'status': 'completed', 'exit_code': 127}).encode(), returncode=0)
                     return SimpleNamespace(stdout=b'{"running":true}', returncode=0)
@@ -1529,9 +1770,13 @@ class ReconnectedCommandRegressionTest(unittest.TestCase):
             controller._command_path(operation).write_text(json.dumps({'operation_id': operation, 'scratch_space_id': 's',
                 'run_id': 'r', 'pod': 'pod', 'pod_uid': 'uid', 'docker_enabled': False, 'background': False,
                 'timeout_seconds': 5, 'cwd': '.', 'code': 'true', 'status': 'queued'}))
-            transport = {'exit_code': 1, 'transport_timed_out': False,
-                         'output': {'stdout': '', 'stderr': '', 'truncated': False}}
-            with patch('execution_pod.drain_process', return_value=transport), patch('time.sleep'), \
+            def transport_timeout(*args, **kwargs):
+                clock[0] = 185
+                return {'exit_code': 1, 'transport_timed_out': True,
+                        'output': {'stdout': '', 'stderr': '', 'truncated': False}}
+
+            with patch('execution_pod.drain_process', side_effect=transport_timeout), patch('time.sleep'), \
+                 patch('time.monotonic', side_effect=lambda: clock[0]), \
                  patch('execution_pod.OUTPUT_RETRY_SECONDS', 0):
                 controller._execute_command(operation)
             self.assertEqual(controller.command_result(operation)['exit_code'], 127)
@@ -1631,7 +1876,7 @@ class RestartResumeTest(unittest.TestCase):
                 controller._resume_command(self.operation)
                 result = controller._read_command(self.operation)
                 self.assertEqual((result['status'], result['outcome']), expected)
-                self.assertFalse(any('stop' in args.args[0] for args in backend.kube.call_args_list))
+                self.assertFalse(any('stop' in args.args[0] or 'delete' in args.args[0] for args in backend.kube.call_args_list))
 
     def test_successful_claim_cancels_without_another_pod_lookup(self):
         import json
@@ -1792,7 +2037,7 @@ class LeadReviewRegressionTest(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
         from execution_pod import ExecutionPodController
-        for exit_code, forward_lost in [(1, False), (0, True)]:
+        for exit_code, forward_lost, timed_out in [(1, False, False), (0, True, False), (1, False, True)]:
             with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as directory:
                 backend = SimpleNamespace(root=Path(directory), command=['kubectl'], environment={}, kube=Mock())
                 controller = ExecutionPodController(backend, {}, admitted=True)
@@ -1803,7 +2048,7 @@ class LeadReviewRegressionTest(unittest.TestCase):
                 controller._await_normal_result = Mock(return_value={'operation_id': self.op, 'run_id': 'r',
                     'status': 'completed', 'exit_code': 0, 'forward_incomplete': forward_lost})
                 controller._saved_output = Mock(return_value={'stdout': 'c2F2ZWQ=', 'stderr': '', 'truncated': False})
-                transport = {'exit_code': exit_code, 'transport_timed_out': False,
+                transport = {'exit_code': exit_code, 'transport_timed_out': timed_out,
                              'output': {'stdout': 'cGFydA==', 'stderr': '', 'truncated': False}}
                 with patch('execution_pod.drain_process', return_value=transport):
                     controller._execute_command(self.op)
@@ -1958,7 +2203,7 @@ class LeadReviewRegressionTest(unittest.TestCase):
                         self.assertEqual(controller.stop_background(self.op)['status'], 'interrupted')
                 self.assertFalse(any('stop' in call.args[0] for call in kube.call_args_list))
 
-    def test_interrupted_docker_waits_out_the_window_once_and_still_looks_afterwards(self):
+    def test_interrupted_docker_installs_the_fence_and_checks_again_on_later_stops(self):
         import itertools
         import json
         import tempfile
@@ -1982,7 +2227,7 @@ class LeadReviewRegressionTest(unittest.TestCase):
             with patch('time.sleep') as sleep:
                 with patch('time.monotonic', side_effect=itertools.count(step=.5).__next__):
                     controller.stop_background(self.op)
-                    self.assertTrue(sleep.called)
+                    self.assertFalse(sleep.called)
                     sleep.reset_mock()
                     self.assertEqual(controller.stop_background(self.op)['status'], 'interrupted')
                     self.assertFalse(sleep.called)
@@ -2363,7 +2608,11 @@ class CommandJournalTest(unittest.TestCase):
                 'scratch_space_id': 's', 'run_id': 'r', 'status': 'running', 'background': True,
                 'kind': 'python_session'}))
             started, release = threading.Event(), threading.Event()
-            controller._resume_command = lambda _: (started.set(), release.wait(3))
+            def resume(_):
+                if threading.current_thread().name.startswith('python-session-'):
+                    started.set()
+                release.wait(3)
+            controller._resume_command = resume
             controller.recover_commands()
             try:
                 self.assertTrue(started.wait(2))
@@ -2424,6 +2673,8 @@ class CommandJournalTest(unittest.TestCase):
                                 'capabilities': {'add': ['SYS_ADMIN']}}}]}}
                 else:
                     body = {'operation_id': operation, 'run_id': 'run', 'status': 'completed', 'exit_code': 0}
+                    from sandbox_v2 import sign_result
+                    body['auth'] = sign_result(body, controller._read_command(operation)['result_proof_key'].encode())
                 return SimpleNamespace(stdout=json.dumps(body).encode(), returncode=0)
         with tempfile.TemporaryDirectory() as directory:
             controller = ExecutionPodController(Backend(directory), {'output_bytes': 1024}, admitted=True)
@@ -3059,7 +3310,9 @@ class RunCancellationRegressionTest(unittest.TestCase):
             controller.cancel_run('s', 'r')
             calls = [call for call in controller.backend.calls if call[0] == 'exec']
             self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0][-1], 'e6ded09d-f783-4ce8-98e9-dbfca68884f1')
+            # The stop helper receives the operation first and the Pod UID last,
+            # so a recycled Pod name cannot stop a command of the new Pod.
+            self.assertEqual(calls[0][-2:], ['e6ded09d-f783-4ce8-98e9-dbfca68884f1', 'pod-uid'])
 
 
 class IdlePodTest(unittest.TestCase):
@@ -3193,6 +3446,61 @@ class LongRunningBackgroundTest(unittest.TestCase):
                         self.controller._background_backstop(record)
             self.controller.stop_idle(now=now)
             return {item['operation_id']: item for item in self.controller.background_processes('space')['processes']}
+
+    def test_admission_uses_current_allocation_room_before_creating_the_operation(self):
+        import json
+        import uuid
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from execution_pod import ExecutionPodError
+        from helper_protocol import HELPER_PROTOCOL
+
+        request = {'operation_id': str(uuid.UUID(int=1)), 'scratch_space_id': 'space',
+                   'run_id': 'run', 'code': 'true', 'timeout_seconds': 30}
+        metadata = self.pod['metadata']
+        metadata['name'] = 'pod'
+        metadata['annotations'] = {'aidash.run/helper-protocol': HELPER_PROTOCOL,
+                                   'aidash.run/command-slots': '2', 'aidash.run/command-admission': '1'}
+        sample = dict(pod_uid='original', memory_bytes=79, memory_limit=100, threads=79, process_limit=100)
+        def kube(args, *more, **kwargs):
+            if 'room' in args:
+                return SimpleNamespace(stdout=json.dumps(sample).encode())
+            return self.kube(args, *more, **kwargs)
+
+        with patch.object(self.controller, 'backend', wraps=self) as backend, \
+             patch.object(self.controller, '_admitted_uid', return_value='original'), \
+             patch.object(self.controller, '_start_background', side_effect=lambda record: record):
+            backend.root = self.root
+            backend.kube.side_effect = kube
+            self.controller.foreground_jobs['space'] = 2
+            for field, value, expected in ((None, None, 'queue_full'), ('memory_bytes', 80, 'queue_full'),
+                                           ('threads', 80, 'queue_full'), ('pod_uid', 'old', 'admission_unverified')):
+                with self.subTest(field=field):
+                    self.controller.room_samples.clear()
+                    if field:
+                        sample[field] = value
+                    with self.assertRaises(ExecutionPodError) as refused:
+                        self.controller.submit_command(dict(request, background=field is not None))
+                    self.assertEqual(refused.exception.code, expected)
+                    self.assertFalse(self.controller._command_path(request['operation_id']).exists())
+                    sample.update(memory_bytes=79, threads=79, pod_uid='original')
+            # Background commands use actual resource use, independent of the foreground count.
+            self.controller.room_samples.clear()
+            background = dict(request, background=True)
+            first = self.controller.submit_command(background)
+            self.assertEqual(first['status'], 'running')
+            sample['memory_bytes'] = 100
+            self.controller.room_samples.clear()
+            self.assertEqual(self.controller.submit_command(background)['operation_id'], first['operation_id'])
+            # A Python cell is foreground work and shares the same admission cap.
+            self.controller.foreground_jobs['space'] = 2
+            sample.update(memory_bytes=0, threads=0)
+            self.controller.room_samples.clear()
+            with self.assertRaises(ExecutionPodError) as refused:
+                self.controller.submit_command(
+                    dict(request, operation_id=str(uuid.UUID(int=10)), code='1+1'),
+                    kind='python_cell', session_operation_id=str(uuid.UUID(int=9)))
+            self.assertEqual(refused.exception.code, 'queue_full')
 
     def test_timed_command_preserves_the_node_space_helper_protocol(self):
         import uuid
@@ -3639,14 +3947,14 @@ class PythonSessionMappingTest(unittest.TestCase):
                     self.assertEqual(error.exception.code, 'session_reset')
                     controller.submit_command.assert_not_called()
 
-    def test_replacement_notice_is_returned_once_not_persisted(self):
+    def test_replacement_notice_survives_a_refused_first_cell(self):
         import json
         import tempfile
         from pathlib import Path
         from unittest.mock import Mock
         from execution_pod import ExecutionPodController
         with tempfile.TemporaryDirectory() as directory:
-            controller = ExecutionPodController(Mock(root=Path(directory)), {}, admitted=True)
+            controller = ExecutionPodController(Mock(root=Path(directory), config={}), {}, admitted=True)
             op = 'e6ded09d-f783-4ce8-98e9-dbfca68884f1'
             path = controller._python_session_path('s', 'r')
             path.write_text(json.dumps({'operation_id': op, 'scratch_space_id': 's'}))
@@ -3655,9 +3963,14 @@ class PythonSessionMappingTest(unittest.TestCase):
             controller.submit_command = Mock(return_value={'status': 'queued'})
             first = controller.start_python('s', 'r')
             self.assertTrue(first['session_replaced'])
-            self.assertNotIn('session_replaced', json.loads(path.read_text()))
+            self.assertTrue(json.loads(path.read_text())['session_replaced'])
             controller._read_command = Mock(return_value={'status': 'running', 'pod_uid': 'new'})
-            self.assertNotIn('session_replaced', controller.start_python('s', 'r'))
+            request = dict(operation_id='e6ded09d-f783-4ce8-98e9-dbfca68884f2', code='1', scratch_space_id='s', run_id='r')
+            with self.assertRaisesRegex(ValueError, 'cwd'):
+                controller.python_cell(dict(request, cwd='../bad'))
+            controller.python_cell(request)
+            self.assertTrue(controller.submit_command.call_args.kwargs['session_replaced'])
+            self.assertNotIn('session_replaced', json.loads(path.read_text()))
 
     def test_retried_cell_keeps_its_replacement_notice(self):
         import hashlib
@@ -3861,6 +4174,43 @@ class GuardV2CapacityTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'exactly one'):
                     node_guard.scratch_capacity(pod, 409600)
 
+    def test_only_a_recent_controller_rejection_on_the_bound_dead_sentry_is_reported(self):
+        import json
+        import tempfile
+        import uuid
+        from pathlib import Path
+        from unittest.mock import patch
+        import node_guard
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            group = root / 'sentry'
+            group.mkdir()
+            events = group / 'pids.events'
+            events.write_text('max 3\n')
+            area = str(uuid.uuid4())
+            path = root / (area + '.json')
+            record = dict(protocol='aidash-runner/2', pod_name='pod', pod_uid=str(uuid.uuid4()),
+                          container_id='a' * 64, epoch=1, image='pinned', area_id=area,
+                          sentry_pid=42, sentry_start='123', pid_counter=dict(directory='sentry',
+                          identity=node_guard.pid_counter(group)[0], count=3))
+            with patch.object(node_guard, 'ROOT', root), patch.object(node_guard, 'CGROUP_ROOT', root), \
+                 patch.object(node_guard, 'gone', return_value=True):
+                for elapsed, expected in [(1, True), (3, False)]:
+                    node_guard.save(path, record)
+                    events.write_text('max 4\n')
+                    with patch('time.time', return_value=100):
+                        node_guard.sample_pid_rejections(path, record)
+                    with patch('time.time', return_value=100 + elapsed):
+                        receipt = node_guard.handle(dict(record, action='terminate'))
+                    self.assertEqual(receipt.get('host_task_limit', False), expected)
+                    self.assertTrue(receipt['termination_confirmed'])
+                node_guard.save(path, record)
+                events.rename(group / 'retired-counter')
+                events.write_text('max 99\n')
+                node_guard.sample_pid_rejections(path, record)
+                self.assertNotIn('last_rejection', json.loads(path.read_bytes())['pid_counter'])
+
     def test_guard_enforces_sentry_limits_before_admission(self):
         import tempfile
         import uuid
@@ -3917,7 +4267,8 @@ class RootAdmissionTest(unittest.TestCase):
         from execution_pod import verify_user_probe
         report = {'uid': 0, 'kernel': '4.19.0-gvisor', 'no_new_privs': 1,
                   'caps': {name: 0 for name in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')},
-                  'process_limit': [128, 128], 'process_limit_enforced': True, 'process_limit_unraiseable': True,
+                  'process_limit': [128, 128], 'process_limit_locked': True, 'process_limit_unraiseable': True,
+                  'fork_denied': True,
                   'system_absent': True, 'user_namespace_blocked': True, 'proc_root_blocked': True,
                   'service_account_absent': True, 'raw_socket': False,
                   'root_writable': True, 'helpers_read_only': True}
@@ -3929,14 +4280,54 @@ class RootAdmissionTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'chroot'):
                 verify_user_probe(dict(report, **{key: False}), docker=False, processes=128)
         for field in report['caps']:
-            for capability in (18, 21):
+            for capability in (6, 7, 18, 21, 24):
                 bad = dict(report, caps=dict(report['caps'], **{field: 1 << capability}))
                 with self.subTest(field=field, capability=capability), self.assertRaisesRegex(ValueError, 'capabilit'):
                     verify_user_probe(bad, docker=False, processes=128)
         with self.assertRaisesRegex(ValueError, 'service account'):
             verify_user_probe(dict(report, service_account_absent=False), docker=False, processes=128)
         with self.assertRaisesRegex(ValueError, 'process'):
-            verify_user_probe(dict(report, process_limit_enforced=False), docker=False, processes=128)
+            verify_user_probe(dict(report, process_limit_locked=False), docker=False, processes=128)
+        with self.assertRaisesRegex(ValueError, 'process'):
+            verify_user_probe(dict(report, fork_denied=False), docker=False, processes=128)
+
+    def test_admission_verifies_the_derived_ceiling_and_a_bounded_fork_probe(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController, ExecutionPodError
+        from user_probe import FORK_PROBE_LIMIT
+
+        pod = {'metadata': {'uid': 'uid', 'annotations': {'aidash.run/epoch': '1'}},
+               'status': {'containerStatuses': [
+                   {'name': 'execution', 'state': {'running': {}}, 'containerID': 'a' * 64}]}}
+        user = {'uid': 0, 'kernel': 'gvisor', 'no_new_privs': 1,
+                'caps': {name: 0 for name in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')},
+                'process_limit_locked': True, 'process_limit_unraiseable': True,
+                'system_absent': True, 'user_namespace_blocked': True, 'proc_root_blocked': True,
+                'service_account_absent': True, 'raw_socket': False,
+                'root_writable': True, 'helpers_read_only': True}
+        for ceiling in (FORK_PROBE_LIMIT, 4096, 4903):
+            with self.subTest(ceiling=ceiling):
+                actual = dict(user, process_limit=[ceiling, ceiling],
+                              fork_denied=True if ceiling == FORK_PROBE_LIMIT else None)
+                fork = dict(user, process_limit=[FORK_PROBE_LIMIT, FORK_PROBE_LIMIT], fork_denied=True)
+                backend = Mock()
+                backend.guard_execution_pod.return_value = {'host_tasks': 64 + ceiling * 3, 'guest_processes': ceiling, 'swap_bytes': 0}
+                backend.kube.side_effect = [
+                    SimpleNamespace(stdout=json.dumps(report)) for report in (actual, fork)]
+                controller = ExecutionPodController(backend, {})
+                controller._get = Mock(return_value=pod)
+                controller._record_guard = Mock()
+                controller._verify_network_pod = Mock()
+                self.assertEqual(controller._verify_running_pod('pod', {'docker_enabled': False}), 'uid')
+                self.assertEqual([call.args[0][-1] for call in backend.kube.call_args_list],
+                                 ['user'] if ceiling == FORK_PROBE_LIMIT else ['user', 'user-fork'])
+                backend.kube.side_effect = [
+                    SimpleNamespace(stdout=json.dumps(report))
+                    for report in (dict(actual, fork_denied=False), dict(fork, fork_denied=False))]
+                with self.assertRaisesRegex(ExecutionPodError, 'process ceiling is not enforced'):
+                    controller._verify_running_pod('pod', {'docker_enabled': False})
 
     def test_guard_allows_only_same_sentry_to_transition_from_init_to_execution(self):
         import json
@@ -4003,10 +4394,11 @@ class TrustedProbeRegressionTest(unittest.TestCase):
              patch('user_probe.probe', return_value={'evidence': True}), \
              patch('os.execvp', side_effect=AssertionError('untrusted exec')):
             self.assertEqual(run_admission_probe('/rootfs', False, 'user', None), {'evidence': True})
-            enter.assert_called_once_with('/rootfs', '.', False)
+            enter.assert_called_once_with('/rootfs', '.', False, probe_ceiling=None)
 
 
 class ExecProcessLimitTest(unittest.TestCase):
+    @unittest.skipUnless(__import__('sys').platform == 'linux', 'requires Linux seccomp')
     def test_chroot_exec_applies_limit_to_new_process(self):
         import os
         import subprocess
@@ -4054,6 +4446,7 @@ class AdmissionGateOrderTest(unittest.TestCase):
                 return SimpleNamespace(stdout=b'', returncode=0)
             def guard_execution_pod(self, *_args):
                 events.append('guard')
+                return dict(host_tasks=448, guest_processes=128, swap_bytes=0)
         controller = ExecutionPodController(Backend(), {'processes': 128}, admitted=True)
         controller._record_guard = Mock()
         controller._record_volume = Mock()
@@ -4402,7 +4795,7 @@ class DockerAdmissionTest(unittest.TestCase):
         report = {'uid': 0, 'kernel': '4.19.0-gvisor', 'no_new_privs': 1,
                   'caps': {'CapInh': 0, 'CapPrm': allowed, 'CapEff': allowed,
                            'CapBnd': allowed, 'CapAmb': 0},
-                  'process_limit': [128, 128], 'process_limit_enforced': False,
+                  'process_limit': [128, 128], 'process_limit_locked': False,
                   'process_limit_unraiseable': True, 'service_account_absent': True,
                   'system_absent': True, 'user_namespace_blocked': True, 'proc_root_blocked': True,
                   'raw_socket': True, 'root_writable': True, 'helpers_read_only': True}
@@ -4411,29 +4804,113 @@ class DockerAdmissionTest(unittest.TestCase):
             verify_user_probe(dict(report, raw_socket=False), docker=True, processes=128)
 
 class ReviewRegressionTest(unittest.TestCase):
-    def test_concurrent_intervals_are_ambiguous(self):
+    @unittest.skipUnless(__import__('sys').platform == 'linux', 'requires inotify')
+    def test_changes_preserve_candidates_and_rescan_created_directories(self):
+        import os
         import tempfile
         from pathlib import Path
-        from execution_pod import change_interval, read_change_log
+        from system_changes import Tree
+        from execution_pod import read_change_log
         with tempfile.TemporaryDirectory() as d:
-            root, state = Path(d) / 'root', Path(d) / 'state'
+            root, state = Path(d) / 'root', Path(d)
             root.mkdir()
-            change_interval(root, state, 'one', 'run-one')
-            (root / 'first').write_text('a')
-            change_interval(root, state, 'two', 'run-two')
-            (root / 'second').write_text('b')
-            change_interval(root, state, 'two', 'run-two', finished=True)
-            records = read_change_log(state / 'changes.jsonl')
-            self.assertEqual(records[0]['run_id'], 'run-one')
-            self.assertEqual(records[1]['attribution'], 'ambiguous')
-            self.assertEqual(records[1]['run_ids'], ['run-one', 'run-two'])
-            self.assertIn('second', records[1]['changes']['added'])
-            change_interval(root, state, 'three', 'run-one')
-            (root / 'third').write_text('c')
-            change_interval(root, state, 'three', 'run-one', finished=True)
-            records = read_change_log(state / 'changes.jsonl')
-            self.assertEqual(records[-1]['attribution'], 'ambiguous')
-            self.assertEqual(records[-1]['run_ids'], ['run-one'])
+            tree = Tree(root)
+            try:
+                (root / 'first').write_text('a')
+                tree.drain(state, {1: ('one', 'run-one')})
+                (root / 'new').mkdir()
+                (root / 'new/second').write_text('b')
+                tree.drain(state, {1: ('one', 'run-one'), 2: ('two', 'run-two')})
+                records = read_change_log(state / 'changes.jsonl')
+                self.assertEqual(records[0]['run_id'], 'run-one')
+                found = next(r for r in records if 'new/second' in r['changes']['added'])
+                self.assertEqual(found['run_ids'], ['run-one', 'run-two'])
+                self.assertEqual(found['attribution'], 'ambiguous')
+            finally:
+                os.close(tree.fd)
+
+    def test_system_change_offset_survives_rotation_and_retention(self):
+        import base64
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from system_changes import log, read_chunk
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            with patch('system_changes.CHANGE_LOG_BYTES', 1):
+                log(state, changes={'added': ['first']})
+                first = read_chunk(state, 0, 1024)
+                log(state, changes={'added': ['second']})
+                second = read_chunk(state, first['next_offset'], 1024)
+                log(state, changes={'added': ['third']})
+                log(state, changes={'added': ['fourth']})
+                log(state, changes={'added': ['fifth']})
+                earliest = read_chunk(state, 0, 1024)
+            self.assertEqual(json.loads(base64.b64decode(second['data']))['changes']['added'], ['second'])
+            self.assertEqual(json.loads(base64.b64decode(earliest['data']))['changes']['added'], ['second'])
+            self.assertEqual(earliest['next_offset'], second['next_offset'])
+            self.assertFalse(earliest['eof'])
+
+    def test_large_system_change_leaves_a_readable_gap(self):
+        import base64
+        import json
+        import tempfile
+        from pathlib import Path
+        from system_changes import CHANGE_RECORD_BYTES, log, read_chunk
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            log(state, changes={'added': ['a' * 300] * 1000})
+            log(state, changes={'added': ['later']})
+            result = read_chunk(state, 0, CHANGE_RECORD_BYTES)
+            rows = [json.loads(line) for line in base64.b64decode(result['data']).splitlines()]
+            self.assertIn('gap', rows[0])
+            self.assertEqual(rows[1]['changes']['added'], ['later'])
+
+    def test_an_oversized_legacy_change_does_not_hide_the_rest_of_the_log(self):
+        import base64
+        import json
+        import tempfile
+        from pathlib import Path
+        from system_changes import CHANGE_RECORD_BYTES, log, read_chunk
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            old_record = json.dumps({'changes': {'added': ['old'] * CHANGE_RECORD_BYTES}}) + '\n'
+            (state / 'changes.jsonl').write_text(old_record)
+            log(state, changes={'added': ['later']})
+            gap = read_chunk(state, 0, CHANGE_RECORD_BYTES)
+            self.assertEqual(gap['data'], '')
+            self.assertEqual(gap['next_offset'], len(old_record))
+            self.assertFalse(gap['eof'])
+            later = read_chunk(state, gap['next_offset'], CHANGE_RECORD_BYTES)
+            self.assertEqual(json.loads(base64.b64decode(later['data']))['changes']['added'], ['later'])
+
+    def test_admitted_replacement_clears_the_reset_health_action(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from control import save, scratch_resource_name
+        from execution_pod import ExecutionPodController, ExecutionPodError
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            name = scratch_resource_name('scratch')
+            state = root / 'execution-v2-spaces' / (name + '.json')
+            state.parent.mkdir()
+            save(state, {'scratch_space_id': 'scratch',
+                         'crash_action': {'uid': 'old', 'cause': 'broken_system', 'asked': 'manager'}})
+            controller = ExecutionPodController(SimpleNamespace(root=root), {}, admitted=True)
+            controller.request_system_reset('scratch', 'old')
+            controller._set_admitted_uid('scratch', 'replacement')
+            health = controller.allocation_health('scratch')
+            self.assertEqual(health['pod_uid'], 'replacement')
+            self.assertIsNone(health['cause'])
+            self.assertIsNone(health['asked'])
+            with self.assertRaises(ExecutionPodError):
+                controller.request_system_reset('scratch', 'old')
 
     def test_nul_is_rejected_before_kubernetes_and_journal(self):
         import tempfile
@@ -4824,6 +5301,53 @@ class PythonInterpreterStopTest(unittest.TestCase):
 class SavedOutputBudgetTest(unittest.TestCase):
     op = 'e6ded09d-f783-4ce8-98e9-dbfca68884f1'
 
+    def test_kube_preview_timeout_keeps_the_running_receipt_and_offsets(self):
+        import tempfile
+        from pathlib import Path
+        from subprocess import TimeoutExpired
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController
+
+        with tempfile.TemporaryDirectory() as directory:
+            controller = ExecutionPodController(SimpleNamespace(root=Path(directory)), {}, admitted=False)
+            record = dict(operation_id=self.op, status='running', kind='shell')
+            controller._read_command = Mock(return_value=record)
+            controller._output_chunk = Mock(side_effect=TimeoutExpired('kubectl', 2))
+            self.assertEqual(controller.command_result(self.op)['status'], 'running')
+            self.assertEqual(controller.saved_previews[self.op]['offsets'], {'stdout': 0, 'stderr': 0})
+            controller.command_result(self.op)
+            controller._output_chunk.assert_called_once()
+
+    def test_signed_output_covers_only_the_saved_parent_prefix(self):
+        import base64
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController
+        from sandbox_v2 import sign_result
+
+        key = 'receipt-key'
+        with tempfile.TemporaryDirectory() as directory:
+            controller = ExecutionPodController(SimpleNamespace(root=Path(directory), kube=Mock()), {})
+            record = dict(operation_id=self.op, docker_enabled=True, result_proof_key=key,
+                          background=False, pod='pod', pod_uid='uid', stdout='bGl2ZQ==')
+            outcome = dict(status='completed', exit_code=0, saved_output={
+                name: dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+                for name, data in [('stdout', b'parent'), ('stderr', b'')]})
+            outcome['auth'] = sign_result(outcome, key.encode())
+            controller._update_command = Mock()
+            for data, expected, truncated in [(b'parent and later output', b'parent', False),
+                                             (b'edited', b'live', True)]:
+                controller._output_chunk = Mock(return_value=(data, True))
+                controller._finish_command(record, outcome)
+                fields = controller._update_command.call_args.kwargs
+                self.assertEqual(base64.b64decode(fields['stdout']), expected)
+                self.assertEqual(fields['truncated'], truncated)
+                self.assertEqual(fields['exit_code'], 0)
+
     def test_the_retry_budget_restarts_after_every_chunk_that_was_read(self):
         import base64
         import json
@@ -4929,26 +5453,16 @@ class DockerLateStartFenceTest(unittest.TestCase):
             self.assertFalse(any('stop' in args for args in calls))
             self.assertFalse(claim_operation(self.op, claims), 'a late supervisor could still start the command')
 
-    def test_a_started_supervisor_that_stays_absent_for_the_whole_window_has_finished(self):
+    def test_an_unpublished_supervisor_is_stopped_by_the_persistent_fence(self):
         import tempfile
         with tempfile.TemporaryDirectory() as directory:
             controller, calls, _ = self._fixture(directory, running=False, started=True)
             with self._clock():
                 self.assertEqual(controller._stop_command(self.op)['status'], 'interrupted')
-            self.assertGreaterEqual(self.now[0], 10)
+            self.assertEqual(self.now[0], 0)
             self.assertFalse(any('stop' in args for args in calls))
             # Result files of a Docker command are never evidence that it finished.
             self.assertFalse(any('result' in args for args in calls))
-
-    def test_a_started_supervisor_that_publishes_its_marker_late_is_still_stopped(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as directory:
-            controller, calls, _ = self._fixture(directory, running=lambda poll: poll >= 4, started=True)
-            with self._clock():
-                result = controller._stop_command(self.op)
-            self.assertEqual(result['status'], 'stopping')
-            self.assertLess(self.now[0], 10)
-            self.assertTrue(any('stop' in args for args in calls))
 
     def test_a_running_supervisor_is_still_stopped(self):
         import tempfile

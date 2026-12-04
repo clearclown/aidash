@@ -112,6 +112,10 @@ pub enum Error {
 	#[error("media decoding exceeded 20 seconds")]
 	MediaDecodeTimeout,
 	#[error(transparent)]
+	DependencyWait(aidash_application::recovery::DependencyWait),
+	#[error(transparent)]
+	PodOutage(aidash_application::ports::capabilities::execution_pod::PodOutage),
+	#[error(transparent)]
 	RunnerTimeout(aidash_application::ports::capabilities::execution_pod::RunnerTimeout),
 	#[error(transparent)]
 	McpListing(aidash_application::ports::tools::ListFailure),
@@ -267,9 +271,10 @@ impl Error {
 				},
 				self.to_string(),
 			),
-			Self::MediaDecoderBusy | Self::McpSessionMemoryShort(_) => {
-				(StatusCode::SERVICE_UNAVAILABLE, self.to_string())
-			}
+			Self::DependencyWait(_)
+			| Self::MediaDecoderBusy
+			| Self::PodOutage(_)
+			| Self::McpSessionMemoryShort(_) => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
 			Self::MediaDecodeTimeout | Self::RunnerTimeout(_) => {
 				(StatusCode::GATEWAY_TIMEOUT, self.to_string())
 			}
@@ -387,6 +392,7 @@ impl Error {
 		let mut envelope = match &self {
 			Self::MediaDecoderBusy => json!({"error": message, "code": "media_decoder_busy"}),
 			Self::MediaDecodeTimeout => json!({"error": message, "code": "media_decode_timeout"}),
+			Self::PodOutage(outage) => json!({"error":message,"code":outage.code.to_string()}),
 			Self::RunnerTimeout(_) => {
 				json!({"error": message, "code": aidash_application::ports::capabilities::execution_pod::RunnerTimeout::CODE})
 			}
@@ -725,6 +731,28 @@ impl From<aidash_application::Error> for Error {
 			error @ (ApplicationError::BrokerUnavailable { .. }
 			| ApplicationError::BrokerRejected { .. }) => Self::External(error.to_string()),
 			ApplicationError::Port(error)
+				if error.is::<aidash_application::recovery::ProviderBackoff>() =>
+			{
+				let backoff = error
+					.downcast::<aidash_application::recovery::ProviderBackoff>()
+					.expect("checked ProviderBackoff type");
+				Self::ProviderRejected {
+					status: backoff.status,
+					reason: "Provider requested a delayed retry".into(),
+				}
+			}
+			ApplicationError::Port(error)
+				if error.is::<aidash_application::recovery::DependencyWait>() =>
+			{
+				Self::DependencyWait(*error.downcast().expect("checked DependencyWait type"))
+			}
+			ApplicationError::Port(error)
+				if error
+					.is::<aidash_application::ports::capabilities::execution_pod::PodOutage>() =>
+			{
+				Self::PodOutage(*error.downcast().expect("checked PodOutage type"))
+			}
+			ApplicationError::Port(error)
 				if error
 					.is::<aidash_application::ports::capabilities::execution_pod::RunnerTimeout>(
 					) =>
@@ -807,6 +835,8 @@ impl From<Error> for aidash_application::Error {
 			Error::Refused(code) => Self::Refused(code),
 			Error::Unauthorized => Self::Unauthorized,
 			Error::External(message) => Self::External(message),
+			Error::DependencyWait(error) => Self::Port(Box::new(error)),
+			Error::PodOutage(error) => Self::Port(Box::new(error)),
 			Error::RunnerTimeout(error) => Self::Port(Box::new(error)),
 			Error::McpListing(error) => error.into(),
 			Error::McpSessionMemoryShort(error) => Self::Port(Box::new(error)),

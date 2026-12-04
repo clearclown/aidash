@@ -24,3 +24,18 @@ pub fn preview_gateway_for_test(
 		runtime: None,
 	})
 }
+
+/// The Preview gateway `RuntimeTasks` starts for `federation`, which can also
+/// serve a peer's viewing sessions (ADR 0095). For integration tests outside
+/// this crate.
+#[doc(hidden)]
+pub fn federation_preview_gateway_for_test(
+	federation: crate::federation::Federation,
+	domain: &str,
+) -> std::sync::Arc<dyn aidash_application::preview::Authority> {
+	std::sync::Arc::new(crate::apps::execution::repositories::previews::Gateway {
+		store: federation.store.clone(),
+		domain: domain.to_owned(),
+		runtime: Some(federation),
+	})
+}

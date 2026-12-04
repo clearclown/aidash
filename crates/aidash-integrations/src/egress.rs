@@ -991,21 +991,7 @@ pub async fn serve_with_scopes(
 	settings: GatewaySettings,
 	stopping: watch::Receiver<bool>,
 ) -> crate::Result<()> {
-	let client = reqwest::Client::builder()
-		.redirect(reqwest::redirect::Policy::none())
-		.no_proxy()
-		.connect_timeout(IDLE)
-		.read_timeout(IDLE)
-		.build()
-		.map_err(crate::http_error)?;
-	let public = reqwest::Client::builder()
-		.redirect(reqwest::redirect::Policy::none())
-		.no_proxy()
-		.dns_resolver(Arc::new(crate::keyless::PublicDns))
-		.connect_timeout(IDLE)
-		.read_timeout(IDLE)
-		.build()
-		.map_err(crate::http_error)?;
+	let (client, public) = upstream_clients(|builder| builder)?;
 	serve_with_clients(listener, scopes, settings, stopping, client, public).await
 }
 
@@ -1029,18 +1015,104 @@ pub async fn serve_with_test_client(
 	.await
 }
 
+/// The gateway's two upstream clients: one for brokered and permitted
+/// destinations, and one that reaches only public addresses.
+fn upstream_clients(
+	configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+) -> crate::Result<(reqwest::Client, reqwest::Client)> {
+	let builder = || {
+		reqwest::Client::builder()
+			.redirect(reqwest::redirect::Policy::none())
+			.no_proxy()
+			.connect_timeout(IDLE)
+			.read_timeout(IDLE)
+	};
+	let client = configure(builder()).build().map_err(crate::http_error)?;
+	let public = configure(builder().dns_resolver(Arc::new(crate::keyless::PublicDns)))
+		.build()
+		.map_err(crate::http_error)?;
+	Ok((client, public))
+}
+
+/// Loopback stand-ins for the hosts a test gateway reaches.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug, Default)]
+pub struct TestUpstreams {
+	/// Each host name and the loopback address that serves it. A Host
+	/// connection to the name reaches the address, and an External service at
+	/// `https://<name>/` connects to it, without resolving the name or applying
+	/// the public-address rule. Hosts not listed are resolved and checked as in
+	/// production.
+	pub hosts: std::collections::HashMap<String, std::net::SocketAddr>,
+	/// DER certificates the gateway trusts, besides the usual roots, when it
+	/// opens its own TLS connection to an External service.
+	pub roots: Vec<Vec<u8>>,
+}
+
+/// [`serve_with_scopes`] with loopback stand-ins for named hosts. The gateway
+/// dials only public addresses on port 443 or 80, so its forwarding cannot be
+/// reached from a test otherwise. Compiled only into `test-support` builds,
+/// which no production dependency enables (ADR 0006).
+#[cfg(feature = "test-support")]
+pub async fn serve_with_test_upstreams(
+	listener: TcpListener,
+	scopes: Arc<dyn EgressScopes>,
+	settings: GatewaySettings,
+	stopping: watch::Receiver<bool>,
+	upstreams: TestUpstreams,
+) -> crate::Result<()> {
+	let roots = upstreams
+		.roots
+		.iter()
+		.map(|der| reqwest::Certificate::from_der(der).map_err(crate::http_error))
+		.collect::<crate::Result<Vec<_>>>()?;
+	let (client, public) = upstream_clients(|mut builder| {
+		builder = builder.tls_certs_merge(roots.clone());
+		for (host, address) in &upstreams.hosts {
+			builder = builder.resolve(host, *address);
+		}
+		builder
+	})?;
+	let routes = upstreams
+		.hosts
+		.into_iter()
+		.map(|(host, address)| (host.to_ascii_lowercase(), address))
+		.collect();
+	let tunnels = proxy::TunnelManager::new(stopping.clone()).with_routes(routes);
+	serve_with_manager(
+		listener, scopes, settings, stopping, client, public, tunnels,
+	)
+	.await
+}
+
 /// The serving loop, with the upstream clients supplied. Tests give it clients
 /// that reach a local stand-in for the package registries.
 async fn serve_with_clients(
 	listener: TcpListener,
 	scopes: Arc<dyn EgressScopes>,
 	settings: GatewaySettings,
-	mut stopping: watch::Receiver<bool>,
+	stopping: watch::Receiver<bool>,
 	client: reqwest::Client,
 	public: reqwest::Client,
 ) -> crate::Result<()> {
+	let tunnels = proxy::TunnelManager::new(stopping.clone());
+	serve_with_manager(
+		listener, scopes, settings, stopping, client, public, tunnels,
+	)
+	.await
+}
+
+async fn serve_with_manager(
+	listener: TcpListener,
+	scopes: Arc<dyn EgressScopes>,
+	settings: GatewaySettings,
+	mut stopping: watch::Receiver<bool>,
+	client: reqwest::Client,
+	public: reqwest::Client,
+	tunnels: proxy::TunnelManager,
+) -> crate::Result<()> {
 	let mut connections = tokio::task::JoinSet::new();
-	let tunnels = Arc::new(proxy::TunnelManager::new(stopping.clone()));
+	let tunnels = Arc::new(tunnels);
 	let memory_limit = resources::memory_limit(settings.memory_limit_bytes);
 	let settings = Arc::new(settings);
 	if let Some((_, hard)) = open_file_limits()

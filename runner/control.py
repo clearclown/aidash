@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from allocation_usage import AllocationJournal, FINALIZER
 from runner_journal import Rejected, identity, save, sync_directory
 from execution_pod import (ExecutionPodController, ExecutionPodError, preview_ingress_from_legacy,
-                           v2_network_policy, v2_preview_ingress)
+                           v2_network_policy, v2_preview_ingress, quantity_bytes)
 
 TERMINAL = {"completed", "cancelled", "failed", "uncertain"}
 # A document operation's time follows its work (#1168 decision 6): this start-up
@@ -174,6 +174,7 @@ class Runner(AllocationJournal):
             if not isinstance(supplied, dict) or {'namespace', 'runtime_class', 'processes', 'host_tasks', 'node_selector', 'tolerations'} & supplied.keys():
                 raise ValueError('invalid Execution Pod configuration overrides')
             execution_config.update(supplied)
+        execution_config['node_guard_enabled'] = bool(config.get('node_guard'))
         self.execution_pods = ExecutionPodController(self, execution_config)
         self.admission_operation = None
         # Seeded by recover(), the final startup scan; until then only the
@@ -1023,10 +1024,13 @@ class Runner(AllocationJournal):
         record = {'operation_id': area, 'area_id': area, 'pod_uid': pod['metadata']['uid'],
                   'container_id': container_id, 'epoch': epoch, 'image': image,
                   'cluster_node': pod['spec']['nodeName']}
+        if action == 'v2_limits':
+            node = self.kube_json(['get', 'node', record['cluster_node'], '-o', 'json'])
+            fields['node_allocatable_bytes'] = int(quantity_bytes(node['status']['allocatable']['memory']))
         return self.guard(record, action, protocol='aidash-runner/2', pod_name=name,
                           container_name=container_name, cpu=settings['cpu'],
                           memory_bytes=settings['memory_bytes'], capacity_bytes=settings['capacity_bytes'],
-                          host_tasks=self.execution_pods.config.get('host_tasks', 512), **fields)
+                          **fields)
 
     def terminate_execution_pod(self, guard):
         name = guard['pod_name']
@@ -1512,6 +1516,17 @@ class Runner(AllocationJournal):
                     if not record.get('executed') and time.time() >= record['startup_at'] + START_LIMIT_SECONDS:
                         self.fail_start(operation, 'Sandbox startup timed out before dispatch')
                         return
+                    if record.get('identity_stop_pending'):
+                        pod = self.pod(operation)
+                        if (pod and pod.get('metadata', {}).get('uid') == record.get('pod_uid')
+                                and pod.get('status', {}).get('phase') not in ('Failed', 'Succeeded')):
+                            self.allocation_harvested(record)
+                            self.close_allocation(record)
+                            time.sleep(2)
+                            continue
+                        self.update(operation, status='uncertain', identity_stop_pending=False,
+                                    termination_confirmed=True, uncertain_at=time.time(), finished_at=time.time())
+                        return
                     self._reconcile_shell_once(operation)
                     return
                 except SandboxGone:
@@ -1526,7 +1541,10 @@ class Runner(AllocationJournal):
                     return
                 except StartupIdentityMismatch as error:
                     if self.get(operation).get('executed'):
-                        self.update(operation, status='uncertain', error=str(error)[-2000:])
+                        self.update(operation, status='cancelling', identity_stop_pending=True,
+                                    output_discarded=True, output_harvested=True, truncated=True, files=[],
+                                    error={'code': 'SANDBOX_LOST', 'message': str(error)[-2000:]})
+                        continue
                     else:
                         self.fail_start(operation, str(error))
                     return
@@ -1759,11 +1777,15 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + runner.token):
             raise Rejected(401, "runner authentication required")
         path = urlsplit(self.path).path
+        if self.command == 'GET' and path == '/v2/capacity-metrics':
+            return runner.execution_pods.capacity_metrics()
+        if self.command == 'GET' and path == '/v2/allocations':
+            return runner.execution_pods.allocation_list()
         if self.command == 'GET' and path == '/v2/health':
             return {'protocol': 'aidash-runner/2', 'verified': runner.execution_pods.admitted,
                     'error': getattr(runner.execution_pods, 'admission_error', None)}
         if self.command == 'POST' and path in (
-                '/v2/pods/ensure', '/v2/pods/stop', '/v2/pods/delete', '/v2/pods/reset',
+                '/v2/pods/health', '/v2/pods/request-system-reset', '/v2/pods/ensure', '/v2/pods/stop', '/v2/pods/delete', '/v2/pods/reset',
                 '/v2/commands/submit', '/v2/commands/result', '/v2/commands/refuse', '/v2/commands/stop',
                 '/v2/runs/cancel', '/v2/runs/stop', '/v2/runs/stop_sessions',
                 '/v2/background/ended', '/v2/background/list', '/v2/background/stop', '/v2/background/log', '/v2/changes', '/v2/viewers/heartbeat',
@@ -1778,6 +1800,10 @@ class Handler(BaseHTTPRequestHandler):
             request = json.loads(self.rfile.read(size))
             if not isinstance(request, dict):
                 raise ValueError('object required')
+            if path == '/v2/pods/request-system-reset':
+                return runner.execution_pods.request_system_reset(request['scratch_space_id'], request['pod_uid'])
+            if path == '/v2/pods/health':
+                return runner.execution_pods.allocation_health(request['scratch_space_id'])
             if path == '/v2/pods/ensure':
                 return runner.execution_pods.ensure(request)
             if path == '/v2/pods/stop':
@@ -1916,7 +1942,9 @@ class Handler(BaseHTTPRequestHandler):
             data, status = self.handle_request(), 200
         except ExecutionPodError as error:
             status = (404 if error.code in ('command_not_found', 'browser_unavailable', 'browser_not_started') else
-                      503 if error.code in ('admission_unverified', 'startup_failed', 'pod_unavailable', 'pod_updating',
+                      503 if error.code in ('queue_full', 'startup_timeout', 'volume_attach_failed', 'volume_mount_failed',
+                                            'image_missing', 'image_unauthorized', 'image_pull', 'crash_loop',
+                                            'unschedulable', 'node_lost', 'admission_unverified', 'startup_failed', 'pod_unavailable', 'pod_updating',
                                             'change_log_unavailable') else 409)
             data = {'code': error.code, 'message': error.message}
         except Rejected as error:

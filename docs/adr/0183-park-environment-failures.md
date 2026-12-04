@@ -1,0 +1,7 @@
+# Park Runs on environment failures
+
+Decided on 2026-11-30 for #1184 and related issues.
+
+An Agent cannot restore an unavailable Runner or repair a failed mount. The harness parks the Run without spending a turn and preserves the invocation and its receipt. It retries a call only when the evidence establishes that execution never started. For a call that may have run, reconcile first. After a confirmed stop, return partial output and tell the Agent that its changes may have partly applied.
+
+Classify each failure according to who can act. Give Agent-fixable errors to the Agent. A full Scratch Space can be cleared by the Agent. A full Runner disk requires environmental recovery. Direct requests for human action to the responsible manager or operator.

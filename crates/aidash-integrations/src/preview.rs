@@ -117,6 +117,32 @@ fn plain(status: StatusCode, message: &'static str) -> Response<Body> {
 		.unwrap()
 }
 
+/// Adds the isolation headers every Preview response carries (ADR 0068, amended
+/// 2026-10-26). Without a Public Suffix List entry two previews are the same
+/// site, so each page also isolates its own origin; a Pod cannot replace them.
+fn confine(mut response: Response<Body>) -> Response<Body> {
+	let headers = response.headers_mut();
+	for (name, value) in [
+		("cross-origin-resource-policy", "same-origin"),
+		("cross-origin-opener-policy", "same-origin"),
+		("origin-agent-cluster", "?1"),
+	] {
+		headers.insert(name, header::HeaderValue::from_static(value));
+	}
+	response
+}
+
+/// Whether another preview sent this request. On a preview domain only another
+/// preview is `same-site`: the dashboard's ticket navigation arrives
+/// `cross-site` and a preview's own requests `same-origin`.
+fn from_another_preview(request: &Request<hyper::body::Incoming>) -> bool {
+	request
+		.headers()
+		.get("sec-fetch-site")
+		.and_then(|value| value.to_str().ok())
+		.is_some_and(|value| value.trim().eq_ignore_ascii_case("same-site"))
+}
+
 /// The answer to a connection or request turned away for want of a slot. The
 /// connection closes after it, so the client starts over on a fresh one.
 fn refused(refusal: Refusal) -> Response<Body> {
@@ -233,6 +259,9 @@ fn forwarded_response_header(name: &str) -> bool {
 			| "content-length"
 			| "content-security-policy"
 			| "content-security-policy-report-only"
+			| "cross-origin-resource-policy"
+			| "cross-origin-opener-policy"
+			| "origin-agent-cluster"
 	)
 }
 
@@ -543,6 +572,9 @@ async fn respond(
 	let Some(host) = host else {
 		return plain(StatusCode::FORBIDDEN, "preview forbidden");
 	};
+	if from_another_preview(&request) {
+		return plain(StatusCode::FORBIDDEN, "preview forbidden");
+	}
 	if path == TICKET_PATH {
 		if method != hyper::Method::GET {
 			return plain(StatusCode::METHOD_NOT_ALLOWED, "preview forbidden");
@@ -581,7 +613,8 @@ async fn respond(
 /// The answer goes out once the request head is read, so a request with a body
 /// may see a reset instead; Preview requests rarely have one.
 async fn refuse_connection(socket: TcpStream) {
-	let service = service_fn(|_request| async { Ok::<_, Infallible>(refused(Refusal::Busy)) });
+	let service =
+		service_fn(|_request| async { Ok::<_, Infallible>(confine(refused(Refusal::Busy))) });
 	let serving = hyper::server::conn::http1::Builder::new()
 		.timer(TokioTimer::new())
 		.keep_alive(false)
@@ -599,6 +632,20 @@ pub async fn serve(
 	stopping: watch::Receiver<bool>,
 ) -> crate::Result<()> {
 	serve_with_slots(listener, authority, Arc::new(Slots::default()), stopping).await
+}
+
+/// [`serve`] with fewer connection slots, so an integration test can fill each
+/// kind within the header timeout (#780). Only `test-support` builds have it,
+/// and no production dependency enables that feature (ADR 0006).
+#[cfg(feature = "test-support")]
+pub async fn serve_with_slot_sizes(
+	listener: TcpListener,
+	authority: Arc<dyn Authority>,
+	(unidentified, admitted, per_preview): (usize, usize, usize),
+	stopping: watch::Receiver<bool>,
+) -> crate::Result<()> {
+	let slots = Slots::with_sizes(unidentified, admitted, per_preview);
+	serve_with_slots(listener, authority, Arc::new(slots), stopping).await
 }
 
 async fn serve_with_slots(
@@ -640,7 +687,7 @@ async fn serve_with_slots(
 						let slots = slots.clone();
 						let connection = connection.clone();
 						async move {
-							Ok::<_, Infallible>(respond(client, authority, &slots, &connection, request).await)
+							Ok::<_, Infallible>(confine(respond(client, authority, &slots, &connection, request).await))
 						}
 					});
 					let _ = hyper::server::conn::http1::Builder::new()

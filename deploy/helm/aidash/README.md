@@ -442,10 +442,11 @@ endpoint, Execution Pod image, RuntimeClass and sandbox namespace. Server and
 worker read `AIDASH_CORE_RUNNER_TOKEN` from the Runner's own Secret key.
 
 The profile keeps guest `processes=128` (16 to 4096, the application capability
-profile's range) and separate `host_tasks=512`.
-The Sentry's own host threads share that `pids.max` with the probe's
-`processes - 16` guest children, and only the 128/512 profile is verified, so
-`host_tasks` must be at least `max(4 * processes, processes + 384)`.
+profile's range). The Sentry's own host threads share `pids.max` with the guest
+children, so the Runner derives that ceiling on each node instead of taking a
+static chart value: 90% of `min(threads-max, pid-max)` in proportion to the Pod's
+share of node allocatable memory, and the guest limit is one thread for every
+three remaining host tasks after reserving 64 for the supervisor.
 `maximum_seconds` ranges from 30 (the admission probe's own request) to 600, the
 node guard's limit for Python cells. `idle_seconds` is capped at 1800, the guard's
 frozen-session deadline, and `output_bytes` at 8 MiB: stdout and PNG displays each

@@ -414,6 +414,8 @@ impl RuntimeTasks {
 		tasks.spawn_service(
 			"metrics",
 			runtime_task(crate::apps::execution::services::metrics::run(
+				Some(federation.store.pool.clone()),
+				operation_runner(&federation.store).ok(),
 				coordinator.clone(),
 				[
 					Some(("work", federation.store.pool.clone())),

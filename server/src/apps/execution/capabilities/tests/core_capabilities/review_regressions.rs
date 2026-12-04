@@ -752,6 +752,7 @@ async fn command_cleanup_fixture(
 			task,
 			url,
 			schema,
+			owner_url: application.runtime.owner_url().to_owned(),
 			root,
 			#[cfg(feature = "capability-runtime-tests")]
 			runtime_space: None,
@@ -1074,6 +1075,56 @@ async fn delete_and_restore_owning_node(c: &CoreFixture) {
 		let (status, body) = common::administer_node(&c.f, "acme", &path, body).await;
 		assert_eq!(status, 200, "{body}");
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn restoring_the_node_fences_the_previous_worker_and_closes_its_question(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = Box::pin(capability_fixture).await;
+	let run = admit(&c).await;
+	let worker = Uuid::new_v4();
+	let leased = c.f.store.lease_run(worker, 300).await.unwrap().unwrap();
+	assert_eq!(leased.id, run.id);
+	let question =
+		c.f.store
+			.human_request(
+				&TEST_FIXTURE,
+				&run,
+				"QUESTION",
+				"Continue?",
+				"before-deletion",
+			)
+			.await
+			.unwrap();
+
+	delete_and_restore_owning_node(&c).await;
+	assert!(
+		!c.f.store
+			.renew_lease(&TEST_FIXTURE, run.id, worker, 300)
+			.await
+			.unwrap()
+	);
+	aidash_server::generation::provision::reconcile(&c.f)
+		.await
+		.unwrap();
+
+	let ended = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(ended.phase().as_str(), "CANCELLED");
+	use aidash_application::ports::execution::ExecutionStore as _;
+	let question =
+		c.f.store
+			.for_run(TEST_FIXTURE)
+			.human_request_by_id(question.id)
+			.await
+			.unwrap();
+	assert_eq!(
+		question.response,
+		Some(json!({"answered":false,"reason":"run_ended"}))
+	);
+	assert_eq!(question.answered_by.as_deref(), Some("system"));
+	c.close().await;
 }
 
 #[rstest::rstest]
