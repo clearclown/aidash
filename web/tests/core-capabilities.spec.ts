@@ -406,7 +406,7 @@ test("failed-extraction originals stay private and downloadable", async ({
     });
   });
   await page.goto("/settings?view=agents");
-  await page.getByLabel("Add PDF, Excel or text").setInputFiles({
+  await page.getByLabel("Add reference files").setInputFiles({
     name: "broken.pdf",
     mimeType: "application/pdf",
     buffer: Buffer.from("%PDF-broken"),

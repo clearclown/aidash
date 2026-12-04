@@ -1096,7 +1096,7 @@ async fn a_reference_document_page_image_names_one_page_of_an_unchanged_document
 	.await;
 	// Assert: both are refused before anything is drawn.
 	assert!(
-		matches!(&pageless, Err(Error::Invalid(message)) if message.starts_with("PAGE_REQUIRED")),
+		matches!(&pageless, Err(Error::Domain(aidash_domain::Error::Invalid(message))) if message.starts_with("PAGE_REQUIRED")),
 		"{pageless:?}"
 	);
 	assert!(

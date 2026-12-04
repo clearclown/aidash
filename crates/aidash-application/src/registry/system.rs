@@ -239,9 +239,15 @@ pub fn legacy_file_entries(validation: &DefinitionValidation, node: &str) -> Res
 		.ok_or_else(|| crate::Error::Invalid("missing file_read declaration".into()))?;
 	pdf_reader.version = "1.2.0".into();
 	pdf_reader.description.insert("en".into(), "Read authorized text or metadata. Give file_id for a Reference file, or path for a file relative to the Scratch Space root. Give scope=reference_documents with a file_id from your Reference Documents' table of contents to read one of them. Use drive={node,path,version?} to read a Drive File. Continue text reads with next_offset. Use model_input to select a Scratch Space image, or use it with the exact digest of a Reference or Drive file. Use page_image with page (counted from 1) to see one page of a PDF Reference file, Reference Document or Drive file as an image in the next inference, for pages whose text is missing or whose layout matters.".into());
-	if let Some(props) = pdf_reader.schema["properties"].as_object_mut() {
+	if let Some(props) = pdf_reader
+		.schema
+		.get_mut("properties")
+		.and_then(serde_json::Value::as_object_mut)
+	{
 		props.remove("visual");
 		props.remove("attachment_id");
+		props.remove("pin_snapshot");
+		props.remove("snapshot_prefix");
 		if let Some(page) = props.get_mut("page") {
 			page["description"] =
 				json!("With representation=page_image: the PDF page to draw, counted from 1.");
