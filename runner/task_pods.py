@@ -730,13 +730,17 @@ def check_cache_exit(code):
         raise RuntimeError('node cache guard failed (exit ' + str(code) + ')')
 
 
-def prepare_node_cache(backend, config, pod_name, settings):
+def prepare_node_cache(backend, config, pod_name, settings, check_startup):
     """Complete cache preparation after kubelet pulls the authenticated guest image."""
     import time
 
     deadline = time.monotonic() + 1800
+    next_check = time.monotonic() + 5
     while time.monotonic() < deadline:
         pod = backend.kube_json(['get', 'pod', pod_name, '-o', 'json'])
+        if time.monotonic() >= next_check:
+            check_startup(pod_name, pod, settings)
+            next_check = time.monotonic() + 5
         statuses = pod.get('status', {}).get('containerStatuses', [])
         if any(c['name'] == 'execution' and 'running' in c.get('state', {}) for c in statuses):
             break

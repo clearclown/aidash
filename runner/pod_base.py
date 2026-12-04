@@ -306,6 +306,7 @@ def bootstrap_ready():
 def bootstrap():
     import resource
     import signal
+    import time
     from pathlib import Path
     uid = os.environ.get('AIDASH_POD_UID', '')
     if not uid or len(uid.encode('utf-8')) > 256:
@@ -326,7 +327,6 @@ def bootstrap():
     if 'AIDASH_POD_PLACEMENT' in os.environ:
         import json
         import runpy
-        import time
         while not Path(TASK_BINDING).is_file():
             time.sleep(.1)
         layer = runpy.run_path('/.aidash-helpers/task_layer.py')
@@ -335,7 +335,15 @@ def bootstrap():
                                   binding['base_manifest'], os.environ['AIDASH_IMAGE_ID'],
                                   binding.get('patch'),
                                   binding.get('inherited'))
-    mount_rootfs(os.environ.get('AIDASH_DOCKER_ENABLED') == 'true')
+        configure_guest_apt('/scratch-system/image-root/rootfs')
+    for attempt in range(3):
+        try:
+            mount_rootfs(os.environ.get('AIDASH_DOCKER_ENABLED') == 'true')
+            break
+        except OSError:
+            if attempt == 2:
+                raise
+            time.sleep(1)
     Path(BOOTSTRAP_TRACKER_PATH).unlink(missing_ok=True)
     fd = os.open(BOOTSTRAP_READY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'wb') as file:

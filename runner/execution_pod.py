@@ -1520,13 +1520,13 @@ print(json.dumps(r))'''
             self._admit_pod(name, settings)
             if 'placement' in settings:
                 from task_pods import prepare_node_cache
-                prepare_node_cache(self.backend, self.config, name, settings)
+                prepare_node_cache(self.backend, self.config, name, settings, self._check_startup_problem)
                 if (existing_pod or {}).get('metadata', {}).get('annotations', {}).get('aidash.run/waiting-reason'):
                     self.backend.kube(['annotate', 'pod', name, 'aidash.run/waiting-reason-'], check=False)
                 if settings['placement']['task_id'] is None:
                     return {'pooled': True}
             # Run requests can retry a pending allocation. Startup canaries are
-            # retired after one attempt, so allow the initial image copy to finish.
+            # retired between attempts, so allow the first mount to finish.
             ready_seconds = 300 if (settings.get('_admission') or settings['scratch_space_id'].startswith('admission-')) else 5
             try:
                 self.backend.kube(['wait', '--for=condition=Ready', 'pod/' + name,
