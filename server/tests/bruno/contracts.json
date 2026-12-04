@@ -30172,7 +30172,7 @@
           },
           "PageImageSelection": {
             "additionalProperties": false,
-            "description": "One PDF page a `file_read` drew as an image (#1168 decision 8). The image\nis stored by its digest; the source names the document and page for the\nmodel's label.",
+            "description": "An image selected with file_read, keyed by its digest and source location.",
             "properties": {
               "drive_entry": {
                 "description": "The Drive entry the page was drawn from; none for a Reference file.\nThe inference that uses the page checks the source is still readable.",
@@ -30206,6 +30206,26 @@
               "source_path": {
                 "description": "The path of the document the page belongs to, as the Agent sees it.",
                 "type": "string"
+              },
+              "thread_attachment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ThreadAttachmentSelection"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visual": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/VisualOptions"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": ["page_image", "page", "source_path", "source_digest"],
@@ -31721,6 +31741,26 @@
               "memory_unit"
             ],
             "type": "string"
+          },
+          "VisualOptions": {
+            "additionalProperties": false,
+            "description": "Optional worksheet coordinates or a deliberate request for a hidden slide.",
+            "properties": {
+              "cell_range": {
+                "type": ["string", "null"]
+              },
+              "include_hidden": {
+                "type": "boolean"
+              },
+              "list_sheets": {
+                "description": "List visible worksheet names without selecting a page.",
+                "type": "boolean"
+              },
+              "sheet": {
+                "type": ["string", "null"]
+              }
+            },
+            "type": "object"
           },
           "WaitingState": {
             "oneOf": [
@@ -34592,7 +34632,7 @@
           },
           "PageImageSelection": {
             "additionalProperties": false,
-            "description": "One PDF page a `file_read` drew as an image (#1168 decision 8). The image\nis stored by its digest; the source names the document and page for the\nmodel's label.",
+            "description": "An image selected with file_read, keyed by its digest and source location.",
             "properties": {
               "drive_entry": {
                 "description": "The Drive entry the page was drawn from; none for a Reference file.\nThe inference that uses the page checks the source is still readable.",
@@ -34626,6 +34666,26 @@
               "source_path": {
                 "description": "The path of the document the page belongs to, as the Agent sees it.",
                 "type": "string"
+              },
+              "thread_attachment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ThreadAttachmentSelection"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visual": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/VisualOptions"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": ["page_image", "page", "source_path", "source_digest"],
@@ -36827,6 +36887,26 @@
               }
             },
             "required": ["reference", "outcome"],
+            "type": "object"
+          },
+          "VisualOptions": {
+            "additionalProperties": false,
+            "description": "Optional worksheet coordinates or a deliberate request for a hidden slide.",
+            "properties": {
+              "cell_range": {
+                "type": ["string", "null"]
+              },
+              "include_hidden": {
+                "type": "boolean"
+              },
+              "list_sheets": {
+                "description": "List visible worksheet names without selecting a page.",
+                "type": "boolean"
+              },
+              "sheet": {
+                "type": ["string", "null"]
+              }
+            },
             "type": "object"
           },
           "WaitingState": {
@@ -49398,7 +49478,7 @@
           },
           "PageImageSelection": {
             "additionalProperties": false,
-            "description": "One PDF page a `file_read` drew as an image (#1168 decision 8). The image\nis stored by its digest; the source names the document and page for the\nmodel's label.",
+            "description": "An image selected with file_read, keyed by its digest and source location.",
             "properties": {
               "drive_entry": {
                 "description": "The Drive entry the page was drawn from; none for a Reference file.\nThe inference that uses the page checks the source is still readable.",
@@ -49432,6 +49512,26 @@
               "source_path": {
                 "description": "The path of the document the page belongs to, as the Agent sees it.",
                 "type": "string"
+              },
+              "thread_attachment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ThreadAttachmentSelection"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visual": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/VisualOptions"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": ["page_image", "page", "source_path", "source_digest"],
@@ -50665,6 +50765,26 @@
               "memory_unit"
             ],
             "type": "string"
+          },
+          "VisualOptions": {
+            "additionalProperties": false,
+            "description": "Optional worksheet coordinates or a deliberate request for a hidden slide.",
+            "properties": {
+              "cell_range": {
+                "type": ["string", "null"]
+              },
+              "include_hidden": {
+                "type": "boolean"
+              },
+              "list_sheets": {
+                "description": "List visible worksheet names without selecting a page.",
+                "type": "boolean"
+              },
+              "sheet": {
+                "type": ["string", "null"]
+              }
+            },
+            "type": "object"
           },
           "WaitingState": {
             "oneOf": [
@@ -54114,7 +54234,7 @@
           },
           "PageImageSelection": {
             "additionalProperties": false,
-            "description": "One PDF page a `file_read` drew as an image (#1168 decision 8). The image\nis stored by its digest; the source names the document and page for the\nmodel's label.",
+            "description": "An image selected with file_read, keyed by its digest and source location.",
             "properties": {
               "drive_entry": {
                 "description": "The Drive entry the page was drawn from; none for a Reference file.\nThe inference that uses the page checks the source is still readable.",
@@ -54148,6 +54268,26 @@
               "source_path": {
                 "description": "The path of the document the page belongs to, as the Agent sees it.",
                 "type": "string"
+              },
+              "thread_attachment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ThreadAttachmentSelection"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "visual": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/VisualOptions"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": ["page_image", "page", "source_path", "source_digest"],
@@ -55381,6 +55521,26 @@
               "memory_unit"
             ],
             "type": "string"
+          },
+          "VisualOptions": {
+            "additionalProperties": false,
+            "description": "Optional worksheet coordinates or a deliberate request for a hidden slide.",
+            "properties": {
+              "cell_range": {
+                "type": ["string", "null"]
+              },
+              "include_hidden": {
+                "type": "boolean"
+              },
+              "list_sheets": {
+                "description": "List visible worksheet names without selecting a page.",
+                "type": "boolean"
+              },
+              "sheet": {
+                "type": ["string", "null"]
+              }
+            },
+            "type": "object"
           },
           "WaitingState": {
             "oneOf": [
