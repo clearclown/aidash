@@ -1,45 +1,112 @@
-//! ACP v1 over streams supplied by the caller. The caller owns process isolation and lifecycle.
+//! ACP v1 over caller-owned streams. The caller owns isolation and process lifetime.
 
 use std::{
 	io,
 	path::PathBuf,
-	sync::{Arc, OnceLock},
+	sync::{
+		Arc, OnceLock,
+		atomic::{AtomicBool, Ordering},
+	},
 	time::Duration,
 };
 
 use agent_client_protocol::{
-	Client, ErrorCode, Lines, is_connection_terminated, is_incoming_transport_closed,
+	Agent, Client, ErrorCode, Lines, is_connection_terminated, is_incoming_transport_closed,
 	on_receive_notification, on_receive_request,
 	schema::ProtocolVersion,
-	v1::schema::{
-		ContentBlock, Implementation, InitializeRequest, NewSessionRequest, PermissionOptionKind,
-		PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-		RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
-		SessionUpdate, StopReason, TextContent, ToolCallId, ToolCallStatus,
+	v1::{
+		ConnectionTo,
+		schema::{
+			AgentCapabilities, CancelNotification, ContentBlock, Implementation, InitializeRequest,
+			LoadSessionRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
+			RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+			ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
+			SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelect,
+			SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionNotification,
+			SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent, ToolCallId,
+			ToolCallStatus,
+		},
 	},
 };
 use futures_util::{SinkExt, TryStreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
+use tokio_util::{
+	codec::{FramedRead, FramedWrite, LinesCodec},
+	sync::CancellationToken,
+};
 
 const MAX_INCOMING_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-/// An observed update for this turn. Text is Task content and belongs in an
-/// access-controlled record.
+/// Text carried by these events belongs in an access-controlled Task record.
 pub enum TurnEvent {
+	Initialized {
+		name: Option<String>,
+		version: Option<String>,
+	},
 	SessionStarted(SessionId),
+	SessionRestored(SessionId),
+	ModelReported(SessionConfigValueId),
+	PromptQueued,
+	CancellationRequested,
+	Update {
+		source: UpdateSource,
+		update: Observation,
+	},
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateSource {
+	Live,
+	Replayed,
+}
+
+pub enum Observation {
+	RequestText(String),
 	Message(String),
-	ToolReported {
+	Tool {
 		id: ToolCallId,
 		name: Option<String>,
 		status: Option<ToolCallStatus>,
 	},
+	ContextUsage {
+		used: u64,
+		size: u64,
+	},
+}
+
+pub enum Request {
+	/// Continue a previous session only after reconciling any uncertain prompt.
+	Prompt {
+		session: Option<SessionId>,
+		text: String,
+		model: Option<SessionConfigValueId>,
+	},
+	/// Replay an existing session without sending a prompt.
+	RecoverHistory { session: SessionId },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+	Prompt(StopReason),
+	HistoryReplayed,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TurnError {
 	#[error("the ACP agent selected unsupported protocol version {0}")]
 	UnsupportedVersion(ProtocolVersion),
+	#[error("the ACP agent cannot restore this session")]
+	RestorationUnsupported,
+	#[error("the ACP agent cannot replay this session's history")]
+	HistoryUnsupported,
+	#[error("the ACP session does not offer the requested model")]
+	ModelUnavailable,
+	#[error("the ACP agent did not confirm the requested model")]
+	ModelUnconfirmed,
+	#[error("the person must sign in to the ACP agent")]
+	AuthenticationRequired,
+	#[error("the ACP operation was cancelled before sending a prompt")]
+	CancelledBeforePrompt,
 	#[error("the ACP agent disconnected before confirming the outcome")]
 	Disconnected,
 	#[error("the ACP turn reached its deadline before confirming the outcome")]
@@ -52,23 +119,28 @@ impl From<agent_client_protocol::Error> for TurnError {
 	fn from(error: agent_client_protocol::Error) -> Self {
 		if is_connection_terminated(&error) || is_incoming_transport_closed(&error) {
 			Self::Disconnected
+		} else if error.code == ErrorCode::AUTH_REQUIRED {
+			Self::AuthenticationRequired
 		} else {
 			Self::Protocol(error.code)
 		}
 	}
 }
 
-/// Sends one text prompt in a fresh session. The returned stop reason describes
-/// the ACP turn. The caller determines whether the requested work was delivered.
-/// This adapter grants no client file, terminal, MCP, or tool permissions.
-pub async fn prompt(
+/// Exchanges one prompt or restores its history over a fresh connection.
+/// The caller determines whether the requested work was delivered.
+pub async fn exchange(
 	agent_stdin: impl AsyncWrite + Send + Unpin + 'static,
 	agent_stdout: impl AsyncRead + Send + Unpin + 'static,
 	cwd: PathBuf,
-	text: String,
+	request: Request,
 	timeout: Duration,
+	cancel: CancellationToken,
 	observe: impl Fn(TurnEvent) + Send + Sync + 'static,
-) -> Result<StopReason, TurnError> {
+) -> Result<Outcome, TurnError> {
+	if cancel.is_cancelled() {
+		return Err(TurnError::CancelledBeforePrompt);
+	}
 	let incoming = FramedRead::new(
 		agent_stdout,
 		LinesCodec::new_with_max_length(MAX_INCOMING_FRAME_BYTES),
@@ -80,7 +152,9 @@ pub async fn prompt(
 	);
 	let session = Arc::new(OnceLock::new());
 	let observe = Arc::new(observe);
+	let replay = Arc::new(AtomicBool::new(false));
 	let update_session = Arc::clone(&session);
+	let update_replay = Arc::clone(&replay);
 	let permission_session = Arc::clone(&session);
 	let observe_update = Arc::clone(&observe);
 
@@ -88,10 +162,15 @@ pub async fn prompt(
 		.v1()
 		.on_receive_notification(
 			async move |notification: SessionNotification, _| {
+				let source = if update_replay.load(Ordering::Relaxed) {
+					UpdateSource::Replayed
+				} else {
+					UpdateSource::Live
+				};
 				if update_session.get() == Some(&notification.session_id)
-					&& let Some(event) = reported_event(notification.update)
+					&& let Some(update) = observation(notification.update, source)
 				{
-					observe_update(event);
+					observe_update(TurnEvent::Update { source, update });
 				}
 				Ok(())
 			},
@@ -117,32 +196,45 @@ pub async fn prompt(
 			on_receive_request!(),
 		)
 		.connect_with(Lines::new(outgoing, incoming), async move |connection| {
-			let client_info =
-				Implementation::new("aidash", env!("CARGO_PKG_VERSION")).title("Aidash");
-			let initialized = connection
-				.send_request(InitializeRequest::new(ProtocolVersion::V1).client_info(client_info))
-				.block_task()
-				.await?;
-			if initialized.protocol_version != ProtocolVersion::V1 {
-				return Ok(Err(TurnError::UnsupportedVersion(
-					initialized.protocol_version,
-				)));
+			let setup = setup(
+				&connection,
+				cwd,
+				request,
+				&session,
+				&replay,
+				observe.as_ref(),
+			);
+			let prepared = tokio::select! {
+				biased;
+				_ = cancel.cancelled() => return Ok(Err(TurnError::CancelledBeforePrompt)),
+				result = setup => result,
+			};
+			let (id, text) = match prepared {
+				Ok(Some(prompt)) => prompt,
+				Ok(None) => return Ok(Ok(Outcome::HistoryReplayed)),
+				Err(error) => return Ok(Err(error)),
+			};
+			if cancel.is_cancelled() {
+				return Ok(Err(TurnError::CancelledBeforePrompt));
 			}
-			let opened = connection
-				.send_request(NewSessionRequest::new(cwd))
-				.block_task()
-				.await?;
-			let session_id = opened.session_id;
-			session.get_or_init(|| session_id.clone());
-			observe(TurnEvent::SessionStarted(session_id.clone()));
 			let response = connection
 				.send_request(PromptRequest::new(
-					session_id,
+					id.clone(),
 					vec![ContentBlock::Text(TextContent::new(text))],
 				))
-				.block_task()
-				.await?;
-			Ok(Ok(response.stop_reason))
+				.block_task();
+			tokio::pin!(response);
+			observe(TurnEvent::PromptQueued);
+			let response = tokio::select! {
+				biased;
+				response = &mut response => response?,
+				_ = cancel.cancelled() => {
+					connection.send_notification(CancelNotification::new(id))?;
+					observe(TurnEvent::CancellationRequested);
+					response.await?
+				},
+			};
+			Ok(Ok(Outcome::Prompt(response.stop_reason)))
 		});
 
 	tokio::time::timeout(timeout, turn)
@@ -151,21 +243,181 @@ pub async fn prompt(
 		.map_err(TurnError::from)?
 }
 
-fn reported_event(update: SessionUpdate) -> Option<TurnEvent> {
+async fn setup(
+	connection: &ConnectionTo<Agent>,
+	cwd: PathBuf,
+	request: Request,
+	session: &OnceLock<SessionId>,
+	replay: &AtomicBool,
+	observe: &(impl Fn(TurnEvent) + Sync),
+) -> Result<Option<(SessionId, String)>, TurnError> {
+	let client_info = Implementation::new("aidash", env!("CARGO_PKG_VERSION")).title("Aidash");
+	let initialized = connection
+		.send_request(InitializeRequest::new(ProtocolVersion::V1).client_info(client_info))
+		.block_task()
+		.await?;
+	if initialized.protocol_version != ProtocolVersion::V1 {
+		return Err(TurnError::UnsupportedVersion(initialized.protocol_version));
+	}
+	observe(TurnEvent::Initialized {
+		name: initialized
+			.agent_info
+			.as_ref()
+			.map(|agent| agent.name.clone()),
+		version: initialized.agent_info.map(|agent| agent.version),
+	});
+	let (existing, prompt) = match request {
+		Request::Prompt {
+			session,
+			text,
+			model,
+		} => (session, Some((text, model))),
+		Request::RecoverHistory { session } => (Some(session), None),
+	};
+	let (id, options) = if let Some(id) = existing {
+		session.get_or_init(|| id.clone());
+		let options = restore(
+			connection,
+			&initialized.agent_capabilities,
+			id.clone(),
+			cwd,
+			prompt.is_none(),
+			replay,
+		)
+		.await?;
+		observe(TurnEvent::SessionRestored(id.clone()));
+		(id, options)
+	} else {
+		let opened = connection
+			.send_request(NewSessionRequest::new(cwd))
+			.block_task()
+			.await?;
+		let id = opened.session_id;
+		session.get_or_init(|| id.clone());
+		observe(TurnEvent::SessionStarted(id.clone()));
+		(id, opened.config_options.unwrap_or_default())
+	};
+	let Some((text, model)) = prompt else {
+		return Ok(None);
+	};
+	if let Some(model) = choose_model(connection, &id, &options, model).await? {
+		observe(TurnEvent::ModelReported(model));
+	}
+	Ok(Some((id, text)))
+}
+
+async fn restore(
+	connection: &ConnectionTo<Agent>,
+	capabilities: &AgentCapabilities,
+	id: SessionId,
+	cwd: PathBuf,
+	history_only: bool,
+	replay: &AtomicBool,
+) -> Result<Vec<SessionConfigOption>, TurnError> {
+	if !history_only && capabilities.session_capabilities.resume.is_some() {
+		let response = connection
+			.send_request(ResumeSessionRequest::new(id, cwd))
+			.block_task()
+			.await?;
+		return Ok(response.config_options.unwrap_or_default());
+	}
+	if !capabilities.load_session {
+		return Err(if history_only {
+			TurnError::HistoryUnsupported
+		} else {
+			TurnError::RestorationUnsupported
+		});
+	}
+	replay.store(true, Ordering::Relaxed);
+	let response = connection
+		.send_request(LoadSessionRequest::new(id, cwd))
+		.block_task()
+		.await?;
+	replay.store(false, Ordering::Relaxed);
+	Ok(response.config_options.unwrap_or_default())
+}
+
+fn model_selector(
+	options: &[SessionConfigOption],
+) -> Option<(&SessionConfigId, &SessionConfigSelect)> {
+	options.iter().find_map(|option| {
+		let is_model = option.category == Some(SessionConfigOptionCategory::Model)
+			|| option.category.is_none() && option.id.0.as_ref() == "model";
+		match &option.kind {
+			SessionConfigKind::Select(select) if is_model => Some((&option.id, select)),
+			_ => None,
+		}
+	})
+}
+
+async fn choose_model(
+	connection: &ConnectionTo<Agent>,
+	id: &SessionId,
+	options: &[SessionConfigOption],
+	wanted: Option<SessionConfigValueId>,
+) -> Result<Option<SessionConfigValueId>, TurnError> {
+	let selector = model_selector(options);
+	let Some(wanted) = wanted else {
+		return Ok(selector.map(|(_, select)| select.current_value.clone()));
+	};
+	let (config_id, select) = selector.ok_or(TurnError::ModelUnavailable)?;
+	if select.current_value == wanted {
+		return Ok(Some(wanted));
+	}
+	let available = match &select.options {
+		SessionConfigSelectOptions::Ungrouped(options) => {
+			options.iter().any(|option| option.value == wanted)
+		}
+		SessionConfigSelectOptions::Grouped(groups) => groups
+			.iter()
+			.flat_map(|group| &group.options)
+			.any(|option| option.value == wanted),
+		_ => false,
+	};
+	if !available {
+		return Err(TurnError::ModelUnavailable);
+	}
+	let response = connection
+		.send_request(SetSessionConfigOptionRequest::new(
+			id.clone(),
+			config_id.clone(),
+			wanted.clone(),
+		))
+		.block_task()
+		.await?;
+	if !model_selector(&response.config_options)
+		.is_some_and(|(_, select)| select.current_value == wanted)
+	{
+		return Err(TurnError::ModelUnconfirmed);
+	}
+	Ok(Some(wanted))
+}
+
+fn observation(update: SessionUpdate, source: UpdateSource) -> Option<Observation> {
 	match update {
+		SessionUpdate::UserMessageChunk(chunk) if source == UpdateSource::Replayed => {
+			match chunk.content {
+				ContentBlock::Text(content) => Some(Observation::RequestText(content.text)),
+				_ => None,
+			}
+		}
 		SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
-			ContentBlock::Text(content) => Some(TurnEvent::Message(content.text)),
+			ContentBlock::Text(content) => Some(Observation::Message(content.text)),
 			_ => None,
 		},
-		SessionUpdate::ToolCall(call) => Some(TurnEvent::ToolReported {
+		SessionUpdate::ToolCall(call) => Some(Observation::Tool {
 			id: call.tool_call_id,
 			name: call.name,
 			status: Some(call.status),
 		}),
-		SessionUpdate::ToolCallUpdate(update) => Some(TurnEvent::ToolReported {
+		SessionUpdate::ToolCallUpdate(update) => Some(Observation::Tool {
 			id: update.tool_call_id,
 			name: update.fields.name,
 			status: update.fields.status,
+		}),
+		SessionUpdate::UsageUpdate(usage) => Some(Observation::ContextUsage {
+			used: usage.used,
+			size: usage.size,
 		}),
 		_ => None,
 	}
