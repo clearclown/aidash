@@ -1082,13 +1082,14 @@ pub async fn bootstrap_unassigned(
 	app: &TestApplication,
 	endpoint: &str,
 	semantic: bool,
+	files: bool,
 ) -> (Value, String, Uuid) {
 	let (policy, token) = bootstrap_environment(
 		f,
 		app,
 		endpoint,
 		semantic,
-		false,
+		files,
 		false,
 		policy(f.config.deployment.as_str()),
 	)

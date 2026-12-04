@@ -375,7 +375,7 @@ async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resum
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token, task) =
-		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false).await;
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let approval = |enabled: bool, revision: i64| json!({"node":node,"entry":{"id":"model","version":"1.0.0"},"enabled":enabled,"expected_revision":revision});
 	let set = async |body: Value| {
@@ -776,7 +776,7 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token, first) =
-		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false).await;
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let research = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
 	// A second Agent with its own Binding, so withdrawing `research` leaves it untouched.

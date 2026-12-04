@@ -20,6 +20,42 @@ use tokio::sync::mpsc;
 
 use uuid::Uuid;
 
+// Open a Node conversation and claim its Root Task with the selected media model.
+async fn media_run(
+	f: &Federation,
+	app: &common::TestApplication,
+	token: &str,
+	title: &str,
+	request: &str,
+	version: &str,
+) -> aidash_server::domain::Run {
+	let (status, opened) = common::post(
+		app,
+		token,
+		"/api/threads",
+		json!({"title":title,"request":request,"target_kind":"node",
+			"target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	let task: Uuid = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
+	let (status, claimed) = common::post(
+		app,
+		token,
+		&format!("/api/tasks/{task}/claim"),
+		json!({"revision":opened["task"]["revision"],"agent":{"id":"research","version":version}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{claimed}");
+	f.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task)
+		.expect("the media task has a Run")
+}
+
 const PNG: &[u8] = include_bytes!("support/media/pixel.png");
 const JPEG: &[u8] = include_bytes!("support/media/pixel.jpg");
 
@@ -486,18 +522,17 @@ async fn verify_separate_format_routes(
 	let (status, body) = common::post(app, member, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.3"},"expected_revision":0,"enabled":true}))
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (status, created) = common::post(app, member, "/api/threads", json!({"title":"Separate media routes", "request":"Inspect both images", "target":{"id":"research","version":"1.0.3"},"target_kind":"agent"}))
+	let run = media_run(
+		f,
+		app,
+		member,
+		"Separate media routes",
+		"Inspect both images",
+		"1.0.3",
+	)
 	.await;
-	assert_eq!(status, 200, "{created}");
-	let thread = created["id"].as_str().unwrap();
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id.to_string() == thread)
-		.unwrap();
+	let thread = run.thread_id.to_string();
+	let thread = thread.as_str();
 	let images = [
 		("first.png", "image/png", PNG, "fixture/png"),
 		("second.jpg", "image/jpeg", JPEG, "fixture/jpeg"),
@@ -656,9 +691,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.4"},"expected_revision":0,"enabled":true,"carry_over":false}))
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Media input","request":"Inspect media","target":{"id":"research","version":"1.0.1"},"target_kind":"agent"})).await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = media_run(&f, &app, &token, "Media input", "Inspect media", "1.0.1").await;
 	let thread = run.thread_id.to_string();
 	let (status, details) = request(
 		&app,
@@ -850,18 +883,9 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 		"COMPLETED"
 	);
 	let member = token.clone();
-	let (status, created) = common::post(&app, &member, "/api/threads", json!({"title":"Subject media", "request":"Inspect image", "target":{"id":"research","version":"1.0.1"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let member_thread = created["id"].as_str().unwrap();
-	let member_run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id.to_string() == member_thread)
-		.unwrap();
+	let member_run = media_run(&f, &app, &member, "Subject media", "Inspect image", "1.0.1").await;
+	let member_thread = member_run.thread_id.to_string();
+	let member_thread = member_thread.as_str();
 	let mut image_ids = Vec::new();
 	let mut expected_urls = Vec::new();
 	for index in 0..10_u8 {
@@ -1037,17 +1061,17 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	))
 	.await;
 	// A route which only accepts WAV gets one immutable cached rendition of an MP3.
-	let (status, created) = common::post(&app, &member, "/api/threads", json!({"title":"Audio rendition", "request":"Inspect audio", "target":{"id":"research","version":"1.0.1"},"target_kind":"agent"})).await;
-	assert_eq!(status, 200, "{created}");
-	let thread = created["id"].as_str().unwrap();
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id.to_string() == thread)
-		.unwrap();
+	let run = media_run(
+		&f,
+		&app,
+		&member,
+		"Audio rendition",
+		"Inspect audio",
+		"1.0.1",
+	)
+	.await;
+	let thread = run.thread_id.to_string();
+	let thread = thread.as_str();
 	let source = include_bytes!("support/media/short.mp3");
 	let attachment = upload(&app, &member, thread, "sample.mp3", "audio/mpeg", source).await;
 	let attachment_id: Uuid = attachment["id"].as_str().unwrap().parse().unwrap();
@@ -1307,16 +1331,15 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 	assert_eq!(status, 200, "{body}");
 	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
 	assert_eq!(status, 200, "{body}");
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Thread image", "request":"Inspect the image", "target":{"id":"research","version":"1.0.1"}, "target_kind":"agent"})).await;
-	assert_eq!(status, 200, "{created}");
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id.to_string() == created["id"].as_str().unwrap())
-		.unwrap();
+	let run = media_run(
+		&f,
+		&app,
+		&token,
+		"Thread image",
+		"Inspect the image",
+		"1.0.1",
+	)
+	.await;
 	let thread = run.thread_id.to_string();
 	let (status, area) = common::get(
 		&app,
@@ -1555,9 +1578,9 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 		"{}",
 		requests[10]
 	);
-	let (status, text_conversation) = common::post(&app, &token, "/api/threads", json!({"title":"Text only", "request":"Inspect", "target":{"id":"research","version":"1.0.0"}, "target_kind":"agent"})).await;
-	assert_eq!(status, 200, "{text_conversation}");
-	let text_thread = text_conversation["id"].as_str().unwrap();
+	let text_run = media_run(&f, &app, &token, "Text only", "Inspect", "1.0.0").await;
+	let text_thread = text_run.thread_id.to_string();
+	let text_task = text_run.task_id;
 	let text_image = upload(
 		&app,
 		&token,
@@ -1587,7 +1610,7 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 		&app,
 		&token,
 		&format!("/api/threads/{text_thread}/tasks"),
-		json!({"title":"Image reader", "description":"Inspect"}),
+		json!({"title":"Image reader","description":"Inspect","parent_id":text_task}),
 	)
 	.await;
 	assert_eq!(status, 200, "{next_task}");
@@ -1849,10 +1872,13 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	// The messages are posted before the Thread has a Root Task: once it has
 	// one, a composer message is delivered to it as input (#1251), and the Run
 	// would then have read Alice's note too.
-	let (status, created) =
-		common::post(&app, &token, "/api/threads", json!({"title":"Report"})).await;
-	assert_eq!(status, 200, "{created}");
-	let thread = created["id"].as_str().unwrap().to_owned();
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let created = f
+		.store
+		.create_thread(&scope, "alice", "Report")
+		.await
+		.unwrap();
+	let thread = created.id.to_string();
 	// The Run reads Bob's message, because its outputs stay hidden from a reader
 	// who may not read what it read. Alice's own message stays out of that.
 	let attachment = upload(&app, bob, &thread, "selected.png", "image/png", PNG).await;
@@ -1867,18 +1893,22 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (status, task) = common::post(
-		&app,
-		&token,
-		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Report", "description":"Report with a file"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{task}");
+	let task = f
+		.store
+		.create_task(
+			&scope,
+			created.id,
+			&serde_json::from_value(json!({"title":"Report","description":"Report with a file"}))
+				.unwrap(),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
 	let (status, body) = common::post(
 		&app,
 		&token,
-		&format!("/api/tasks/{}/delegate", task["id"].as_str().unwrap()),
+		&format!("/api/tasks/{}/delegate", task.id),
 		json!({"node_id":f.config.deployment, "agent":{"id":"research", "version":"1.0.0"}}),
 	)
 	.await;
@@ -2186,9 +2216,17 @@ async fn live_openrouter_thread_attachment(
 	assert_eq!(status, 200, "{body}");
 	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
 	assert_eq!(status, 200, "{body}");
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Live attachment", "request":"Inspect the attached media using thread_read representation model_input", "target":{"id":"research","version":"1.0.1"}, "target_kind":"agent"})).await;
-	assert_eq!(status, 200, "{created}");
-	let thread = created["id"].as_str().unwrap();
+	let run = media_run(
+		&f,
+		&app,
+		&token,
+		"Live attachment",
+		"Inspect the attached media using thread_read representation model_input",
+		"1.0.1",
+	)
+	.await;
+	let thread = run.thread_id.to_string();
+	let thread = thread.as_str();
 	let bytes = if mime.starts_with("image/") {
 		PNG.to_vec()
 	} else {
@@ -2337,17 +2375,8 @@ async fn a_posted_image_is_found_by_its_description_and_queried_only_after_selec
 	assert_eq!(status, 200, "{body}");
 	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
 	assert_eq!(status, 200, "{body}");
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Street", "request":"Find the photo", "target":{"id":"research","version":"1.0.1"}, "target_kind":"agent"})).await;
-	assert_eq!(status, 200, "{created}");
-	let thread = created["id"].as_str().unwrap().to_owned();
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id.to_string() == thread)
-		.unwrap();
+	let run = media_run(&f, &app, &token, "Street", "Find the photo", "1.0.1").await;
+	let thread = run.thread_id.to_string();
 	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":format!("{}/v1", server.url),"model":"fixture","model_version":"1","dimensions":3,"inputs":["text","image"]},
 		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":64,"max_results":10,"max_result_tokens":4096,"max_input_bytes":8192});

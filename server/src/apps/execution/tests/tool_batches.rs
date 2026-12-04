@@ -286,7 +286,8 @@ impl Batching {
 		f.store.capabilities = Runtime::new(profile).unwrap();
 		f.store.tool_slots = ToolSlots::new(slots);
 		let app = common::application(f.clone()).await;
-		let (mut policy, token, task) = common::bootstrap_with_area(&f, &app, &endpoint).await;
+		let (mut policy, token, task) =
+			common::bootstrap_unassigned(&f, &app, &endpoint, false, true).await;
 		let mut agent = f
 			.registry
 			.get(
@@ -349,23 +350,7 @@ impl Batching {
 	}
 	/// A task in a fresh Thread, so earlier Runs never grow its context.
 	async fn new_task(&self) -> Uuid {
-		let (status, thread) = common::post(
-			&self.app,
-			&self.token,
-			"/api/threads",
-			json!({"title":"Batch"}),
-		)
-		.await;
-		assert_eq!(status, 200, "{thread}");
-		let (status, task) = common::post(
-			&self.app,
-			&self.token,
-			&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-			json!({"title":"Batch","description":"Read files in one response"}),
-		)
-		.await;
-		assert_eq!(status, 200, "{task}");
-		serde_json::from_value(task["id"].clone()).unwrap()
+		task_in_new_thread(self, "Batch", "Read files in one response").await
 	}
 	/// Attach text files to a new research version as a Reference set (#719),
 	/// the file source a Run reads without an Execution Pod since the Working
@@ -1375,24 +1360,31 @@ async fn offloaded_result_enqueues_while_the_next_worker_step_runs(
 
 /// Create a task in a fresh Thread and return its id.
 async fn task_in_new_thread(b: &Batching, title: &str, description: &str) -> Uuid {
-	let (status, thread) =
-		common::post(&b.app, &b.token, "/api/threads", json!({"title":"Memory"})).await;
-	assert_eq!(status, 200, "{thread}");
-	task_in_thread(
-		b,
-		serde_json::from_value(thread["id"].clone()).unwrap(),
-		title,
-		description,
+	let (status, opened) = common::post(
+		&b.app,
+		&b.token,
+		"/api/threads",
+		json!({"title":title,"request":description,"target_kind":"node",
+			"target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
-	.await
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	serde_json::from_value(opened["task"]["id"].clone()).unwrap()
 }
 
 async fn task_in_thread(b: &Batching, thread: Uuid, title: &str, description: &str) -> Uuid {
+	let snapshot = b.f.store.snapshot(&TEST_FIXTURE, thread).await.unwrap();
+	let root = snapshot
+		.tasks
+		.iter()
+		.find(|task| task.parent_id.is_none())
+		.expect("the Node conversation has a Root Task");
+
 	let (status, task) = common::post(
 		&b.app,
 		&b.token,
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":title,"description":description}),
+		json!({"title":title,"description":description,"parent_id":root.id}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");

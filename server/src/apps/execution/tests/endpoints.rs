@@ -1,6 +1,18 @@
-use crate::endpoint::{EndpointFixture, assert_json, endpoint, thread};
+use crate::endpoint::{EndpointFixture, assert_json, endpoint};
+use aidash_application::tenancy::TenancyScope;
 use rstest::rstest;
 use serde_json::{Value, json};
+
+async fn event_thread(app: &EndpointFixture, title: &str) -> String {
+	let scope = TenancyScope::tenant("acme").unwrap();
+	app.runtime
+		.store
+		.create_thread(&scope, "alice", title)
+		.await
+		.unwrap()
+		.id
+		.to_string()
+}
 
 #[rstest]
 #[tokio::test]
@@ -22,9 +34,8 @@ async fn event_queries_honor_thread_and_cursor_parameters(#[future] endpoint: En
 	// Arrange
 	let app = endpoint.await;
 	let (member, _) = crate::endpoint::tenant_member(&app).await;
-	let selected = thread(&member, "Selected").await;
-	let id = selected["id"].as_str().unwrap();
-	thread(&member, "Excluded").await;
+	let id = event_thread(&app, "Selected").await;
+	event_thread(&app, "Excluded").await;
 	assert_json(
 		member
 			.patch(
@@ -86,9 +97,8 @@ async fn event_stream_flushes_live_changes_and_resumes_from_last_event_id(
 			},
 		)));
 	let (member, token) = crate::endpoint::tenant_member(&app).await;
-	let selected = thread(&member, "Stream selection").await;
-	let id = selected["id"].as_str().unwrap();
-	thread(&member, "Excluded from stream").await;
+	let id = event_thread(&app, "Stream selection").await;
+	event_thread(&app, "Excluded from stream").await;
 	let client = http_client.clone();
 	let url = format!("{}/api/events/stream?thread_id={id}", app.server.url);
 	// Act
@@ -99,7 +109,7 @@ async fn event_stream_flushes_live_changes_and_resumes_from_last_event_id(
 	assert!(!response.headers().contains_key("content-length"));
 	let first = next_frame(&mut response).await;
 	assert!(first.contains("thread.created"), "{first}");
-	assert!(first.contains(id), "{first}");
+	assert!(first.contains(&id), "{first}");
 	assert!(!first.contains("Excluded from stream"));
 	let cursor = first
 		.lines()
@@ -141,9 +151,8 @@ async fn deployment_administrators_and_other_tenants_read_no_events_or_event_str
 ) {
 	// Arrange: a Tenant Subject has a Thread with events.
 	let app = endpoint.await;
-	let (member, _) = crate::endpoint::tenant_member(&app).await;
-	let selected = thread(&member, "Private to the Tenant").await;
-	let id = selected["id"].as_str().unwrap();
+	crate::endpoint::tenant_token(&app.runtime.store, "acme").await;
+	let id = event_thread(&app, "Private to the Tenant").await;
 	let other = crate::endpoint::tenant_token(&app.runtime.store, "globex").await;
 	let administrator = &app.runtime.config.api_token;
 	let stream = format!("{}/api/events/stream?thread_id={id}", app.server.url);
@@ -155,7 +164,7 @@ async fn deployment_administrators_and_other_tenants_read_no_events_or_event_str
 	] {
 		let response = app.deployment_administrator.get(&path).await.unwrap();
 		assert_eq!(response.status_code(), 403, "{path}");
-		assert!(!response.text().contains(id), "{path}");
+		assert!(!response.text().contains(&id), "{path}");
 	}
 	// It is refused on the event stream, fresh and when resuming from a cursor.
 	for cursor in [None, Some("0"), Some("1")] {
@@ -165,7 +174,7 @@ async fn deployment_administrators_and_other_tenants_read_no_events_or_event_str
 		}
 		let response = request.send().await.unwrap();
 		assert_eq!(response.status(), 403, "{cursor:?}");
-		assert!(!response.text().await.unwrap().contains(id), "{cursor:?}");
+		assert!(!response.text().await.unwrap().contains(&id), "{cursor:?}");
 	}
 	// Without a Thread filter the stream is still Tenant content: refused.
 	let unfiltered = http_client
@@ -175,7 +184,7 @@ async fn deployment_administrators_and_other_tenants_read_no_events_or_event_str
 		.await
 		.unwrap();
 	assert_eq!(unfiltered.status(), 403, "unfiltered event stream");
-	assert!(!unfiltered.text().await.unwrap().contains(id));
+	assert!(!unfiltered.text().await.unwrap().contains(&id));
 	// Another Tenant's Subject sees none of this Tenant's events.
 	let response = http_client
 		.get(format!(
@@ -195,7 +204,7 @@ async fn deployment_administrators_and_other_tenants_read_no_events_or_event_str
 			json!({"cursor": 0, "partial": false, "events": [], "unconfirmed": []})
 		);
 	}
-	assert!(!body.contains(id), "{body}");
+	assert!(!body.contains(&id), "{body}");
 	// The authorized Tenant Subject still reads them.
 	let events = assert_json(
 		member

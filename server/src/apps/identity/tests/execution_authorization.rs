@@ -5290,7 +5290,8 @@ async fn an_agent_version_restriction_admits_only_the_named_run_starter(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, alice, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (mut policy, alice, task_id) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let deployment_administrator = f.config.api_token.clone();
 	policy["subjects"]["bob"] = json!({"kind":"user"});
 	assert_eq!(
@@ -5337,17 +5338,17 @@ async fn an_agent_version_restriction_admits_only_the_named_run_starter(
 	// authority (#484).
 	let credential = common::issued_credential(&f.store, "acme", "bob").await;
 	let bob = credential["token"].as_str().unwrap();
-	let (status, thread) = request(&app, bob, "POST", "/api/threads", json!({"title":"Bob"})).await;
-	assert_eq!(status, 200, "{thread}");
-	let (status, task) = request(
+	let (status, thread) = request(
 		&app,
 		bob,
 		"POST",
-		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-		json!({"title":"Denied","description":"Not named"}),
+		"/api/threads",
+		json!({"title":"Bob","request":"Not named",
+			"target_kind":"node","target":{"id":node,"version":"1"}}),
 	)
 	.await;
-	assert_eq!(status, 200, "{task}");
+	assert_eq!(status, 200, "{thread}");
+	let task = &thread["task"];
 	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap().len();
 	let (status, refused) = request(
 		&app,
@@ -5375,7 +5376,8 @@ async fn a_dependency_restriction_follows_the_using_agent_not_the_person(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, alice, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, alice, task_id) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let agent_subject = aidash_domain::qualified_agent(
 		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
@@ -5385,19 +5387,17 @@ async fn a_dependency_restriction_follows_the_using_agent_not_the_person(
 	let model = json!({"id":"model","version":"1.0.0"});
 	let claim = json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}});
 	let new_task = async |title: &str| -> Uuid {
-		let (status, thread) =
-			request(&app, &alice, "POST", "/api/threads", json!({"title":title})).await;
-		assert_eq!(status, 200, "{thread}");
-		let (status, task) = request(
+		let (status, thread) = request(
 			&app,
 			&alice,
 			"POST",
-			&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-			json!({"title":title,"description":title}),
+			"/api/threads",
+			json!({"title":title,"request":title,
+				"target_kind":"node","target":{"id":node,"version":"1"}}),
 		)
 		.await;
-		assert_eq!(status, 200, "{task}");
-		Uuid::parse_str(task["id"].as_str().unwrap()).unwrap()
+		assert_eq!(status, 200, "{thread}");
+		serde_json::from_value(thread["task"]["id"].clone()).unwrap()
 	};
 
 	// The model is restricted to the agent, so Alice's Run may still use it.
