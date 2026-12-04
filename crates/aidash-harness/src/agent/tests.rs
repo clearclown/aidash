@@ -7718,33 +7718,39 @@ fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fix
 }
 
 #[rstest]
+#[case::explicit_handoff("work_handoff", json!({"instruction":"prepare the report"}))]
+#[case::approved_goal("goal_propose", json!({"goal":"prepare the report"}))]
 #[tokio::test]
-async fn handoff_waits_for_its_entry_point_without_inference(mut fixture: Fixture) {
+async fn handoff_waits_for_its_entry_point_without_inference(
+	mut fixture: Fixture,
+	#[case] operation: &str,
+	#[case] arguments: Value,
+) {
 	let child = Uuid::new_v4();
-	let handoff = Scripted::new(
-		ToolSpec {
-			name: "work_handoff".into(),
-			description: "Hand work to the Entry Point".into(),
-			parameters: json!({"type":"object"}),
-		},
-		"work_handoff",
-	);
+	let handoff = Scripted::core_descriptor(operation);
 	*handoff.outputs.lock().unwrap() = [json!({"task_id":child,"wait_seconds":3600})].into();
-	Arc::get_mut(&mut fixture.backend.0)
-		.unwrap()
-		.custom
-		.insert("work_handoff".into(), handoff);
+	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	backend.custom.insert(operation.into(), handoff);
+	if operation == "goal_propose" {
+		backend.scoped = true;
+		backend.permit_tools = true;
+		backend
+			.tool_call_approvals
+			.get_mut()
+			.unwrap()
+			.push_back(ToolCallApproval::Approved { approval_id: None });
+	}
 	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
 	respond(
 		&mut fixture.run,
-		vec![call(
-			"handoff",
-			"work_handoff",
-			json!({"instruction":"prepare the report"}),
-		)],
+		vec![call("handoff", operation, arguments)],
 	);
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.recovery.handoff_task, Some(child));
+	assert_eq!(
+		fixture.backend.0.tool_call_requests.lock().unwrap().len(),
+		usize::from(operation == "goal_propose")
+	);
 	fixture
 		.backend
 		.0

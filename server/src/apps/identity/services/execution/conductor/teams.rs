@@ -1108,22 +1108,19 @@ pub(crate) async fn request_message(
 	let Some(message) = message else {
 		return Ok(None);
 	};
-	if !access.allowed(message.thread_id, "thread.read").await?
-		|| !access.message_visible(&message).await?
-	{
-		return Ok(None);
-	}
 	if message.thread_id != card {
-		let parent: Option<Uuid> = native::query_scalar(
+		let child: Option<Uuid> = native::query_scalar(
 			&Query::select()
-				.column(Alias::new("card_thread_id"))
+				.column(Alias::new("id"))
 				.from(Alias::new("threads"))
 				.and_where(Expr::col("id").eq(Expr::value(message.thread_id)))
+				.and_where(Expr::col("card_thread_id").eq(Expr::value(card)))
+				.and_where(Expr::col("deleted_at").is_null())
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_one(&mut **access.tx)
+		.scalar_optional(&mut **access.tx)
 		.await?;
-		if parent != Some(card) {
+		if child.is_none() {
 			return Ok(None);
 		}
 	}
@@ -1139,7 +1136,22 @@ pub(crate) async fn request_message(
 	)
 	.scalar_optional(&mut **access.tx)
 	.await?;
-	Ok(exists.map(|_| message))
+	if exists.is_none() {
+		return Ok(None);
+	}
+	// The inherited lease normally reaches only the Card. Check this request
+	// in its verified child Thread while retaining message and provenance checks.
+	let context = access.context.clone();
+	if message.thread_id != card {
+		access.context["subnode_read_threads"] = json!([message.thread_id]);
+	}
+	let visible: Result<bool> = async {
+		Ok(access.allowed(message.thread_id, "thread.read").await?
+			&& access.message_visible(&message).await?)
+	}
+	.await;
+	access.context = context;
+	Ok(visible?.then_some(message))
 }
 async fn admit_notice(
 	access: &mut Access,
