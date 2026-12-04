@@ -162,7 +162,15 @@ impl Executor<'_> {
 	) -> Result<(Judgment, EntityRef, Option<i64>)> {
 		let guard = self.environment.authority();
 		let store = self.environment.store();
-		let definition = match self.environment.goal_judge_model(run).await? {
+		// The Home grant pins the working model for remote inference, including
+		// the Goal judge. Only a local Run can use the Tenant's separate judge.
+		let remote = guard.is_some_and(|authority| authority.is_remote());
+		let judge = if remote {
+			None
+		} else {
+			self.environment.goal_judge_model(run).await?
+		};
+		let definition = match judge {
 			Some(definition) => definition,
 			None => {
 				self.environment
@@ -176,7 +184,8 @@ impl Executor<'_> {
 			version: definition.version,
 		};
 		let mut config = ModelConfig::from_stored(definition.config)?;
-		let output = config.output_token_limit().min(2048);
+		let model_output = config.output_token_limit();
+		let output = model_output.min(2048);
 		config.max_output_tokens = Some(output);
 		let transcript =
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
@@ -191,15 +200,20 @@ impl Executor<'_> {
 		let dispatch = Dispatch::new(Purpose::GoalJudge, &request)?;
 		let reservation = match guard {
 			Some(guard) => {
-				guard
-					.reserve_inference(
-						attempt,
+				// The Home verifies the full allowance of the pinned model.
+				// The judge request still uses its smaller output cap.
+				let (window, reserved_output) = if remote {
+					(config.context_window, model_output)
+				} else {
+					(
 						request
 							.estimated_total_tokens()
 							.saturating_sub(output as usize),
 						output,
-						&request,
 					)
+				};
+				guard
+					.reserve_inference(attempt, window, reserved_output, &request)
 					.await?
 			}
 			None => None,
