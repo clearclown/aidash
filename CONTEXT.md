@@ -773,6 +773,10 @@ _Avoid_: Context (unqualified), saved context, prompt history
 The versioned rule, fixed with a Run's Binding snapshot, that decides how an oversized Context Projection is reduced: first by Offloaded Results, then by the Summary Stage, and the Run pauses only when neither makes the request fit. No model decides what is kept.
 _Avoid_: Compaction settings, compactor config
 
+**Compaction Threshold**:
+The Request Estimate above which a Run reduces its Context Projection. The estimate includes reserved output, and the threshold can rise to fit required request content within the model's context window.
+_Avoid_: Model context window, provider token count
+
 **Summary Stage**:
 The pipeline step that folds older Context Journal events into the Execution Summary with the Agent's own model, once Offloaded Results are not enough. Goal, people's words and tool outcomes are copied from the Context Journal rather than written by the model; an item without support is dropped, and an item of the previous summary is never dropped.
 _Avoid_: Summarization fallback, auto-summary

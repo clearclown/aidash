@@ -2122,6 +2122,7 @@ impl<'a> Executor<'a> {
 					let minimum_request = budget
 						.request(&Context::default(), &fixed_context)
 						.estimated_total_tokens();
+					let tool_window = request_context_window(context_window, minimum_request);
 					// Large attachments or fixed prompts still need room for required input.
 					let window = if let Some((limit, message_reservation)) = long_context_limit {
 						let required = minimum_request
@@ -2129,19 +2130,23 @@ impl<'a> Executor<'a> {
 							.saturating_add(context::MIN_CONTEXT_RESERVE);
 						context_window.min(limit.max(required))
 					} else {
-						request_context_window(context_window, minimum_request)
+						tool_window
 					};
 					if force_read_compaction {
-						force_thread_read_compaction_window(window, minimum_request)
+						(
+							force_thread_read_compaction_window(window, minimum_request),
+							force_thread_read_compaction_window(tool_window, minimum_request),
+						)
 					} else {
-						window
+						(window, tool_window)
 					}
 				};
-				budget.window = fit_window(&budget);
+				let (compaction_window, tool_window) = fit_window(&budget);
+				budget.window = compaction_window;
 				// Run-fixed quotas derive from the conservative fit, so calibration
 				// never moves the Stable Prefix or the semantic budget (ADR 0017).
 				let mut conservative = budget.conservative();
-				conservative.window = fit_window(&conservative);
+				conservative.window = fit_window(&conservative).0;
 				// Keep room for history and JSON message escaping. The final fitting
 				// decision below measures the complete provider input, not this quota.
 				// Snapshot quotas are bytes, so this step's token headroom converts
@@ -2297,7 +2302,7 @@ impl<'a> Executor<'a> {
                 aidash_domain::projection::native::record_evidence(&mut context, &mut pinned, volatile_budget);
                 let fitting = aidash_application::context::Fitting { budget: &budget, pinned: &pinned, policy: &policy };
                 context::observation::normalize_history(&mut context.history);
-                match aidash_application::context::compact(&context, &fitting, current_step)
+                match aidash_application::context::compact(&context, &fitting, tool_window, current_step)
                     .map_err(at_stage("compaction"))
                     .map_err(|error| remote_budget(guard, error))? {
                     aidash_application::context::Compaction::Fits => {
@@ -2686,7 +2691,7 @@ connection: None,
 					response_epoch: response_epoch(run.revision, run.step),
 					cursor: 0,
 					included_input_seq: input_seq,
-					request_window: budget.window,
+					request_window: tool_window,
 					request_tokens,
 					finalizing: false,
 					abandoning: Vec::new(),
