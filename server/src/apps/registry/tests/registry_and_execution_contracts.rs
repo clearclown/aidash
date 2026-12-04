@@ -703,6 +703,16 @@ async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
 		.await
 		.unwrap()
 		.token;
+	// The request created the Thread's first message before these retries.
+	let before_retries = f
+		.store
+		.events(&TEST_FIXTURE, 0, Some(thread), 500)
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|event| event.sequence)
+		.max()
+		.unwrap_or_default();
 	let key = Uuid::new_v4();
 	let path = format!("/api/threads/{thread}/messages");
 	for actor in [&token, &bob] {
@@ -739,11 +749,11 @@ async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
 	);
 	assert_eq!(
 		f.store
-			.events(&TEST_FIXTURE, 0, Some(thread), 500)
+			.events(&TEST_FIXTURE, before_retries, Some(thread), 500)
 			.await
 			.unwrap()
 			.iter()
-			.filter(|e| e.kind == "message.created" && e.data["content"] == "once per actor")
+			.filter(|e| e.kind == "message.created")
 			.count(),
 		2
 	);
