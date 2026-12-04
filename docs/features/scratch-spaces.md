@@ -12,6 +12,12 @@ Files persist while the Execution Pod is idle or stopped. A Node administrator m
 
 If a plain HTTP proxy request already has a Host connection record when the gateway returns a proxy error, the record includes that error code. The `egress_client_closed` refusal tally counts clients that disconnect while waiting for a connection limit. Waits cancelled by gateway shutdown are excluded from that tally.
 
+## Shell commands
+
+Task Pods invoke Shell commands with `/bin/sh -c`. Use POSIX shell syntax, for example
+`mkdir -p skills/a/references skills/b/references`. Select an installed interpreter
+explicitly if your command needs its extensions.
+
 ## Network access
 
 Commands that use the scoped Egress proxy can reach permitted public destinations through HTTP on port 80 and HTTPS on port 443. The gateway checks the Run's scope and public DNS resolution. A cached scope can take up to five seconds to reflect a host change. A remote Run also follows the Home's host ceiling. In the kind rig, the Egress bridge forwards traffic to this gateway, where the same checks apply.

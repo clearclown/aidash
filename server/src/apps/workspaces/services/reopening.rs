@@ -115,10 +115,10 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.and_where(Expr::col("agent_id").eq(aidash_domain::tool::conductor::ID))
-			.and_where(Expr::col("agent_version").is_in([
-				aidash_domain::tool::conductor::VERSION,
-				aidash_domain::tool::conductor::PREVIOUS_VERSION,
-			]))
+			.and_where(
+				Expr::col("agent_version")
+					.is_in(aidash_domain::tool::conductor::SUPPORTED_VERSIONS),
+			)
 			.order_by(Alias::new("created_at"), Order::Desc)
 			.limit(1)
 			.to_string(PostgresQueryBuilder),

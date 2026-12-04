@@ -199,6 +199,17 @@ pub(crate) async fn place(
 		memory_bytes: settings.memory_bytes,
 		storage_bytes: settings.capacity_bytes,
 	};
+	if existing.is_none() && !budget.can_place(occupied(&[]), size) {
+		return Err(Error::Invalid(format!(
+			"Scratch Space cannot fit one Task Pod. Required: {} mCPU, {} bytes of memory, {} bytes of storage. Configured: {} mCPU, {} bytes of memory, {} bytes of storage. Ask a Scratch Space administrator to raise the limit.",
+			size.cpu_millis,
+			size.memory_bytes,
+			size.storage_bytes,
+			budget.cpu_millis,
+			budget.memory_bytes,
+			budget.storage_bytes,
+		)));
+	}
 	if let Some(p) = existing {
 		if matches!(p.state.as_str(), "lost" | "stopped") {
 			let mut required = size;

@@ -394,7 +394,7 @@ class TaskPodTests(TestCase):
         stint = str(uuid4())
         with archive_command(controller, 'absent', stint) as (command, _):
             spec = json.loads(calls[0][1])['spec']
-            self.assertTrue(spec['volumes'][0]['persistentVolumeClaim']['readOnly'])
+            self.assertFalse(spec['volumes'][0]['persistentVolumeClaim'].get('readOnly', False))
             self.assertEqual(
                 spec['volumes'][0]['persistentVolumeClaim']['claimName'],
                 controller.config['claim_name'],
@@ -405,6 +405,22 @@ class TaskPodTests(TestCase):
             self.assertEqual(json.loads(command[-2]), row)
             self.assertEqual(int(command[-1]), deadline)
         self.assertEqual(calls[-1][0][:3], ['delete', 'pod', 'layer-read-' + stint])
+
+    def test_uninitialized_checkpoint_is_empty_but_missing_existing_upper_is_an_error(self):
+        import tarfile
+        from layer_checkpoint import archive
+
+        (self.root / 'lost+found').mkdir()
+        (self.root / '.space-reserve').touch()
+        upper = self.root / 'upper'
+        data = io.BytesIO()
+        archive(upper, data, allow_uninitialized=True)
+        data.seek(0)
+        with tarfile.open(fileobj=data) as tar:
+            self.assertEqual(tar.getmembers(), [])
+        (self.root / 'work').mkdir()
+        with self.assertRaises(FileNotFoundError):
+            archive(upper, io.BytesIO(), allow_uninitialized=True)
 
     def test_delta_preserves_file_modes_links_and_extended_attributes(self):
         import os

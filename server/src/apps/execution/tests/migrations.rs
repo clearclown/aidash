@@ -990,14 +990,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0240_policy_probe")
+		.get_migration("execution", "0241_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0239_merge_topology_and_task_layers".to_owned()
+			"0240_completion_attachment_limits".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -1364,15 +1364,12 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 	let generated = after
 		.iter()
 		.find(|migration| {
-			migration.app_label == "workspaces" && migration.name == "0083_task_description_probe"
+			migration.app_label == "workspaces" && migration.name == "0084_task_description_probe"
 		})
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"workspaces".to_owned(),
-			"0082_nested_threads_state".to_owned()
-		)]
+		vec![("workspaces".to_owned(), "0083_task_outcome".to_owned())]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {

@@ -5081,6 +5081,31 @@ class ReviewRegressionTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'symlink'):
                 prepare_image_subpath(root / 'image-root')
 
+    def test_failed_first_init_requires_no_guard_only_before_execution(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController, ExecutionPodError
+
+        with tempfile.TemporaryDirectory() as directory:
+            controller = ExecutionPodController(
+                SimpleNamespace(root=Path(directory)), {}, admitted=True,
+            )
+            status = {
+                'phase': 'Failed',
+                'initContainerStatuses': [
+                    {'name': 'helpers', 'state': {'terminated': {'exitCode': 1}}},
+                    {'name': 'image-root', 'state': {'waiting': {}}},
+                ],
+                'containerStatuses': [{'name': 'execution', 'state': {'waiting': {}}}],
+            }
+            controller._get = Mock(return_value={'metadata': {'uid': 'first-pod'}, 'status': status})
+            controller._terminate_recorded_pod('space')
+            status['containerStatuses'][0]['lastState'] = {'terminated': {'exitCode': 1}}
+            with self.assertRaisesRegex(ExecutionPodError, 'No node guard binding'):
+                controller._terminate_recorded_pod('space')
+
     def test_old_terminated_guard_does_not_quarantine_new_pod(self):
         import json
         import tempfile

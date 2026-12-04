@@ -13,17 +13,29 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 	let guide_text = include_str!("conducting-guide.md");
-	let instructions = if version == VERSION {
+	let instructions = if matches!(
+		version,
+		VERSION | aidash_domain::tool::conductor::PLANNING_VERSION
+	) {
 		let (intro, choices) = guide_text
 			.split_once("## Choose the structure\n")
 			.expect("the Conducting guide has a selection section");
 		let (_, remainder) = choices
 			.split_once("## Write the Topology document\n")
 			.expect("the Conducting guide has a Topology format section");
-		format!(
-			"{intro}{}\n## Write the Topology document\n{remainder}",
-			include_str!("conducting-plan.txt"),
-		)
+		let plan = include_str!("conducting-plan.txt");
+		if version == VERSION {
+			let (format_intro, format_rest) = remainder
+				.split_once("## People, draft Agents and other Nodes")
+				.expect("the Conducting guide explains addressed questions");
+			format!(
+				"{intro}{plan}\n{}\n## Write the Topology document\n{format_intro}{}\n## People, draft Agents and other Nodes{format_rest}",
+				include_str!("conducting-handoffs.md"),
+				include_str!("conducting-thread-example.md"),
+			)
+		} else {
+			format!("{intro}{plan}\n## Write the Topology document\n{remainder}")
+		}
 	} else {
 		guide_text.to_owned()
 	};
@@ -58,6 +70,20 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 mod tests {
 	use super::*;
 	use aidash_domain::tool::conductor::PREVIOUS_VERSION;
+
+	#[test]
+	fn the_conducting_guide_thread_example_validates() {
+		let example = include_str!("conducting-thread-example.md")
+			.split_once("```json\n")
+			.unwrap()
+			.1
+			.split_once("\n```")
+			.unwrap()
+			.0;
+		let doc = aidash_domain::topology::parse(example, &aidash_domain::topology::STAGE_ONE)
+			.expect("the documented chain must match its expanded threads");
+		assert_eq!(doc.threads[0].id, "draft-review");
+	}
 
 	#[test]
 	fn revised_conductor_replaces_selection_section_and_pins_the_matching_guide() {

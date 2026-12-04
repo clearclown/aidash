@@ -25,6 +25,7 @@ const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
 enum Publication {
 	Append { publisher: Option<Uuid> },
 	Existing(Uuid),
+	Team(Uuid),
 }
 
 impl RunInput {
@@ -192,10 +193,21 @@ impl RunInput {
 			tx.execute(&sql, convert_values(values)).await?;
 		}
 		let (_, used) = Self::with_budget(tx, run_id, limit).await?;
-		if used.saturating_add(input_size(sender, content)) > limit {
-			return Err(Error::Invalid(
-				"run messages exceed the selected model's input limit".into(),
-			));
+		let reference_only = used.saturating_add(input_size(sender, content)) > limit;
+		if reference_only {
+			match publication {
+				Publication::Team(message) if reference_size(sender, message) <= limit => (),
+				Publication::Team(_) => {
+					return Err(Error::Invalid(format!(
+						"Recipient Run {run_id} cannot fit a team message reference. Retain the source result and retry with a recipient that has enough input capacity."
+					)));
+				}
+				_ => {
+					return Err(Error::Invalid(
+						"run messages exceed the selected model's input limit".into(),
+					));
+				}
+			}
 		}
 		// PostgreSQL allocates the input sequence; omit its generated key.
 		let (sql, values) = Query::insert()
@@ -205,6 +217,7 @@ impl RunInput {
 				Alias::new("sender"),
 				Alias::new("content"),
 				Alias::new("idempotency_key"),
+				Alias::new("reference_only"),
 				Alias::new("tenant"),
 			])
 			.values_expr(vec![
@@ -212,19 +225,20 @@ impl RunInput {
 				IntoValue::into_value(sender).into(),
 				IntoValue::into_value(content).into(),
 				IntoValue::into_value(key).into(),
+				IntoValue::into_value(reference_only).into(),
 				crate::database::scope::tenant_of("task_executions", "id", run_id),
 			])
 			.expect("one value per column")
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
-		if run.is_local(node) {
+		if run.is_local(node) || matches!(publication, Publication::Team(_)) {
 			let message = match publication {
 				Publication::Append { publisher } => {
 					Message::append_in(tx, run.thread_id, sender, content, key, publisher)
 						.await?
 						.id
 				}
-				Publication::Existing(id) => id,
+				Publication::Existing(id) | Publication::Team(id) => id,
 			};
 			Self::bind_message(tx, run_id, key, message).await?;
 		}
@@ -351,7 +365,7 @@ impl RunInput {
 			(&message.sender, &message.content, key),
 			limit,
 			false,
-			Publication::Existing(message.id),
+			Publication::Team(message.id),
 		)
 		.await?;
 		Ok(())

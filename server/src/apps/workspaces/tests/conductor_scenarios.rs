@@ -414,6 +414,10 @@ async fn no_handoff_before_goal_and_question_goes_to_the_requester(
 			call("work_handoff", json!({"instruction":"Start now"})),
 			call(
 				"human_request",
+				json!({"kind":"INFORMATION_REQUEST","prompt":"Which report?","participant":"requester"}),
+			),
+			call(
+				"human_request",
 				json!({"kind":"QUESTION","prompt":"Which report?"}),
 			),
 		],
@@ -442,6 +446,11 @@ async fn no_handoff_before_goal_and_question_goes_to_the_requester(
 		scenario.requests.lock().unwrap()[1]["messages"]
 			.to_string()
 			.contains("Goal")
+	);
+	assert!(
+		scenario.requests.lock().unwrap()[2]["messages"]
+			.to_string()
+			.contains("Omit participant")
 	);
 }
 

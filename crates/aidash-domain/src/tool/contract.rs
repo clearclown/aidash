@@ -27,7 +27,11 @@ pub fn describe_scratch_paths(
 				}
 				.into();
 			}
-			"In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
+			if reference.id == "aidash.shell" {
+				"Task Pod commands run with /bin/sh -c. Use POSIX shell syntax, for example: mkdir -p skills/a/references skills/b/references. Explicitly select an installed interpreter when you need its extensions. In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
+			} else {
+				"In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
+			}
 		}
 		("aidash.file_read", "1.0.1" | "1.1.0" | "1.2.0") => {
 			"For Scratch Space text, give a path relative to /scratch (also mounted at /work)."
