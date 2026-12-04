@@ -1316,12 +1316,20 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				returned = true;
 				break;
 			}
-			tick(&worker).await;
+			tokio::time::timeout(std::time::Duration::from_secs(30), tick(&worker))
+				.await
+				.expect("the receiving worker must release its Card locks");
 		}
 		assert!(
 			returned,
 			"the asking member receives the Node's final result"
 		);
+		let private_card = b
+			.store
+			.thread(&TEST_FIXTURE, thread.parse().unwrap())
+			.await
+			.unwrap();
+		assert!(private_card.closed_at.is_some());
 	}
 }
 
