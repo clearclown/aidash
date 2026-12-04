@@ -1,0 +1,22 @@
+[package]
+name = "aidash-acp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+license = "Apache-2.0"
+
+# The ACP SDK enables serde_json/preserve_order. Keep it out of Aidash's
+# server graph so persisted definitions and signed wire data keep their bytes.
+[workspace]
+
+[dependencies]
+agent-client-protocol = "=5.6.1"
+futures-util = { version = "0.3", features = ["sink"] }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "time"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
