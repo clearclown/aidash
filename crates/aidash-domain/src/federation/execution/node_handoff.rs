@@ -77,7 +77,7 @@ pub fn require_target(
 	match handoff {
 		Some(route)
 			if agent.id == crate::tool::conductor::ID
-				&& agent.version == crate::tool::conductor::VERSION =>
+				&& crate::tool::conductor::supports_version(&agent.version) =>
 		{
 			route.validate(
 				&NodeAddress::parse(source)?,

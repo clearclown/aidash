@@ -1,6 +1,11 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = "0.1.1";
+pub const PREVIOUS_VERSION: &str = "0.1.0";
+
+pub fn supports_version(version: &str) -> bool {
+	matches!(version, VERSION | PREVIOUS_VERSION)
+}
 pub const TOOLS: &[&str] = &[
 	"goal_propose",
 	"topology_search",
@@ -85,7 +90,7 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 /// Check the resolved operation, independent of the name advertised to a model.
 pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 	if agent == ID {
-		version == VERSION && allows(operation)
+		supports_version(version) && allows(operation)
 	} else {
 		!TOOLS.contains(&operation)
 	}

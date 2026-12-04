@@ -530,6 +530,7 @@ async fn verify_separate_format_routes(
 		"Separate media routes",
 		"Inspect both images",
 		"1.0.3",
+		None,
 	)
 	.await;
 	let thread = run.thread_id.to_string();
@@ -1285,7 +1286,7 @@ async fn register_image_agents(
 	app: &common::TestApplication,
 	endpoint: &str,
 ) -> String {
-	let (mut policy, token, _) = common::bootstrap_with_area(f, app, endpoint).await;
+	let (mut policy, token, _) = common::bootstrap_unassigned(f, app, endpoint, false, true).await;
 	policy["subjects"][aidash_server::domain::qualified_agent(
 		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 		"research",

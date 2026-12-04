@@ -1507,6 +1507,15 @@ print(json.dumps(r))'''
                 prior_spec['containers'][0]['env'].insert(1, entry)
             prior_digest = hashlib.sha256(json.dumps(prior_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
             if old_digest != prior_digest:
+                # Builds with explicit scheduling requests used the same
+                # limits and a fixed request for each container.
+                for container in prior_spec['initContainers'] + prior_spec['containers']:
+                    container['resources']['requests'] = {
+                        'cpu': '100m', 'memory': '128Mi', 'ephemeral-storage': '100Mi',
+                    }
+                prior_digest = hashlib.sha256(
+                    json.dumps(prior_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            if old_digest != prior_digest:
                 raise ExecutionPodError('settings_mismatch', 'Existing Execution Pod has different settings')
         uid = existing_pod.get('metadata', {}).get('uid') if existing_pod else None
         if uid and uid == self._admitted_uid(settings['scratch_space_id']):

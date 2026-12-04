@@ -1150,8 +1150,8 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "agent_discover",
 			contract: aidash_domain::tool::builtin_contract("agent_discover")
 				.expect("declared builtin"),
-			description: "Find local and federated agents by capability, skill, tag, language or model. Choose an exact node_id, entity id and version from these results.",
-			schema: json!({"type":"object","properties":{"capability":string,"language":string,"skill":string,"tag":string,"model":string,"query":string},"additionalProperties":false}),
+			description: "Find local and federated agents by query, capability, tag, language or model. Choose an exact node_id, entity id and version from these results.",
+			schema: json!({"type":"object","properties":{"capability":string,"language":string,"tag":string,"model":string,"query":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "task_create",

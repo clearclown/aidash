@@ -210,7 +210,6 @@ async fn deployment_definitions_travel_by_name_without_export() {
 async fn publication_checks_export_before_disclosing_dependency_content() {
 	let mut scope = graph();
 	scope.denied = Some("registry.export:tool".into());
-	// The Agent is requested on its own: a Cluster no longer carries one.
 	let root = entry("root", "model", json!({}));
 	assert!(matches!(
 		publication_graph(&mut scope, &root, &[r("agent")], "aidash://local").await,

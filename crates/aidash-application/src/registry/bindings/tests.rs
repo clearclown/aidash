@@ -60,6 +60,7 @@ impl Catalog {
 					| "workspace_message"
 					| "memory_mutate"
 					| "subnode_task"
+					| "skill_read" | "agent_discover"
 					| "task_create" | "task_delegate"
 			) {
 				result.insert(entry(
@@ -378,6 +379,8 @@ async fn previously_normalized_agent_resolves_without_rewriting_its_builtin_bind
 				| "aidash.subnode_task"
 				| "aidash.file_read"
 				| "aidash.file_search"
+				| "aidash.skill_read"
+				| "aidash.agent_discover"
 				| "aidash.workspace_wait"
 		) {
 			binding.binding.target.version = "1.0.0".into();

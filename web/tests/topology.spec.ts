@@ -77,6 +77,48 @@ test("Thread URL opens its Card, regions, work, reasons and linked Thread", asyn
     "/collaboration?channel=nested",
   );
 });
+test("two Graph Views wait for Retry-After and recover in place", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const other = await browser.newPage({ baseURL });
+  try {
+    await Promise.all(
+      [page, other].map(async (view) => {
+        await setup(view, {
+          subject: true,
+          locale: "en-US",
+          threadCard: { card_number: 17, conducted: true },
+        });
+        let refusedAt: number | undefined;
+        let recovered = false;
+        await view.route("**/api/threads/thread-one/topology", (route) => {
+          if (refusedAt === undefined) {
+            refusedAt = Date.now();
+            return route.fulfill({
+              status: 429,
+              headers: { "Retry-After": "3" },
+              json: { error: "rate limited" },
+            });
+          }
+          if (!recovered)
+            expect(Date.now() - refusedAt).toBeGreaterThanOrEqual(2900);
+          recovered = true;
+          return route.fulfill({ json: snapshot });
+        });
+        await view.goto("/collaboration?channel=thread-one");
+        await view.getByRole("tab", { name: "Graph View" }).click();
+        await expect(
+          view.getByRole("list", { name: "Participant lanes" }),
+        ).toBeVisible();
+        expect(recovered).toBe(true);
+      }),
+    );
+  } finally {
+    await other.close();
+  }
+});
 test("replay steps from before the team and drops frames when access changes", async ({
   page,
 }) => {

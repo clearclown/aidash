@@ -9,11 +9,11 @@ fn node_question() -> serde_json::Value {
 pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 	aidash_domain::tool::conductor::TOOLS.iter().map(|&name| {
 		let (description, properties, required) = match name {
-			"goal_propose" => ("Propose the completion conditions for this Root Task.",json!({"goal":{"type":"string","minLength":1,"maxLength":4000}, "saved_topology":{"type":"object","properties":{"id":{"type":"string"},"version":{"type":"string"}},"required":["id","version"],"additionalProperties":false}}),"goal"),
+			"goal_propose" => ("Propose the completion conditions for this Root Task. Use null or omit saved_topology unless selecting an exact result from topology_search.",json!({"goal":{"type":"string","minLength":1,"maxLength":4000}, "saved_topology":{"anyOf":[{"type":"object","properties":{"id":{"type":"string","minLength":1,"pattern":"^[A-Za-z0-9][A-Za-z0-9._-]*$"},"version":{"type":"string","minLength":1,"pattern":"^[0-9]+[.][0-9]+[.][0-9]+"}},"required":["id","version"],"additionalProperties":false},{"type":"null"}]}}),"goal"),
 			"topology_search" => ("Find approved saved Topologies by the requests their reasons describe.",json!({"query":{"type":"string"}}),"query"),
 			"topology_check" => ("Check a Topology against this Node and requester's authority. Set task_plan to validate a proposal containing Tasks and their Topologies.",json!({"document":{"type":"string"},"task_plan":{"type":"boolean","description":"Check a Task plan document instead of a single Topology."}}),"document"),
 			"topology_apply" => ("Replace the whole team using the checked document. Supply its current revision on replacement.",json!({"document":{"type":"string"},"revision":{"type":"integer","minimum":0},"request":{"type":"string","description":"Message id of the Topology Request behind this replacement."}}),"document"),
-			"work_handoff" => ("Hand work to the Entry Point. To answer a receiving Node, copy the question identifiers it supplied and put the answer in instruction.",json!({"instruction":{"type":"string","minLength":1},"question":node_question()}),"instruction"),
+			"work_handoff" => ("Hand work to the Entry Point with a null or omitted question. To answer an open question from a receiving Node, copy its exact question identifiers and put the answer in instruction.",json!({"instruction":{"type":"string","minLength":1},"question":{"anyOf":[node_question(),{"type":"null"}]}}),"instruction"),
 			_ => unreachable!()
 		};
 		Builtin{name,description,contract:aidash_domain::tool::builtin_contract(name).expect("declared Conductor tool"),schema:json!({"type":"object","properties":properties,"required":[required],"additionalProperties":false})}

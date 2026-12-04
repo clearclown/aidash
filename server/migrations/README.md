@@ -4,7 +4,7 @@ For #1273, `workspaces/0077_nested_threads` links a nested Thread to its Card.
 A Reinhardt Query backfill attaches existing Conductor-created Subnodes to the
 Card of their creator Task. PostgreSQL triggers copy the owner and visibility
 at creation and propagate later visibility, archive and deletion changes.
-The `execution/0208_conducted_members` check permits a missing leader only for
+The `execution/0210_conducted_members` check permits a missing leader only for
 a Conductor-created team. Membership identifies an exact Agent version.
 
 For #1272, `identity/0131_thread_card_defaults` stores the Node counter and
@@ -20,7 +20,7 @@ ends. `workspaces/0075_thread_card_number_index` enforces uniqueness.
 `identity/0132_conductor_model` stores the Tenant's default Task Model and
 permits a requester-only subject chain on a conducted Root Task and its work
 origins. `workspaces/0076_thread_topology` stores the team's document and
-revision. `execution/0207_reopen_judge` admits the continuation judgment as a
+revision. `execution/0209_reopen_judge` admits the continuation judgment as a
 Model Call. `registry/0105_conductor_tools` extends the PostgreSQL descriptor
 validator with the four Conductor operations. Defining a validation function
 requires SQL DDL. Reversal is refused while their descriptors are in use.

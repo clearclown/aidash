@@ -2,8 +2,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0208_conducted_members", "execution")
-		.add_dependency("execution", "0207_reopen_judge")
+	Migration::new("0210_conducted_members", "execution")
+		.add_dependency("execution", "0209_reopen_judge")
 		.atomic(true)
 		.add_operation(Operation::AlterColumn {
 			table: "subnodes".into(),

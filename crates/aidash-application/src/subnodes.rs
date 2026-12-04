@@ -36,7 +36,7 @@ pub async fn create(
 	let agent =
 		aidash_domain::agent_subject(scope.execution_node(), &run.agent_id, &run.agent_version);
 	let creators = if run.agent_id == aidash_domain::tool::conductor::ID
-		&& run.agent_version == aidash_domain::tool::conductor::VERSION
+		&& aidash_domain::tool::conductor::supports_version(&run.agent_version)
 	{
 		let node = aidash_domain::nodes::NodeAddress::parse(scope.execution_node())?;
 		let subjects = scope.subjects();

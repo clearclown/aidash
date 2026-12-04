@@ -449,10 +449,10 @@ pub(crate) async fn set_participant_mode(
 ) -> Result<()> {
 	use crate::apps::identity::repositories::approval_preferences;
 	let state = saved(access, root).await?.ok_or(Error::Forbidden)?;
-	// A team without its own Subnode lives in the Thread itself.
-	let thread: Uuid = match state.subnode {
-		Some(subnode) => {
-			native::query_scalar(
+	let mut threads = std::collections::BTreeSet::new();
+	if state.runtime.members.is_empty() {
+		if let Some(subnode) = state.subnode {
+			let thread: Uuid = native::query_scalar(
 				&Query::select()
 					.column(Alias::new("thread_id"))
 					.from(Alias::new("subnodes"))
@@ -460,21 +460,30 @@ pub(crate) async fn set_participant_mode(
 					.to_string(PostgresQueryBuilder),
 			)
 			.scalar_one(&mut **access.tx)
-			.await?
+			.await?;
+			threads.insert(thread);
+		} else {
+			threads.insert(root);
 		}
-		None => root,
-	};
+	} else {
+		for member in state.runtime.members.values() {
+			let task = goals::task(&mut **access.tx, member.task, false).await?;
+			threads.insert(task.thread_id);
+		}
+	}
 
 	let identity = &access.identity;
 	approval_preferences::lock_owner(&mut *access.tx, &identity.tenant, &identity.subject).await?;
-	approval_preferences::set_thread_mode(
-		&mut *access.tx,
-		&identity.tenant,
-		&identity.subject,
-		thread,
-		Some(mode),
-	)
-	.await?;
+	for thread in threads {
+		approval_preferences::set_thread_mode(
+			&mut *access.tx,
+			&identity.tenant,
+			&identity.subject,
+			thread,
+			Some(mode),
+		)
+		.await?;
+	}
 	Ok(())
 }
 
@@ -618,7 +627,7 @@ impl WorkerAuthority {
 
 		if !participant
 			&& (run.agent_id != aidash_domain::tool::conductor::ID
-				|| run.agent_version != aidash_domain::tool::conductor::VERSION)
+				|| !aidash_domain::tool::conductor::supports_version(&run.agent_version))
 		{
 			return Err(Error::Forbidden);
 		}
@@ -802,7 +811,7 @@ async fn invoke(
 		let goal = input["goal"]
 			.as_str()
 			.ok_or_else(|| Error::Invalid("A Goal is required".into()))?;
-		if let Some(choice) = input.get("saved_topology") {
+		if let Some(choice) = input.get("saved_topology").filter(|value| !value.is_null()) {
 			if let Some(existing) = &selected {
 				if existing != choice {
 					return Err(Error::Refused(
@@ -996,7 +1005,7 @@ async fn team_operation(
 		}
 	}
 	if op == "work_handoff"
-		&& let Some(question) = input.get("question")
+		&& let Some(question) = input.get("question").filter(|value| !value.is_null())
 	{
 		let mut output = nodes::reply(
 			access,

@@ -2,8 +2,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0207_reopen_judge", "execution")
-		.add_dependency("execution", "0206_capacity_limits_state")
+	Migration::new("0209_reopen_judge", "execution")
+		.add_dependency("execution", "0208_dependency_outages_state")
 		.atomic(true)
 		.add_operation(Operation::DropConstraintDefinition {
 			table: "model_calls".into(),

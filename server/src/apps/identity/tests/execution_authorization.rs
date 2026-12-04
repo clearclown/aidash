@@ -1917,6 +1917,64 @@ async fn scoped_delegation_requires_permission_before_atomic_admission(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn legacy_pinned_skills_leave_the_node_state_readable(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	assert_eq!(
+		request(
+			&app,
+			&token,
+			"POST",
+			&format!("/api/tasks/{task}/claim"),
+			json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
+		)
+		.await
+		.0,
+		200
+	);
+	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let path = format!("/api/executions/{}", run.id);
+	assert_eq!(
+		request(&app, &token, "GET", &path, Value::Null).await.0,
+		200
+	);
+	let mut context = serde_json::to_value(&run.context).unwrap();
+	let definitions = context["binding_snapshot"]["definitions"]
+		.as_array_mut()
+		.unwrap();
+	let pinned_agent = definitions
+		.iter_mut()
+		.find(|definition| definition["definition"]["kind"] == "agent")
+		.expect("the admitted Run pins its Agent");
+	pinned_agent["definition"]["skills"] = json!(["historical-skill"]);
+	sqlx::query("UPDATE task_executions SET context = $1 WHERE id = $2")
+		.bind(&context)
+		.bind(run.id)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	let (status, state) = request(&app, &token, "GET", "/api/state", Value::Null).await;
+	assert_eq!(status, 200, "{state}");
+	let (status, detail) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(detail["run"]["state_error"], "invalid execution context");
+	let saved: Value = sqlx::query_scalar("SELECT context FROM task_executions WHERE id = $1")
+		.bind(run.id)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(saved, context);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn the_state_run_window_stops_at_denied_runs_and_stream_cursor_skips_denied_tail(
 	#[future(awt)]
 	#[from(common::native_application)]

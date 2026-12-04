@@ -3,7 +3,7 @@
 
 use reinhardt::db::migrations::prelude::*;
 pub(super) fn migration() -> Migration {
-	Migration::new("0210_conducted_members_state", "execution")
+	Migration::new("0212_conducted_members_state", "execution")
         .add_operation(Operation::AlterColumn {
             table: "subnode_members".to_string(),
             column: "agent_version".to_string(),
@@ -26,7 +26,7 @@ pub(super) fn migration() -> Migration {
                     .to_string(),
             },
         })
-        .add_dependency("execution", "0209_question_recipient")
+        .add_dependency("execution", "0211_question_recipient")
         .atomic(true)
         .with_initial(None)
         .state_only(true)
