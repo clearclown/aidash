@@ -532,8 +532,14 @@ async fn tenant_office_preinstalls_are_subject_to_catalog_withdrawal(
 		)
 		.await;
 	assert_eq!(status, 200, "{catalog}");
-	assert_eq!(catalog[0]["entry_id"], "anthropic-office.xlsx");
-	assert_eq!(catalog[0]["enabled"], false);
+	let office = catalog
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|approval| approval["entry_id"] == "anthropic-office.xlsx")
+		.expect("the withdrawn Office Skill retains its Catalog record");
+	assert_eq!(office["enabled"], false);
+	assert_eq!(office["revision"], 2);
 	d.finish().await;
 }
 
