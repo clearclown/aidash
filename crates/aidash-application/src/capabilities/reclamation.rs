@@ -110,10 +110,13 @@ pub async fn reclaim(repository: &dyn ReclamationRepository, id: Uuid) -> Result
 				if !removing && !matches!(record.state.as_str(), "ready" | "extracting") {
 					return Ok(false);
 				}
-				for chunk in record.data["chunks"].as_array().ok_or(Error::Forbidden)? {
-					files.push(serde_json::from_value::<FileEntry>(chunk["file"].clone())?);
+				// Only pre-tus References own staging chunks.
+				if let Some(chunks) = record.data.get_mut("chunks") {
+					for chunk in chunks.as_array().ok_or(Error::Forbidden)? {
+						files.push(serde_json::from_value::<FileEntry>(chunk["file"].clone())?);
+					}
+					*chunks = json!([]);
 				}
-				record.data["chunks"] = json!([]);
 				if removing {
 					let mut pending = false;
 					for key in ["original", "extraction"] {

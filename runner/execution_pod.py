@@ -1006,7 +1006,9 @@ class ExecutionPodController:
         with self.lock:
             gate = self.admit_locks.setdefault(name, Lock())
         with gate:
-            deadline = time.monotonic() + 120
+            # Provisioning and the first image copy can exceed two minutes on
+            # a busy test node. Keep checking for typed startup failures during the wait.
+            deadline = time.monotonic() + 300
             next_diagnosis = 0
             while time.monotonic() < deadline:
                 pod = self._get('pod', name)
@@ -1190,7 +1192,9 @@ class ExecutionPodController:
         try:
             self.backend.kube(['create', '-f', '-'], json.dumps(policy).encode())
             self.backend.kube(['create', '-f', '-'], json.dumps(canary).encode())
-            self.backend.kube(['wait', '--for=condition=Ready', 'pod/' + canary_name, '--timeout=60s'], timeout=70)
+            # A one-CPU CI node starts the canary slowly; 60s was a startup
+            # deadline, not an isolation requirement.
+            self.backend.kube(['wait', '--for=condition=Ready', 'pod/' + canary_name, '--timeout=180s'], timeout=190)
             listener = self.backend.guard_execution_pod(pod, settings, 'execution', container_id, epoch,
                                                         action='v2_network_start', nonce=nonce)
             target_pod = self._get('pod', canary_name)
@@ -1497,8 +1501,12 @@ print(json.dumps(r))'''
             return self._pod_receipt(name, requested_image)
         try:
             self._admit_pod(name, settings)
+            # Run requests can retry a pending allocation. Startup canaries are
+            # retired after one attempt, so allow the initial image copy to finish.
+            ready_seconds = 300 if settings['scratch_space_id'].startswith('admission-') else 5
             try:
-                self.backend.kube(['wait', '--for=condition=Ready', 'pod/' + name, '--timeout=5s'], timeout=15)
+                self.backend.kube(['wait', '--for=condition=Ready', 'pod/' + name,
+                                   '--timeout=' + str(ready_seconds) + 's'], timeout=ready_seconds + 10)
             except RuntimeError:
                 waiting = self._get('pod', name)
                 if waiting and waiting.get('status', {}).get('phase') in ('Pending', 'Running'):
@@ -1514,8 +1522,10 @@ print(json.dumps(r))'''
                                  if item.get('name') == 'image-root'), None)
             self._set_admitted_uid(settings['scratch_space_id'], uid, actual_image)
         except PodStartupWait:
+            self._log_canary_failure(name, settings)
             raise
         except ExecutionPodError:
+            self._log_canary_failure(name, settings)
             try:
                 self.stop(settings['scratch_space_id'])
             except Exception as cleanup:
@@ -1526,6 +1536,7 @@ print(json.dumps(r))'''
             detail = str(error).strip() or type(error).__name__
             # A Pod that waited on a volume the cluster could not provision says so.
             refusal = self._claim_refusal(name)
+            self._log_canary_failure(name, settings)
             try:
                 self.stop(settings['scratch_space_id'])
             except Exception as cleanup:
@@ -1548,6 +1559,52 @@ print(json.dumps(r))'''
             return None
         messages = [item.get('message') for item in items if isinstance(item, dict) and item.get('message')]
         return messages[-1] if messages else None
+
+    def _log_canary_failure(self, name, settings):
+        # Keep disposable admission diagnostics in the Runner log before cleanup.
+        if not settings['scratch_space_id'].startswith('admission-'):
+            return
+        import json
+        import sys
+        parts = []
+        # Statuses first: they say which init process ended and how.
+        try:
+            result = self.backend.kube(['get', 'pod', name, '-o', 'json'], check=False)
+            status = json.loads((getattr(result, 'stdout', b'') or b'') or b'{}').get('status', {})
+            for key in ('initContainerStatuses', 'containerStatuses'):
+                for container in status.get(key, []) or []:
+                    if not isinstance(container, dict):
+                        continue
+                    parts.append('%s %s ready=%s state=%s last=%s' % (
+                        key, container.get('name'), container.get('ready'),
+                        json.dumps(container.get('state')), json.dumps(container.get('lastState'))))
+        except Exception:
+            pass
+        for arguments in (['describe', 'pod', name],
+                          ['logs', name, '-c', 'helpers', '--tail=40'],
+                          ['logs', name, '-c', 'image-root', '--tail=40'],
+                          ['logs', name, '-c', 'execution', '--tail=40']):
+            try:
+                result = self.backend.kube(arguments, check=False)
+            except Exception:
+                continue
+            stdout = getattr(result, 'stdout', b'') or b''
+            stderr = getattr(result, 'stderr', b'') or b''
+            if isinstance(stdout, bytes):
+                stdout = stdout.decode(errors='replace')
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode(errors='replace')
+            stdout = str(stdout).strip()
+            stderr = str(stderr).strip()
+            if arguments[0] == 'logs':
+                label = 'logs ' + arguments[3]
+            else:
+                label = 'describe'
+            text = (stdout + ('\n' + stderr if stderr and not stdout else '')).strip()
+            if text:
+                parts.append(label + ': ' + text[-1200:])
+        if parts:
+            print('Execution Pod canary: ' + ' | '.join(parts)[-6000:], file=sys.stderr, flush=True)
 
     def stop(self, scratch_space_id, *, reason='stopped'):
         with self._space_lock(scratch_space_id):
