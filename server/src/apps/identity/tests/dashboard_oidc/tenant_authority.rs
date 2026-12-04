@@ -2129,8 +2129,8 @@ async fn configurator_context(
 	}
 }
 
-/// Stage a model response on an HTTP-admitted Run, then drive its real leased
-/// worker steps and Binding checks without contacting an inference provider.
+/// Drive the Conductor handoff with a local model fixture, then stage a batch
+/// on the HTTP-admitted Configurator Run to exercise its leased Binding checks.
 #[rstest::rstest]
 #[tokio::test]
 async fn configurator_worker_dispatches_consecutive_bound_calls(
@@ -2144,12 +2144,33 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 	let t = Team::new(runtime).await;
 	let f = Federation::inject(&t.d.app.context).await.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new(&t.tenant).unwrap();
-	let endpoint = "http://127.0.0.1:1/v1";
+	let request = "Read the settings and update the instructions.";
+	let model_router = reinhardt::test::stub::StubRouter::new()
+		.route(
+			"/v1/chat/completions",
+			Method::POST,
+			reply(move |_: reinhardt::Request| async move {
+				reinhardt::Response::ok()
+					.with_json(&json!({
+						"choices":[{"index":0,"finish_reason":"tool_calls","message":{
+							"role":"assistant","content":null,"tool_calls":[{
+								"id":"goal","type":"function","function":{
+									"name":"goal_propose","arguments":json!({"goal":request}).to_string()
+								}
+							}]
+						}}],
+						"usage":{"prompt_tokens":12,"completion_tokens":5}
+					}))
+					.unwrap()
+			}),
+		)
+		.into_server_router();
+	let provider = upstream_fixtures::upstream(Arc::new(model_router)).await;
 	let entry: aidash_server::registry::Entry = serde_json::from_value(json!({
 		"id":"configurator-test-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Test model"},"description":{"en":"Worker fixture"},
 		// #1275: the Configurator's tools no longer fit a 128k window.
-		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{}/v1", provider.url),
 			"context_window":262144,"max_output_tokens":4096,"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
@@ -2172,25 +2193,12 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 			&format!("/api/tenants/{}/configurator/threads", t.tenant),
 			Some(&t.alice_context),
 			json!({
-				"request":"Read the settings and update the instructions.",
+				"request":request,
 				"task_model":{"model":model}
 			}),
 		)
 		.await;
 	assert_eq!(status, 200, "{thread}");
-	let stage_calls = |run: Uuid, tool_calls: Value| {
-		let pool = f.store.pool.fixture_driver();
-		async move {
-			let pending = common::tool_pending(json!({"response":{"tool_calls":tool_calls}}));
-			let update = Query::update()
-				.table(Alias::new("task_executions"))
-				.value(Alias::new("phase"), "TOOL_CALL")
-				.value(Alias::new("pending"), pending)
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)))
-				.to_string(PostgresQueryBuilder);
-			sqlx::query(&update).execute(pool).await.unwrap();
-		}
-	};
 	let worker = Harness {
 		federation: f.clone(),
 	};
@@ -2203,20 +2211,28 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		.into_iter()
 		.find(|run| run.task_id == root)
 		.expect("the Configure Tenant route admits a Conductor");
-	let goal = json!([{
-		"id":"goal","name":"goal_propose",
-		"arguments":{"goal":"Read the settings and update the instructions."}
-	}]);
-	stage_calls(conductor.id, goal).await;
-	assert!(worker.worker_once().await.unwrap());
+	let member = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		loop {
+			let current = f.store.run(&TEST_FIXTURE, conductor.id).await.unwrap();
+			if let Some(task) = current.recovery.handoff_task {
+				break task;
+			}
+			if !worker.worker_once().await.unwrap() {
+				tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+			}
+		}
+	})
+	.await
+	.expect("the Conductor hands the Goal to the Configurator");
 	let run = f
 		.store
 		.runs(&TEST_FIXTURE)
 		.await
 		.unwrap()
 		.into_iter()
-		.find(|run| run.agent_id == ID)
-		.expect("the Conductor hands the Goal to the Configurator");
+		.find(|run| run.task_id == member)
+		.expect("the handed-off Configurator Run");
+	assert_eq!(run.agent_id, ID);
 	let (status, review) = t
 		.alice(
 			"GET",
@@ -2273,7 +2289,17 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		.iter()
 		.map(|(name, arguments, _, _)| json!({"id":name,"name":name,"arguments":arguments}))
 		.collect();
-	stage_calls(run.id, json!(tool_calls)).await;
+	let pending = common::tool_pending(json!({"response":{"tool_calls":tool_calls}}));
+	let update = Query::update()
+		.table(Alias::new("task_executions"))
+		.value(Alias::new("phase"), "TOOL_CALL")
+		.value(Alias::new("pending"), pending)
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&update)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	for (name, _, field, expected) in calls {
 		let worked = tokio::time::timeout(std::time::Duration::from_secs(30), worker.worker_once())
 			.await
