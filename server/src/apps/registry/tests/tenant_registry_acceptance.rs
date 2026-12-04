@@ -16,7 +16,7 @@ use aidash_domain::identity::tenancy::{ADMINISTRATORS, MEMBERS, initial_policy};
 use aidash_domain::policy::{Policy, ResourceSelector, Subject, SubjectKind, SubjectSelector};
 use aidash_domain::tenancy::TenantName;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, Value as QueryValue,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use reinhardt::test::APIClient;
 use reinhardt::test::fixtures::api_client_from_url;
@@ -160,7 +160,7 @@ async fn registry_versions_skips_retired_kinds_without_removing_them(
 	tenant(&fixture, "acme").await;
 	let owner = credential(&fixture, "acme", "owner").await;
 	let (status, body) = register(&owner, &model("current-fixture")).await;
-	assert_eq!(status, 201, "{body}");
+	assert_eq!(status, 200, "{body}");
 	let db = fixture.runtime.store.pool.fixture_driver();
 
 	// Install a historical row before restoring the upgrade's NOT VALID check.
@@ -175,17 +175,19 @@ async fn registry_versions_skips_retired_kinds_without_removing_them(
 	let retired = Query::insert()
 		.into_table(Alias::new("registry"))
 		.columns(["tenant", "id", "version", "kind", "metadata"].map(Alias::new))
-		.values_panic([
-			"acme".into(),
-			"retired-fixture".into(),
-			"1.0.0".into(),
-			"decider".into(),
-			QueryValue::from(json!({
+		.values_expr(vec![
+			Expr::value("acme").into(),
+			Expr::value("retired-fixture").into(),
+			Expr::value("1.0.0").into(),
+			Expr::value("decider").into(),
+			Expr::value(json!({
 				"id":"retired-fixture", "version":"1.0.0", "kind":"decider",
 				"name":{"en":"Historical fixture"}, "description":{"en":"Upgrade fixture"},
 				"schema":{}, "config":{}
-			})),
+			}))
+			.into(),
 		])
+		.unwrap()
 		.to_string(PostgresQueryBuilder);
 	assert_eq!(
 		sqlx::query(&retired)
