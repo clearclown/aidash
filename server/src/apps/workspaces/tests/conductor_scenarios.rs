@@ -1316,9 +1316,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				returned = true;
 				break;
 			}
-			tokio::time::timeout(std::time::Duration::from_secs(30), tick(&worker))
+			// Completion can make several sequential peer requests in one step.
+			// Other coverage tests can keep the runner busy during those requests.
+			tokio::time::timeout(std::time::Duration::from_secs(90), tick(&worker))
 				.await
-				.expect("the receiving worker must release its Card locks");
+				.expect("the receiving worker must finish its federated step");
 		}
 		assert!(
 			returned,

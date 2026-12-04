@@ -458,6 +458,8 @@ class Fixture:
                 if not calls:
                     assert results.keys() == children, "Every child Task must have a readable Completion Message"
                     text = "Axum・Actix・Rocketの調査が完了しました。各エージェントの成果物を統合しました。\n\n" + "\n".join(results.values())
+        elif current["identity"]["agent_id"] == "aidash.conductor":
+            text = "The default Node received the request."
         elif not any(name == "research_lookup" for name, _ in tools):
             call("research_lookup", {"topic": task["title"]})
         else:
@@ -854,8 +856,11 @@ def main():
             lifecycle_administrator = administrator(base_a, lifecycle_tenant, "lifecycle-administrator")
             sibling, _ = default_node(base_a, lifecycle_tenant, lifecycle_subject["token"])
             target = lifecycle_administrator.api(f"/api/tenants/{lifecycle_tenant}/nodes", {"label": "Lifecycle target"})["name"]
+            api_request(base_a, "/api/registry", model, token=lifecycle_subject["token"])
+            approve(base_a, lifecycle_tenant, lifecycle_subject["token"], [model])
             context_path = lifecycle_dir / "context.json"
             context_path.write_text(json.dumps({"tenant": lifecycle_tenant, "target": target, "sibling": sibling,
+                                                "model": {"id": model["id"], "version": model["version"]},
                                                 "subject": {"name": "lifecycle-member", "token": lifecycle_subject["token"]},
                                                 "administrator": lifecycle_administrator.headers()}))
             context_path.chmod(0o600)

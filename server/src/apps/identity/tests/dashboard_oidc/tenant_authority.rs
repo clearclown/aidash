@@ -2227,6 +2227,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		)
 		.into_server_router();
 	let provider = upstream_fixtures::upstream(Arc::new(model_router)).await;
+	f.store.keyless.permit_origin_of(&provider.url).unwrap();
 	let entry: aidash_server::registry::Entry = serde_json::from_value(json!({
 		"id":"configurator-test-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Test model"},"description":{"en":"Worker fixture"},
@@ -2263,6 +2264,49 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 	let worker = Harness {
 		federation: f.clone(),
 	};
+	let advance_call = |run: Uuid, name: &'static str| {
+		let (t, f, worker) = (&t, &f, &worker);
+		async move {
+			tokio::time::timeout(std::time::Duration::from_secs(30), async {
+				let mut decided = None;
+				loop {
+					let current = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+					if (name == "goal_propose" && current.recovery.handoff_task.is_some())
+						|| current.context.events().any(|event| {
+							matches!(event, ContextEvent::Tool { call, .. } if call.name == name)
+						})
+					{
+						return current;
+					}
+					if let Some((approval, call)) = common::awaited_tool_call(&current)
+						&& decided != Some(approval)
+					{
+						assert_eq!(call.name, name);
+						let (status, inbox) = t.d.as_person(
+							&t.alice, "GET", "/api/capabilities/approvals?state=pending&role=approver",
+							Some(&t.alice_context), Value::Null,
+						).await;
+						assert_eq!(status, 200, "{inbox}");
+						let card = inbox["items"].as_array().unwrap().iter()
+							.find(|item| item["id"] == json!(approval))
+							.unwrap_or_else(|| panic!("missing {name} approval: {inbox}"));
+						let (status, result) = t.d.as_person(
+							&t.alice, "POST", &format!("/api/capabilities/approvals/{approval}/decide"),
+							Some(&t.alice_context),
+							json!({"idempotency_key":Uuid::new_v4(),"expected_revision":card["revision"],"choice":"allow_once"}),
+						).await;
+						assert_eq!(status, 200, "{result}");
+						decided = Some(approval);
+					}
+					if !worker.worker_once().await.unwrap() {
+						tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+					}
+				}
+			})
+			.await
+			.unwrap_or_else(|_| panic!("{name} did not finish while advancing the Run"))
+		}
+	};
 	let root: Uuid = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
 	let conductor = f
 		.store
@@ -2272,19 +2316,11 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		.into_iter()
 		.find(|run| run.task_id == root)
 		.expect("the Configure Tenant route admits a Conductor");
-	let member = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-		loop {
-			let current = f.store.run(&TEST_FIXTURE, conductor.id).await.unwrap();
-			if let Some(task) = current.recovery.handoff_task {
-				break task;
-			}
-			if !worker.worker_once().await.unwrap() {
-				tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-			}
-		}
-	})
-	.await
-	.expect("the Conductor hands the Goal to the Configurator");
+	let member = advance_call(conductor.id, "goal_propose")
+		.await
+		.recovery
+		.handoff_task
+		.expect("the Conductor hands the Goal to the Configurator");
 	let run = f
 		.store
 		.runs(&TEST_FIXTURE)
@@ -2327,11 +2363,10 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		(
 			"apply_patch",
 			json!({"idempotency_key":Uuid::new_v4(),"patch":"*** Begin Patch\n*** Add File: verified.txt\n+verified\n*** End Patch"}),
-			// apply_patch 1.1.0 patches the Scratch Space in an Execution Pod
-			// (#1176), which this Deployment does not run; the bound call is
-			// still dispatched and answered.
-			"/error/code",
-			json!("RUNTIME_UNAVAILABLE"),
+			// Catalog Approval cannot expose a Runner-only tool on a Deployment
+			// without a Runner. The batch advances after the refusal.
+			"/error",
+			json!("unavailable tool apply_patch"),
 		),
 		(
 			"aidash_api_catalog",
@@ -2362,12 +2397,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		.await
 		.unwrap();
 	for (name, _, field, expected) in calls {
-		let worked = tokio::time::timeout(std::time::Duration::from_secs(30), worker.worker_once())
-			.await
-			.unwrap_or_else(|_| panic!("{name} kept the worker waiting on its own lease"))
-			.unwrap();
-		assert!(worked);
-		let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let current = advance_call(run.id, name).await;
 		let result = current
 			.context
 			.events()
