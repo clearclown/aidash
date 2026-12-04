@@ -153,12 +153,21 @@ async fn generation_policy_is_revisioned_and_requests_reserve_deduplicated_quota
 }
 
 async fn missing_task(app: &common::TestApplication, token: &str) -> String {
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	missing_task_on_node(app, token, &node).await
+}
+
+async fn missing_task_on_node(
+	app: &common::TestApplication,
+	token: &str,
+	node: &aidash_domain::nodes::NodeName,
+) -> String {
 	let (status, ws) = request(
 		app,
 		token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Generated work","request":"Find an approved specialist","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
+		json!({"title":"Generated work","request":"Find an approved specialist","target_kind":"node","target":{"id":node,"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{ws}");
@@ -2941,7 +2950,7 @@ async fn node_deletion_settles_generation_once_after_restore(
 		.await
 		.unwrap();
 	}
-	let sibling_task = missing_task(&app, &token).await;
+	let sibling_task = missing_task_on_node(&app, &token, &sibling).await;
 	let (status, sibling_assignment) = request(
 		&app,
 		&token,
@@ -2951,6 +2960,10 @@ async fn node_deletion_settles_generation_once_after_restore(
 	)
 	.await;
 	assert_eq!(status, 200, "{sibling_assignment}");
+	assert_eq!(
+		sibling_assignment["kind"], "generated",
+		"{sibling_assignment}"
+	);
 	let sibling_id = sibling_assignment["generation"]["id"].as_str().unwrap();
 	let (status, body) = request(
 		&app,
