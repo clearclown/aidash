@@ -204,14 +204,8 @@ pub trait StdioPluginSessions: Send + Sync {
 	) -> Result<Value>;
 }
 
-/// The Execution Pod a Run's stdio sessions start in.
-#[derive(Clone)]
-pub struct StdioPod {
-	pub runtime: Arc<dyn crate::ports::capabilities::execution_pod::ExecutionPodRuntime>,
-	pub settings: crate::ports::capabilities::execution_pod::ExecutionPodSettings,
-	/// The Run credential of ADR 0136, never stored.
-	pub credential: Option<crate::ports::capabilities::execution_pod::EgressCredential>,
-}
+/// Stdio sessions use the Run's admitted Execution Pod.
+pub use crate::ports::capabilities::pod_operations::PodContext as StdioPod;
 
 /// What a Run's stdio sessions need from the Deployment, under the Run's authority.
 #[async_trait]
@@ -228,9 +222,18 @@ pub trait StdioPluginHost: Send + Sync {
 	/// The files of the Tenant's stored plugin copy.
 	async fn plugin_files(&self, digest: &str) -> Result<Vec<PluginFile>>;
 	/// The plugin's saved `${PLUGIN_DATA}`, paths relative to the data directory.
-	async fn load_data(&self, plugin: &PluginName) -> Result<Option<Vec<PluginFile>>>;
+	async fn load_data(
+		&self,
+		pod: &StdioPod,
+		plugin: &PluginName,
+	) -> Result<Option<Vec<PluginFile>>>;
 	/// Replace the plugin's saved `${PLUGIN_DATA}` with checked content, all or nothing.
-	async fn save_data(&self, plugin: &PluginName, files: Vec<PluginFile>) -> Result<()>;
+	async fn save_data(
+		&self,
+		pod: &StdioPod,
+		plugin: &PluginName,
+		files: Vec<PluginFile>,
+	) -> Result<()>;
 	/// Record in the Run's events that the plugin's data was not saved; the previous version
 	/// stays.
 	async fn data_not_saved(&self, plugin: &PluginName, cause: &str);

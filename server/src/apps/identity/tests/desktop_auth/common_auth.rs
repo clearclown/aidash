@@ -14,7 +14,7 @@ use reinhardt::grpc::{
 };
 use std::sync::{
 	Arc,
-	atomic::{AtomicBool, Ordering},
+	atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio_stream::wrappers::TcpListenerStream;
 
@@ -26,6 +26,7 @@ struct AuthenticationPeer {
 	desktop: Uuid,
 	browser_expired: Arc<AtomicBool>,
 	global_logout: Arc<AtomicBool>,
+	method_count_reads: Arc<AtomicUsize>,
 }
 impl AuthenticationPeer {
 	fn validity(&self, active: bool) -> proto::ValidityResponse {
@@ -56,7 +57,14 @@ impl AuthenticationValidity for AuthenticationPeer {
 		let active = !self.global_logout.load(Ordering::SeqCst)
 			&& (session == self.desktop
 				|| (session == self.browser && !self.browser_expired.load(Ordering::SeqCst)));
-		Ok(Response::new(self.validity(active)))
+		let mut validity = self.validity(active);
+		if request.include_sign_in_method_count && active {
+			if self.method_count_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+				return Err(Status::unavailable("private fixture failure"));
+			}
+			validity.usable_sign_in_method_count = Some(1);
+		}
+		Ok(Response::new(validity))
 	}
 	async fn validate_origin(
 		&self,
@@ -129,6 +137,7 @@ async fn common_auth_desktop_keeps_its_own_session_after_browser_logout_and_expi
 		desktop: Uuid::new_v4(),
 		browser_expired: Arc::new(false.into()),
 		global_logout: Arc::new(false.into()),
+		method_count_reads: Arc::new(AtomicUsize::new(0)),
 	};
 	let update = Query::update()
 		.table(Alias::new("dashboard_sessions"))
@@ -223,12 +232,23 @@ async fn common_auth_desktop_keeps_its_own_session_after_browser_logout_and_expi
 		StatusCode::NO_CONTENT
 	);
 	peer.browser_expired.store(true, Ordering::SeqCst);
+	let session = async || {
+		json_response(
+			bearer(&app, "GET", "/auth/session", &tokens["access_token"]).await,
+			200,
+		)
+		.await
+	};
+	let outage = session().await;
+	assert!(outage.get("sign_in_method_prompt").is_none(), "{outage}");
+	let prompt = &session().await["sign_in_method_prompt"];
+	assert_eq!(prompt["identity_id"], json!(source));
 	assert_eq!(
-		bearer(&app, "GET", "/auth/session", &tokens["access_token"])
-			.await
-			.status(),
-		StatusCode::OK
+		prompt["account_url"],
+		"https://accounts.google.com/settings/account"
 	);
+	assert_eq!(session().await["sign_in_method_prompt"], *prompt);
+	assert_eq!(peer.method_count_reads.load(Ordering::SeqCst), 2);
 	assert_eq!(
 		bearer(&app, "POST", "/auth/logout-all", &tokens["access_token"])
 			.await

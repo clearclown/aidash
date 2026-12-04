@@ -65,7 +65,7 @@ impl Run {
 			recovery.lease_recoveries = 0;
 		}
 		let pending = encode(&self.state, &recovery)?;
-		let error = if retrying || event == "execution.failed" {
+		let error = if retrying || matches!(event, "execution.failed" | "execution.repeat_paused") {
 			self.error.as_deref()
 		} else {
 			None

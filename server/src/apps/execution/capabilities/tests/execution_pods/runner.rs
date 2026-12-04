@@ -1,0 +1,522 @@
+//! A fake Runner for the `/v2` Execution Pod protocol, plus a scripted model
+//! provider, served by one `reinhardt_test::msw` worker. Tests change the
+//! shared [`State`] between steps to make the Runner refuse, lose a reply,
+//! restart or finish a command, and read the recorded requests afterwards.
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use reinhardt_test::msw::{InterceptedRequest, MockResponse, MockServiceWorker, rest};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+/// A Runner error response with a protocol code.
+pub fn refusal(status: u16, code: &str) -> (u16, Value) {
+	(
+		status,
+		json!({"code": code, "message": format!("fake Runner: {code}")}),
+	)
+}
+
+#[derive(Clone, Debug)]
+pub struct Command {
+	pub request: Value,
+	pub result: Value,
+}
+
+#[derive(Default)]
+pub struct State {
+	/// The Scratch Space as the Pod sees it.
+	pub files: BTreeMap<String, Vec<u8>>,
+	/// Commands the Runner accepted, by operation id.
+	pub commands: BTreeMap<String, Command>,
+	/// An error `/v2/pods/ensure` answers instead of a receipt.
+	pub ensure_error: Option<(u16, Value)>,
+	/// An error `/v2/commands/submit` answers instead of accepting.
+	pub submit_error: Option<(u16, Value)>,
+	/// The submit reply is lost: the request never reaches the journal and
+	/// the caller sees a broken response.
+	pub submit_lost: bool,
+	/// The answer to `/v2/commands/refuse`; `None` answers a broken response.
+	pub refuse: Option<bool>,
+	/// The Runner restarted and lost its journal: every lookup is unknown.
+	pub forgot: bool,
+	/// The manifest says more files exist than it lists.
+	pub manifest_truncated: bool,
+	/// Entries the manifest lists after the real ones; a later entry for a
+	/// path replaces the earlier one.
+	pub manifest_extra: Vec<Value>,
+	/// An error `/v2/files/write` answers.
+	pub write_error: Option<(u16, Value)>,
+	/// An error `/v2/runs/stop` answers.
+	pub run_stop_error: Option<(u16, Value)>,
+	/// The Runner's journal identity on `/v1/health`; `None` is unhealthy.
+	pub instance: Option<uuid::Uuid>,
+	/// The journal identity an allocation page names; the health one if unset.
+	pub page_instance: Option<uuid::Uuid>,
+	/// Deployment probe fields `/v1/health` reports beside the identity.
+	pub probe: Value,
+	/// What `GET /v1/operations/{id}` answers for a Check the Runner holds.
+	pub check: Option<Value>,
+	/// Pod-time allocation receipts the Runner has not had acknowledged.
+	pub allocations: Vec<Value>,
+	/// Model replies, oldest first. An empty script answers "Done.".
+	pub script: VecDeque<Value>,
+	/// Model requests, in order.
+	pub model_requests: Vec<Value>,
+}
+
+impl State {
+	fn command_result(&self, request: &Value) -> Value {
+		let id = request["operation_id"].clone();
+		let code = request["code"].as_str().unwrap_or_default();
+		let base = json!({
+			"operation_id": id, "scratch_space_id": request["scratch_space_id"],
+			"run_id": request["run_id"], "background": request["background"],
+			"pod_uid": "pod-uid-1",
+		});
+		let mut result = base;
+		let object = result.as_object_mut().unwrap();
+		if request["background"] == true || code.starts_with("sleep") {
+			object.insert("status".into(), json!("running"));
+			object.insert("stdout".into(), json!(STANDARD.encode("started\n")));
+		} else if let Some(text) = code.strip_prefix("echo ") {
+			object.insert("status".into(), json!("completed"));
+			object.insert("outcome".into(), json!("exited"));
+			object.insert("exit_code".into(), json!(0));
+			object.insert("stdout".into(), json!(STANDARD.encode(format!("{text}\n"))));
+			object.insert("stderr".into(), json!(STANDARD.encode("")));
+		} else if code.starts_with("rm -rf -- '.aidash/") {
+			object.insert("status".into(), json!("completed"));
+			object.insert("outcome".into(), json!("exited"));
+			object.insert("exit_code".into(), json!(0));
+		} else if code.starts_with("exceed") {
+			object.insert("status".into(), json!("timed_out"));
+			object.insert("stop_reason".into(), json!("deadline"));
+			object.insert("exit_code".into(), json!(-9));
+			object.insert("stdout".into(), json!(STANDARD.encode("partial")));
+		} else if code.starts_with("lost") {
+			object.insert("status".into(), json!("interrupted"));
+		} else {
+			object.insert("status".into(), json!("failed"));
+			object.insert("error_code".into(), json!("command_failed"));
+			object.insert("message".into(), json!("the helper could not start it"));
+			object.insert("outcome".into(), json!("not_started"));
+		}
+		result
+	}
+}
+
+pub struct FakeRunner {
+	pub worker: MockServiceWorker,
+	pub state: Arc<Mutex<State>>,
+}
+
+fn reply(value: Value) -> MockResponse {
+	MockResponse::json(value)
+}
+
+fn error((status, body): (u16, Value)) -> MockResponse {
+	MockResponse::json(body).with_status(status)
+}
+
+fn unknown(id: &Value) -> MockResponse {
+	error(refusal(404, "command_not_found")).with_header("x-operation", id.to_string())
+}
+
+/// A reply whose body is not JSON: the caller cannot tell what happened.
+fn broken() -> MockResponse {
+	MockResponse::text("upstream connection reset").with_status(502)
+}
+
+fn task_route(path: &str) -> String {
+	match path.strip_prefix("/v2/") {
+		Some(route) => format!("/v3/tasks/:task/{route}"),
+		None => path.to_owned(),
+	}
+}
+
+impl FakeRunner {
+	pub fn new() -> Self {
+		let runner = Self {
+			worker: MockServiceWorker::new(),
+			state: Arc::default(),
+		};
+		runner.install();
+		runner
+	}
+
+	pub async fn start(&self) -> String {
+		self.worker.start().await;
+		self.worker.url()
+	}
+
+	pub fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+		self.state.lock().unwrap()
+	}
+
+	/// Queue model replies: each element is an assistant message.
+	pub fn script(&self, replies: impl IntoIterator<Item = Value>) {
+		self.lock().script.extend(replies);
+	}
+
+	/// Recorded bodies sent to `path`, oldest first.
+	pub fn bodies(&self, path: &str) -> Vec<Value> {
+		self.worker
+			.calls_to(task_route(path))
+			.all()
+			.into_iter()
+			.map(|call| call.body_json::<Value>().unwrap_or(Value::Null))
+			.collect()
+	}
+
+	pub fn calls(&self, path: &str) -> usize {
+		self.bodies(path).len()
+	}
+
+	pub(super) fn route(
+		&self,
+		path: &'static str,
+		answer: impl Fn(&mut State, &Value) -> MockResponse + Send + Sync + 'static,
+	) {
+		let state = self.state.clone();
+		self.worker
+			.handle(rest::post(task_route(path)).respond_with(
+				move |request: &InterceptedRequest| {
+					let mut body = request.body_json::<Value>().unwrap_or(Value::Null);
+					if path.starts_with("/v2/")
+						&& let Some(fields) = body.as_object_mut()
+					{
+						fields.remove("lease_expires_at");
+					}
+					answer(&mut state.lock().unwrap(), &body)
+				},
+			));
+	}
+
+	fn get_route(
+		&self,
+		path: &'static str,
+		answer: impl Fn(&mut State) -> MockResponse + Send + Sync + 'static,
+	) {
+		let state = self.state.clone();
+		self.worker.handle(
+			rest::get(path)
+				.respond_with(move |_: &InterceptedRequest| answer(&mut state.lock().unwrap())),
+		);
+	}
+
+	fn install(&self) {
+		self.get_route("/v1/health", |state| match state.instance {
+			Some(instance) => {
+				let mut health = state.probe.clone();
+				if !health.is_object() {
+					health = json!({});
+				}
+				health["instance"] = json!(instance);
+				reply(health)
+			}
+			None => error(refusal(503, "runner_unavailable")),
+		});
+		// The per-command `/v1` path, which only Completion Checks still use.
+		self.route("/v1/operations", |state, _| {
+			state
+				.check
+				.get_or_insert_with(|| json!({"status":"running","stdout":""}));
+			reply(json!({"status":"accepted","stdout":""}))
+		});
+		for (pattern, answer) in [
+			(r"^/v1/operations/[0-9a-f-]+$", "observe"),
+			(r"^/v1/operations/[0-9a-f-]+/ack$", "ack"),
+			(r"^/v1/operations/[0-9a-f-]+/cancel$", "cancel"),
+		] {
+			let state = self.state.clone();
+			let matcher = reinhardt_test::msw::UrlMatcher::regex(pattern);
+			let handler = if answer == "observe" {
+				rest::get(matcher)
+			} else {
+				rest::post(matcher)
+			};
+			self.worker
+				.handle(handler.respond_with(move |_: &InterceptedRequest| {
+					let state = state.lock().unwrap();
+					match (answer, &state.check) {
+						(_, None) => error(refusal(404, "absent")),
+						("observe", Some(check)) => reply(check.clone()),
+						("ack", Some(_)) => reply(json!({"acknowledged": true})),
+						(_, Some(_)) => reply(json!({"status":"cancelled",
+							"termination_confirmed":true,"executed":false})),
+					}
+				}));
+		}
+		self.get_route("/v1/allocations/receipts", |state| {
+			let Some(instance) = state.page_instance.or(state.instance) else {
+				return error(refusal(503, "runner_unavailable"));
+			};
+			reply(json!({"instance": instance, "receipts": state.allocations,
+				"next_after": "", "pending_evidence": 0}))
+		});
+		let state = self.state.clone();
+		self.worker.handle(
+			rest::post(reinhardt_test::msw::UrlMatcher::regex(
+				r"^/v1/allocations/[0-9a-f-]+/ack$",
+			))
+			.respond_with(move |request: &InterceptedRequest| {
+				let body = request.body_json::<Value>().unwrap_or(Value::Null);
+				let id = request
+					.url
+					.trim_start_matches("/v1/allocations/")
+					.trim_end_matches("/ack")
+					.to_owned();
+				state
+					.lock()
+					.unwrap()
+					.allocations
+					.retain(|receipt| receipt["allocation_id"] != id.as_str());
+				reply(json!({"allocation_id": id, "instance": body["instance"],
+					"digest": body["digest"], "acknowledged": true}))
+			}),
+		);
+		self.route("/v1/chat/completions", |state, body| {
+			state.model_requests.push(body.clone());
+			let message = state
+				.script
+				.pop_front()
+				.unwrap_or_else(|| json!({"role":"assistant","content":"Done."}));
+			let reason = if message["tool_calls"].is_array() {
+				"tool_calls"
+			} else {
+				"stop"
+			};
+			reply(json!({
+				"choices":[{"index":0,"finish_reason":reason,"message":message}],
+				"usage":{"prompt_tokens":1,"completion_tokens":1},
+			}))
+		});
+		self.route("/v2/pods/ensure", |state, _| match &state.ensure_error {
+			Some(answer) => error(answer.clone()),
+			None => reply(json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":"claim-1"})),
+		});
+		self.route("/v2/commands/submit", |state, body| {
+			if let Some(answer) = &state.submit_error {
+				return error(answer.clone());
+			}
+			if state.submit_lost {
+				return broken();
+			}
+			let id = body["operation_id"].as_str().unwrap_or_default().to_owned();
+			// The Runner compares the whole body of a repeated submit.
+			if let Some(existing) = state.commands.get(&id) {
+				if existing.request != *body {
+					return error(refusal(409, "command_conflict"));
+				}
+				return reply(existing.result.clone());
+			}
+			let result = state.command_result(body);
+			state.commands.insert(
+				id,
+				Command {
+					request: body.clone(),
+					result: result.clone(),
+				},
+			);
+			reply(result)
+		});
+		self.route("/v2/commands/result", |state, body| {
+			match state
+				.commands
+				.get(body["operation_id"].as_str().unwrap_or_default())
+			{
+				Some(command) if !state.forgot => reply(command.result.clone()),
+				_ => unknown(&body["operation_id"]),
+			}
+		});
+		self.route("/v2/commands/stop", |state, body| {
+			let forgot = state.forgot;
+			match state
+				.commands
+				.get_mut(body["operation_id"].as_str().unwrap_or_default())
+			{
+				Some(command) if !forgot => {
+					command.result["status"] = json!("stopped");
+					command.result["stop_reason"] = json!("cancelled");
+					command.result["exit_code"] = json!(-15);
+					reply(command.result.clone())
+				}
+				_ => unknown(&body["operation_id"]),
+			}
+		});
+		self.route("/v2/commands/refuse", |state, body| match state.refuse {
+			Some(refused) => {
+				if refused {
+					state
+						.commands
+						.remove(body["operation_id"].as_str().unwrap_or_default());
+				}
+				let status = if refused { "refused" } else { "running" };
+				reply(json!({"refused": refused, "status": status}))
+			}
+			None => broken(),
+		});
+		self.route("/v2/runs/cancel", |state, body| {
+			for command in state.commands.values_mut() {
+				if command.request["run_id"] == body["run_id"]
+					&& command.request["background"] != true
+					&& command.result["status"] == "running"
+				{
+					command.result["status"] = json!("cancelled");
+					command.result["stop_reason"] = json!("run_ended");
+				}
+			}
+			reply(json!({"cancelled_waiting": true}))
+		});
+		self.route("/v2/runs/stop", |state, body| {
+			if let Some(answer) = &state.run_stop_error {
+				return error(answer.clone());
+			}
+			let mut stopped = vec![];
+			for (id, command) in &mut state.commands {
+				if command.request["run_id"] == body["run_id"]
+					&& command.result["status"] == "running"
+				{
+					command.result["status"] = json!("stopped");
+					command.result["stop_reason"] = body["reason"].clone();
+					stopped.push(id.clone());
+				}
+			}
+			reply(json!({"stopped": stopped}))
+		});
+		self.route("/v2/runs/stop_sessions", |_, _| {
+			reply(json!({"stopped": []}))
+		});
+		self.route("/v2/python/stop", |_, _| reply(json!({})));
+		self.route("/v2/mcp/stop_run", |_, _| reply(json!({})));
+		self.route("/v2/background/list", |state, _| {
+			let processes: Vec<Value> = state
+				.commands
+				.values()
+				.filter(|command| command.request["background"] == true)
+				.map(|command| command.result.clone())
+				.collect();
+			reply(json!({"processes": processes}))
+		});
+		self.route("/v2/background/log", |state, body| {
+			if !state
+				.commands
+				.contains_key(body["operation_id"].as_str().unwrap_or_default())
+			{
+				return unknown(&body["operation_id"]);
+			}
+			let log = b"line one\nline two\n";
+			reply(
+				json!({"data": STANDARD.encode(log), "next_offset": log.len(), "eof": true, "size": log.len()}),
+			)
+		});
+		self.route("/v2/background/stop", |state, body| {
+			match state
+				.commands
+				.get_mut(body["operation_id"].as_str().unwrap_or_default())
+			{
+				Some(command) => {
+					command.result["status"] = json!("stopped");
+					command.result["stop_reason"] = json!("stopped");
+					command.result["exit_code"] = json!(-15);
+					reply(command.result.clone())
+				}
+				None => unknown(&body["operation_id"]),
+			}
+		});
+		self.route("/v2/background/ended", |state, body| {
+			let ended = state
+				.commands
+				.get(body["operation_id"].as_str().unwrap_or_default())
+				.is_none_or(|command| command.result["status"] != "running");
+			reply(json!({"ended": ended}))
+		});
+		self.route("/v2/files/manifest", |state, body| {
+			let root = body["root"].as_str().unwrap_or(".");
+			let files: Vec<Value> = state
+				.files
+				.iter()
+				.filter(|(path, _)| {
+					root == "." || *path == root || path.starts_with(&format!("{root}/"))
+				})
+				.map(|(path, bytes)| {
+					json!({"path": path, "size": bytes.len(),
+						"sha256": aidash_server::capabilities::objects::digest(bytes)})
+				})
+				.collect();
+			if files.is_empty() && body["missing_ok"] != true {
+				return error(refusal(409, "file_error"));
+			}
+			let mut files = files;
+			files.extend(state.manifest_extra.iter().cloned());
+			reply(json!({"files": files, "skipped_symlinks": [],
+				"truncated": state.manifest_truncated}))
+		});
+		self.route("/v2/files/read", |state, body| {
+			let Some(bytes) = state.files.get(body["path"].as_str().unwrap_or_default()) else {
+				return error(refusal(409, "file_error"));
+			};
+			let offset = body["offset"].as_u64().unwrap_or(0) as usize;
+			let limit = body["limit"].as_u64().unwrap_or(0) as usize;
+			let end = bytes.len().min(offset + limit);
+			let chunk = &bytes[offset.min(end)..end];
+			reply(json!({"data": STANDARD.encode(chunk), "size": bytes.len(),
+				"next_offset": end, "eof": end == bytes.len()}))
+		});
+		self.route("/v2/files/search", |state, body| {
+			let pattern = body["pattern"].as_str().unwrap_or_default();
+			let mut matches = vec![];
+			for (path, bytes) in &state.files {
+				for (index, line) in String::from_utf8_lossy(bytes).lines().enumerate() {
+					if line.contains(pattern) {
+						matches.push(json!({"path": path, "line": index + 1, "text": line}));
+					}
+				}
+			}
+			reply(json!({"matches": matches, "truncated": false}))
+		});
+		self.route("/v2/files/write", |state, body| {
+			if let Some(answer) = &state.write_error {
+				return error(answer.clone());
+			}
+			let path = body["path"].as_str().unwrap_or_default().to_owned();
+			let data = STANDARD
+				.decode(body["data"].as_str().unwrap_or_default())
+				.unwrap();
+			let file = state.files.entry(path).or_default();
+			if body["offset"] == 0 {
+				file.clear();
+			}
+			file.extend_from_slice(&data);
+			let size = file.len();
+			reply(json!({"size": size}))
+		});
+		self.route("/v2/files/patch", |state, body| {
+			let patch = body["patch"].as_str().unwrap_or_default();
+			let mut changed = vec![];
+			let mut current: Option<String> = None;
+			for line in patch.lines() {
+				if let Some(path) = line.strip_prefix("*** Add File: ") {
+					current = Some(path.to_owned());
+					changed.push(path.to_owned());
+					if body["apply"] == true {
+						state.files.insert(path.to_owned(), vec![]);
+					}
+				} else if let Some(path) = line.strip_prefix("*** Delete File: ") {
+					current = None;
+					changed.push(path.to_owned());
+					if body["apply"] == true {
+						state.files.remove(path);
+					}
+				} else if let (Some(path), Some(text)) = (&current, line.strip_prefix('+'))
+					&& body["apply"] == true
+				{
+					let file = state.files.get_mut(path).unwrap();
+					file.extend_from_slice(text.as_bytes());
+					file.push(b'\n');
+				}
+			}
+			reply(json!({"changed": changed}))
+		});
+	}
+}

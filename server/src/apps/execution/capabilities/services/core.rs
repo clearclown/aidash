@@ -115,7 +115,7 @@ impl Runtime {
 		self.2 = Some(capacity);
 		self
 	}
-	#[cfg(feature = "capability-runtime-tests")]
+	#[cfg(any(test, feature = "capability-runtime-tests"))]
 	pub fn with_blob_store(
 		mut self,
 		store: Arc<dyn aidash_application::ports::blob_store::BlobStore>,

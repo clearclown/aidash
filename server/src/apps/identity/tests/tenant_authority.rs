@@ -35,6 +35,20 @@ async fn shared_bearer_is_refused_on_tenant_content_but_not_on_administered_rout
 		.unwrap();
 	assert_eq!(served.status_code(), 200, "{}", served.text());
 
+	// Only the host can poll outstanding transaction revocations.
+	let poll = "/api/authorization/acme/transaction-revocations";
+	let pending = app.deployment_administrator.get(poll).await.unwrap();
+	assert_eq!(pending.status_code(), 200, "{}", pending.text());
+	assert_eq!(pending.json_value().unwrap(), serde_json::json!([]));
+	let denied = app
+		.anonymous
+		.request("GET".parse().unwrap(), poll)
+		.header("Authorization", format!("Bearer {token}"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(denied.status_code(), 403, "{}", denied.text());
+
 	// An administered route still admits the shared bearer.
 	let invitations = app
 		.deployment_administrator

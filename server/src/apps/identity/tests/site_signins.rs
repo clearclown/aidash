@@ -23,21 +23,23 @@ async fn saved_site_sign_ins_belong_to_one_person_and_tenant_and_can_be_deleted(
 	fixture: common::ApplicationFixture,
 ) {
 	// Arrange
-	let (f, url, schema) = fixture.runtime.parts();
+	let (mut f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (mut policy, alice, _) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let store = Arc::new(
 		PostgresStore::new(f.store.control_pool.clone(), "11".repeat(32).into(), vec![])
 			.await
 			.unwrap(),
 	);
-	let service = Service {
+	let service = Arc::new(Service {
 		repository: Arc::new(NativeRepository {
 			pool: f.store.control_pool.clone(),
 		}),
 		store: store.clone(),
 		reader: Some(store),
-	};
+	});
+	f.store.site_signins = Some(service.clone());
+	app.context.set_singleton(f.clone());
 	// Act
 	service
 		.save(
@@ -78,21 +80,50 @@ async fn saved_site_sign_ins_belong_to_one_person_and_tenant_and_can_be_deleted(
 	assert_eq!(listed.len(), 1);
 	assert_eq!(listed[0].domain, "example.com");
 	assert_eq!(renewed["cookies"][0]["value"], "renewed");
-	// Act: deleting one person leaves the other
+	policy["subjects"]["bob"] = json!({"kind":"user"});
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"no-purge","effect":"deny","subjects":{"ids":["bob"]},
+		"actions":["connection.administer"],"resources":{"kinds":["connection"]}
+	}));
+	common::replace_policy(&f.store, "acme", policy).await;
+	let bob = common::subject_credential(&f.store, "acme", "bob").await;
+	let base = "/api/tenants/acme/site-signins";
+	let mine = format!("{base}/mine");
+	let send = async |token: &str, method: &str, path: &str| {
+		common::request(&app, token, method, path, Value::Null).await
+	};
+	let (status, list) = send(&alice, "GET", &mine).await;
+	assert_eq!(status, 200, "{list}");
 	assert_eq!(
-		service
-			.delete_person("acme", "alice")
-			.await
-			.unwrap()
-			.deleted,
-		1
+		list,
+		json!([{"domain":"example.com","saved_at":listed[0].saved_at}])
 	);
-	// Assert
+	assert_eq!(send(&bob, "DELETE", base).await.0, 403);
+	assert_eq!(
+		send(&alice, "DELETE", &format!("{mine}/example.com")).await,
+		(200, json!({"deleted":1}))
+	);
+	assert_eq!(send(&alice, "GET", &mine).await, (200, json!([])));
 	assert!(service.load("acme", "alice").await.unwrap().is_none());
 	assert!(service.load("acme", "bob").await.unwrap().is_some());
-	// Act: a Tenant Administrator deletes everyone's
-	assert_eq!(service.delete_tenant("acme").await.unwrap().deleted, 1);
-	// Assert
+	assert_eq!(
+		send(&alice, "DELETE", &format!("{base}?subject=bob")).await,
+		(200, json!({"deleted":1}))
+	);
 	assert!(service.load("acme", "bob").await.unwrap().is_none());
+	service
+		.save(
+			"acme",
+			"alice",
+			None,
+			&state("sid", "another.example", "new-secret"),
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		send(&alice, "DELETE", base).await,
+		(200, json!({"deleted":1}))
+	);
+	assert!(service.load("acme", "alice").await.unwrap().is_none());
 	common::cleanup(f, &url, &schema).await;
 }

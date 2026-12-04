@@ -206,12 +206,12 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 		),
 		(
 			"file_read",
-			"Read authorized text or metadata. Give file_id for a Reference file, or path for a file relative to the Scratch Space root. Give scope=reference_documents with a file_id from your Reference Documents' table of contents to read one of them. Use drive={node,path,version?} to read a Drive File. Continue text reads with next_offset. Use model_input to select a Scratch Space image, or use it with the exact digest of a Reference or Drive file. Use page_image with page (counted from 1) to see one page of a PDF Reference file, Reference Document or Drive file as an image in the next inference, for pages whose text is missing or whose layout matters.",
+			"Read authorized text or metadata. Give file_id for a Reference file, or path for a file relative to the Scratch Space root. Give scope=reference_documents with a file_id from your Reference Documents' table of contents to read one of them. Use drive={node,path,version?} to read a Drive file. Set pin_snapshot to pin its version for this Run, or snapshot_prefix to read the pinned directory manifest. Drive reads track files, absence and requested prefix membership for publication. Continue text reads with next_offset. Use model_input to select a Scratch Space image, or use it with the exact digest of a Reference or Drive file. Use page_image with page (counted from 1) to see one page of a PDF Reference file, Reference Document or Drive file as an image in the next inference, for pages whose text is missing or whose layout matters.",
 			schema::<pod::ToolFileRead>(),
 		),
 		(
 			"drive_publish",
-			"Publish selected Scratch Space files to your Node Drive. Supply base_version for each destination path, or new for a new file, and an explicit index selector or none. Use drive_publish_status for a background publication.",
+			"Publish selected Scratch Space files to your Node Drive. Supply base_version for each destination path, or new for a new file, and an explicit index selector or none. Managed Drive inputs are checked at commit. Shell and external reads are outside that guarantee. Optional csv_keys maps destination CSV paths to their key columns. Use drive_publish_status for a background publication.",
 			schema::<aidash_domain::drive::Publish>(),
 		),
 		(

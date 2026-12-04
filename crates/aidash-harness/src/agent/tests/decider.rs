@@ -127,6 +127,7 @@ fn bind<'a>(
 		})
 	};
 	DecisionPorts {
+		recovery: None,
 		decider,
 		definition,
 		authority: fixture(),

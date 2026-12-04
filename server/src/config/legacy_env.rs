@@ -52,6 +52,12 @@ fn values_with_oidc(
 			node.insert(key.into(), Value::String(value));
 		}
 	}
+	if let Some(value) = read("AIDASH_SHARED_TASK_PODS_ALLOWED") {
+		let allowed = value.parse::<bool>().map_err(|_| {
+			SourceError::Parse("AIDASH_SHARED_TASK_PODS_ALLOWED must be true or false".into())
+		})?;
+		node.insert("scratch_shared_pods_allowed".into(), json!(allowed));
+	}
 	if let Some(value) = read("AIDASH_WEB_DIR") {
 		let path = std::path::PathBuf::from(value);
 		// The legacy CLI resolves this variable relative to its working directory.

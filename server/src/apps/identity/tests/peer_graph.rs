@@ -115,6 +115,27 @@ async fn scoped_graph_sends_only_authorized_projection(
 	)
 	.await;
 	assert_eq!(status, 200, "{created}");
+	let task_path = format!("/api/threads/{}/tasks", created["id"].as_str().unwrap());
+	let mut roots = Vec::new();
+	for title in ["Parent", "Prerequisite"] {
+		let (status, task) = common::post(
+			&app,
+			&subject_token,
+			&task_path,
+			json!({"title":title,"description":"A graph source"}),
+		)
+		.await;
+		assert_eq!(status, 200, "{task}");
+		roots.push(task["id"].clone());
+	}
+	let (status, child) = common::post(
+		&app,
+		&subject_token,
+		&task_path,
+		json!({"title":"Child","description":"A graph target","parent_id":roots[0],"dependencies":[roots[1]]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{child}");
 	let source = common::register_source(&f, &app, SOURCE, "acme").await;
 	let (status, visible_peers) =
 		common::get(&app, &subject_token, "/api/federation/graph/peers").await;
@@ -183,6 +204,40 @@ async fn scoped_graph_sends_only_authorized_projection(
 	assert!(!page.to_string().contains("credential_env"));
 	assert!(!page.to_string().contains("aidash://third"));
 	assert!(page["activity"].as_array().is_some());
+	let (status, collaboration) = graph_custom(
+		&app,
+		&source,
+		viewer,
+		json!({
+			"mode":"collaboration", "kinds":["thread","task","agent","model"],
+			"relations":["contains","depends"]
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{collaboration}");
+	let nodes = collaboration["nodes"].as_array().unwrap();
+	assert!(nodes.iter().any(|node| node["kind"] == "agent"));
+	assert!(nodes.iter().all(|node| node["kind"] != "model"));
+	let graph_id = |resource: &Value| {
+		&nodes
+			.iter()
+			.find(|node| node["resource_id"] == *resource)
+			.unwrap_or_else(|| panic!("{resource} absent from {collaboration}"))["id"]
+	};
+	let edges = collaboration["edges"].as_array().unwrap();
+	for (source, target, relation, layer) in [
+		(&created["id"], &child["id"], "contains", "configuration"),
+		(&roots[0], &child["id"], "contains", "activity"),
+		(&roots[1], &child["id"], "depends", "activity"),
+	] {
+		let expected = json!({
+			"source":graph_id(source),"target":graph_id(target),"relation":relation,"layer":layer
+		});
+		assert!(
+			edges.contains(&expected),
+			"{expected} absent from {edges:?}"
+		);
+	}
 	let (status, goals) = graph_custom(
 		&app,
 		&source,

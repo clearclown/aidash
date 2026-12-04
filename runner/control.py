@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from allocation_usage import AllocationJournal, FINALIZER
 from runner_journal import Rejected, identity, save, sync_directory
 from execution_pod import (ExecutionPodController, ExecutionPodError, preview_ingress_from_legacy,
-                           v2_network_policy, v2_preview_ingress)
+                           v2_network_policy, v2_preview_ingress, quantity_bytes)
 
 TERMINAL = {"completed", "cancelled", "failed", "uncertain"}
 # A document operation's time follows its work (#1168 decision 6): this start-up
@@ -174,6 +174,7 @@ class Runner(AllocationJournal):
             if not isinstance(supplied, dict) or {'namespace', 'runtime_class', 'processes', 'host_tasks', 'node_selector', 'tolerations'} & supplied.keys():
                 raise ValueError('invalid Execution Pod configuration overrides')
             execution_config.update(supplied)
+        execution_config['node_guard_enabled'] = bool(config.get('node_guard'))
         self.execution_pods = ExecutionPodController(self, execution_config)
         self.admission_operation = None
         # Seeded by recover(), the final startup scan; until then only the
@@ -237,12 +238,17 @@ class Runner(AllocationJournal):
         except Exception as failure:
             print(f"Admission probe retirement failed: {failure}", file=sys.stderr, flush=True)
         self.recover(resume=self.proven)
-        self.execution_pods.recover_commands()
+        from task_pods import TaskPods
+        self.task_pods = TaskPods(self)
+        self.task_admission_waiting = False
         if self.proven:
             self.activate_execution_pods()
+            if self.task_admission_waiting:
+                threading.Thread(target=self.retry_task_admission, daemon=True).start()
         else:
             # Execution Pods stay unadmitted: commands already running are watched, none are accepted.
             self.execution_pods.admission_error = 'Runner isolation proof failed: ' + proof_failure
+        self.task_pods.start_monitor()
         threading.Thread(target=self.allocation_loop, daemon=True).start()
         threading.Thread(target=self.uncertain_output_loop, daemon=True).start()
 
@@ -460,34 +466,71 @@ class Runner(AllocationJournal):
                 if key in config:
                     self.execution_pods.config[key] = config[key]
 
+    def retry_task_admission(self):
+        while self.task_admission_waiting:
+            time.sleep(10)
+            self.activate_execution_pods()
+
     def activate_execution_pods(self):
-        """Enable v2 only after a disposable Pod passes its complete admission."""
+        """Enable Task Pods after a disposable placement passes admission."""
         config = self.execution_pods.config
         self.execution_pods.admission_error = 'Execution Pods are disabled'
         if not config.get('enabled'):
             return
-        scratch_id = 'admission-' + str(uuid.uuid4())
-        error = None
-        self.execution_pods.admitted = True  # startup is not serving requests yet
+        from task_layer import EMPTY_MANIFEST
+        from task_pods import allocation_key
         try:
+            from task_pods import select_image_source
+            config['resolved_image_source'] = select_image_source(self, config)
             self.execution_pods.sweep_canaries()
             if config.get('allow_docker'):
                 runtime = self.kube_json(['get', 'runtimeclass', config['docker_runtime_class'], '-o', 'json'])
                 if runtime.get('handler') != 'runsc-docker':
                     raise ValueError('Docker RuntimeClass does not use the verified raw-socket handler')
-            settings = {'scratch_space_id': scratch_id, 'image': self.config['image'],
-                        'cpu': min(self.config.get('cpu', 2), 2),
-                        'memory_bytes': min(self.config.get('memory_bytes', 2 << 30), 2 << 30),
-                        'capacity_bytes': config.get('admission_capacity_bytes', 5 << 30),
-                        'docker_enabled': False}
-            self.execution_pods.ensure(settings)
         except Exception as failure:
-            error = str(failure) or type(failure).__name__
-        try:
-            self.execution_pods.delete(scratch_id)
-        except Exception as failure:
-            detail = str(failure) or type(failure).__name__
-            error = (error + '; ' if error else '') + 'admission cleanup failed: ' + detail
+            self.task_admission_waiting = False
+            self.execution_pods.admitted = False
+            self.execution_pods.admission_error = str(failure) or type(failure).__name__
+            print('Execution Pod admission failed: ' + self.execution_pods.admission_error,
+                  file=sys.stderr, flush=True)
+            return
+        for attempt in range(3):
+            allocation = str(uuid.uuid4())
+            binding = dict(pod_id=allocation, layer_id=allocation, task_id=str(uuid.uuid4()),
+                           pod_generation=1, task_generation=1, scratch_space_id=str(uuid.uuid4()),
+                           base_manifest=EMPTY_MANIFEST, manifest_bytes=2)
+            scratch_id = allocation_key(binding)
+            controller = None
+            error = None
+            cache_full = False
+            try:
+                settings = {'scratch_space_id': scratch_id, 'image': self.config['image'],
+                            'cpu': min(self.config.get('cpu', 2), 2),
+                            'memory_bytes': min(self.config.get('memory_bytes', 2 << 30), 2 << 30),
+                            'capacity_bytes': config.get('admission_capacity_bytes', 5 << 30),
+                            'docker_enabled': False}
+                # The disposable startup admission precedes the server's lease loop.
+                self.task_pods.deadlines[(allocation, 1)] = int(time.time()) + 1900
+                controller = self.task_pods.controller(binding)
+                controller.admitted = True  # Only the disposable probe may run before admission.
+                controller.ensure(dict(settings, placement=binding, _admission=True))
+            except Exception as failure:
+                error = str(failure) or type(failure).__name__
+                cache_full = isinstance(failure, ExecutionPodError) and failure.code == 'node_cache_full'
+            try:
+                if controller:
+                    controller.delete(scratch_id)
+                    self.task_pods.forget(binding)
+            except Exception as failure:
+                cache_full = False
+                detail = str(failure) or type(failure).__name__
+                error = (error + '; ' if error else '') + 'admission cleanup failed: ' + detail
+                break
+            if not error or cache_full:
+                break
+            if attempt < 2:
+                time.sleep(10)
+        self.task_admission_waiting = cache_full
         self.execution_pods.admitted = error is None
         self.execution_pods.admission_error = error
         if error:
@@ -1000,10 +1043,13 @@ class Runner(AllocationJournal):
         record = {'operation_id': area, 'area_id': area, 'pod_uid': pod['metadata']['uid'],
                   'container_id': container_id, 'epoch': epoch, 'image': image,
                   'cluster_node': pod['spec']['nodeName']}
+        if action == 'v2_limits':
+            node = self.kube_json(['get', 'node', record['cluster_node'], '-o', 'json'])
+            fields['node_allocatable_bytes'] = int(quantity_bytes(node['status']['allocatable']['memory']))
         return self.guard(record, action, protocol='aidash-runner/2', pod_name=name,
                           container_name=container_name, cpu=settings['cpu'],
                           memory_bytes=settings['memory_bytes'], capacity_bytes=settings['capacity_bytes'],
-                          host_tasks=self.execution_pods.config.get('host_tasks', 512), **fields)
+                          **fields)
 
     def terminate_execution_pod(self, guard):
         name = guard['pod_name']
@@ -1489,6 +1535,17 @@ class Runner(AllocationJournal):
                     if not record.get('executed') and time.time() >= record['startup_at'] + START_LIMIT_SECONDS:
                         self.fail_start(operation, 'Sandbox startup timed out before dispatch')
                         return
+                    if record.get('identity_stop_pending'):
+                        pod = self.pod(operation)
+                        if (pod and pod.get('metadata', {}).get('uid') == record.get('pod_uid')
+                                and pod.get('status', {}).get('phase') not in ('Failed', 'Succeeded')):
+                            self.allocation_harvested(record)
+                            self.close_allocation(record)
+                            time.sleep(2)
+                            continue
+                        self.update(operation, status='uncertain', identity_stop_pending=False,
+                                    termination_confirmed=True, uncertain_at=time.time(), finished_at=time.time())
+                        return
                     self._reconcile_shell_once(operation)
                     return
                 except SandboxGone:
@@ -1503,7 +1560,10 @@ class Runner(AllocationJournal):
                     return
                 except StartupIdentityMismatch as error:
                     if self.get(operation).get('executed'):
-                        self.update(operation, status='uncertain', error=str(error)[-2000:])
+                        self.update(operation, status='cancelling', identity_stop_pending=True,
+                                    output_discarded=True, output_harvested=True, truncated=True, files=[],
+                                    error={'code': 'SANDBOX_LOST', 'message': str(error)[-2000:]})
+                        continue
                     else:
                         self.fail_start(operation, str(error))
                     return
@@ -1736,94 +1796,66 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + runner.token):
             raise Rejected(401, "runner authentication required")
         path = urlsplit(self.path).path
-        if self.command == 'GET' and path == '/v2/health':
-            return {'protocol': 'aidash-runner/2', 'verified': runner.execution_pods.admitted,
+        if self.command == 'GET' and path == '/v2/capacity-metrics':
+            return runner.task_pods.capacity_metrics()
+        if self.command == 'GET' and path == '/v2/allocations':
+            return runner.task_pods.allocation_list()
+        if self.command == 'POST' and path == '/v3/legacy-spaces/purge':
+            size = int(self.headers.get('Content-Length', '0'))
+            if not 0 < size <= 512:
+                raise Rejected(413, 'legacy cleanup request limit')
+            space = identity(json.loads(self.rfile.read(size))['scratch_space_id'])
+            return runner.execution_pods.delete(space)
+        if self.command == 'POST' and path in ('/v2/pods/health', '/v2/pods/request-system-reset'):
+            size = int(self.headers.get('Content-Length', '0'))
+            if not 0 < size <= 512:
+                raise Rejected(413, 'allocation inspection request limit')
+            request = json.loads(self.rfile.read(size))
+            space = identity(request['scratch_space_id'])
+            if path == '/v2/pods/request-system-reset':
+                raise ExecutionPodError('settings_mismatch', 'Reset the affected Task Layer from the Scratch Space')
+            rows = runner.task_pods.allocation_list(space)
+            if len(rows) == 1:
+                return rows[0]
+            return dict(scratch_space_id=space, pod_uid=None, cause=None, asked=None, detail=None)
+        if self.command == 'GET' and path in ('/v3/health', '/v2/health'):
+            return {'protocol': 'aidash-runner/3', 'verified': runner.execution_pods.admitted,
                     'error': getattr(runner.execution_pods, 'admission_error', None)}
-        if self.command == 'POST' and path in (
-                '/v2/pods/ensure', '/v2/pods/stop', '/v2/pods/delete', '/v2/pods/reset',
+        if self.command == 'GET' and path == '/v3/task-pods/leases':
+            return runner.task_pods.last_renewals
+        if self.command == 'POST' and path == '/v3/task-pods/leases/confirm':
+            size = int(self.headers.get('Content-Length', '0'))
+            if not 0 < size <= 2 << 20:
+                raise Rejected(413, 'lease confirmation limit')
+            batch = json.loads(self.rfile.read(size))
+            for row in batch['pods']:
+                runner.task_pods.confirm((identity(row['pod_id']), row['generation']), batch['expires_at'])
+            return {'confirmed': True}
+        if self.command == 'POST' and path == '/v3/task-pool/reconcile':
+            size = int(self.headers.get('Content-Length', '0'))
+            if not 0 < size <= 8192:
+                raise Rejected(413, 'pool request limit')
+            return runner.task_pods.pool(json.loads(self.rfile.read(size)))
+        task_route = re.fullmatch(r'/v3/tasks/([0-9a-f-]{36})/(.+)', path)
+        if task_route:
+            path = '/v2/' + task_route[2]
+        if self.command == 'POST' and task_route and (path in ('/v2/base/has', '/v2/base/chunk', '/v2/layer/checkpoint', '/v2/layer/read', '/v2/layer/manifest', '/v2/layer/quiesce', '/v2/layer/prune', '/v2/layer/prune-chunk', '/v2/layer/release') or path in (
+                '/v2/pods/ensure', '/v2/pods/stop', '/v2/pods/delete',
                 '/v2/commands/submit', '/v2/commands/result', '/v2/commands/refuse', '/v2/commands/stop',
                 '/v2/runs/cancel', '/v2/runs/stop', '/v2/runs/stop_sessions',
                 '/v2/background/ended', '/v2/background/list', '/v2/background/stop', '/v2/background/log', '/v2/changes', '/v2/viewers/heartbeat',
-                '/v2/files/read', '/v2/files/search', '/v2/files/write', '/v2/files/manifest', '/v2/files/patch', '/v2/files/clear-thread', '/v2/files/usage',
+                '/v2/files/read', '/v2/files/search', '/v2/files/write', '/v2/files/manifest', '/v2/files/patch', '/v2/files/clear-thread', '/v2/files/clear-status', '/v2/files/usage',
                 '/v2/previews/start', '/v2/previews/stop',
                 '/v2/mcp/start', '/v2/mcp/call', '/v2/mcp/stop', '/v2/mcp/stop_run',
                 '/v2/browser/start', '/v2/browser/call', '/v2/browser/state', '/v2/browser/stop', '/v2/browser/address',
-                '/v2/python/start', '/v2/python/cell', '/v2/python/stop'):
+                '/v2/python/start', '/v2/python/cell', '/v2/python/stop')):
             size = int(self.headers.get('Content-Length', '0'))
             if not 0 < size <= (6 if path in ('/v2/mcp/call', '/v2/browser/call') else 2) * 1048576:
                 raise Rejected(413, 'runner request limit')
             request = json.loads(self.rfile.read(size))
             if not isinstance(request, dict):
                 raise ValueError('object required')
-            if path == '/v2/pods/ensure':
-                return runner.execution_pods.ensure(request)
-            if path == '/v2/pods/stop':
-                return runner.execution_pods.stop(request['scratch_space_id'])
-            if path == '/v2/pods/delete':
-                return runner.execution_pods.delete(request['scratch_space_id'])
-            if path == '/v2/pods/reset':
-                return runner.execution_pods.reset(request)
-            if path == '/v2/commands/submit':
-                return runner.execution_pods.submit_command(request)
-            if path == '/v2/commands/result':
-                return runner.execution_pods.command_result(request['operation_id'])
-            if path == '/v2/commands/refuse':
-                return runner.execution_pods.refuse_command(request['operation_id'], request['scratch_space_id'], request['run_id'])
-            if path == '/v2/commands/stop':
-                return runner.execution_pods.stop_command(request['operation_id'])
-            if path == '/v2/runs/cancel':
-                return runner.execution_pods.cancel_run(request['scratch_space_id'], request['run_id'])
-            if path == '/v2/runs/stop':
-                return runner.execution_pods.stop_run(request['scratch_space_id'], request['run_id'],
-                                                      reason=request.get('reason', 'stopped'))
-            if path == '/v2/runs/stop_sessions':
-                return runner.execution_pods.stop_sessions(request['scratch_space_id'], request['run_id'])
-            if path == '/v2/background/ended':
-                return runner.execution_pods.background_ended(
-                    request['scratch_space_id'], request['run_id'], request['operation_id'],
-                    request.get('pod_uid'))
-            if path == '/v2/background/list':
-                return runner.execution_pods.background_processes(request['scratch_space_id'])
-            if path == '/v2/background/stop':
-                return runner.execution_pods.stop_background(request['operation_id'])
-            if path == '/v2/background/log':
-                return runner.execution_pods.background_log(request)
-            if path == '/v2/files/clear-thread':
-                return runner.execution_pods.clear_thread(request)
-            if path.startswith('/v2/files/'):
-                return runner.execution_pods.file_operation(path.rsplit('/', 1)[-1], request)
-            if path == '/v2/previews/start':
-                return runner.execution_pods.start_preview(request)
-            if path == '/v2/previews/stop':
-                return runner.execution_pods.stop_preview(request['operation_id'])
-            if path == '/v2/mcp/start':
-                return runner.execution_pods.start_mcp(request)
-            if path == '/v2/mcp/call':
-                return runner.execution_pods.call_mcp(request)
-            if path == '/v2/mcp/stop':
-                return runner.execution_pods.stop_mcp(request['operation_id'])
-            if path == '/v2/mcp/stop_run':
-                return runner.execution_pods.stop_mcp_run(request['scratch_space_id'], request['run_id'])
-            if path == '/v2/browser/start':
-                return runner.execution_pods.start_browser(request)
-            if path == '/v2/browser/call':
-                return runner.execution_pods.call_browser(request)
-            if path == '/v2/browser/state':
-                return runner.execution_pods.browser_state(request['run_id'])
-            if path == '/v2/browser/address':
-                return runner.execution_pods.browser_address(request['scratch_space_id'], request['run_id'])
-            if path == '/v2/browser/stop':
-                return runner.execution_pods.stop_browser(request['run_id'])
-            if path == '/v2/viewers/heartbeat':
-                return runner.execution_pods.viewer_heartbeat(request['scratch_space_id'], request['viewer_id'])
-            if path == '/v2/python/start':
-                return runner.execution_pods.start_python(request['scratch_space_id'], request['run_id'], request.get('proxy_credential'))
-            if path == '/v2/python/cell':
-                return runner.execution_pods.python_cell(request)
-            if path == '/v2/python/stop':
-                return runner.execution_pods.stop_python(request['scratch_space_id'], request['run_id'])
-            return runner.execution_pods.change_log(request['scratch_space_id'], request.get('offset', 0),
-                                                    request.get('limit', 65536))
+            return runner.task_pods.request(task_route[1], path, request, self.dispatch_pod)
         if self.command == "POST" and path == "/v1/operations":
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= 8 * 1048576:
@@ -1888,23 +1920,98 @@ class Handler(BaseHTTPRequestHandler):
             return runner.activity()
         raise Rejected(404, "runner route unavailable")
 
+    @staticmethod
+    def dispatch_pod(controller, path, request):
+        if path.startswith('/v2/layer/'):
+            from layer_checkpoint import checkpoint
+            return checkpoint(controller, path, request)
+        if path == '/v2/pods/ensure':
+            return controller.ensure(request)
+        if path == '/v2/pods/stop':
+            return controller.stop(request['scratch_space_id'])
+        if path == '/v2/pods/delete':
+            return controller.delete(request['scratch_space_id'])
+        if path == '/v2/commands/submit':
+            return controller.submit_command(request)
+        if path == '/v2/commands/result':
+            return controller.command_result(request['operation_id'])
+        if path == '/v2/commands/refuse':
+            return controller.refuse_command(request['operation_id'], request['scratch_space_id'], request['run_id'])
+        if path == '/v2/commands/stop':
+            return controller.stop_command(request['operation_id'])
+        if path == '/v2/runs/cancel':
+            return controller.cancel_run(request['scratch_space_id'], request['run_id'])
+        if path == '/v2/runs/stop':
+            return controller.stop_run(request['scratch_space_id'], request['run_id'],
+                                                  reason=request.get('reason', 'stopped'))
+        if path == '/v2/runs/stop_sessions':
+            return controller.stop_sessions(request['scratch_space_id'], request['run_id'])
+        if path == '/v2/background/ended':
+            return controller.background_ended(
+                request['scratch_space_id'], request['run_id'], request['operation_id'],
+                request.get('pod_uid'))
+        if path == '/v2/background/list':
+            return controller.background_processes(request['scratch_space_id'])
+        if path == '/v2/background/stop':
+            return controller.stop_background(request['operation_id'])
+        if path == '/v2/background/log':
+            return controller.background_log(request)
+        if path == '/v2/files/clear-thread':
+            return controller.clear_thread(request)
+        if path.startswith('/v2/files/'):
+            return controller.file_operation(path.rsplit('/', 1)[-1], request)
+        if path == '/v2/previews/start':
+            return controller.start_preview(request)
+        if path == '/v2/previews/stop':
+            return controller.stop_preview(request['operation_id'])
+        if path == '/v2/mcp/start':
+            return controller.start_mcp(request)
+        if path == '/v2/mcp/call':
+            return controller.call_mcp(request)
+        if path == '/v2/mcp/stop':
+            return controller.stop_mcp(request['operation_id'])
+        if path == '/v2/mcp/stop_run':
+            return controller.stop_mcp_run(request['scratch_space_id'], request['run_id'])
+        if path == '/v2/browser/start':
+            return controller.start_browser(request)
+        if path == '/v2/browser/call':
+            return controller.call_browser(request)
+        if path == '/v2/browser/state':
+            return controller.browser_state(request['run_id'])
+        if path == '/v2/browser/address':
+            return controller.browser_address(request['scratch_space_id'], request['run_id'])
+        if path == '/v2/browser/stop':
+            return controller.stop_browser(request['run_id'])
+        if path == '/v2/viewers/heartbeat':
+            return controller.viewer_heartbeat(request['scratch_space_id'], request['viewer_id'])
+        if path == '/v2/python/start':
+            return controller.start_python(request['scratch_space_id'], request['run_id'], request.get('proxy_credential'))
+        if path == '/v2/python/cell':
+            return controller.python_cell(request)
+        if path == '/v2/python/stop':
+            return controller.stop_python(request['scratch_space_id'], request['run_id'])
+        return controller.change_log(request['scratch_space_id'], request.get('offset', 0),
+                                                request.get('limit', 65536))
+
     def respond(self):
         try:
             data, status = self.handle_request(), 200
         except ExecutionPodError as error:
             status = (404 if error.code in ('command_not_found', 'browser_unavailable', 'browser_not_started') else
-                      503 if error.code in ('admission_unverified', 'startup_failed', 'pod_unavailable', 'pod_updating',
+                      503 if error.code in ('queue_full', 'startup_timeout', 'volume_attach_failed', 'volume_mount_failed',
+                                            'image_missing', 'image_unauthorized', 'image_pull', 'crash_loop',
+                                            'unschedulable', 'node_lost', 'admission_unverified', 'startup_failed', 'pod_unavailable', 'pod_updating', 'node_cache_full',
                                             'change_log_unavailable') else 409)
             data = {'code': error.code, 'message': error.message}
         except Rejected as error:
             data, status = ({'code': 'request_rejected', 'message': error.message}
-                            if urlsplit(self.path).path.startswith('/v2/') else {'error': error.message}), error.code
+                            if urlsplit(self.path).path.startswith(('/v2/', '/v3/')) else {'error': error.message}), error.code
         except (ValueError, KeyError, TypeError) as error:
             data, status = ({'code': 'invalid_request', 'message': str(error) or 'invalid request'}
-                            if urlsplit(self.path).path.startswith('/v2/') else {'error': str(error)}), 400
+                            if urlsplit(self.path).path.startswith(('/v2/', '/v3/')) else {'error': str(error)}), 400
         except Exception:
             data, status = ({'code': 'runner_unavailable', 'message': 'runner control unavailable'}
-                            if urlsplit(self.path).path.startswith('/v2/') else {'error': 'runner control unavailable'}), 503
+                            if urlsplit(self.path).path.startswith(('/v2/', '/v3/')) else {'error': 'runner control unavailable'}), 503
         encoded = json.dumps(data, separators=(",", ":")).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -1925,7 +2032,6 @@ def main():
         profile = json.loads(Path(os.environ["AIDASH_CAPABILITY_PROFILE"]).read_bytes())
         config = dict(profile, **profile["runner"])
         runner = Runner(config)
-        runner.execution_pods.start_idle_monitor()
         server = ThreadingHTTPServer((config["listen_host"], config["listen_port"]), Handler)
         server.runner = runner
         server.serve_forever()

@@ -190,19 +190,6 @@ async fn a_recipient_fills_the_author_slot_with_its_own_secret_and_every_grant_n
 	f.runtime.registry = f.runtime.registry.clone().with_tenant_secrets(true);
 	f.context.set_singleton(f.runtime.clone());
 
-	let recipient = service
-		.put(
-			"recipient",
-			"recipient-key",
-			Put {
-				expected_revision: 0,
-				value: Some("recipient-own-secret-canary".into()),
-				hosts: Some(vec!["production.example".into()]),
-			},
-			"actor",
-		)
-		.await
-		.unwrap();
 	let author = service
 		.put(
 			"author",
@@ -216,7 +203,6 @@ async fn a_recipient_fills_the_author_slot_with_its_own_secret_and_every_grant_n
 		)
 		.await
 		.unwrap();
-	assert_ne!(author.id, recipient.id);
 
 	let node = f.runtime.store.deployment.to_string();
 	f.runtime
@@ -261,28 +247,52 @@ async fn a_recipient_fills_the_author_slot_with_its_own_secret_and_every_grant_n
 	.await;
 	assert_eq!(shared.0, 200, "{shared:?}");
 
-	let readiness = request(
-		&f,
-		&recipient_token,
-		"GET",
-		&format!(
-			"/api/marketplace/packages/{}/secret-readiness",
-			published.1["key"].as_str().unwrap()
-		),
-		Value::Null,
-	)
-	.await;
-	assert_eq!(readiness.0, 200, "{readiness:?}");
-	assert_eq!(
-		readiness.1,
-		json!([{
-			"item": "publisher-key", "kind": "slot", "status": "ready", "repair": "none"
-		}])
+	let readiness_path = format!(
+		"/api/marketplace/packages/{}/secret-readiness",
+		published.1["key"].as_str().unwrap()
 	);
-	let disclosure = readiness.1.to_string();
-	assert!(!disclosure.contains("recipient-own-secret-canary"));
-	assert!(!disclosure.contains("author-secret-never-reused"));
-	assert!(!disclosure.contains("recipient-key"));
+	let readiness = async |status: &str, repair: &str| {
+		let response = request(&f, &recipient_token, "GET", &readiness_path, Value::Null).await;
+		assert_eq!(response.0, 200, "{response:?}");
+		assert_eq!(
+			response.1,
+			json!([{"item":"publisher-key","kind":"slot","status":status,"repair":repair}])
+		);
+		let disclosure = response.1.to_string();
+		assert!(!disclosure.contains("recipient-own-secret-canary"));
+		assert!(!disclosure.contains("author-secret-never-reused"));
+		assert!(!disclosure.contains("recipient-key"));
+	};
+	readiness("secret_missing", "manage_secret").await;
+	service
+		.put(
+			"recipient",
+			"unrelated-key",
+			Put {
+				expected_revision: 0,
+				value: Some("unrelated-secret-canary".into()),
+				hosts: Some(vec!["elsewhere.example".into()]),
+			},
+			"actor",
+		)
+		.await
+		.unwrap();
+	readiness("secret_hosts_mismatch", "manage_secret").await;
+	let recipient = service
+		.put(
+			"recipient",
+			"recipient-key",
+			Put {
+				expected_revision: 0,
+				value: Some("recipient-own-secret-canary".into()),
+				hosts: Some(vec!["production.example".into()]),
+			},
+			"actor",
+		)
+		.await
+		.unwrap();
+	assert_ne!(author.id, recipient.id);
+	readiness("ready", "none").await;
 
 	let installed = request(
 		&f,
@@ -354,5 +364,23 @@ async fn a_recipient_fills_the_author_slot_with_its_own_secret_and_every_grant_n
 		author_secrets
 			.iter()
 			.all(|secret| secret.id != recipient.id)
+	);
+	service
+		.delete("recipient", "recipient-key", recipient.revision, "actor")
+		.await
+		.unwrap();
+	readiness("secret_hosts_mismatch", "manage_secret").await;
+
+	// The same published plan is visible during a Deployment capability outage.
+	f.runtime.store.tenant_secrets = None;
+	f.context.set_singleton(f.runtime.clone());
+	let unavailable = request(&f, &recipient_token, "GET", &readiness_path, Value::Null).await;
+	assert_eq!(unavailable.0, 200, "{unavailable:?}");
+	assert_eq!(
+		unavailable.1,
+		json!([{
+			"item":"publisher-key","kind":"slot","status":"secrets_unavailable_on_deployment",
+			"repair":"deployment_administrator"
+		}])
 	);
 }

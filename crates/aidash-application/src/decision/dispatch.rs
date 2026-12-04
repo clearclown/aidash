@@ -395,12 +395,19 @@ impl DecisionGate<'_> {
 						true,
 					)),
 				),
-				Err(DispatchError::ProviderFailure(_)) => (
+				Err(DispatchError::ProviderFailure(error)) => (
 					AttemptStatus::Uncertain,
 					None,
 					Some((
 						Reason::ProviderFailure,
-						Error::Invalid("decision provider request failed".into()),
+						match error {
+							Error::External(_)
+							| Error::ProviderRejected {
+								status: 429 | 502..=504,
+								..
+							} => Error::DeciderOutage,
+							_ => Error::Invalid("decision provider request failed".into()),
+						},
 						true,
 					)),
 				),
