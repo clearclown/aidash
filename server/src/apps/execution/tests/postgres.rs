@@ -289,7 +289,8 @@ async fn task_claim_returns_a_retired_projection_conflict_without_claiming(
 
 	let (federation, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, task) = common::bootstrap(&federation, &app, "http://localhost:1").await;
+	let (_, token, task) =
+		common::bootstrap_unassigned(&federation, &app, "http://localhost:1", false).await;
 	let store = &federation.store;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let mut agent = federation
