@@ -35,6 +35,8 @@ use uuid::Uuid;
 /// Added when the tool is `Unsafe`: its effect may have committed in several steps.
 const PARTLY_HAPPENED: &str = " The call may have partly happened.";
 
+const LONG_CONTEXT_COMPACTION_LIMIT: usize = 400_000;
+
 /// The tool whose effect just ended.
 #[derive(Clone, Copy)]
 struct DeliveredTool<'a> {
@@ -2051,12 +2053,12 @@ impl<'a> Executor<'a> {
 				if (run_message_catchup || media_intake) && let Some(selection) = exposure.as_mut() {
 					selection.restrict_tools(&specifications)?;
 				}
-				let context_window = window.saturating_sub(
+				let media_reservation =
 					aidash_domain::provider::ModelRequest::content_parts_reservation(
 						&media.parts,
 						input_format,
-					)?,
-				);
+					)?;
+				let context_window = window.saturating_sub(media_reservation);
 				let private_context = if fixed_sources.is_empty() { Value::Null } else {Value::Object(fixed_sources.clone())};
 				let read_instruction = has_run_message_references.then(|| {
 					if media.defer_human || media.defer_selected {
@@ -2109,11 +2111,26 @@ impl<'a> Executor<'a> {
 					projection: &projection,
 					estimate,
 				};
+				let long_context_limit =
+					(model_cfg.context_window >= LONG_CONTEXT_COMPACTION_LIMIT).then(|| {
+						(
+							LONG_CONTEXT_COMPACTION_LIMIT.saturating_sub(media_reservation),
+							encoded_run_message_reservation(&run_messages),
+						)
+					});
 				let fit_window = |budget: &context::RequestBudget<'_>| {
 					let minimum_request = budget
 						.request(&Context::default(), &fixed_context)
 						.estimated_total_tokens();
-					let window = request_context_window(context_window, minimum_request);
+					// Large attachments or fixed prompts still need room for required input.
+					let window = if let Some((limit, message_reservation)) = long_context_limit {
+						let required = minimum_request
+							.saturating_add(message_reservation)
+							.saturating_add(context::MIN_CONTEXT_RESERVE);
+						context_window.min(limit.max(required))
+					} else {
+						request_context_window(context_window, minimum_request)
+					};
 					if force_read_compaction {
 						force_thread_read_compaction_window(window, minimum_request)
 					} else {

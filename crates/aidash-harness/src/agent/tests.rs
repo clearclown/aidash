@@ -1744,7 +1744,7 @@ impl ModelProvider for Backend {
 				},
 			});
 		}
-		request.ensure_fits(128000).unwrap();
+		request.ensure_fits(self.0.summarizer_window).unwrap();
 		self.record("provider.infer");
 		self.0.requests.lock().unwrap().push(request);
 		if self.0.stall_provider.load(Ordering::SeqCst) {
@@ -3269,6 +3269,49 @@ fn thinking_with_history(fixture: &mut Fixture, old: usize) {
 	if old > 0 {
 		fixture.run.context.offload_reads.summary_pending = true;
 	}
+}
+
+#[rstest]
+#[case::smaller_model_keeps_tool_reserve(399_999, 47_500, true)]
+#[case::boundary_model_can_use_its_full_window(400_000, 47_500, false)]
+#[case::larger_model_compacts(500_000, 60_000, true)]
+#[case::million_token_model_compacts(1_000_000, 60_000, true)]
+#[case::larger_than_one_million_compacts(1_048_576, 60_000, true)]
+#[tokio::test]
+async fn long_model_windows_compact_at_the_harness_limit(
+	#[case] model_window: usize,
+	#[case] result_bytes: usize,
+	#[case] should_offload: bool,
+) {
+	let mut fixture = fixture_with(|state| state.summarizer_window = model_window);
+	thinking_with_history(&mut fixture, 8);
+	fixture.run.context.offload_reads.summary_pending = false;
+	for entry in &mut fixture.run.context.history {
+		if let ContextEvent::Tool { call, result, .. } = &mut entry.event
+			&& call.id.starts_with("old-")
+		{
+			*result = json!("x".repeat(result_bytes));
+		}
+	}
+
+	advance_sources(&mut fixture).await.unwrap();
+	if should_offload {
+		assert_eq!(events(&fixture).last().unwrap(), "context.offloaded");
+		assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+		advance_sources(&mut fixture).await.unwrap();
+	}
+
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	let estimated = requests[0].estimated_total_tokens();
+	assert!(estimated <= 400_000, "sent {estimated} estimated tokens");
+	if !should_offload {
+		assert!(estimated > 391_808, "sent {estimated} estimated tokens");
+	}
+	assert_eq!(
+		fixture.run.context.usage.as_ref().unwrap().context_window,
+		model_window
+	);
 }
 
 /// Projection checkpoints can append state and evidence while preserving every old entry.
