@@ -135,7 +135,7 @@ TENANT_ROUTES = {
     },
     "POST /api/threads/{id}/tasks": {
         "body": {"title": "Refused task", "description": "Must not persist", "requirements": {},
-                 "dependencies": [], "parent_id": None},
+                 "dependencies": [], "parent_id": "{{root_task_id}}"},
         "path": "/api/threads/{{thread_id}}/tasks",
     },
     "POST /api/threads/{id}/messages": {
@@ -144,7 +144,7 @@ TENANT_ROUTES = {
     },
     "POST /api/threads": {
         "body": {"title": "Refused conversation", "request": "Must not persist",
-                 "target": AGENT, "target_kind": "agent"},
+                 "target": {"id": "{{tenant_node}}", "version": "1"}, "target_kind": "node"},
     },
     "POST /api/tasks/{id}/claim": {
         "body": {"revision": 0, "agent": AGENT},
