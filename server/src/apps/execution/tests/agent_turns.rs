@@ -95,17 +95,16 @@ impl Scenario {
 		let app = fixture.application.clone();
 		provider.start().await;
 		let (_, token, _) = common::bootstrap(&f, &app, &provider.url()).await;
-		let mut thread = json!({
-			"title":"Goal judgment","request":"Do the work",
-			"target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-		});
-		if let Some(goal) = goal {
-			thread["goal"] = json!(goal);
-		}
-		let (status, created) = common::post(&app, &token, "/api/threads", thread).await;
-		assert_eq!(status, 200, "{created}");
-		let task = Uuid::parse_str(created["task"]["id"].as_str().expect("a Root Task"))
-			.expect("a Task id");
+		let task = common::start_agent_on_node(
+			&app,
+			&token,
+			"acme",
+			"Goal judgment",
+			"Do the work",
+			goal,
+			"research",
+		)
+		.await;
 		let worker = Harness {
 			federation: f.for_workers().await.unwrap(),
 		};

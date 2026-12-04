@@ -1084,6 +1084,42 @@ async fn bootstrap_with_policy(
 	(policy, token, task)
 }
 
+/// Open a Node Thread and assign its Root Task to the approved fixture Agent.
+#[allow(dead_code)] // Shared with suites that do not start an Agent.
+pub async fn start_agent_on_node(
+	app: &TestApplication,
+	token: &str,
+	tenant: &str,
+	title: &str,
+	request: &str,
+	goal: Option<&str>,
+	agent: &str,
+) -> Uuid {
+	let node = aidash_domain::nodes::NodeName::derived(tenant);
+	let (status, opened) = post(
+		app,
+		token,
+		"/api/threads",
+		json!({
+			"title":title,"request":request,"goal":goal,"target_kind":"node",
+			"target":{"id":node,"version":"1"}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	let task = &opened["task"];
+	let task_id: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
+	let (status, claimed) = post(
+		app,
+		token,
+		&format!("/api/tasks/{task_id}/claim"),
+		json!({"revision":task["revision"],"agent":{"id":agent,"version":"1.0.0"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{claimed}");
+	task_id
+}
+
 /// Set up an unassigned Root Task with the requested Agent resources.
 #[allow(dead_code)]
 pub async fn bootstrap_unassigned(

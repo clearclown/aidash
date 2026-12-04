@@ -496,11 +496,14 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 	common::approve_agent(&fixture.f, "alpha", &agent).await;
 	let credential = common::issued_credential(&fixture.f.store, "alpha", "alice").await;
 	let token = credential["token"].as_str().unwrap();
-	owner_request(
-		&fixture,
+	common::start_agent_on_node(
+		&fixture.app,
 		token,
-		"/api/threads",
-		json!({"title":"Allowance","request":"Answer once","target":{"id":"allowance-agent","version":"1.0.0"},"target_kind":"agent"}),
+		"alpha",
+		"Allowance",
+		"Answer once",
+		None,
+		"allowance-agent",
 	)
 	.await;
 	let worker = aidash_server::harness::Harness {
