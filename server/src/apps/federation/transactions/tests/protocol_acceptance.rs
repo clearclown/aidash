@@ -499,12 +499,15 @@ async fn seed_existing_scoped_transaction(
 	}
 }
 
-async fn assert_rejected_transaction_state(
+async fn assert_no_transaction_state(nodes: &[&Node], id: Uuid) {
+	assert_transaction_not_admitted(nodes, id, None).await;
+}
+
+async fn assert_transaction_not_admitted(
 	nodes: &[&Node],
-	manifest: &Manifest,
-	allowed_peer: Option<&Node>,
+	id: Uuid,
+	allowed_preflight: Option<(&Node, &Manifest)>,
 ) {
-	let id = manifest.id;
 	use aidash_server::apps::federation::transactions::models::{
 		AtomicAuthorityAttempts, AtomicCoordinator, AtomicHistory, AtomicParticipant,
 		AtomicPreflights, AtomicSubjects, AtomicVote,
@@ -530,7 +533,9 @@ async fn assert_rejected_transaction_state(
 		}
 		empty!(AtomicCoordinator, AtomicCoordinator::field_id());
 		empty!(AtomicSubjects, AtomicSubjects::field_id());
-		if allowed_peer.is_some_and(|peer| peer.address == node.address) {
+		if let Some((_, manifest)) =
+			allowed_preflight.filter(|(peer, _)| peer.address == node.address)
+		{
 			// The peer can commit its metadata-only preflight before a sibling
 			// refuses. That binding does not admit the transaction.
 			let preflights = AtomicPreflights::objects()
@@ -1884,10 +1889,10 @@ async fn mapped_transaction_admission_and_revocation(
 		if let Some((c, _)) = third.as_ref() {
 			participants.push(c);
 		}
-		assert_rejected_transaction_state(
+		assert_transaction_not_admitted(
 			&participants,
-			&manifest,
-			third.as_ref().map(|(node, _)| node),
+			manifest.id,
+			third.as_ref().map(|(node, _)| (node, &manifest)),
 		)
 		.await;
 		assert_eq!(status, 403, "{body}");

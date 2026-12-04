@@ -1584,7 +1584,7 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 	let text_image = upload(
 		&app,
 		&token,
-		text_thread,
+		&text_thread,
 		"unreadable.png",
 		"image/png",
 		PNG,
