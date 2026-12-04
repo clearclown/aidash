@@ -30,18 +30,18 @@ PAGE_SECONDS = 30
 PIXELS = 4096
 
 
-def page_count(path):
+def page_count(path, timeout):
     """The number of pages poppler reads in this PDF, or None when it cannot."""
-    result = subprocess.run(['pdfinfo', str(path)], capture_output=True, timeout=10, check=False)
+    result = subprocess.run(['pdfinfo', str(path)], capture_output=True, timeout=timeout, check=False)
     match = re.search(rb'^Pages:\s+(\d+)\s*$', result.stdout, re.MULTILINE)
     return int(match[1]) if result.returncode == 0 and match else None
 
 
-def page_points(path, page):
+def page_points(path, page, timeout):
     """The longer side of `page` in points (1/72 inch), or None when poppler
     does not say."""
     result = subprocess.run(['pdfinfo', '-f', str(page), '-l', str(page), str(path)],
-                            capture_output=True, timeout=10, check=False)
+                            capture_output=True, timeout=timeout, check=False)
     match = re.search(rb'^Page\s+\d+\s+size:\s+([\d.]+)\s+x\s+([\d.]+)', result.stdout, re.MULTILINE)
     return max(float(match[1]), float(match[2])) if result.returncode == 0 and match else None
 
@@ -105,14 +105,14 @@ def render(path, page, output=OUTPUT, options=None, text_only=False):
         exported = json.loads(stdout)
         if exported['state'] != 'ready':
             return exported
-        image = render_pdf(pdf, exported['pdf_page'], output, text_only)
+        image = render_pdf(pdf, exported['pdf_page'], output, text_only, info_seconds=10)
         if 'page_count' in exported:
             image['page_count'] = exported['page_count']
         return image
 
 
-def render_pdf(path, page, output, text_only):
-    pages = page_count(path)
+def render_pdf(path, page, output, text_only, info_seconds=PAGE_SECONDS):
+    pages = page_count(path, info_seconds)
     if pages is None:
         return {'state': 'malformed'}
     if not 1 <= page <= pages:
@@ -133,7 +133,7 @@ def render_pdf(path, page, output, text_only):
         return {'state': 'text', 'page_count': pages, 'text': text.strip(),
                 'truncated': len(raw) > 4096}
     stem = output.with_suffix('')
-    dpi = resolution(page_points(path, page))
+    dpi = resolution(page_points(path, page, info_seconds))
     try:
         result = subprocess.run(['pdftoppm', '-f', str(page), '-l', str(page), '-r', str(dpi), '-png',
                                  '-singlefile', str(path), str(stem)],
