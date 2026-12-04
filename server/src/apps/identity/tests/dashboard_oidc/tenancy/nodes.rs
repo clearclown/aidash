@@ -462,6 +462,73 @@ async fn catalog_approvals_belong_to_one_node(
 	d.finish().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn tenant_office_preinstalls_are_subject_to_catalog_withdrawal(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let alice = d.person("alice").await;
+	let (tenant, context) = d.node_tenant(&alice, "Office").await;
+	let (status, skills) = d
+		.as_person(
+			&alice,
+			"GET",
+			"/api/registry?kind=skill",
+			Some(&context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{skills}");
+	for id in [
+		"anthropic-office.docx",
+		"anthropic-office.pptx",
+		"anthropic-office.xlsx",
+	] {
+		assert!(
+			skills
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|skill| { skill["id"] == id && skill["config"]["license"] == "Apache-2.0" }),
+			"{id} missing from {skills}"
+		);
+	}
+	let node = d.nodes_of(&alice, &context, &tenant).await[0]["name"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let approvals = format!("/api/authorization/{tenant}/catalog/approvals");
+	for (enabled, revision) in [(true, 0), (false, 1)] {
+		let (status, body) = d
+			.as_person(
+				&alice,
+				"POST",
+				&approvals,
+				Some(&context),
+				json!({"node":node,"approvals":[{"entry":{"id":"anthropic-office.xlsx","version":"1.0.0"},
+					"enabled":enabled,"expected_revision":revision,"scope":"node"}]}),
+			)
+			.await;
+		assert_eq!(status, 200, "{body}");
+		assert_eq!(body[0]["enabled"], enabled);
+	}
+	d.federation.registry.seed_system().await.unwrap();
+	let (status, catalog) = d
+		.as_person(
+			&alice,
+			"GET",
+			&format!("/api/authorization/{tenant}/catalog?node={node}"),
+			Some(&context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{catalog}");
+	assert_eq!(catalog[0]["entry_id"], "anthropic-office.xlsx");
+	assert_eq!(catalog[0]["enabled"], false);
+	d.finish().await;
+}
+
 #[path = "nodes/purge.rs"]
 mod purge;
 /// The HTTP lifecycle owns default safety, capacity release, and immutable
