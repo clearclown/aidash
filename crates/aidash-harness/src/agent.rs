@@ -2858,7 +2858,7 @@ connection: None,
 					let abandon = run.state.tool()?.abandoning.iter().map(|task| task.id).collect::<Vec<_>>();
 					match home.complete(&run.completion_key(), &completion, &abandon).await {
 						Ok(message) => {
-							let impossible = message.verdict.is_some_and(|judgment| judgment.verdict == aidash_domain::goal::Verdict::Impossible);
+							let impossible = message.failed();
 							run.state = if impossible { RunState::Failed(TerminalState {}) } else { RunState::Completed(TerminalState {}) };
 							run.context.goal_transcript = None;
 							return store.save_run(run, token, if impossible {"execution.failed"} else { "execution.completed" }).await;
@@ -3157,8 +3157,26 @@ connection: None,
 							}
 						};
 						let judged_goal = home.task().await?.goal;
-						let Some(verdict) = Box::pin(self.judge_goal(run, token, &agent, home.as_ref(), visibility, &result.text)).await? else {
-							return Ok(());
+						let declaration = run.context.task_outcome.clone();
+						let could_not = declaration.as_ref().is_some_and(|value| value.outcome == aidash_domain::goal::TaskOutcome::CouldNot);
+						let evidence = Box::pin(self.environment.goal_evidence(run, judged_goal.as_deref(), &answer.attachments)).await?;
+						// The harness's own status comes first. A publish that failed
+						// and was never retried to the same destination ends the Task
+						// as failed, whether the Agent declared nothing or `could_not`.
+						// The declaration stays as the Agent left it; the reason below
+						// is Aidash's.
+						let harness_failure = if could_not || judged_goal.is_none() {
+							evidence.unresolved_publish()
+						} else {
+							None
+						};
+						let verdict = if could_not {
+							None
+						} else {
+							let Some(verdict) = Box::pin(self.judge_goal(run, token, &agent, home.as_ref(), visibility, &result.text, &evidence, judged_goal.clone())).await? else {
+								return Ok(());
+							};
+							verdict
 						};
 						// What people and coordinating Agents read says what was
 						// abandoned. The Model Turn keeps the model's own words.
@@ -3167,8 +3185,22 @@ connection: None,
 						);
 						let key = run.completion_key();
 						let mut completion = aidash_domain::deliverable::Completion::new(run.task_id, &key, published, verdict);
+						if let Some(declaration) = declaration {
+							completion.outcome = Some(declaration.outcome);
+							completion.outcome_reason = declaration.reason;
+							if could_not && let Some(reason) = &completion.outcome_reason {
+								completion.text = format!("The Agent could not complete the Task. {reason}\n\n{}", completion.text);
+							}
+						}
+						if let Some(reason) = harness_failure {
+							completion.harness_failure = Some(reason.clone());
+							completion.text = format!(
+								"Aidash ended the Task as failed: {reason}\n\n{}",
+								completion.text
+							);
+						}
 						self.environment.collect_deliverable(run, &mut completion, &answer.attachments).await?;
-						let impossible = completion.verdict.as_ref().is_some_and(|verdict| verdict.verdict == aidash_domain::goal::Verdict::Impossible);
+						let impossible = completion.failed();
 						if let Some(guard) = guard {
 							guard.action("task.complete", "task", run.task_id).await?;
 							// A Run on another Node cannot name a Task but its own;
@@ -3797,6 +3829,7 @@ connection: None,
 				}
 				let window = run.state.tool()?.request_window;
 				let first = context.journal.head.saturating_add(1);
+				completion::record_completion_tool(&mut context, &contract, call, &output);
 				let event = ContextEvent::tool(call.clone(), output.clone());
 				record_message_read_for(&mut context.message_read_coverage, &contract, &event);
 				let growth = context::tool_event_growth(&context, &event);
@@ -4040,9 +4073,14 @@ connection: None,
 						}
 						if let Some(last) = events.last() { run.recovery.thread_event_cursor = Some(last.generation); }
 						// A booked Duty event comes as data, like every tool result (#1011).
-						let mut changes = if home.local() { events.iter().map(|event| event.duty_event.clone().unwrap_or_else(|| json!({"task_id":event.task_id,"status":event.status}))).collect::<Vec<_>>() } else { Vec::new() };
+						let mut changes = if home.local() { events.iter().map(|event| event.duty_event.clone().unwrap_or_else(|| json!({"task_id":event.task_id,"status":event.status,"outcome":event.outcome,"outcome_reason":event.outcome_reason}))).collect::<Vec<_>>() } else { Vec::new() };
 						if let Some(result) = returned { changes.push(result); }
-						if remote_changed { changes.push(json!({"kind":"terminal_tasks_changed"})); }
+						if remote_changed {
+							changes.push(json!({"kind":"terminal_tasks_changed"}));
+							if let Some(summary) = &remote {
+								changes.extend(summary.declared_outcomes.iter().map(|outcome| json!(outcome)));
+							}
+						}
 						if let Some(summary) = &remote { run.recovery.remote_task_fingerprint = Some(summary.fingerprint()); }
 						let reason = if input { "input" } else if events.iter().any(|event| event.duty_event.is_some()) { "duty_event" } else if !events.is_empty() || remote_changed { "thread_event" } else { "ceiling" };
 						// Open work somebody is on: the local count leaves out Unassigned Tasks, so the remote one does too.

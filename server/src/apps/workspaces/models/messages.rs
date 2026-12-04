@@ -56,10 +56,13 @@ impl Message {
 		key: &str,
 		run: Option<Uuid>,
 		completion: &aidash_domain::deliverable::Completion,
+		file: &aidash_domain::capacity::DeploymentCapacity,
 	) -> Result<MessageContract> {
 		let details = aidash_domain::deliverable::CompletionDetails {
 			task_id: task.id,
 			verdict: completion.verdict.clone(),
+			outcome: completion.outcome,
+			outcome_reason: completion.outcome_reason.clone(),
 			attachments: completion.attachments.clone(),
 			deliverable: completion.deliverable.clone(),
 		};
@@ -100,6 +103,7 @@ impl Message {
 			message.id,
 			sender,
 			&completion.attachments,
+			file,
 		)
 		.await?;
 		event_records::append(

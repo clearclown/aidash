@@ -1427,5 +1427,8 @@
   "signinsDeletePerson": "このメンバーのログインを削除",
   "signinsDeleteAll": "全員のログインを削除",
   "signinsConfirmPerson": "{subject} の保存済みログインをすべて削除しますか？",
-  "signinsConfirmAll": "この Tenant の全員の保存済みログインを削除しますか？元に戻せません。"
+  "signinsConfirmAll": "この Tenant の全員の保存済みログインを削除しますか？元に戻せません。",
+  "completionAttachmentFileLimit": "完了メッセージの添付ファイル数上限",
+  "completionAttachmentByteLimit": "完了メッセージの添付合計バイト数上限",
+  "taskGoalCommands": "実行が必須のコマンドはバッククォートで囲んでください。"
 }

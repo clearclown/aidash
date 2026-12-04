@@ -686,6 +686,8 @@ fn admission_description(
 			description: "Fixture".into(),
 			status: aidash_domain::TaskStatus::Running,
 			goal: None,
+			outcome: None,
+			outcome_reason: None,
 			requirements: json!({}),
 			owner: None,
 			created_by: "reader".into(),

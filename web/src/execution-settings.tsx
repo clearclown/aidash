@@ -23,7 +23,8 @@ export function ExecutionSettings({
   tenant: string;
   canUpdate: boolean;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const number = new Intl.NumberFormat(locale);
   const client = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -98,6 +99,22 @@ export function ExecutionSettings({
         </form>
       )}
       <DefaultConductorModel tenant={tenant} canUpdate={canUpdate} />
+      {current && (
+        <dl className="grid gap-1 text-sm sm:grid-cols-2">
+          <div>
+            <dt className="text-muted-foreground">
+              {t("completionAttachmentFileLimit")}
+            </dt>
+            <dd>{number.format(current.completion_attachment_files)}</dd>
+          </div>
+          <div>
+            <dt className="text-muted-foreground">
+              {t("completionAttachmentByteLimit")}
+            </dt>
+            <dd>{number.format(current.completion_attachment_bytes)}</dd>
+          </div>
+        </dl>
+      )}
       <GoalJudgeSettings tenant={tenant} canUpdate={canUpdate} />
     </Panel>
   );

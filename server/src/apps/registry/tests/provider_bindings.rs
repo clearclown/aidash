@@ -510,7 +510,7 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 	// The Scratch Space file declarations moved these past 1.1.0 (#1020), and
 	// subnode_task gained its Goal and Task Model fields (#1020, #1154).
 	for (operation, version) in [
-		("subnode_task", "1.3.0"),
+		("subnode_task", "1.4.0"),
 		("memory_mutate", "1.1.0"),
 		("workspace_message", "1.2.0"),
 		("workspace_search", "1.2.0"),
