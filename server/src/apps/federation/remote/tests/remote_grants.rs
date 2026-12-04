@@ -137,6 +137,19 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	let path = format!("/api/tasks/{task}/remote-grants");
 	let id = Uuid::new_v4();
 	let input = json!({"id":id,"node_id":default_node(&b.store,"acme").await,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300});
+	let inspect_path = format!("{path}/inspect");
+	let inspection = json!({"node_id":input["node_id"],"agent":input["agent"]});
+	let (status, requirements) = common::post(&aa, &token, &inspect_path, inspection.clone()).await;
+	assert_eq!(status, 200, "{requirements}");
+	assert_eq!(requirements["native_required"], false);
+	assert!(requirements["memory_available"].is_boolean());
+	let grants: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM authorization_remote_grants WHERE task_id = $1")
+			.bind(task)
+			.fetch_one(a.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(grants, 0, "inspection must not grant execution authority");
 	assert_eq!(
 		// A Deployment Administrator holds no authority over a Tenant's Tasks (#484).
 		common::post(&aa, &a.config.api_token, &path, input.clone())
@@ -362,6 +375,10 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	assert_eq!(status, 200, "{written}");
 	assert_eq!(verify(&fresh_app, (&a, &b), id).await.0, 403);
 	assert_eq!(common::post(&aa, &token, &path, json!({"id":Uuid::new_v4(),"node_id":default_node(&b.store,"acme").await,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300})).await.0,403);
+	let (status, denied_preview) =
+		common::post(&aa, &token, &inspect_path, inspection.clone()).await;
+	assert_eq!(status, 403, "{denied_preview}");
+	assert!(denied_preview.get("memory_available").is_none());
 	let (status, written) = common::post(
 		&aa,
 		&a.config.api_token,
@@ -371,6 +388,10 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	.await;
 	assert_eq!(status, 200, "{written}");
 	assert_eq!(verify(&fresh_app, (&a, &b), id).await.0, 200);
+	assert_eq!(
+		common::post(&aa, &token, &inspect_path, inspection).await,
+		(200, requirements)
+	);
 	let mut denied_read = policy.clone();
 	denied_read["policies"].as_array_mut().unwrap().push(json!({"id":"hide-task","effect":"deny","subjects":{"ids":["alice"]},"actions":["task.read"],"resources":{"kinds":["task"],"ids":[task.to_string()]}}));
 	let (status, written) = common::post(

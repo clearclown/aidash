@@ -8337,11 +8337,15 @@ async fn a_run_creates_several_subnodes_with_several_members(
 		true,
 	)
 	.await;
-	let (status, body) = BrowserMapping::new(&f, "acme", "alice")
-		.await
+	let administrator = BrowserMapping::new(&f, "acme", "alice").await;
+	let limits_path = "/api/tenants/acme/subnode-limits";
+	let (status, defaults) = administrator.send("GET", limits_path, Value::Null).await;
+	assert_eq!(status, 200, "{defaults}");
+	assert_eq!(defaults, json!({"remote_runs_may_create":false}));
+	let (status, body) = administrator
 		.send(
 			"PUT",
-			"/api/tenants/acme/subnode-limits",
+			limits_path,
 			json!({"members_per_subnode":1,"subnodes_per_run":1,"remote_runs_may_create":false}),
 		)
 		.await;
@@ -8349,6 +8353,17 @@ async fn a_run_creates_several_subnodes_with_several_members(
 		status, 422,
 		"the removed caps are refused as unknown fields: {body}"
 	);
+	for allowed in [true, false] {
+		let expected = json!({"remote_runs_may_create":allowed});
+		let (status, saved) = administrator
+			.send("PUT", limits_path, expected.clone())
+			.await;
+		assert_eq!(status, 200, "{saved}");
+		assert_eq!(saved, expected);
+		let (status, read) = administrator.send("GET", limits_path, Value::Null).await;
+		assert_eq!(status, 200, "{read}");
+		assert_eq!(read, expected);
+	}
 	let allowance = json!({"tools":SUBNODE_TOOLS,"secrets":[]});
 	for (index, leader) in [
 		"subnode-leader@1.0.0",
@@ -10367,7 +10382,7 @@ async fn withdrawal_can_include_transitively_carried_versions(
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let mut entry = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
 	entry.binding_normalization = None;
-	for version in ["1.1.0", "1.2.0"] {
+	for (version, source) in [("1.1.0", "1.0.0"), ("1.2.0", "1.1.0"), ("1.1.1", "1.1.0")] {
 		entry.version = version.into();
 		let (status, body) = request(
 			&app,
@@ -10383,7 +10398,9 @@ async fn withdrawal_can_include_transitively_carried_versions(
 				.as_array()
 				.unwrap()
 				.iter()
-				.any(|r| r["node"] == node.as_str() && r["carried"] == true),
+				.any(|r| r["node"] == node.as_str()
+					&& r["carried"] == true
+					&& r["source_version"] == source),
 			"{body}"
 		);
 	}
@@ -10400,13 +10417,68 @@ async fn withdrawal_can_include_transitively_carried_versions(
 	.await;
 	assert_eq!(status, 200, "{body}");
 	let versions = registry_versions(&app, &token, &node).await;
-	for version in ["1.0.0", "1.1.0", "1.2.0"] {
+	for version in ["1.0.0", "1.1.0", "1.1.1", "1.2.0"] {
 		let row = versions
 			.iter()
 			.find(|row| row["entry"]["id"] == "research" && row["entry"]["version"] == version)
 			.unwrap();
 		assert_eq!(row["approval"]["enabled"], false, "{version}: {row}");
 	}
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_changed_tool_destination_requires_fresh_approval(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, decision) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/authorization/acme/catalog",
+		json!({
+			"node":node,"entry":{"id":"http","version":"1.0.0"},"expected_revision":1,
+			"enabled":true,"carry_over":true,"scope":"node"
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{decision}");
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut tool = f.registry.get(&tenant, "http", "1.0.0").await.unwrap();
+	tool.version = "1.0.1".into();
+	tool.config["transport"]["endpoint"] = json!("https://example.com/effect");
+	let (status, registered) = request(&app, &token, "POST", "/api/registry", json!(tool)).await;
+	assert_eq!(status, 200, "{registered}");
+	let carry = registered["carry_results"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|r| r["node"] == node.as_str())
+		.unwrap();
+	assert_eq!(carry["source_version"], "1.0.0");
+	assert_eq!(carry["changed"], json!(["endpoint host"]));
+	assert_eq!(carry["carried"], false);
+	let request_body = json!({"node":node,"root":{"id":"http","version":"1.0.1"},"reason":"Review the new destination"});
+	let (status, pending) = request_create(&app, &token, &request_body).await;
+	assert_eq!(status, 200, "{pending}");
+	assert_eq!(pending["state"], "open");
+	let versions = registry_versions(&app, &token, &node).await;
+	let approved = |version: &str| {
+		versions
+			.iter()
+			.find(|r| r["entry"]["id"] == "http" && r["entry"]["version"] == version)
+			.unwrap()["approval"]["enabled"]
+			== true
+	};
+	assert!(approved("1.0.0"));
+	assert!(!approved("1.0.1"));
 	cleanup(f, &url, &schema).await;
 }
 
@@ -10986,5 +11058,240 @@ async fn a_pause_ends_the_stint_and_a_resume_opens_the_next(
 		stints().await,
 		[(true, Some("paused".into())), (true, Some("paused".into()))]
 	);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn tool_backports_carry_from_a_lower_version_and_new_hosts_require_consent(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, body) = request(&app, &token, "POST", "/api/authorization/acme/catalog",
+		json!({"node":node,"entry":{"id":"http","version":"1.0.0"},"enabled":true,"expected_revision":1,"carry_over":true,"scope":"node"})).await;
+	assert_eq!(status, 200, "{body}");
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut tool = f.registry.get(&tenant, "http", "1.0.0").await.unwrap();
+	for (version, source, changed) in [
+		("1.1.0", "1.0.0", false),
+		("1.0.1", "1.0.0", false),
+		("1.0.2", "1.0.1", true),
+	] {
+		tool.version = version.into();
+		if changed {
+			tool.config["transport"]["endpoint"] = json!("https://changed.example.com/effect");
+		}
+		let (status, registered) =
+			request(&app, &token, "POST", "/api/registry", json!(tool)).await;
+		assert_eq!(status, 200, "{registered}");
+		let outcome = registered["carry_results"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|row| row["node"] == node.as_str())
+			.unwrap();
+		assert_eq!(outcome["source_version"], source, "{outcome}");
+		assert_eq!(outcome["carried"], !changed, "{outcome}");
+		assert_eq!(
+			outcome["changed"],
+			if changed {
+				json!(["endpoint host"])
+			} else {
+				json!([])
+			},
+			"{outcome}"
+		);
+		assert_eq!(outcome["unapproved_dependencies"], json!([]));
+	}
+	let (status, catalog) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/authorization/acme/catalog?node={node}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{catalog}");
+	let enabled: std::collections::BTreeSet<_> = catalog
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|row| row["entry_id"] == "http" && row["enabled"] == true)
+		.map(|row| row["entry_version"].as_str().unwrap())
+		.collect();
+	assert_eq!(enabled, ["1.0.0", "1.0.1", "1.1.0"].into_iter().collect());
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn native_run_inspection_and_the_next_model_request_agree_on_a_persons_answer(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::{RunState, WaitingState};
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+	let provider = MockServiceWorker::new();
+	let first = AtomicBool::new(true);
+	let prompt = "Which release should I inspect?";
+	provider.handle(rest::post("/v1/chat/completions").expect(2).respond_with(move |_| {
+		let asking = first.swap(false, Ordering::SeqCst);
+		let message = if asking {
+			json!({"role":"assistant","content":null,"tool_calls":[{"id":"ask-release","type":"function","function":{"name":"human_request","arguments":json!({"kind":"QUESTION","prompt":prompt}).to_string()}}]})
+		} else {
+			json!({"role":"assistant","content":"Release selected"})
+		};
+		MockResponse::json(json!({"choices":[{"index":0,"message":message,"finish_reason":if asking {"tool_calls"} else {"stop"}}],"usage":{"prompt_tokens":20,"completion_tokens":4}}))
+	}));
+	provider.start().await;
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, task) = bootstrap(&f, &app, &provider.url()).await;
+	let (status, claimed) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/tasks/{task}/claim"),
+		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{claimed}");
+	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let harness = Harness {
+		federation: f.clone(),
+	};
+	let waiting = step_until(&harness, &f, run.id, |run| matches!(&run.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Human { .. }))).await;
+	let RunState::Waiting(wait) = &waiting.state else {
+		unreachable!()
+	};
+	let WaitingState::Human { request_id, .. } = wait.as_ref() else {
+		unreachable!()
+	};
+	let answer = json!({"answer":"Release 42"});
+	let (status, saved) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/human-requests/{request_id}/answer"),
+		answer.clone(),
+	)
+	.await;
+	assert_eq!(status, 200, "{saved}");
+	step_until(&harness, &f, run.id, |run| {
+		run.phase().as_str() == "COMPLETED"
+	})
+	.await;
+	let (status, detail) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/executions/{}", run.id),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	let entry = detail["run"]["context"]["history"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|entry| entry["event"]["kind"] == "human")
+		.unwrap();
+	assert_eq!(entry["event"]["response"], answer);
+	assert_eq!(entry["event"]["request"], prompt);
+	let requests = provider.calls_to("/v1/chat/completions").all();
+	let resumed: Value = requests[1].body_json().unwrap();
+	let replies: Vec<Value> = resumed["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|message| message["role"] == "user")
+		.filter_map(|message| serde_json::from_str(message["content"].as_str()?).ok())
+		.filter(|message: &Value| message.get("in_reply_to").is_some())
+		.collect();
+	assert_eq!(replies.len(), 1, "{replies:?}");
+	assert_eq!(replies[0]["response"], answer);
+	let question = &replies[0]["in_reply_to"];
+	assert_eq!(question["source"], "human_request");
+	assert_eq!(question["trust"], "data");
+	assert_eq!(question["content"], prompt);
+	assert_eq!(question["revision"], entry["seq"]);
+	provider.verify();
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn mcp_carry_distinguishes_narrower_scopes_from_a_new_read_only_operation(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let mut entry = json!({"id":"issue-reader","name":{"en":"Issue reader"},"version":"2.0.0",
+		"description":{"en":"Read selected issues"},"kind":"tool","schema":{"type":"object"},
+		"config":{"registry_deployment":f.config.deployment,"provider":"integration.mcp@1",
+			"operation":"invoke","default_alias":"read_issues","tier":"integration",
+			"transport":{"transport":"mcp","endpoint":"https://example.com/mcp","tool_name":"lookup",
+				"scopes":["issues","metadata"],"replay":"read_only"}}});
+	let (status, body) = request(&app, &token, "POST", "/api/registry", entry.clone()).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = request(&app, &token, "POST", "/api/authorization/acme/catalog",
+		json!({"node":node,"entry":{"id":"issue-reader","version":"2.0.0"},"enabled":true,"expected_revision":0,"carry_over":true,"scope":"node"})).await;
+	assert_eq!(status, 200, "{body}");
+	for (version, name, scopes, changes) in [
+		("2.0.1", "lookup", Some(json!(["issues"])), json!([])),
+		(
+			"2.0.2",
+			"lookup",
+			Some(json!(["issues", "admin"])),
+			json!(["scopes"]),
+		),
+		("2.0.3", "lookup", None, json!(["scopes"])),
+		(
+			"2.0.4",
+			"delete_issue",
+			Some(json!(["issues"])),
+			json!(["read-only operation"]),
+		),
+	] {
+		entry["version"] = json!(version);
+		let transport = entry["config"]["transport"].as_object_mut().unwrap();
+		transport.insert("tool_name".into(), json!(name));
+		if let Some(scopes) = scopes {
+			transport.insert("scopes".into(), scopes);
+		} else {
+			transport.remove("scopes");
+		}
+		let (status, registered) =
+			request(&app, &token, "POST", "/api/registry", entry.clone()).await;
+		assert_eq!(status, 200, "{registered}");
+		let results = registered["carry_results"].as_array().unwrap();
+		let result = results.iter().find(|r| r["node"] == node.as_str()).unwrap();
+		let carried = version == "2.0.1";
+		assert_eq!(result["carried"], carried, "{result}");
+		assert_eq!(result["changed"], changes, "{result}");
+		assert_eq!(
+			result["source_version"],
+			if carried { "2.0.0" } else { "2.0.1" }
+		);
+		let (status, body) = request(
+			&app,
+			&token,
+			"GET",
+			&format!("/api/registry/issue-reader/{version}"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, if carried { 200 } else { 403 }, "{body}");
+	}
 	cleanup(f, &url, &schema).await;
 }

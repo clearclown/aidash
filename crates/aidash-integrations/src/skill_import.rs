@@ -33,6 +33,14 @@ pub(crate) struct GitHubEndpoints {
 
 impl GitHubEndpoints {
 	pub(crate) fn official() -> Self {
+		#[cfg(feature = "test-support")]
+		if let Some(base) = test_support::base() {
+			return Self {
+				web: base.clone(),
+				api: base.clone(),
+				raw: base,
+			};
+		}
 		Self {
 			web: Url::parse("https://github.com/").expect("static GitHub web URL"),
 			api: Url::parse("https://api.github.com/").expect("static GitHub API URL"),
@@ -747,13 +755,51 @@ async fn import_skills_sh(
 		));
 	}
 	let download_url = format!(
-		"https://www.skills.sh/api/download/{}/{}/{}",
-		parts[0], parts[1], parts[2]
+		"{}api/download/{}/{}/{}",
+		skills_sh_base(),
+		parts[0],
+		parts[1],
+		parts[2]
 	);
 	let data = bounded_get(&client()?, &download_url, 400_000).await?;
 	let snapshot: SkillsShSnapshot = serde_json::from_slice(&data)
 		.map_err(|_| Error::Invalid("skills.sh returned an invalid Skill snapshot".into()))?;
 	imported_snapshot(&request.url, snapshot)
+}
+
+/// The skills.sh origin that serves Skill snapshots, ending in `/`.
+fn skills_sh_base() -> String {
+	#[cfg(feature = "test-support")]
+	if let Some(base) = test_support::base() {
+		return base.to_string();
+	}
+	"https://www.skills.sh/".to_owned()
+}
+
+/// Points every public import host (GitHub web, API and raw, and skills.sh) at one local
+/// fake, so integration tests drive the real transport without the network (ADR 0006).
+/// Only the `test-support` feature, enabled by dev-dependencies, compiles it; the request URL
+/// a Tenant submits is still parsed against the real hosts.
+#[cfg(feature = "test-support")]
+pub mod test_support {
+	use reqwest::Url;
+	use std::sync::RwLock;
+
+	static BASE: RwLock<Option<Url>> = RwLock::new(None);
+
+	/// Sends imports to `base` (an origin such as `http://127.0.0.1:1234/`), or back to the
+	/// public hosts with `None`. The setting is process-wide; callers serialize their tests.
+	pub fn route_public_sources(base: Option<Url>) {
+		*BASE
+			.write()
+			.unwrap_or_else(std::sync::PoisonError::into_inner) = base;
+	}
+
+	pub(crate) fn base() -> Option<Url> {
+		BASE.read()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.clone()
+	}
 }
 
 /// Public GitHub and skills.sh transport with bounded, non-executing imports.

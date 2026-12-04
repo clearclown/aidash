@@ -1,0 +1,209 @@
+//! Background processes in the Execution Pod (F32, #745, #1152): a Run sees
+//! and stops only its own, an exit with `notify_on_exit` reaches the Run as an
+//! input, and a finished Run stops its foreground commands but leaves its
+//! Background processes running.
+use super::*;
+
+fn background(command: &str, notify: bool) -> Value {
+	json!({"idempotency_key":Uuid::new_v4(),"command":command,"expected_revision":1,
+		"background":true,"timeout_seconds":900,"notify_on_exit":notify})
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_background_exit_reaches_the_waiting_run_as_an_input(#[future] pod: Pod) {
+	use aidash_domain::run_state::{ReadyState, ResumeState, encode};
+	use aidash_server::domain::{RunState, WaitingState};
+	let p = pod.await;
+	let run = p.admit().await;
+	let _worker = CapabilityWorker::start(&p);
+	let (status, admitted) = p.shell(run.id, background("serve --port 8000", true)).await;
+	assert_eq!(status, 200, "{admitted}");
+	let operation = admitted["operation_id"].clone();
+	p.poll_until(run.id, &operation, &["running"]).await;
+	let submit = &p.runner.bodies("/v2/commands/submit")[0];
+	assert_eq!(submit["background"], true);
+	assert_eq!(submit["notify_on_exit"], true);
+	assert_eq!(submit["timeout_seconds"], 900);
+	// The Run waits for its Task while the process runs.
+	let waiting = encode(
+		&RunState::Waiting(Box::new(WaitingState::TaskWait {
+			wake_at: chrono::Utc::now() + chrono::Duration::minutes(30),
+			cursor: 0,
+			resume: ResumeState::Ready(ReadyState {}),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	sqlx::query("UPDATE task_executions SET phase = 'WAITING', pending = $2 WHERE id = $1")
+		.bind(run.id)
+		.bind(waiting)
+		.execute(p.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	// Act: the process exits in the Pod.
+	{
+		let mut runner = p.runner.lock();
+		let command = runner
+			.commands
+			.get_mut(operation.as_str().unwrap())
+			.unwrap();
+		command.result["status"] = json!("completed");
+		command.result["exit_code"] = json!(3);
+		command.result["output_tail"] = json!(base64::Engine::encode(
+			&base64::engine::general_purpose::STANDARD,
+			"bye\n"
+		));
+	}
+	let result = p.operation_until(&operation, "completed").await;
+
+	// Assert: the notice is committed with the operation and wakes the Run.
+	assert_eq!(result["background_exit"]["exit_code"], 3, "{result}");
+	assert_eq!(result["background_exit"]["output_tail"], "bye\n");
+	let inputs = p.f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(inputs.len(), 1, "{inputs:?}");
+	assert!(inputs[0].is_data);
+	let notice: Value = serde_json::from_str(&inputs[0].content).unwrap();
+	assert_eq!(notice["operation_id"], operation);
+	assert_eq!(notice["status"], "completed");
+	assert_eq!(notice["exit_code"], 3);
+	let activated: bool = sqlx::query_scalar(
+		"SELECT EXISTS (SELECT 1 FROM run_activations WHERE run_id = $1 AND reason = 'input')",
+	)
+	.bind(run.id)
+	.fetch_one(p.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(activated);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future] pod: Pod) {
+	let p = pod.await;
+	let run = p.admit().await;
+	let space = p.scratch_space(&run).await;
+	let worker = CapabilityWorker::start(&p);
+	let (status, admitted) = p.shell(run.id, background("serve", false)).await;
+	assert_eq!(status, 200, "{admitted}");
+	let mine = admitted["operation_id"].clone();
+	p.poll_until(run.id, &mine, &["running"]).await;
+	drop(worker);
+	// Another Run's process in the same Pod.
+	let other = Uuid::new_v4().to_string();
+	p.runner.lock().commands.insert(
+		other.clone(),
+		super::runner::Command {
+			request: json!({"operation_id":other,"run_id":Uuid::new_v4().to_string(),"background":true}),
+			result: json!({"operation_id":other,"status":"running","background":true,
+				"run_id":Uuid::new_v4().to_string()}),
+		},
+	);
+	p.runner.script([
+		call("process_list", json!({})),
+		call(
+			"process_log",
+			json!({"operation_id":mine,"stream":"stdout"}),
+		),
+		call("process_log", json!({"operation_id":other})),
+		call("process_stop", json!({"operation_id":other})),
+		call("process_stop", json!({"operation_id":mine})),
+	]);
+
+	let current = p.drive(run.id).await;
+
+	let results = tool_results(&current);
+	let listed = result_of(&results, "process_list");
+	assert_eq!(
+		listed["processes"],
+		json!([{"operation_id":mine,"status":"running","exit_code":null,"stop_reason":null}]),
+		"{listed}"
+	);
+	let logs: Vec<&Value> = results
+		.iter()
+		.filter(|(name, _)| name == "process_log")
+		.map(|(_, result)| result)
+		.collect();
+	assert_eq!(logs[0]["content"], "line one\nline two\n", "{}", logs[0]);
+	assert_eq!(logs[0]["eof"], true);
+	assert!(
+		logs[1]
+			.to_string()
+			.contains("Background process unavailable"),
+		"{}",
+		logs[1]
+	);
+	let stops: Vec<&Value> = results
+		.iter()
+		.filter(|(name, _)| name == "process_stop")
+		.map(|(_, result)| result)
+		.collect();
+	assert!(
+		stops[0]
+			.to_string()
+			.contains("Background process unavailable"),
+		"{}",
+		stops[0]
+	);
+	assert_eq!(stops[1]["status"], "stopped", "{}", stops[1]);
+	// Only this Run's process was stopped, and every list named the Pod.
+	let stopped = p.runner.bodies("/v2/background/stop");
+	assert_eq!(stopped, vec![json!({"operation_id":mine})]);
+	assert!(
+		p.runner
+			.bodies("/v2/background/list")
+			.iter()
+			.all(|body| body["scratch_space_id"] == space.to_string())
+	);
+	assert_eq!(p.runner.lock().commands[&other].result["status"], "running");
+	// The worker then records the process's end.
+	let _worker = CapabilityWorker::start(&p);
+	let result = p.operation_until(&mine, "cancelled").await;
+	assert_eq!(result["termination_confirmed"], true, "{result}");
+	p.close().await;
+}
+
+/// When the Run ends, its foreground commands are stopped through the
+/// Runner's Run cancel, while a Background process keeps running.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_finished_run_stops_foreground_commands_and_keeps_background_ones(#[future] pod: Pod) {
+	let p = pod.await;
+	let run = p.admit().await;
+	let worker = CapabilityWorker::start(&p);
+	let (_, foreground) = p
+		.shell(
+			run.id,
+			json!({"idempotency_key":Uuid::new_v4(),"command":"sleep 900","expected_revision":1,"timeout_seconds":60}),
+		)
+		.await;
+	let (_, kept) = p.shell(run.id, background("serve", false)).await;
+	let foreground = foreground["operation_id"].clone();
+	let kept = kept["operation_id"].clone();
+	p.poll_until(run.id, &foreground, &["running"]).await;
+	p.poll_until(run.id, &kept, &["running"]).await;
+	drop(worker);
+
+	// Act: the model answers, so the Run completes.
+	let current = p.drive(run.id).await;
+	assert!(current.phase().is_terminal(), "{:?}", current.state);
+	let _worker = CapabilityWorker::start(&p);
+	let result = p.operation_until(&foreground, "cancelled").await;
+
+	// Assert
+	assert_eq!(result["stop_reason"], "run_ended", "{result}");
+	let cancels = p.runner.bodies("/v2/runs/cancel");
+	assert!(!cancels.is_empty());
+	assert_eq!(cancels[0]["run_id"], run.id.to_string());
+	tokio::time::sleep(Duration::from_millis(900)).await;
+	let (state, _) = p.operation(&kept).await;
+	assert_eq!(state, "running", "a Background process outlives its Run");
+	assert_eq!(
+		p.runner.lock().commands[kept.as_str().unwrap()].result["status"],
+		"running"
+	);
+	assert_eq!(p.runner.calls("/v2/runs/stop"), 0);
+	p.close().await;
+}

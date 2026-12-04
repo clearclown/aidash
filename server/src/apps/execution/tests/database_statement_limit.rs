@@ -92,3 +92,84 @@ async fn the_limit_survives_a_connection_being_returned_to_the_pool(
 		"57014"
 	);
 }
+
+/// ADR 0152/0153: a pool acquisition timeout identifies the exhausted
+/// resource and tells the caller to retry. Releasing it restores service.
+#[rstest]
+#[tokio::test]
+async fn exhausted_pool_returns_a_retryable_refusal_until_release(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let driver = sqlx::postgres::PgPoolOptions::new()
+		.max_connections(1)
+		.acquire_timeout(std::time::Duration::from_secs(1))
+		.connect(&database.url)
+		.await
+		.unwrap();
+	let pool = native::Pool::from(driver);
+	let hold = pool.begin(&SCOPE).await.unwrap();
+	let error = pool.begin(&SCOPE).await.err().expect("only slot is held");
+	let response = error.http_response();
+	assert_eq!(response.status.as_u16(), 503);
+	assert_eq!(response.headers["retry-after"], "1");
+	let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+	assert_eq!(body["code"], "database_pool_busy");
+	assert!(
+		body["error"]
+			.as_str()
+			.unwrap()
+			.contains("unnamed database pool is busy (1 connections)")
+	);
+	hold.rollback().await.unwrap();
+	let mut recovered = pool.begin(&SCOPE).await.unwrap();
+	let row = recovered
+		.fetch_one("SELECT 1::integer AS alive", vec![])
+		.await
+		.unwrap();
+	assert_eq!(row.get::<i32>("alive").unwrap(), 1);
+	recovered.commit().await.unwrap();
+}
+
+/// An unanswered statement invalidates the rest of that transaction (ADR 0113).
+#[rstest]
+#[tokio::test]
+async fn unanswered_statement_prevents_reuse_and_commit(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let pool = limited(&database.url);
+	let mut blocker = pool.driver().begin().await.unwrap();
+	let lock = 1127_i64;
+	sqlx::query("SELECT pg_advisory_xact_lock($1)")
+		.bind(lock)
+		.execute(&mut *blocker)
+		.await
+		.unwrap();
+	let mut tx = pool.begin(&SCOPE).await.unwrap();
+	// Keep the statement pending at PostgreSQL while advancing the client clock.
+	tx.execute("SET LOCAL statement_timeout = 0", vec![])
+		.await
+		.unwrap();
+	tokio::time::pause();
+	let unanswered = {
+		let mut waiting = tx.execute("SELECT pg_advisory_xact_lock($1)", vec![lock.into()]);
+		assert!(futures_util::poll!(&mut waiting).is_pending());
+		tokio::time::advance(std::time::Duration::from_secs(31)).await;
+		waiting.await.unwrap_err()
+	};
+	tokio::time::resume();
+	assert!(
+		unanswered
+			.to_string()
+			.contains("did not answer before the statement deadline")
+	);
+	blocker.rollback().await.unwrap();
+	let retry = tx.fetch_one("SELECT 1", vec![]).await.unwrap_err();
+	assert!(
+		retry
+			.to_string()
+			.contains("did not answer before the statement deadline")
+	);
+	let refused = tx.commit().await.unwrap_err().http_response();
+	assert_eq!(refused.status.as_u16(), 503);
+	assert_eq!(refused.headers["retry-after"], "1");
+}

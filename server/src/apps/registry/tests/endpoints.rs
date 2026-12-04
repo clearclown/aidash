@@ -38,6 +38,19 @@ async fn registry_validation_and_query_filters_are_applied_before_persistence(
 		.post("/api/registry", &invalid, "json")
 		.await
 		.unwrap();
+	// ADR 0033 reserves these namespaces even when no built-in owns the
+	// requested ID yet. The valid unprefixed entry below uses the same actor.
+	for id in ["aidash.endpoint-skill", "core.endpoint-skill"] {
+		let mut reserved = skill.clone();
+		reserved["id"] = json!(id);
+		assert_json(
+			registrar
+				.post("/api/registry", &reserved, "json")
+				.await
+				.unwrap(),
+			403,
+		);
+	}
 	let removed_hook = json!({"id":"old-compaction","version":"1.0.0","kind":"decider","name":{"en":"Old compaction"},"description":{"en":"Removed hook"},"schema":{},"config":{"hook":"compaction","answer_type":"noul","description":"old","provider_credential":"openrouter","routes":[],"builder":"aidash.compaction/3","option_source":"history_event/1","rule":"compaction.keep/1","mode":"enforce","max_calls_per_run":20}});
 	let removed_hook_response = registrar
 		.post("/api/registry", &removed_hook, "json")
@@ -75,6 +88,54 @@ async fn registry_validation_and_query_filters_are_applied_before_persistence(
 		.await
 		.unwrap();
 	assert_eq!(records.len(), seeded_definitions.len() + 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn decider_registration_is_refused_because_the_kind_was_removed(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let registrar = crate::endpoint::tenant_subject(&app, "registrar").await;
+	// `decider` is a retired Registry kind (#1019): the refusal precedes any
+	// validation of the old route and state-retention fields.
+	let entry = json!({
+		"id":"route-validation", "version":"1.0.0", "kind":"decider",
+		"name":{"en":"Route validation"}, "description":{"en":"Judge approval requests"},
+		"schema":{}, "config":{
+			"hook":"approval", "answer_type":"noul", "description":"Judge approval requests",
+			"provider_credential":"openrouter", "builder":"aidash.approval/1",
+			"option_source":"approval_call/1", "rule":"approval.block/1",
+			"mode":"enforce", "max_calls_per_run":10,
+			"state_retention":{"enabled":false,"days":7},
+			"routes":[
+				{"provider_contract":"typesafe.jev/1","model":"typesafe/jev-1.13","threshold":0.3},
+				{"provider_contract":"openrouter.decisions/1","model":"cloudflare/clef",
+					"hosts":["cloudflare","deepinfra"],"threshold":0.3}
+			]
+		}
+	});
+	let rejected = registrar
+		.post("/api/registry", &entry, "json")
+		.await
+		.unwrap();
+	let body = assert_json(rejected, 400);
+	assert!(
+		body["error"]
+			.as_str()
+			.unwrap()
+			.contains("unsupported Registry kind decider"),
+		"{body}"
+	);
+	let mut db = app.database.lease.handle();
+	assert!(
+		Definition::objects()
+			.filter(Definition::field_id().eq("route-validation"))
+			.all_with_db(&mut db)
+			.await
+			.unwrap()
+			.is_empty()
+	);
 }
 
 #[rstest]

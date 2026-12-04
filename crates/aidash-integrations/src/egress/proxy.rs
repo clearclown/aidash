@@ -285,6 +285,10 @@ pub(super) struct TunnelManager {
 	tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
 	stopping: tokio::sync::watch::Receiver<bool>,
 	failures: Arc<FailureLog>,
+	/// Hosts that tests send to a loopback stand-in (see
+	/// [`super::serve_with_test_upstreams`]). Absent from production builds.
+	#[cfg(feature = "test-support")]
+	routes: std::collections::HashMap<String, std::net::SocketAddr>,
 }
 struct TunnelLease {
 	permit: Arc<TunnelPermit>,
@@ -352,7 +356,36 @@ impl TunnelManager {
 			tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
 			stopping,
 			failures: Arc::default(),
+			#[cfg(feature = "test-support")]
+			routes: Default::default(),
 		}
+	}
+
+	/// Sends Host connections for each named host to its loopback stand-in
+	/// instead of resolving the name.
+	#[cfg(feature = "test-support")]
+	pub(super) fn with_routes(
+		mut self,
+		routes: std::collections::HashMap<String, std::net::SocketAddr>,
+	) -> Self {
+		self.routes = routes;
+		self
+	}
+
+	/// The addresses a Host connection may reach. Only a host a test routed is
+	/// exempt from the public-address rule; every other host is resolved and
+	/// checked as in production.
+	async fn addresses(
+		&self,
+		host: &str,
+		port: u16,
+		resolve: impl AsyncFnOnce(&str, u16) -> io::Result<Vec<std::net::SocketAddr>>,
+	) -> io::Result<Vec<std::net::SocketAddr>> {
+		#[cfg(feature = "test-support")]
+		if let Some(address) = self.routes.get(&host.to_ascii_lowercase()) {
+			return Ok(vec![*address]);
+		}
+		resolve(host, port).await
 	}
 
 	pub(super) fn update_pressure(&self, files: Option<f64>, memory: Option<f64>) {
@@ -1612,7 +1645,7 @@ pub(super) async fn forward(
 	if !connect {
 		*connection_lease.lock().unwrap() = Some(permit.clone());
 	}
-	let addresses = match resolve(&host, port).await {
+	let addresses = match manager.addresses(&host, port, resolve).await {
 		Ok(addresses) => addresses,
 		Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
 			return audit.fail(StatusCode::FORBIDDEN, "egress_destination_forbidden");
