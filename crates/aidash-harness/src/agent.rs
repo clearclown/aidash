@@ -3595,9 +3595,12 @@ connection: None,
                 let Some(output) = tool_step!(*call, self.connection_result(
 					run, token, connections::RefusedCall { call, tool: tool.as_ref(), guard, key: &key }, output,
 				)) else { return Ok(()) };
-				// What a Tenant's HTTP or MCP tool returns is external data and never
-				// raises an approval, which would repeat the external call.
-				let framework = if contract.behavior.tenant_tool_call() || resumed_operation {
+				// An external result cannot direct the Run. The built-in Goal call
+				// uses the same approval gate, then returns its own handoff wait.
+				let goal_wait = run.agent_id == aidash_domain::tool::conductor::ID
+					&& call.name == "goal_propose"
+					&& contract.behavior.continuation == Continuation::Wait;
+				let framework = if resumed_operation || (contract.behavior.tenant_tool_call() && !goal_wait) {
 					FrameworkResult::Ordinary
 				} else {
 					FrameworkResult::decode(&contract, &output, &call.arguments)?
