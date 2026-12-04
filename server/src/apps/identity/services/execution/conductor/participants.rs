@@ -8,33 +8,85 @@ pub(crate) struct DraftSeat {
 	pub definition: aidash_domain::generation::policy::Draft,
 }
 
-async fn reader(access: &mut Access, f: &Federation, thread: Uuid, person: &str) -> Result<bool> {
+struct PersonRead<'a> {
+	access: &'a mut Access,
+	subject: String,
+	environment: serde_json::Value,
+}
+
+#[async_trait::async_trait]
+impl aidash_application::authorization::threads::ThreadReadPolicy for PersonRead<'_> {
+	fn reader(&self) -> (&str, &str) {
+		(&self.access.identity.tenant, &self.subject)
+	}
+	fn read_policy(&self) -> &aidash_application::authorization::Snapshot {
+		&self.access.snapshot
+	}
+	fn read_environment(&self) -> &serde_json::Value {
+		&self.environment
+	}
+	fn person(&self) -> bool {
+		true
+	}
+	async fn node_for_read(
+		&mut self,
+		id: Uuid,
+	) -> aidash_application::Result<aidash_domain::policy::Resource> {
+		let node = self.access.thread_node(id).await?;
+		Ok(self.access.node_resource(&node).await?)
+	}
+}
+
+async fn reader(access: &mut Access, thread: Uuid, person: &str) -> Result<bool> {
 	let subject = if person == "requester" {
-		&access.identity.subject
+		access.identity.subject.clone()
 	} else {
-		person
+		person.to_owned()
 	};
 	if access
 		.snapshot
 		.bundle
 		.subjects
-		.get(subject)
+		.get(&subject)
 		.is_none_or(|s| !s.enabled || s.kind != SubjectKind::User)
 	{
 		return Ok(false);
 	}
-
-	let mut reader =
-		match Access::begin_subject(&f.store, &access.identity.tenant, subject, false).await {
-			Ok(reader) => reader,
-			Err(Error::Forbidden) => return Ok(false),
-			Err(e) => return Err(e),
-		};
-	let result = reader.allowed(thread, "thread.read").await;
-	match reader.finish(result).await {
-		Err(Error::Forbidden | Error::NotFound(_) | Error::AuthorityRefused(_)) => Ok(false),
-		other => other,
+	match crate::authorization::identity::require_live_subject(
+		&mut **access.tx,
+		&access.snapshot,
+		&subject,
+	)
+	.await
+	{
+		Ok(()) => {}
+		Err(Error::Forbidden | Error::NotFound(_) | Error::AuthorityRefused(_)) => {
+			return Ok(false);
+		}
+		Err(error) => return Err(error),
 	}
+	let owner = crate::apps::identity::repositories::visibility::threads::locked_thread_owner(
+		&mut **access.tx,
+		&access.identity.tenant,
+		thread,
+		&subject,
+	)
+	.await?;
+	let environment = serde_json::json!({"node_id":access.node_id, "transport":"api"});
+	let mut reader = PersonRead {
+		access,
+		subject,
+		environment,
+	};
+	let (allowed, decisions) = aidash_application::authorization::threads::read_decisions(
+		&mut reader,
+		thread,
+		"thread.read",
+		owner.as_ref(),
+	)
+	.await?;
+	reader.access.record(&decisions).await?;
+	Ok(allowed)
 }
 
 /// The Federation and Run a document is being applied under. A saved
@@ -80,7 +132,7 @@ pub(super) async fn check(
 						"node_question_recipient",
 						"The receiving Conductor asks the Participant who handed it the work.",
 					);
-				} else if !reader(access, f, run.thread_id, person).await? {
+				} else if !reader(access, run.thread_id, person).await? {
 					issue(
 						"person",
 						"person_unavailable",
@@ -229,14 +281,13 @@ impl super::WorkerAuthority {
 		}
 		let lease = self.access.read().await;
 		let mut access = Access::under_lease(&lease).await?;
-		let result = ask(&mut access, f, run, participant, kind, prompt, key).await;
+		let result = ask(&mut access, run, participant, kind, prompt, key).await;
 		access.finish(result).await
 	}
 }
 
 async fn ask(
 	access: &mut Access,
-	f: &Federation,
 	run: &aidash_domain::Run,
 	participant: &str,
 	kind: &str,
@@ -330,7 +381,7 @@ async fn ask(
 	else {
 		return Err(Error::Forbidden);
 	};
-	if !reader(access, f, root, person).await? {
+	if !reader(access, root, person).await? {
 		return Err(Error::Forbidden);
 	}
 	let subject: &str = if person == "requester" {

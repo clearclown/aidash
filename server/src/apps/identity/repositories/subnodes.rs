@@ -591,6 +591,7 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 			task_model,
 		)
 		.await
+		.map(|(task, _)| task)
 	}
 	async fn dissolve(
 		&mut self,
@@ -867,7 +868,7 @@ impl Management<'_> {
 		request: &str,
 		journal_range: Option<aidash_domain::subnodes::JournalRange>,
 		task_model: Option<aidash_domain::TaskModel>,
-	) -> Result<Uuid> {
+	) -> Result<(Uuid, EntityRef)> {
 		use aidash_application::ports::authorization::worker_tasks::WorkerTaskScope;
 		if let Some(range) = journal_range {
 			if range.from_seq > range.through_seq || range.through_seq > i64::MAX as u64 {
@@ -973,6 +974,7 @@ impl Management<'_> {
 		let resource = scope.task_resource(&task).await?;
 		scope.require(&resource, "task.read").await?;
 		scope.require(&resource, "task.delegate").await?;
+		let mut assigned_agent = agent.clone();
 		if let Some(draft) = &self.draft {
 			use aidash_application::ports::generation::assignment::GenerationAssignmentScope;
 			let authority = crate::generation::resource(scope.access, &draft.policy);
@@ -994,6 +996,10 @@ impl Management<'_> {
 						"Generation request changed.".into(),
 					));
 				}
+				assigned_agent = EntityRef {
+					id: existing.agent_id,
+					version: existing.agent_version,
+				};
 			} else {
 				// The first request uses the member id reserved when this draft
 				// was applied. Each further hand-off has its own Task and quota.
@@ -1038,6 +1044,7 @@ impl Management<'_> {
 					id: job.agent_id,
 					version: job.agent_version,
 				};
+				assigned_agent = member.clone();
 				if &member != agent {
 					aidash_application::ports::subnodes::ManageScope::add_member(
 						self, subnode, &member, run.id,
@@ -1070,6 +1077,6 @@ impl Management<'_> {
 				task.id,
 			)
 			.await?;
-		Ok(task.id)
+		Ok((task.id, assigned_agent))
 	}
 }

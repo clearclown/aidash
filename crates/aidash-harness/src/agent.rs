@@ -3998,8 +3998,8 @@ connection: None,
                         if run.recovery.team_wait {
                             let failed = events.iter().any(|event| run.recovery.team_tasks.contains(&event.task_id)
                                 && matches!(event.status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
-                            let wake = failed || inputs.iter().any(|msg| msg.seq > observed
-                                && msg.wakes_team());
+                            let wake = failed || events.iter().any(|event| event.duty_event.is_some())
+                                || inputs.iter().any(|msg| msg.seq > observed && msg.wakes_team());
                             if !wake {
                                 let latest = events.last().map_or(cursor, |e| e.generation);
                                 let scanned = inputs.last().map_or(observed, |last| last.seq.max(observed));

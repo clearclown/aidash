@@ -41,6 +41,27 @@ impl Work {
 		self.waiting.contains(member) || self.pieces.iter().any(|p| p.holder == member)
 	}
 
+	/// Every outstanding ask must still have its return Thread. Work from
+	/// the Conductor must still be able to reach an Exit Point.
+	pub fn check_replacement(&self, doc: &Topology) -> Result<(), &'static str> {
+		let routes = routes(doc);
+		for piece in &self.pieces {
+			if let Some(thread) = &piece.ask_thread
+				&& !doc.threads.iter().any(|link| &link.id == thread)
+			{
+				return Err("A Thread with an outstanding ask cannot be removed.");
+			}
+			if piece.asker.is_none()
+				&& !doc.exit_points.iter().any(|exit| {
+					exit == &piece.holder
+						|| (piece.node_task.is_none() && can_reach(&routes, piece, exit))
+				}) {
+				return Err("The new Topology leaves unfinished work without an Exit Point.");
+			}
+		}
+		Ok(())
+	}
+
 	pub fn handoff(&mut self, doc: &Topology, text: &str) -> Result<Vec<Notice>, &'static str> {
 		for id in &doc.entry_points {
 			self.receive(id, None, None, text);
@@ -94,6 +115,18 @@ impl Work {
 		});
 		if !declared {
 			return Err("The Thread does not declare this ask pair.");
+		}
+		let mut pending = vec![to];
+		let mut checked = BTreeSet::new();
+		while let Some(participant) = pending.pop() {
+			if participant == from {
+				return Err("This ask would create a circular wait.");
+			}
+			if self.waiting.contains(participant) && checked.insert(participant) {
+				pending.extend(self.pieces.iter().filter_map(|piece| {
+					(piece.asker.as_deref() == Some(participant)).then_some(piece.holder.as_str())
+				}));
+			}
 		}
 		self.waiting.insert(from.into());
 		self.receive(to, Some(from.into()), Some(thread.into()), text);

@@ -822,20 +822,12 @@ async fn run_shared_recall(
 	let duty_threads: Vec<Uuid> = if scope == SharingScope::TenantAgent {
 		Vec::new()
 	} else if let Some(duty) = duty {
-		native::query(
-			&Query::select()
-				.distinct()
-				.column(Alias::new("thread_id"))
-				.from(Alias::new("tasks"))
-				.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
-				.and_where(Expr::col("tenant").eq(binding.bank.tenant.as_str()))
+		native::query_scalar(
+			&super::super::repositories::sharing::duty_threads(&binding.bank.tenant, duty)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(&mut **lease.tx())
+		.scalar_all(&mut **lease.tx())
 		.await?
-		.into_iter()
-		.map(|row| row.try_get("thread_id"))
-		.collect::<Result<Vec<Uuid>>>()?
 	} else {
 		Vec::new()
 	};

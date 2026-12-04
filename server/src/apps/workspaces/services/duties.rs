@@ -1106,6 +1106,9 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 	}
 	// Watchers run on their own interval, apart from the time trigger.
 	report.watchers_started = super::duty_scripts::run_watchers(f, now).await;
+	if let Err(error) = dispatch_node_handoffs(f).await {
+		tracing::warn!(%error, "Duty Node handoffs could not be loaded");
+	}
 	if !report.started.is_empty()
 		|| !report.watchers_started.is_empty()
 		|| report.scripts_settled > 0
@@ -1113,6 +1116,91 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 		f.notify.notify_waiters();
 	}
 	Ok(report)
+}
+
+/// Dispatch committed Node handoffs created for Duties. The OPEN child, its
+/// asking Run and the pinned Task model are the durable retry record.
+async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
+	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+	use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
+	let pending = crate::database::native::query(
+		&Query::select()
+			.columns([
+				("child", "id"),
+				("child", "tenant"),
+				("child", "node_handoff"),
+				("child", "parent_id"),
+				("child", "task_model"),
+			])
+			.from_as("tasks", "child")
+			.inner_join(
+				"tasks",
+				Expr::col(("tasks", "id")).equals(("child", "parent_id")),
+			)
+			.and_where(Expr::col(("tasks", "tenant")).equals(("child", "tenant")))
+			.and_where(Expr::col(("tasks", "duty_id")).is_not_null())
+			.and_where(Expr::col(("tasks", "status")).is_in(["CLAIMED", "RUNNING"]))
+			.and_where(Expr::col(("child", "status")).eq("OPEN"))
+			.and_where(Expr::col(("child", "node_handoff")).is_not_null())
+			.order_by(("child", "id"), reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(f.store.pool.in_scope(&scope))
+	.await?;
+	let executor = EntityRef {
+		id: aidash_domain::tool::conductor::ID.into(),
+		version: aidash_domain::tool::conductor::VERSION.into(),
+	};
+	for row in pending {
+		use aidash_domain::federation::execution::node_handoff::NodeHandoff;
+		let child: Uuid = row.try_get("id")?;
+		let result: Result<()> = async {
+			let tenant: String = row.try_get("tenant")?;
+			let route: NodeHandoff = serde_json::from_value(row.try_get("node_handoff")?)?;
+			let target = route.path.last().ok_or(Error::Forbidden)?.to_string();
+			let selection: aidash_domain::TaskModel =
+				serde_json::from_value(row.try_get("task_model")?)?;
+			let run = f
+				.store
+				.run(&TenancyScope::tenant(&tenant)?, route.asking_run)
+				.await?;
+			let parent: Uuid = row.try_get("parent_id")?;
+			if run.task_id != parent
+				|| !run.is_local(f.config.deployment.as_str())
+				|| run.phase().is_terminal()
+			{
+				return Ok(());
+			}
+			let access = crate::authorization::execution::proof_for_run(&f.store, &run.metadata())
+				.await?
+				.ok_or(Error::Forbidden)?;
+			let identity = access.identity.clone();
+			access.finish(Ok(())).await?;
+			let repository = crate::apps::identity::repositories::home_execution::Repository {
+				runtime: f.clone(),
+				actor: Some(Actor::Subject(identity)),
+				worker: Some(run.metadata()),
+				chain: None,
+			};
+			aidash_application::authorization::home::delegate_with_model(
+				&repository,
+				child,
+				&target,
+				&executor,
+				true,
+				Some(&selection),
+			)
+			.await?;
+			f.notify.notify_waiters();
+			Ok(())
+		}
+		.await;
+		if let Err(error) = result {
+			tracing::warn!(%error, task = %child, "a Duty Node handoff could not be dispatched");
+		}
+	}
+	Ok(())
 }
 
 /// Rows a Duty keeps only for a while (#1011): webhook deliveries past their
