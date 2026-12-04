@@ -194,12 +194,8 @@ impl<'a> Reader<'a> {
 					let owner = native::query(
 						&Query::select()
 							.column(("task_executions", "agent_id"))
-							.column(("tasks", "duty_id"))
+							.column(("task_executions", "task_id"))
 							.from(Alias::new("task_executions"))
-							.inner_join(
-								Alias::new("tasks"),
-								Expr::col(("tasks", "id")).equals(("task_executions", "task_id")),
-							)
 							.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run_id)))
 							.and_where(
 								Expr::col(("task_executions", "thread_id"))
@@ -214,7 +210,13 @@ impl<'a> Reader<'a> {
 					.fetch_optional(&mut **lease.tx())
 					.await?;
 					let Some(owner) = owner else { return Ok(false) };
-					let source_duty: Option<Uuid> = owner.try_get("duty_id")?;
+					let source_duty = task_duty(
+						lease,
+						owner.try_get("task_id")?,
+						unit.bank.thread,
+						&unit.bank.tenant,
+					)
+					.await?;
 					let allowed = self.audience.permits(
 						scoped,
 						owner.try_get::<String>("agent_id")? == self.agent,
@@ -276,18 +278,54 @@ pub(crate) async fn run_duty(
 	run: &aidash_domain::RunMetadata,
 	tenant: &str,
 ) -> Result<Option<Uuid>> {
+	task_duty(lease, run.task_id, run.thread_id, tenant).await
+}
+
+async fn task_duty(
+	lease: &mut super::access::Lease<'_>,
+	task: Uuid,
+	thread: Uuid,
+	tenant: &str,
+) -> Result<Option<Uuid>> {
+	let card_duty = crate::apps::workspaces::repositories::duties::own_duty(
+		Expr::col(("tasks", "thread_id")).into(),
+		Expr::col(("tasks", "tenant")).into(),
+	);
 	Ok(native::query_scalar(
 		&Query::select()
-			.column(Alias::new("duty_id"))
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
-			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-			.and_where(Expr::col("tenant").eq(tenant))
+			.expr(reinhardt::query::Func::coalesce(vec![
+				Expr::col(("tasks", "duty_id")).into(),
+				card_duty,
+			]))
+			.from("tasks")
+			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
+			.and_where(Expr::col(("tasks", "thread_id")).eq(Expr::value(thread)))
+			.and_where(Expr::col(("tasks", "tenant")).eq(tenant))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut **lease.tx())
 	.await?
 	.flatten())
+}
+
+pub(crate) fn duty_threads(tenant: &str, duty: Uuid) -> reinhardt::query::SelectStatement {
+	let cards = Query::select()
+		.distinct()
+		.column("thread_id")
+		.from("tasks")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+		.to_owned();
+	Query::select()
+		.column("id")
+		.from("threads")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.cond_where(
+			reinhardt::query::Condition::any()
+				.add(Expr::col("id").in_subquery(cards.clone()))
+				.add(Expr::col("card_thread_id").in_subquery(cards)),
+		)
+		.to_owned()
 }
 
 async fn request_scoped(lease: &mut super::access::Lease<'_>, id: Uuid) -> Result<bool> {

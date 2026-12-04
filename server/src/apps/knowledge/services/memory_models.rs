@@ -122,13 +122,9 @@ async fn duty_owns_thread(
 	else {
 		return Ok(false);
 	};
-	let owned: Option<i32> = native::query_scalar(
-		&Query::select()
-			.expr(Expr::value(1))
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("thread_id").eq(Expr::value(bank.thread)))
-			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
-			.and_where(Expr::col("tenant").eq(bank.tenant.as_str()))
+	let owned: Option<Uuid> = native::query_scalar(
+		&crate::apps::knowledge::repositories::sharing::duty_threads(&bank.tenant, duty)
+			.and_where(Expr::col("id").eq(Expr::value(bank.thread)))
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)

@@ -230,6 +230,10 @@ pub(super) async fn conduct(
 	let mut existing = None;
 	if let Some(state) = previous {
 		runtime = state.runtime;
+		runtime
+			.work
+			.check_replacement(&doc)
+			.map_err(|reason| Error::Conflict(reason.into()))?;
 		for seat in &state.document.participants {
 			if let Participant::Node { id, node, .. } = seat
 				&& runtime.work.unfinished(id)
@@ -391,7 +395,7 @@ pub(super) async fn conduct(
 			serde_json::to_string(&doc)?
 		);
 		management.draft = t.draft;
-		let child = management
+		let (child, agent) = management
 			.task_for(
 				subnode.as_ref().ok_or(Error::Forbidden)?,
 				&t.agent,
@@ -423,7 +427,7 @@ pub(super) async fn conduct(
 				task: child,
 				run: receiver,
 				pending: vec![],
-				agent: t.agent,
+				agent,
 				model: t.model,
 				allowance: t.allowance,
 			},
@@ -471,7 +475,7 @@ pub(super) async fn conduct(
 			&mut state,
 			notice,
 			&sender,
-			Some(run.id),
+			NoticeOrigin::Run(run.id),
 			format!(
 				"{}{}:{key}:{i}",
 				aidash_domain::run_input::TEAM_CONTEXT_PREFIX,
@@ -615,7 +619,7 @@ async fn deliver(
 			&sender
 				.metadata()
 				.executor_subject(f.config.deployment.as_str()),
-			Some(sender.id),
+			NoticeOrigin::Run(sender.id),
 			format!(
 				"{}{}:{key}:{i}",
 				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -627,13 +631,19 @@ async fn deliver(
 	Ok(dispatch)
 }
 
+enum NoticeOrigin<'a> {
+	Run(Uuid),
+	Requester(&'a aidash_domain::Message),
+	System,
+}
+
 async fn deliver_local(
 	access: &mut Access,
 	f: &Federation,
 	state: &mut Saved,
 	notice: Notice,
 	sender: &str,
-	publisher: Option<Uuid>,
+	origin: NoticeOrigin<'_>,
 	key: String,
 ) -> Result<()> {
 	let (id, source) = match &notice.recipient {
@@ -659,8 +669,20 @@ async fn deliver_local(
 	};
 	let content = notice.messages.join("\n\n");
 
-	let (message, _) =
+	let publisher = match origin {
+		NoticeOrigin::Run(run) => Some(run),
+		_ => None,
+	};
+	let (message, inserted) =
 		Message::append_keyed(&mut **access.tx, source, sender, &content, &key, publisher).await?;
+	if inserted && let NoticeOrigin::Requester(original) = origin {
+		crate::apps::workspaces::models::ChannelAttachment::copy_message(
+			&mut **access.tx,
+			original,
+			&message,
+		)
+		.await?;
+	}
 	if let Some(id) = id {
 		admit_notice(access, f, id, &message, &key).await?;
 	} else {
@@ -1073,7 +1095,7 @@ pub(crate) async fn requester_note(
 				messages: vec![message.content.clone()],
 			},
 			&message.sender,
-			None,
+			NoticeOrigin::Requester(message),
 			format!("team-person:{}:{id}", message.id),
 		)
 		.await?;
@@ -1321,7 +1343,7 @@ pub(crate) async fn returned(
 			&mut state,
 			notice,
 			owner,
-			None,
+			NoticeOrigin::System,
 			format!("team-notice:{key}:{i}"),
 		)
 		.await?;

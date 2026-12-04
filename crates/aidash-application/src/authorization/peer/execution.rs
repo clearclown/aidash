@@ -146,7 +146,9 @@ async fn inspect_in(
 			"executor does not satisfy task requirements".into(),
 		));
 	}
-	let selected = if input.agent.id == aidash_domain::tool::conductor::ID {
+	let selected = if let Some(pinned) = pinned {
+		pinned.task_model.clone()
+	} else if input.agent.id == aidash_domain::tool::conductor::ID {
 		let model = access
 			.conductor_model()
 			.await?

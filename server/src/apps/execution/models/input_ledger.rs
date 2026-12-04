@@ -344,13 +344,16 @@ impl RunInput {
 		key: &str,
 		limit: usize,
 	) -> Result<()> {
+		let media =
+			crate::apps::workspaces::models::ChannelAttachment::has_media_in(tx, message.id)
+				.await?;
 		Self::admit_with_media(
 			tx,
 			node,
 			run,
 			(&message.sender, &message.content, key),
 			limit,
-			false,
+			media,
 			Publication::Existing(message.id),
 		)
 		.await?;

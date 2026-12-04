@@ -239,7 +239,18 @@ fn adds_authority(
 	new.participants.iter().any(|participant| {
 		participant.kind() != aidash_domain::topology::ParticipantKind::Agent
 			&& !old.participants.iter().any(|previous| {
-				previous.id() == participant.id() && previous.kind() == participant.kind()
+				use aidash_domain::topology::Participant;
+				match (previous, participant) {
+					(
+						Participant::Node { id, node, .. },
+						Participant::Node {
+							id: next,
+							node: target,
+							..
+						},
+					) => id == next && node == target,
+					_ => previous.id() == participant.id() && previous.kind() == participant.kind(),
+				}
 			})
 	})
 }

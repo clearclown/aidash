@@ -436,12 +436,17 @@ async fn settle(
 		},
 	)
 	.await?;
+	let media = crate::apps::workspaces::models::ChannelAttachment::has_media_in(
+		&mut **access.tx,
+		message.id,
+	)
+	.await?;
 	RunInput::admit_channel_message(
 		&mut **access.tx,
 		f.store.deployment.as_str(),
 		&resumed,
 		message,
-		(false, true),
+		(media, true),
 		limit,
 	)
 	.await

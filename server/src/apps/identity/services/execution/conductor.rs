@@ -841,6 +841,7 @@ async fn invoke(
 			} else {
 				let document =
 					approved_document(access, &serde_json::from_value(reference)?).await?;
+				let task = goals::task(&mut **access.tx, task.id, false).await?;
 				handoff_document(access, f, run, &task, &document, Handoff::Work(goal), key).await?
 			};
 			output["goal"] = json!(detail.goal);

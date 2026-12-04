@@ -522,6 +522,40 @@ fn board_posts_wake_the_declared_readers() {
 }
 
 #[test]
+fn outstanding_mesh_asks_keep_their_thread_and_cannot_wait_on_each_other() {
+	let cases: Vec<Value> = serde_json::from_str(include_str!("tests/runtime_cases.json")).unwrap();
+	let mesh = &cases.iter().find(|case| case["name"] == "mesh").unwrap()["document"];
+	let doc = parse(&mesh.to_string(), &STAGE_THREE).unwrap();
+	let mut work = team::Work::default();
+	work.handoff(&doc, "Review").unwrap();
+	work.ask(&doc, "a", "link-ab", "b", "Check the details")
+		.unwrap();
+	assert_eq!(
+		work.ask(&doc, "b", "link-ab", "a", "Check first")
+			.unwrap_err(),
+		"This ask would create a circular wait."
+	);
+	let mut renamed = doc.clone();
+	renamed.threads[0].id = "replacement".into();
+	assert!(work.check_replacement(&renamed).is_err());
+	work.answer(&doc, "b", "Checked").unwrap();
+	assert!(work.check_replacement(&renamed).is_ok());
+}
+
+#[test]
+fn replacement_keeps_an_exit_point_reachable_for_held_work() {
+	let cases: Vec<Value> = serde_json::from_str(include_str!("tests/runtime_cases.json")).unwrap();
+	let mesh = &cases.iter().find(|case| case["name"] == "mesh").unwrap()["document"];
+	let doc = parse(&mesh.to_string(), &STAGE_THREE).unwrap();
+	let mut work = team::Work::default();
+	work.handoff(&doc, "Review").unwrap();
+	assert!(work.check_replacement(&doc).is_ok());
+	let mut replacement = doc.clone();
+	replacement.exit_points = vec!["b".into()];
+	assert!(work.check_replacement(&replacement).is_err());
+}
+
+#[test]
 fn a_second_handoff_waits_for_the_other_handoffs_copies() {
 	let d = parse(&one().to_string(), &STAGE_THREE).unwrap();
 	let mut work = team::Work::default();
