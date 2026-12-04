@@ -1064,6 +1064,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		)
 		.into_server_router();
 	let _receiver_provider = upstream_fixtures::upstream(Arc::new(receiver_router)).await;
+	// A receiving Run uses the strictest Data Protection policy for remote work.
+	b.store
+		.keyless
+		.declare_hosted_origin_of(&_receiver_provider.url)
+		.unwrap();
 	let (policy, bt) = common::bootstrap_subject(&b, &ba, &_receiver_provider.url).await;
 	let mut policy = serde_json::from_value(policy).unwrap();
 	aidash_application::registry::system::install_subjects(&mut policy, &bn);
