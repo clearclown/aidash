@@ -212,6 +212,8 @@ fn default_pause_after_failures() -> i32 {
 	DEFAULT_PAUSE_AFTER_FAILURES
 }
 
+const DUTY_INVOCATION_GOAL_CHARACTERS: usize = 4_000;
+
 impl Definition {
 	/// The complete procedure accompanies the request even if it exceeds the Goal limit.
 	pub fn invocation_goal(&self) -> String {
@@ -221,7 +223,7 @@ impl Definition {
 		} else {
 			procedure
 		};
-		let limit = crate::goal::MAX_GOAL_CHARACTERS;
+		let limit = DUTY_INVOCATION_GOAL_CHARACTERS;
 		if goal.chars().count() <= limit {
 			return goal.to_owned();
 		}
