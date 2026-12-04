@@ -1501,8 +1501,12 @@ print(json.dumps(r))'''
             return self._pod_receipt(name, requested_image)
         try:
             self._admit_pod(name, settings)
+            # Run requests can retry a pending allocation. Startup canaries are
+            # retired after one attempt, so allow the initial image copy to finish.
+            ready_seconds = 300 if settings['scratch_space_id'].startswith('admission-') else 5
             try:
-                self.backend.kube(['wait', '--for=condition=Ready', 'pod/' + name, '--timeout=5s'], timeout=15)
+                self.backend.kube(['wait', '--for=condition=Ready', 'pod/' + name,
+                                   '--timeout=' + str(ready_seconds) + 's'], timeout=ready_seconds + 10)
             except RuntimeError:
                 waiting = self._get('pod', name)
                 if waiting and waiting.get('status', {}).get('phase') in ('Pending', 'Running'):

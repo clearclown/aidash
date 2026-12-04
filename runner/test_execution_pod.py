@@ -692,6 +692,32 @@ class ExecutionPodControllerTest(unittest.TestCase):
             output += ''.join(p.read_text(errors='replace') for p in Path(directory).rglob('*') if p.is_file())
             self.assertNotIn(token, output)
 
+    def test_canary_has_time_to_finish_its_first_image_copy(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController, execution_manifests
+
+        settings = {'scratch_space_id': 'admission-cold', 'image': 'image@sha256:' + 'a' * 64,
+                    'cpu': 1, 'memory_bytes': 2 << 30, 'capacity_bytes': 5 << 30,
+                    'docker_enabled': False}
+        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
+                  'namespace': 'sandbox'}
+        _, pod = execution_manifests(settings, config)
+        pod['metadata']['uid'] = 'canary'
+        with tempfile.TemporaryDirectory() as directory:
+            backend = Mock(root=Path(directory))
+            def kube(args, *_, timeout=45):
+                if args[0] == 'wait' and timeout < 60:
+                    raise RuntimeError('image copy still in progress')
+            backend.kube.side_effect = kube
+            controller = ExecutionPodController(backend, config, admitted=True)
+            controller._get = Mock(side_effect=[None, None, None, pod])
+            controller._admit_pod = Mock()
+            controller._verify_running_pod = Mock(return_value='canary')
+            controller._pod_receipt = Mock(return_value={'pod': pod['metadata']['name']})
+            self.assertEqual(controller.ensure(settings)['pod'], pod['metadata']['name'])
+
     def test_ensure_is_idempotent_and_stop_preserves_claim(self):
         import json
         import tempfile
