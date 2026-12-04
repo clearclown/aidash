@@ -743,7 +743,7 @@ async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
 			.await
 			.unwrap()
 			.iter()
-			.filter(|e| e.kind == "message.created")
+			.filter(|e| e.kind == "message.created" && e.data["content"] == "once per actor")
 			.count(),
 		2
 	);

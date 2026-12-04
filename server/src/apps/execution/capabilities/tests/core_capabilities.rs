@@ -336,32 +336,22 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 	entry.binding_normalization = None;
 	entry.config["bindings"] = json!([]);
 	entry.config["remove_default"] = json!([]);
-	let offered: Vec<aidash_server::registry::Entry> = f
-		.registry
-		.list(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			&aidash_server::registry::Search {
-				kind: Some("bundle".into()),
-				..Default::default()
-			},
-		)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|bundle| bundle.tags.iter().any(|tag| tag == "sandboxed"))
-		.collect();
+	// The Registry also retains old bundle versions. Bind the declarations
+	// offered by the current runtime so a batch never mixes both versions.
+	let validation = aidash_server::bootstrap::registry_validation_for(&f.store);
+	let offered: Vec<_> = aidash_application::registry::system::packages::offered(
+		&validation,
+		&validation,
+		f.config.deployment.as_str(),
+	)
+	.unwrap()
+	.into_iter()
+	.filter(|group| group.bundle.tags.iter().any(|tag| tag == "sandboxed"))
+	.collect();
 	let approvals: Vec<Value> = offered
 		.iter()
-		.flat_map(|bundle| {
-			std::iter::once(json!({"id":bundle.id,"version":bundle.version})).chain(
-				bundle.config["members"]
-					.as_array()
-					.unwrap()
-					.iter()
-					.map(|member| json!({"id":member["id"],"version":member["version"]})),
-			)
-		})
-		.map(|entry| json!({"entry":entry,"enabled":true,"expected_revision":0,"scope":"node"}))
+		.flat_map(|group| std::iter::once(&group.bundle).chain(&group.operations))
+		.map(|entry| json!({"entry":{"id":entry.id,"version":entry.version},"enabled":true,"expected_revision":0,"scope":"node"}))
 		.collect();
 	let (status, approved) = request(
 		&app,
@@ -372,7 +362,7 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 	)
 	.await;
 	assert_eq!(status, 200, "{approved}");
-	entry.config["bindings"] = json!(offered.iter().map(|bundle| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":bundle.id,"version":bundle.version},"narrow":{}})).collect::<Vec<_>>());
+	entry.config["bindings"] = json!(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{}})).collect::<Vec<_>>());
 	let instructions = "---\nname: analysis\ndescription: Analyze the selected CSV\nlicense: MIT\n---\nLoad this only when selected. Scripts are data.";
 	let files = json!([{"path":"references/guide.md","content":"東京\n"},{"path":"scripts/analyze.py","content":"raise RuntimeError('must never run on activation')"}]);
 	let digest =
