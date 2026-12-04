@@ -272,23 +272,8 @@ async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 	assert_eq!(status, 409, "{denied}");
 	assert_eq!(denied["error"], "CAPABILITIES_DISABLED");
 	// The operational rollback drains existing work through the Runner.
-	use aidash_application::ports::{
-		Credentials, capabilities::execution_pod::ExecutionPodRuntime,
-	};
-	struct EnvironmentCredentials;
-	impl Credentials for EnvironmentCredentials {
-		fn resolve(&self, reference: &str) -> aidash_application::Result<String> {
-			std::env::var(reference)
-				.map_err(|error| aidash_application::Error::Invalid(error.to_string()))
-		}
-	}
-	let profile = enabled.runner.as_ref().expect("isolated Runner profile");
-	let runner = aidash_integrations::runner::RunnerHttp {
-		endpoint: profile.endpoint.clone(),
-		credential_env: profile.token_env.clone(),
-		credentials: Arc::new(EnvironmentCredentials),
-	};
-	runner
+	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
+	c.task_pod_runner()
 		.stop(&c.runtime_space.expect("runtime space").to_string())
 		.await
 		.unwrap();
