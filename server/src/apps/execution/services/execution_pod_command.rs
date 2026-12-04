@@ -191,14 +191,11 @@ mod tests {
 	use super::*;
 	use aidash_application::ports::Credentials;
 	use aidash_integrations::runner::RunnerHttp;
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 	use serde_json::{Value, json};
 	use std::sync::{
 		Arc,
 		atomic::{AtomicUsize, Ordering},
-	};
-	use wiremock::{
-		Mock, MockServer, Request, ResponseTemplate,
-		matchers::{method, path},
 	};
 
 	struct Keys;
@@ -267,28 +264,31 @@ mod tests {
 			.unwrap();
 		let calls = Arc::new(AtomicUsize::new(0));
 		let counter = calls.clone();
-		let server = MockServer::start().await;
-		Mock::given(method("POST"))
-			.and(path("/v2/pods/ensure"))
-			.respond_with(move |request: &Request| {
-				let body: Value = request.body_json().unwrap();
-				assert!(body.get("egress_credential").is_none());
-				match counter.fetch_add(1, Ordering::SeqCst) {
-					0 => ResponseTemplate::new(200).set_body_json(
-						json!({"protocol":"aidash-runner/2", "pod":"secret-canary", "claim":"secret-canary"}),
-					),
-					1 => ResponseTemplate::new(400).set_body_json(
-						json!({"code":"invalid_request", "message":"secret-canary"}),
-					),
-					_ => ResponseTemplate::new(400)
-						.set_body_json(json!({"code":"secret-canary", "message":"secret-canary"})),
-				}
-			})
-			.expect(3)
-			.mount(&server)
-			.await;
+		let server = MockServiceWorker::new();
+		server.handle(
+			rest::post("/v2/pods/ensure")
+				.expect(3)
+				.respond_with(move |request| {
+					let body: Value = request.body_json().unwrap();
+					assert!(body.get("egress_credential").is_none());
+					match counter.fetch_add(1, Ordering::SeqCst) {
+						0 => MockResponse::json(
+							json!({"protocol":"aidash-runner/2", "pod":"secret-canary", "claim":"secret-canary"}),
+						),
+						1 => MockResponse::json(
+							json!({"code":"invalid_request", "message":"secret-canary"}),
+						)
+						.with_status(400),
+						_ => MockResponse::json(
+							json!({"code":"secret-canary", "message":"secret-canary"}),
+						)
+						.with_status(400),
+					}
+				}),
+		);
+		server.start().await;
 		let runner = RunnerHttp {
-			endpoint: server.uri(),
+			endpoint: server.url(),
 			credential_env: "test".into(),
 			credentials: Arc::new(Keys),
 		};

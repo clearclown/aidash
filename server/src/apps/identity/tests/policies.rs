@@ -23,6 +23,117 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[rstest::rstest]
+#[tokio::test]
+async fn duty_policy_migration_renames_actions_without_enlarging_an_edited_policy(
+	#[future]
+	#[from(crate::native_database::database)]
+	database: crate::native_database::DatabaseFixture,
+) {
+	let fixture = database.await;
+	let directory = tempfile::tempdir().unwrap();
+	let migrations = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+	let check = tokio::process::Command::new(env!("CARGO_BIN_EXE_manage"))
+		.args(["migrationseeds", "--check", "--migration-dir"])
+		.arg(migrations)
+		.env_clear()
+		.env("TOKIO_WORKER_THREADS", "2")
+		.env("REINHARDT_SETTINGS_DIR", directory.path())
+		.current_dir(directory.path())
+		.kill_on_drop(true)
+		.output()
+		.await
+		.unwrap();
+	assert!(
+		check.status.success(),
+		"{}",
+		String::from_utf8_lossy(&check.stderr)
+	);
+
+	let tenant = "edited-schedule-policy";
+	fixture.tenant(tenant).await;
+	let owner = fixture.owner_connection.clone().into_postgres().unwrap();
+	let original = json!({
+		"tenant": tenant,
+		"groups": {"members": {}},
+		"subjects": {"alice":{"kind":"user","groups":["members"]}},
+		"policies": [
+			{"id":"members","effect":"allow","subjects":{"groups":["members"]},
+			 "actions":["schedule.create","thread.read"],"resources":{"kinds":["thread"]}},
+			{"id":"no-administration","effect":"deny","subjects":{"groups":["members"]},
+			 "actions":["schedule.administer"],"resources":{"kinds":["*"]}}
+		]
+	});
+	let mut upgraded = original.clone();
+	upgraded["policies"][0]["actions"][0] = json!("duty.create");
+	upgraded["policies"][1]["actions"][0] = json!("duty.administer");
+	let mut tx = owner.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO authorization_bundles (tenant, revision, document) VALUES ($1, 1, $2)",
+	)
+	.bind(tenant)
+	.bind(&original)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	sqlx::query("INSERT INTO authorization_revisions (tenant, revision, document, actor) VALUES ($1, 1, $2, 'fixture')")
+		.bind(tenant)
+		.bind(&original)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	for (sql, expected_revision, expected) in [
+		(
+			include_str!("../../../../migrations/identity/sql/forward/0098_duty_member_policy.sql"),
+			2,
+			&upgraded,
+		),
+		(
+			include_str!(
+				"../../../../migrations/identity/sql/backward/0098_duty_member_policy.sql"
+			),
+			3,
+			&original,
+		),
+	] {
+		let mut tx = owner.begin().await.unwrap();
+		sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
+		let (revision, document): (i64, Value) = sqlx::query_as(
+			"SELECT revision, document FROM authorization_bundles WHERE tenant = $1",
+		)
+		.bind(tenant)
+		.fetch_one(&mut *tx)
+		.await
+		.unwrap();
+		assert_eq!(revision, expected_revision);
+		assert_eq!(&document, expected);
+		tx.commit().await.unwrap();
+	}
+	let mut tx = owner.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let history: Vec<(i64, Value)> = sqlx::query_as(
+		"SELECT revision, document FROM authorization_revisions WHERE tenant = $1 ORDER BY revision",
+	)
+	.bind(tenant)
+	.fetch_all(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(
+		history,
+		[(1, original.clone()), (2, upgraded), (3, original)]
+	);
+	tx.commit().await.unwrap();
+}
+
 fn decoded(response: TestResponse) -> (u16, Value) {
 	assert_eq!(
 		response.content_type(),

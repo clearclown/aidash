@@ -186,6 +186,12 @@ impl BrowserMapping {
 	pub async fn send(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
 		send_as(&self.client, &self.headers, method, path, body).await
 	}
+
+	/// The request headers of this browser context, for flows that need the
+	/// raw response, such as cookies set by a browser-bound authorization.
+	pub fn headers(&self) -> Vec<(&'static str, String)> {
+		self.headers.clone()
+	}
 }
 
 /// A browser session of an identity holding a Deployment Administrator grant,

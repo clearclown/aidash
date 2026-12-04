@@ -188,8 +188,14 @@ async fn work_without_a_usable_scope_cannot_reach_tenant_owned_rows(
 	let nameless = sqlx::query(&select).fetch_one(&mut *forged).await;
 	forged.rollback().await.unwrap();
 	// Assert
-	let error = no_tenant.unwrap_err().to_string();
-	assert!(error.contains(SCOPE_MISSING), "{error}");
+	let error = no_tenant.unwrap_err();
+	assert!(error.to_string().contains(SCOPE_MISSING), "{error}");
+	let response = error.http_response();
+	assert_eq!(response.status.as_u16(), 500);
+	assert_eq!(
+		serde_json::from_slice::<Value>(&response.body).unwrap(),
+		serde_json::json!({"error":"operation failed; see server logs"})
+	);
 	for (case, result) in [
 		("unscoped", unscoped),
 		("owner", owner),

@@ -138,6 +138,8 @@ struct CoreFixture {
 	task: Uuid,
 	url: String,
 	schema: String,
+	/// The schema owner's URL, for fixture-only DDL.
+	owner_url: String,
 	root: std::path::PathBuf,
 }
 impl CoreFixture {
@@ -312,7 +314,7 @@ fn capability_fixture(
 	application: common::ApplicationFuture,
 	#[from(reinhardt::test::fixtures::http_client)] http_client: reqwest::Client,
 ) -> CoreFuture {
-	async move {let application=application.await;let (f,url,schema)=application.runtime.parts();let app=application.application;let root=storage.path().to_owned();let endpoint=endpoint.await;
+	async move {let application=application.await;let (f,url,schema)=application.runtime.parts();let owner_url=application.runtime.owner_url().to_owned();let app=application.application;let root=storage.path().to_owned();let endpoint=endpoint.await;
 let (mut policy, token, task) = bootstrap(&f, &app, &endpoint).await;
 	policy["subjects"]
 		[aidash_server::domain::qualified_agent(&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"), "research", "1.1.0")] =
@@ -419,6 +421,7 @@ http_client,
 		task,
 		url,
 		schema,
+		owner_url,
 		root,
 	}
 } .boxed().shared()
@@ -719,6 +722,24 @@ async fn only_the_requester_can_steer_with_an_idempotent_request(
 			.is_empty(),
 		"another requester cannot steer a privileged Run"
 	);
+	// The requester may correct a refused input and reuse its idempotency key.
+	let mut invalid = steer.clone();
+	invalid["read_pages"] = json!(["https://example.com/page", "https://example.com/page"]);
+	let (status, denied) = request(&c.app, &c.token, "POST", &steer_path, invalid).await;
+	assert_eq!(status, 400, "{denied}");
+	assert!(
+		denied
+			.to_string()
+			.contains("a page is requested more than once"),
+		"{denied}"
+	);
+	assert!(
+		c.f.store
+			.run_inputs(&TEST_FIXTURE, run.id)
+			.await
+			.unwrap()
+			.is_empty()
+	);
 	let (status, result) = request(&c.app, &c.token, "POST", &steer_path, steer.clone()).await;
 	assert_eq!(status, 200, "{result}");
 	assert_eq!(
@@ -750,6 +771,28 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 	assert_ne!(skills[0]["skill_id"], skills[1]["skill_id"]);
 	assert_ne!(skills[0]["origin"], skills[1]["origin"]);
 	assert!(!list.to_string().contains("Load this only"));
+	let (status, page) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("{base}/list"),
+		json!({"limit":1}),
+	)
+	.await;
+	assert_eq!(status, 200, "{page}");
+	assert_eq!(page["skills"], json!([skills[0]]));
+	assert_eq!(page["next_cursor"], 1);
+	let (status, last) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("{base}/list"),
+		json!({"cursor":page["next_cursor"],"limit":1}),
+	)
+	.await;
+	assert_eq!(status, 200, "{last}");
+	assert_eq!(last["skills"], json!([skills[1]]));
+	assert_eq!(last["next_cursor"], Value::Null);
 	let skill = &skills[0];
 	let (status, loaded) = request(
 		&c.app,
@@ -771,6 +814,10 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 	assert_eq!(status, 200, "{read}");
 	assert_eq!(read["content"], "東");
 	assert_eq!(read["next_offset"], 1);
+	let (status, tail) = request(&c.app,&c.token,"POST",&format!("{base}/read"),json!({"skill_id":skill["skill_id"],"digest":skill["digest"],"path":"references/guide.md","offset":read["next_offset"],"max_chars":2})).await;
+	assert_eq!(status, 200, "{tail}");
+	assert_eq!(tail["content"], "京\n");
+	assert_eq!(tail["truncated"], false);
 	for (path, digest, expected) in [
 		("references/guide.md", "stale", 409),
 		(

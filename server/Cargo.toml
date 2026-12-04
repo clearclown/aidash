@@ -128,14 +128,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 cfg_aliases = "0.2"
 
 [dev-dependencies]
-wiremock = "0.6"
 # Keep the framework browser-fixture feature and locked test dependency versions
 # aligned with the standalone Pages projects in the Enterprise workspace.
-reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "d5ac9691fc0ba52a4d069697b46db4a47043823a", default-features = false, features = [
+reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "b1941d9c2239319ce8cd93c1638b2fcee614fc27", default-features = false, features = [
   "e2e",
+  "msw",
 ] }
 rcgen = "0.14"
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", features = ["ring"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 flate2 = "1"
 # Test-only Provider Credential write port and fake-provider constructors
@@ -176,8 +176,20 @@ name = "context_journal"
 path = "src/apps/execution/tests/context_journal.rs"
 
 [[test]]
+name = "context_compaction"
+path = "src/apps/execution/tests/context_compaction.rs"
+
+[[test]]
+name = "approval_judge"
+path = "src/apps/execution/tests/approval_judge.rs"
+
+[[test]]
 name = "research_pdf"
 path = "src/apps/execution/tests/research_pdf.rs"
+
+[[test]]
+name = "page_reading"
+path = "src/apps/execution/tests/page_reading.rs"
 
 [[test]]
 name = "decision_journal"
@@ -276,6 +288,10 @@ name = "migrations"
 path = "src/apps/execution/tests/migrations.rs"
 
 [[test]]
+name = "preview_gateway"
+path = "src/apps/execution/tests/preview_gateway.rs"
+
+[[test]]
 name = "observation"
 path = "src/apps/execution/tests/observation.rs"
 
@@ -368,6 +384,14 @@ name = "tool_batches"
 path = "src/apps/execution/tests/tool_batches.rs"
 
 [[test]]
+name = "tool_dispatch"
+path = "src/apps/execution/tests/tool_dispatch.rs"
+
+[[test]]
+name = "tool_dispatch_runs"
+path = "src/apps/execution/tests/tool_dispatch_runs.rs"
+
+[[test]]
 name = "transaction_protocol"
 path = "src/apps/federation/transactions/tests/protocol_suite.rs"
 
@@ -378,6 +402,10 @@ path = "src/apps/registry/workbench/tests/workbench_regressions.rs"
 [[test]]
 name = "core_capabilities"
 path = "src/apps/execution/capabilities/tests/core_capabilities.rs"
+
+[[test]]
+name = "execution_pods"
+path = "src/apps/execution/capabilities/tests/execution_pods.rs"
 
 [[test]]
 name = "http_protection"
@@ -451,10 +479,18 @@ path = "src/apps/registry/tests/provider_bindings.rs"
 name = "tenant_registry_acceptance"
 path = "src/apps/registry/tests/tenant_registry_acceptance.rs"
 
+[[test]]
+name = "tool_registrations"
+path = "src/apps/registry/tests/tool_registrations.rs"
+
 
 [[test]]
 name = "provider_credentials"
 path = "src/apps/identity/tests/provider_credentials.rs"
+
+[[test]]
+name = "egress_gateway"
+path = "src/apps/execution/tests/egress_gateway.rs"
 
 [[test]]
 name = "secret_readiness"
@@ -475,3 +511,11 @@ path = "src/apps/identity/tests/state_statement_count.rs"
 [[test]]
 name = "state_light_runs"
 path = "src/apps/identity/tests/state_light_runs.rs"
+
+[[test]]
+name = "domain_definitions"
+path = "src/apps/registry/tests/domain_definitions.rs"
+
+[[test]]
+name = "domain_duties"
+path = "src/apps/workspaces/tests/domain_duties.rs"
