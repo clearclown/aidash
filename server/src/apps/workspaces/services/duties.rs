@@ -80,13 +80,14 @@ impl Adapter<'_> {
 			return Ok(());
 		}
 		let tenant = tenant(self.access);
-		let entry = crate::apps::identity::services::catalog::entry(
-			self.access,
-			&definition.agent,
-			"agent.execute",
-		)
-		.await?;
-		let pinned: Option<EntityRef> = serde_json::from_value(entry.config["model"].clone())?;
+		let pinned: Option<EntityRef> = if let Some(agent) = &definition.agent {
+			let entry =
+				crate::apps::identity::services::catalog::entry(self.access, agent, "agent.execute")
+					.await?;
+			serde_json::from_value(entry.config["model"].clone())?
+		} else {
+			None
+		};
 		let working = definition
 			.task_model
 			.as_ref()
