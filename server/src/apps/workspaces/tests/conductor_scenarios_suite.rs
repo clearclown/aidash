@@ -22,7 +22,7 @@ async fn dashboard_state_hides_a_private_card_and_its_root(
 	let (runtime, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token, visible_task) =
-		state_fixture::bootstrap(&runtime, &app, "http://localhost:1").await;
+		state_fixture::bootstrap_unassigned(&runtime, &app, "http://localhost:1", false).await;
 	state_fixture::replace_policy(&runtime.store, "acme", json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).await;
 	let Actor::Subject(identity) = (Authorization {
 		pool: runtime.store.pool.clone(),

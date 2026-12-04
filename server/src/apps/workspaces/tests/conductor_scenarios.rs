@@ -101,7 +101,7 @@ impl Scenario {
 				}
 			})).into_server_router();
 		let provider = upstream_fixtures::upstream(Arc::new(router)).await;
-		let (mut policy, token, _) = common::bootstrap(&runtime, &app, &provider.url).await;
+		let (mut policy, token) = common::bootstrap_subject(&runtime, &app, &provider.url).await;
 		policy["subjects"]["bob"] = json!({"kind":"user"});
 		let mut bundle = serde_json::from_value(policy).unwrap();
 		let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
@@ -1020,7 +1020,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		)
 		.into_server_router();
 	let _receiver_provider = upstream_fixtures::upstream(Arc::new(receiver_router)).await;
-	let (policy, bt, _) = common::bootstrap(&b, &ba, &_receiver_provider.url).await;
+	let (policy, bt) = common::bootstrap_subject(&b, &ba, &_receiver_provider.url).await;
 	let mut policy = serde_json::from_value(policy).unwrap();
 	aidash_application::registry::system::install_subjects(&mut policy, &bn);
 	common::replace_policy(&b.store, "acme", json!(policy)).await;

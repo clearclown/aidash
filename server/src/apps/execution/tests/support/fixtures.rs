@@ -1075,6 +1075,38 @@ async fn bootstrap_with_policy(
 	(policy, token, handoff.agent_task)
 }
 
+/// Set up an unassigned Root Task for tests that exercise manual admission.
+#[allow(dead_code)]
+pub async fn bootstrap_unassigned(
+	f: &Federation,
+	app: &TestApplication,
+	endpoint: &str,
+	semantic: bool,
+) -> (Value, String, Uuid) {
+	let (policy, token) = bootstrap_environment(
+		f,
+		app,
+		endpoint,
+		semantic,
+		false,
+		false,
+		policy(f.config.deployment.as_str()),
+	)
+	.await;
+	let node = tenant_roots::fixture_node_name("acme");
+	let (status, opened) = post(
+		app,
+		&token,
+		"/api/threads",
+		json!({"title":"Approved task","request":"Use approved tools","target_kind":"node",
+			"target":{"id":node,"version":"1"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	let task = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
+	(policy, token, task)
+}
+
 /// The fixture policy and a subject token, without opening a Thread.
 #[allow(dead_code)]
 pub async fn bootstrap_subject(
