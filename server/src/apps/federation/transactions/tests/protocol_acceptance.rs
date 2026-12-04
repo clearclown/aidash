@@ -499,7 +499,12 @@ async fn seed_existing_scoped_transaction(
 	}
 }
 
-async fn assert_no_transaction_state(nodes: &[&Node], id: Uuid) {
+async fn assert_rejected_transaction_state(
+	nodes: &[&Node],
+	manifest: &Manifest,
+	allowed_peer: Option<&Node>,
+) {
+	let id = manifest.id;
 	use aidash_server::apps::federation::transactions::models::{
 		AtomicAuthorityAttempts, AtomicCoordinator, AtomicHistory, AtomicParticipant,
 		AtomicPreflights, AtomicSubjects, AtomicVote,
@@ -525,7 +530,28 @@ async fn assert_no_transaction_state(nodes: &[&Node], id: Uuid) {
 		}
 		empty!(AtomicCoordinator, AtomicCoordinator::field_id());
 		empty!(AtomicSubjects, AtomicSubjects::field_id());
-		empty!(AtomicPreflights, AtomicPreflights::field_id());
+		if allowed_peer.is_some_and(|peer| peer.address == node.address) {
+			// The peer can commit its metadata-only preflight before a sibling
+			// refuses. That binding does not admit the transaction.
+			let preflights = AtomicPreflights::objects()
+				.filter(AtomicPreflights::field_id().eq(id))
+				.all_with_db(&mut lease.handle())
+				.await
+				.unwrap();
+			for preflight in preflights {
+				let request = &preflight.binding["request"];
+				assert_eq!(request["id"], json!(id));
+				assert_eq!(request["coordinator"], json!(manifest.coordinator));
+				assert!(
+					request["recipients"]
+						.as_array()
+						.unwrap()
+						.contains(&json!(node.address))
+				);
+			}
+		} else {
+			empty!(AtomicPreflights, AtomicPreflights::field_id());
+		}
 		empty!(AtomicParticipant, AtomicParticipant::field_id());
 		empty!(AtomicVote, AtomicVote::field_transaction_id());
 		empty!(AtomicHistory, AtomicHistory::field_transaction_id());
@@ -1850,15 +1876,20 @@ async fn mapped_transaction_admission_and_revocation(
 	)
 	.await;
 	if revocation == "denied" {
-		// B's policy refuses its preflight, so the submission persists nothing
-		// anywhere. The peer endpoint refuses the same preflight on its own.
+		// B's policy refuses its preflight, so no Node admits the submission.
+		// The peer endpoint refuses the same preflight on its own.
 		let (peer_status, peer_body) = peer_preflight(&a, &b, &manifest).await;
 		assert_eq!(peer_status, 403, "{peer_body}");
 		let mut participants = vec![&a, &b];
 		if let Some((c, _)) = third.as_ref() {
 			participants.push(c);
 		}
-		assert_no_transaction_state(&participants, manifest.id).await;
+		assert_rejected_transaction_state(
+			&participants,
+			&manifest,
+			third.as_ref().map(|(node, _)| node),
+		)
+		.await;
 		assert_eq!(status, 403, "{body}");
 		assert!(matches!(
 			coordinator::status(&a.f, manifest.id).await,
