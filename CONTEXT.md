@@ -331,6 +331,9 @@ _Avoid_: plan, edition, level
 One piece of requested work in a Workspace, such as "total last month's sales sheet". A Task may have a parent and depend on other Tasks; it is completed, failed or abandoned as a whole.
 _Avoid_: job, ticket, request (unqualified)
 
+**Task Dependency** (per-Task Topologies, ADR 0177):
+A prerequisite that names a result one Task needs from another, such as a deliverable version or a decision to approve publication. It identifies who confirms that result for the receiving Task.
+
 **Unassigned Task**:
 An open Task that nobody is working on or can start: none of its Runs is under way, no other Node has taken it and no generated specialist awaits approval for it, or it has been handed over but waits on another Unassigned Task. When only Unassigned Tasks are left under a Run's Task, the Run tells its model about each one once. If the model gives a final answer again, those created by Runs of that Task are abandoned as it completes, and a person is asked about any others.
 _Avoid_: orphan Task, unstarted child, undelegated Task
@@ -1121,15 +1124,15 @@ A person, an Agent or another Node that takes part in a Thread.
 _Avoid_: member (a Tenant's member), subscriber
 
 **Conductor** (from stage 1):
-The Built-in agent that each top-level Thread has. It settles the request with whoever made it, writes the Goal, designs the Subnode's Topology, and judges what comes back against the Goal. It never does the work itself.
+The Built-in agent that each top-level Thread has. It settles the request with whoever made it, writes the Goal, chooses each Task's Topology and judges what comes back against the Goal. It never does the work itself.
 _Avoid_: Architect (its working name), Coordinator, leader, orchestrator
 
 **Root Task** (supersedes the earlier entry, #1271; for Conducted Threads from stage 1, every Thread from stage 3):
-The one Task of a top-level Thread: the request itself. The Conductor works on it, and the Tasks of its Subnode hang below it and use the Scratch Space it chose.
+The Task representing the request itself in a top-level Thread. Its Conductor coordinates the Tasks into which the request is divided and confirms changes to those Tasks and their dependencies. They share the Scratch Space the Root Task chose.
 _Avoid_: Workspace, goal, project
 
 **Subnode** (supersedes the earlier entries, #1271; one Agent in stage 1, Threads between Participants and no leader from stage 2; a Subnode an Agent creates in a Direct Thread follows the earlier entry until stage 3):
-The team that carries out one Root Task: Participants linked by Threads, as its Topology says. A Root Task has at most one, and the Conductor, which stands outside it, is the only one who creates or changes it. It has no leader. Its Participants may use what the person who made the request may use. It is not a Node: it has no identity or address of its own.
+The team that carries out a Task, with Participants linked by Threads as its Topology specifies. Under ADR 0177, each Task with its own deliverable and completion criteria can have its own team, including within a larger Root Task. The Conductor stands outside the team and creates or changes it. It has no leader. Its Participants may use what the person who made the request may use. It is not a Node: it has no identity or address of its own.
 _Avoid_: team (unqualified), sub-Node, child Node, Crew
 
 **Topology** (from stage 1 for one Agent; star and chain from stage 2; the other shapes and compositions from stage 3):
@@ -1169,7 +1172,7 @@ One top-level Thread as the Kanban shows it, with a number that counts up within
 _Avoid_: ticket, approval card
 
 **Graph View** (#1271; from stage 1, its editor from stage 2):
-The picture of one top-level Thread's Topology: its Conductor, its Participants and the Threads that link them, with what each is doing now. It opens inside a Card. Its editor sends what a person draws to the Conductor as a Topology Request and changes nothing itself.
+The picture of one top-level Thread's Conductor, Tasks and Task Dependencies, with each Task's Topology shown inside its region and live activity shown across the view. It opens inside a Card. People can propose changes to Tasks, their dependencies and their Topologies from this view.
 _Avoid_: mesh (its former Node-wide form), topology view, Federation graph, Agent relationship graph (the per-Agent view)
 
 ### Reports

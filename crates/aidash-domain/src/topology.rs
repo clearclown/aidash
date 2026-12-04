@@ -2,6 +2,7 @@
 mod document;
 mod form;
 mod relations;
+pub mod task_plan;
 pub mod team;
 mod validation;
 
