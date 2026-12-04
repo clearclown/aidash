@@ -1434,6 +1434,7 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 }
 
 /// Move both the Run and its elected dependency probe to the next retry.
+#[allow(dead_code)] // Only the Provider and Plan Connection tests advance this schedule.
 pub async fn advance_dependency_wait(
 	f: &aidash_server::federation::Federation,
 	run: &aidash_domain::Run,
