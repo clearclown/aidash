@@ -340,13 +340,14 @@ async fn state_decisions_stay_bounded_when_threads_and_runs_double(
 			.await;
 			assert_eq!(status, 200, "{run}");
 		}
-		// Keep the newest Task and Run windows aligned with the newest Thread
-		// window: otherwise scheduler updates can change how many distinct
-		// Threads the windows happen to reference between the measurements.
+		// Align the Task, Run, and Conversation windows with the Thread window,
+		// so both measurements reference the same set of recent Threads.
 		sqlx::query("UPDATE tasks SET created_at = threads.created_at FROM threads WHERE tasks.thread_id = threads.id AND tasks.tenant = 'acme'")
 			.execute(f.store.pool.fixture_driver()).await.unwrap();
 		sqlx::query("UPDATE task_executions SET updated_at = tasks.created_at FROM tasks WHERE task_executions.task_id = tasks.id AND task_executions.tenant = 'acme' AND task_executions.id <> $1")
 			.bind(run_id).execute(f.store.pool.fixture_driver()).await.unwrap();
+		sqlx::query("UPDATE conversations SET created_at = threads.created_at FROM threads WHERE conversations.thread_id = threads.id AND conversations.tenant = threads.tenant AND conversations.tenant = 'acme'")
+			.execute(f.store.pool.fixture_driver()).await.unwrap();
 		// Hold the independent event projection constant while changing the sizes
 		// of the Thread and Run collections.
 		sqlx::query("DELETE FROM events WHERE tenant = 'acme'")
