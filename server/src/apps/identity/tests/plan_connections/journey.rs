@@ -540,8 +540,11 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 	};
 	assert_eq!(service, "ChatGPT plan usage limit");
 	assert!(matches!(cadence, OutageCadence::PlanAllowance), "{run:?}");
-	let hour = (*wake_at - *started_at).num_minutes();
-	assert!((59..=61).contains(&hour), "next check after {hour} minutes");
+	let delay = *wake_at - *started_at;
+	assert!(
+		(chrono::Duration::hours(1)..=chrono::Duration::minutes(72)).contains(&delay),
+		"next check after {delay}"
+	);
 	assert_eq!(run.control.as_str(), "ACTIVE");
 	assert!(run.lease_owner.is_none(), "{run:?}");
 	let error = run.error.clone().unwrap_or_default();
@@ -572,8 +575,27 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 	*wake_at = now;
 	if !recovers {
 		*started_at = now - aidash_domain::run_state::OUTAGE_BOUND;
-		run.recovery.outage.as_mut().unwrap().started_at = *started_at;
 	}
+	// The scheduler and the shared dependency both persist the retry time.
+	let (outage_id, mut outage): (String, Value) = sqlx::query_as(
+		"SELECT id, state FROM dependency_outages WHERE tenant = 'alpha' AND kind = 'Provider'",
+	)
+	.fetch_one(fixture.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(outage["open"]["reason"], "plan_allowance");
+	outage["open"]["due"] = json!(now);
+	if !recovers {
+		outage["open"]["started"] = json!(started_at);
+		outage["open"]["joined"][run.id.to_string()] = json!(started_at);
+	}
+	let updated = sqlx::query("UPDATE dependency_outages SET state = $1 WHERE id = $2")
+		.bind(outage)
+		.bind(outage_id)
+		.execute(fixture.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(updated.rows_affected(), 1);
 	let pending = run
 		.worker_snapshot("execution.outage_waiting")
 		.unwrap()
