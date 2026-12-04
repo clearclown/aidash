@@ -725,8 +725,8 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	let other_catalog = other_catalog.as_array().unwrap();
 	// The current declarations are listed for every Tenant: the built-in
 	// tools, the thread observation Source, the default embedding, the
-	// Configurator and its guide.
-	assert_eq!(other_catalog.len(), builtin_count + 4);
+	// Configurator, the Conductor, and their guides.
+	assert_eq!(other_catalog.len(), builtin_count + 6);
 	assert!(
 		other_catalog
 			.iter()
@@ -7074,6 +7074,17 @@ impl SubnodeRig {
 	) -> Self {
 		let (policy, token, node, task_id) =
 			Self::register(f, app, members, grant, files, endpoint).await;
+		Self::claim_registered(f, app, policy, token, node, task_id).await
+	}
+
+	async fn claim_registered(
+		f: &aidash_server::federation::Federation,
+		app: &common::TestApplication,
+		policy: Value,
+		token: String,
+		node: aidash_domain::nodes::NodeAddress,
+		task_id: Uuid,
+	) -> Self {
 		let (status, body) = request(
 			app,
 			&token,
@@ -7083,7 +7094,15 @@ impl SubnodeRig {
 		)
 		.await;
 		assert_eq!(status, 200, "claim: {body}");
-		let creator_run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0).id;
+		let creator_run = f
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.task_id == task_id)
+			.expect("the claimed Task has a Run")
+			.id;
 		Self {
 			f: f.clone(),
 			app: app.clone(),
