@@ -517,12 +517,68 @@ pub(crate) async fn pin(
 impl WorkerAuthority {
 	pub(crate) async fn receiving_card(&self, admission: Uuid) -> Result<aidash_domain::Task> {
 		let mut access = self.access.write().await;
+		Self::visible_receiving_root(&mut access, admission).await
+	}
+
+	async fn visible_receiving_root(
+		access: &mut Access,
+		admission: Uuid,
+	) -> Result<aidash_domain::Task> {
 		let root =
-			crate::apps::workspaces::repositories::conducted::received_root(&mut access, admission)
+			crate::apps::workspaces::repositories::conducted::received_root(access, admission)
 				.await?
 				.ok_or(Error::Forbidden)?;
 		access.require_thread(root.thread_id, "thread.read").await?;
 		Ok(root)
+	}
+
+	pub(crate) async fn complete_receiving_card(
+		&self,
+		f: &Federation,
+		run: &aidash_domain::RunMetadata,
+		key: &str,
+		completion: &aidash_domain::deliverable::Completion,
+		abandon: &[Uuid],
+	) -> Result<()> {
+		let mut access = self.access.write().await;
+		let root = Self::visible_receiving_root(&mut access, run.id).await?;
+		// Same-Deployment peers share Message IDs, but each Thread owns its
+		// own Completion Message.
+		let mut private = completion.clone();
+		private.message_id = Uuid::new_v5(&root.id, completion.message_id.as_bytes());
+		let owner = run.executor_subject(f.config.deployment.as_str());
+		let tx = access.tx.try_native_mut()?;
+		// Closing the Card upgrades its Thread lock. Use the connection that
+		// already holds the authorization lock and roll back on a conflict.
+		let savepoint = "receiving_card_completion";
+		tx.savepoint(savepoint).await?;
+		let result = f
+			.store
+			.complete_in(
+				tx,
+				root.id,
+				&owner,
+				key,
+				&private,
+				crate::store::Publication::by(run.id, false),
+				None,
+				abandon,
+			)
+			.await;
+		if result.is_err() {
+			tx.rollback_to_savepoint(savepoint).await?;
+		}
+		tx.release_savepoint(savepoint).await?;
+		result?;
+		// Make the receiver's result durable before the Home callback. A
+		// retry uses the same completion key and returns the existing row.
+		access.suspend().await?;
+		let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
+			.await
+			.map_err(super::authority_gone_after_effect)?
+			.ok_or(Error::Forbidden)?;
+		*access = fresh;
+		Ok(())
 	}
 
 	pub(crate) async fn handoff_answer(

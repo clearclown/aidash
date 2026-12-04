@@ -1181,8 +1181,8 @@ impl Home {
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
 	) -> Result<aidash_domain::deliverable::Completion> {
-		let scope = self.tenancy().await?;
 		if self.local() {
+			let scope = self.tenancy().await?;
 			self.federation
 				.store
 				.complete_from_run(
@@ -1198,23 +1198,11 @@ impl Home {
 				.await
 				.map(|(_, message)| message)
 		} else {
-			let abandon = if let Some((_, root)) = self.receiving_card().await? {
-				// A same-Deployment peer shares Message ids; each Thread owns its own Completion Message.
-				let mut private_completion = completion.clone();
-				private_completion.message_id =
-					uuid::Uuid::new_v5(&root.id, completion.message_id.as_bytes());
-				self.federation
-					.store
-					.complete_from_run(
-						&scope,
-						root.id,
-						&self.owner(),
-						key,
-						&private_completion,
-						crate::store::Publication::by(self.run.id, false),
-						None,
-						abandon,
-					)
+			let abandon = if self.run.agent_id == aidash_domain::tool::conductor::ID {
+				self.receiver
+					.as_ref()
+					.ok_or(Error::Forbidden)?
+					.complete_receiving_card(&self.federation, &self.run, key, completion, abandon)
 					.await?;
 				&[][..]
 			} else {
