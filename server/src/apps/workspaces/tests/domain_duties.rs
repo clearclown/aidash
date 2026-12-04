@@ -48,13 +48,7 @@ async fn fixture(app: &EndpointFixture) -> (Arc<APIClient>, String) {
 	for id in ["domain-duty-model", "domain-duty-agent"] {
 		approve(app, "endpoint", id, "1.0.0").await;
 	}
-	let thread = assert_json(
-		client
-			.post("/api/threads", &json!({"title": "Duty host"}), "json")
-			.await
-			.unwrap(),
-		200,
-	);
+	let thread = support::thread(&client, "Duty host").await;
 	(
 		client,
 		thread["id"].as_str().expect("a Thread id").to_owned(),

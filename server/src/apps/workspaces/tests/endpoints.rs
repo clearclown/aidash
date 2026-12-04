@@ -53,7 +53,10 @@ async fn scratch_membership_controls_discovery_and_thread_selection(
 	let path = format!("/api/scratch-spaces/{}", id.as_str().unwrap());
 	let list = format!("/api/scratch-spaces?node={node}");
 	let members = format!("{path}/members");
-	let selection = json!({"title":"Shared research thread","scratch_space_id":id});
+	let selection = json!({
+		"title":"Shared research thread","request":"Use the shared Scratch Space",
+		"target_kind":"node","target":{"id":node,"version":"1"},"scratch_space_id":id
+	});
 
 	for (membership_change, expected_status) in [
 		(None, 403),
