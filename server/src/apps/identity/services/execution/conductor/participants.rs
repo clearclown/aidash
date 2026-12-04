@@ -328,29 +328,28 @@ async fn ask(
 	if !reader(access, f, root, person).await? {
 		return Err(Error::Forbidden);
 	}
-	let subject = if person == "requester" {
+	let subject: &str = if person == "requester" {
 		&access.identity.subject
 	} else {
 		person
 	};
 	subnodes::require_writable(access.tx.as_mut(), run.thread_id).await?;
 	human_interaction::validate_request(kind, prompt, run.id)?;
-	let (request, created) =
-		Record::admit(access.tx.as_mut(), root, run.id, kind, prompt, key).await?;
+	let (request, created) = Record::admit(
+		access.tx.as_mut(),
+		root,
+		run.id,
+		kind,
+		prompt,
+		key,
+		Some(subject),
+	)
+	.await?;
 	human_interaction::validate_replay(&request, run, kind, prompt)?;
 	if request.thread_id != root {
 		return Err(Error::Conflict("Question belongs to another Card.".into()));
 	}
 	if created {
-		crate::database::native::query(
-			&Query::update()
-				.table(Alias::new("human_requests"))
-				.value(Alias::new("participant_recipient"), subject.as_str())
-				.and_where(Expr::col("id").eq(Expr::value(request.id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **access.tx)
-		.await?;
 		crate::apps::execution::models::event_records::append_run(
 			access.tx.as_mut(),
 			run.id,
