@@ -3,7 +3,8 @@ RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     PERFORM 1
     FROM public.task_executions AS run
-    JOIN public.threads AS source ON source.tenant = run.tenant AND source.id = run.thread_id
+    -- A remote Run can name a Thread that exists only at its home Node.
+    LEFT JOIN public.threads AS source ON source.tenant = run.tenant AND source.id = run.thread_id
     WHERE run.tenant = NEW.tenant
       AND run.id = NEW.run_id
       AND (
