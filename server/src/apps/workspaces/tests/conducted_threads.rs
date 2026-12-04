@@ -696,5 +696,12 @@ async fn a_cluster_is_refused_as_a_registry_kind(#[future] endpoint: EndpointFix
 		Value::Null,
 	)
 	.await;
-	assert_eq!(status, 404, "{get}");
+	assert_eq!(status, 403, "{get}");
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let stored = app
+		.runtime
+		.registry
+		.get(&tenant, "retired-cluster", "1.0.0")
+		.await;
+	assert!(matches!(stored, Err(aidash_server::Error::NotFound(_))));
 }

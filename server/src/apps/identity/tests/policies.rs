@@ -570,9 +570,7 @@ async fn a_large_scoped_response_retains_every_authorization_decision(
 		.await
 		.unwrap()
 		.last()
-		.unwrap()["sequence"]
-		.as_i64()
-		.unwrap();
+		.map_or(0, |row| row["sequence"].as_i64().unwrap());
 	// Act: the real HTTP boundary commits every pending decision with its response.
 	let (status, state) = scoped_request(
 		&app,
