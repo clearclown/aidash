@@ -151,7 +151,7 @@ async fn deployment_administrators_and_other_tenants_read_no_events_or_event_str
 ) {
 	// Arrange: a Tenant Subject has a Thread with events.
 	let app = endpoint.await;
-	crate::endpoint::tenant_token(&app.runtime.store, "acme").await;
+	let (member, _) = crate::endpoint::tenant_member(&app).await;
 	let id = event_thread(&app, "Private to the Tenant").await;
 	let other = crate::endpoint::tenant_token(&app.runtime.store, "globex").await;
 	let administrator = &app.runtime.config.api_token;
