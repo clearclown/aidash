@@ -798,7 +798,8 @@ class ExecutionPodController:
             if not problem and (state.get('crash_action', {}).get('cause') == 'broken_system'
                                 or state.get('crash_action', {}).get('at', 0) > time.time() - 3600):
                 problem = state['crash_action']
-            result = dict(scratch_space_id=scratch, pod_uid=uid or problem.get('uid'), cause=problem.get('cause'),
+            problem_uid = problem.get('uid') or problem.get('failed_uid')
+            result = dict(scratch_space_id=scratch, pod_uid=uid or problem_uid, cause=problem.get('cause'),
                           asked=problem.get('asked'), detail=problem.get('detail'))
             cached = self.room_samples.get(scratch)
             if cached and cached[0] == uid and 0 <= time.time() - cached[2].get('sampled_at', 0) <= 15:
