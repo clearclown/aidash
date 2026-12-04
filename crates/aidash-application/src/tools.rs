@@ -692,9 +692,19 @@ impl Builtin {
 					json!({"path":path,"text":text,"encoding":file.encoding.as_deref().unwrap_or("utf8"),"offset":start,"total_chars":total,"next_offset":if end < total { Some(end) } else { None }}),
 				)
 			}
-			"agent_discover" => Ok(json!(
-				ctx.operations.discover(&parse::<Search>(input)?).await?
-			)),
+			"agent_discover" => {
+				let mut search: Search = parse(input)?;
+				for filter in [
+					&mut search.query,
+					&mut search.capability,
+					&mut search.language,
+					&mut search.tag,
+					&mut search.model,
+				] {
+					*filter = filter.take().filter(|value| !value.trim().is_empty());
+				}
+				Ok(json!(ctx.operations.discover(&search).await?))
+			}
 			"task_create" => {
 				let assignee = input.get("assignee").cloned();
 				let delegate = if assignee.is_some() {
