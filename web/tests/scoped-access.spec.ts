@@ -227,7 +227,8 @@ test("subject dashboard completes a conversation and clears expired access", asy
     );
     await dialog.getByRole("button", { name: "依頼する", exact: true }).click();
     const opened = await opening;
-    expect(opened.status(), await opened.text()).toBe(200);
+    // The dashboard navigates to the new Thread after the response.
+    expect(opened.status(), "Open the Thread").toBe(200);
     await expect(dialog).toHaveCount(0);
     await page
       .locator(".request-card")
