@@ -122,37 +122,36 @@ async fn state_projects_node_conversations_alongside_archived_agent_rows(
 ) {
 	let t = Team::new(runtime).await;
 	let mut ids = Vec::new();
-	for (kind, target) in [("agent", "old-agent@1.0.0"), ("node", t.node.as_str())] {
-		let (status, thread) =
+	for kind in ["agent", "node"] {
+		let (status, opened) =
 			t.d.as_person(
 				&t.alice,
 				"POST",
 				"/api/threads",
 				Some(&t.alice_context),
-				json!({"title":format!("{kind} conversation fixture")}),
+				json!({"title":format!("{kind} conversation fixture"),
+				"request":"Project the Node conversation", "target_kind":"node",
+				"target":{"id":t.node,"version":"1"}}),
 			)
 			.await;
-		assert_eq!(status, 200, "{thread}");
-		let thread: Uuid = serde_json::from_value(thread["id"].clone()).unwrap();
-		let id = Uuid::new_v4();
+		assert_eq!(status, 200, "{opened}");
+		let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+		let id: Uuid = serde_json::from_value(opened["conversation"]["id"].clone()).unwrap();
 		if kind == "agent" {
+			let pool = t.d.federation.store.pool.fixture_driver();
+			sqlx::query(
+				"UPDATE conversations SET target_kind = 'agent', target = 'old-agent@1.0.0' WHERE id = $1",
+			)
+			.bind(id)
+			.execute(pool)
+			.await
+			.unwrap();
 			sqlx::query("UPDATE threads SET archived_at = clock_timestamp() WHERE id = $1")
 				.bind(thread)
-				.execute(t.d.federation.store.pool.fixture_driver())
+				.execute(pool)
 				.await
 				.unwrap();
 		}
-		sqlx::query(
-			"INSERT INTO conversations (id,tenant,thread_id,scratch_space_id,target,target_kind,created_by) \
-			 SELECT $1,tenant,id,scratch_space_id,$2,$3,created_by FROM threads WHERE id=$4",
-		)
-		.bind(id)
-		.bind(target)
-		.bind(kind)
-		.bind(thread)
-		.execute(t.d.federation.store.pool.fixture_driver())
-		.await
-		.unwrap();
 		ids.push(id);
 	}
 	let (status, state) =
