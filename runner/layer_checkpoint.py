@@ -219,9 +219,13 @@ def archive_command(controller, name, stint, action="read-layer"):
     if old:
         if old['metadata'].get('labels', {}).get('aidash.run/checkpoint') != stint:
             raise ValueError('checkpoint reader identity differs')
+        legacy_claim_mount = any(
+            volume.get('persistentVolumeClaim', {}).get('readOnly') is True
+            for volume in old.get('spec', {}).get('volumes', []) if volume.get('name') == 'layer'
+        )
         if old['metadata'].get('annotations', {}).get(
             'aidash.run/task-placement'
-        ) != manifest or old.get('status', {}).get('phase') in ('Failed', 'Succeeded'):
+        ) != manifest or old.get('status', {}).get('phase') in ('Failed', 'Succeeded') or legacy_claim_mount:
             backend.kube(['delete', 'pod', reader, '--wait=true'])
             old = None
     if not old:

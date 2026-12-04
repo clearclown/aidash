@@ -382,6 +382,15 @@ class TaskPodTests(TestCase):
             ),
             kube=lambda args, data=None, **_: calls.append((args, data)),
         )
+        stint = str(uuid4())
+        reader_name = 'layer-read-' + stint
+        old = {
+            'metadata': {
+                'labels': {'aidash.run/checkpoint': stint},
+                'annotations': {'aidash.run/task-placement': json.dumps(row, sort_keys=True)},
+            },
+            'spec': {'volumes': [{'name': 'layer', 'persistentVolumeClaim': {'readOnly': True}}]},
+        }
         controller = SimpleNamespace(
             backend=backend,
             config={
@@ -389,11 +398,11 @@ class TaskPodTests(TestCase):
                 'helper_image': 'trusted',
                 'runtime_class': 'runsc',
             },
-            _get=lambda *_: None,
+            _get=lambda _, name: old if name == reader_name else None,
         )
-        stint = str(uuid4())
         with archive_command(controller, 'absent', stint) as (command, _):
-            spec = json.loads(calls[0][1])['spec']
+            self.assertEqual(calls[0][0][:3], ['delete', 'pod', reader_name])
+            spec = json.loads(calls[1][1])['spec']
             self.assertFalse(spec['volumes'][0]['persistentVolumeClaim'].get('readOnly', False))
             self.assertEqual(
                 spec['volumes'][0]['persistentVolumeClaim']['claimName'],

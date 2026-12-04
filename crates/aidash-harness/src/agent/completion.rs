@@ -254,7 +254,7 @@ impl Executor<'_> {
 			Some(guard) => {
 				// The Home verifies the full allowance of the pinned model.
 				// The judge request still uses its smaller output cap.
-				let (window, reserved_output) = if remote {
+				let (window, reserved_output) = if guard.is_remote() {
 					(config.context_window, model_output)
 				} else {
 					(
