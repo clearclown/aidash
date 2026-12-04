@@ -123,12 +123,17 @@ impl Registry {
 							.await?
 							.iter()
 							.any(|n| {
-								[configurator::ID, conductor::ID].iter().any(|id| {
+								[
+									(configurator::ID, configurator::VERSION),
+									(conductor::ID, conductor::VERSION),
+								]
+								.into_iter()
+								.any(|(id, version)| {
 									!snapshot.bundle.subjects.contains_key(
 										&aidash_domain::qualified_agent(
 											&self.deployment.node(n.name.clone()),
 											id,
-											configurator::VERSION,
+											version,
 										),
 									)
 								})

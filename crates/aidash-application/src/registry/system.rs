@@ -688,18 +688,18 @@ fn dependencies_first(entries: Vec<Entry>, node: &str) -> Vec<Entry> {
 }
 
 pub fn is_builtin(entry: &Entry) -> bool {
-	if entry.version == configurator::VERSION
-		&& matches!(
-			entry.id.as_str(),
-			configurator::ID | configurator::GUIDE | conductor::ID | conductor::GUIDE
-		) {
+	let conductor = matches!(entry.id.as_str(), conductor::ID | conductor::GUIDE)
+		&& aidash_domain::tool::conductor::supports_version(&entry.version);
+	let configurator = matches!(entry.id.as_str(), configurator::ID | configurator::GUIDE)
+		&& entry.version == configurator::VERSION;
+	if conductor || configurator {
 		let node = entry
 			.config
 			.pointer("/bindings/0/target/registry_deployment")
 			.and_then(|v| v.as_str())
 			.unwrap_or("");
-		let definitions = if matches!(entry.id.as_str(), conductor::ID | conductor::GUIDE) {
-			conductor::definitions(node)
+		let definitions = if conductor {
+			conductor::definitions_for_version(node, &entry.version)
 		} else {
 			configurator::definitions(node)
 		};
@@ -725,11 +725,13 @@ pub fn is_builtin(entry: &Entry) -> bool {
 
 pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool {
 	use aidash_domain::registry::bindings::memory_defaults;
-	if reference.version == configurator::VERSION
-		&& matches!(
-			reference.id.as_str(),
-			configurator::ID | configurator::GUIDE | conductor::ID | conductor::GUIDE
-		) {
+	if (matches!(
+		reference.id.as_str(),
+		configurator::ID | configurator::GUIDE
+	) && reference.version == configurator::VERSION)
+		|| (matches!(reference.id.as_str(), conductor::ID | conductor::GUIDE)
+			&& aidash_domain::tool::conductor::supports_version(&reference.version))
+	{
 		return true;
 	}
 	if reference.version == memory_defaults::VERSION

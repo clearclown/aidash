@@ -627,7 +627,7 @@ impl WorkerAuthority {
 
 		if !participant
 			&& (run.agent_id != aidash_domain::tool::conductor::ID
-				|| run.agent_version != aidash_domain::tool::conductor::VERSION)
+				|| !aidash_domain::tool::conductor::supports_version(&run.agent_version))
 		{
 			return Err(Error::Forbidden);
 		}
