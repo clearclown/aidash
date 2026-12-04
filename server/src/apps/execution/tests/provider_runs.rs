@@ -188,7 +188,11 @@ async fn retryable_provider_failures_back_off_five_times_then_fail_the_run(
 		let before = chrono::Utc::now();
 		let run = s.step_to(attempt as usize).await;
 		let after = chrono::Utc::now();
-		assert_eq!(s.sent(), attempt as usize, "{failure:?} attempt {attempt}");
+		assert_eq!(
+			s.sent(),
+			attempt as usize,
+			"{failure:?} attempt {attempt}: {run:?}"
+		);
 		let retry = run
 			.recovery
 			.retry
@@ -251,7 +255,11 @@ async fn a_shared_provider_outage_retries_until_the_bound(
 		let before = chrono::Utc::now();
 		let mut run = s.step_to(attempt as usize).await;
 		let after = chrono::Utc::now();
-		assert_eq!(s.sent(), attempt as usize, "{failure:?} attempt {attempt}");
+		assert_eq!(
+			s.sent(),
+			attempt as usize,
+			"{failure:?} attempt {attempt}: {run:?}"
+		);
 		let RunState::Waiting(wait) = &run.state else {
 			panic!("the provider retry must wait: {run:?}");
 		};
@@ -306,7 +314,7 @@ async fn a_provider_that_recovers_within_the_retries_completes_the_run(
 	let s = Scenario::new(fixture, Answer::Status(502)).await;
 	for attempt in 1..=2 {
 		let mut run = s.step_to(attempt).await;
-		assert_eq!(s.sent(), attempt);
+		assert_eq!(s.sent(), attempt, "{run:?}");
 		assert!(matches!(&run.state, RunState::Waiting(_)), "{run:?}");
 		common::advance_provider_retry(&s.f.store, &mut run, false).await;
 	}
