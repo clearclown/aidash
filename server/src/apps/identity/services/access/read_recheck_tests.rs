@@ -56,6 +56,8 @@ impl Fixture {
 			}))
 			.unwrap(),
 		);
+		// Task Pod placement stores the Space Base; keep its blobs in a private directory.
+		profile.storage = tempfile::tempdir().unwrap().keep();
 		self.store.capabilities = crate::capabilities::Runtime::new(profile).unwrap();
 	}
 
@@ -1135,6 +1137,53 @@ async fn a_run_whose_command_left_background_processes_is_still_rechecked(
 	);
 }
 
+/// Place the fixture Task's Pod in its Thread's Scratch Space and return that Space.
+async fn task_pod_space(fixture: &Fixture) -> Uuid {
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let mut tx = fixture
+		.store
+		.control_pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	let space = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("scratch_space_id")
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(fixture.thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	let settings = aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings {
+		fallback_images: Vec::new(),
+		scratch_space_id: space.to_string(),
+		image: format!("sandbox@sha256:{}", "a".repeat(64)),
+		cpu: 1,
+		memory_bytes: 2 << 30,
+		capacity_bytes: 20 << 30,
+		command_slots: 8,
+		docker_enabled: false,
+		tenant_id: Some("acme".to_string()),
+	};
+	crate::apps::execution::repositories::task_pods::place(
+		&fixture.store,
+		&mut tx,
+		"acme",
+		space,
+		fixture.task,
+		&settings,
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	tx.commit().await.unwrap();
+	space
+}
+
 #[rstest]
 #[tokio::test]
 async fn background_targets_retire_after_runner_proof_and_keep_the_background_id(
@@ -1147,7 +1196,12 @@ async fn background_targets_retire_after_runner_proof_and_keep_the_background_id
 
 	let mut fixture = fixture(database.await, 1).await;
 	let (operation, _) = running_targets(&fixture).await;
-	let (space, pod_uid) = (Uuid::new_v4(), Uuid::new_v4());
+	// Background proof goes to the Run's Task Pod, so place one in the Thread's Space.
+	let runner = MockServiceWorker::new();
+	runner.start().await;
+	fixture.use_runner(&runner.url());
+	let space = task_pod_space(&fixture).await;
+	let pod_uid = Uuid::new_v4();
 	let left = format!("{operation}.left");
 	sqlx::query("UPDATE core_operations SET state='completed', input=$2, result=$3 WHERE id=$1")
 		.bind(operation)
@@ -1156,9 +1210,6 @@ async fn background_targets_retire_after_runner_proof_and_keep_the_background_id
 		.execute(fixture.driver())
 		.await
 		.unwrap();
-	let runner = MockServiceWorker::new();
-	runner.start().await;
-	fixture.use_runner(&runner.url());
 	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
 		store: &fixture.store,
 	};
@@ -1167,8 +1218,17 @@ async fn background_targets_retire_after_runner_proof_and_keep_the_background_id
 		"operation_id":operation,"pod_uid":pod_uid});
 	let evidence = || {
 		let expected = expected.clone();
-		rest::post("/v2/background/ended")
-			.matching(move |request| request.body_json::<Value>().ok().as_ref() == Some(&expected))
+		rest::post(format!("/v3/tasks/{}/background/ended", fixture.task)).matching(
+			move |request| {
+				request.body_json::<Value>().is_ok_and(|actual| {
+					expected
+						.as_object()
+						.unwrap()
+						.iter()
+						.all(|(key, value)| actual.get(key) == Some(value))
+				})
+			},
+		)
 	};
 
 	// The first answer is checked and removed before the second is registered.
@@ -1241,7 +1301,49 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 	let runner = MockServiceWorker::new();
 	runner.start().await;
 	fixture.use_runner(&runner.url());
-	let space = Uuid::new_v4().to_string();
+	let mut tx = fixture
+		.store
+		.control_pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let space_id = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("scratch_space_id")
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(fixture.thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	let space = space_id.to_string();
+	let settings = aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings {
+		fallback_images: Vec::new(),
+		scratch_space_id: space.clone(),
+		image: format!("sandbox@sha256:{}", "a".repeat(64)),
+		cpu: 1,
+		memory_bytes: 2 << 30,
+		capacity_bytes: 20 << 30,
+		command_slots: 8,
+		docker_enabled: false,
+		tenant_id: Some("acme".to_string()),
+	};
+	let binding = crate::apps::execution::repositories::task_pods::place(
+		&fixture.store,
+		&mut tx,
+		"acme",
+		space_id,
+		fixture.task,
+		&settings,
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	tx.commit().await.unwrap();
 	let phase = |phase: &'static str| {
 		sqlx::query("UPDATE task_executions SET phase=$1 WHERE id=$2")
 			.bind(phase)
@@ -1268,11 +1370,20 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
 
 	phase("COMPLETED").await.unwrap();
-	let expected = json!({"scratch_space_id": &space, "run_id": fixture.run});
+	let expected = json!({"scratch_space_id": &space, "run_id": fixture.run, "placement": binding});
 	let stop = || {
 		let expected = expected.clone();
-		rest::post("/v2/runs/stop_sessions")
-			.matching(move |request| request.body_json::<Value>().ok().as_ref() == Some(&expected))
+		rest::post(format!("/v3/tasks/{}/runs/stop_sessions", fixture.task)).matching(
+			move |request| {
+				request.body_json::<Value>().is_ok_and(|actual| {
+					expected
+						.as_object()
+						.unwrap()
+						.iter()
+						.all(|(key, value)| actual.get(key) == Some(value))
+				})
+			},
+		)
 	};
 	// The failure is checked and removed before the success is registered.
 	runner.handle(
@@ -2418,6 +2529,8 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 	);
 	server.start().await;
 	let runner = RunnerHttp {
+		directory: None,
+		placement: None,
 		endpoint: server.url(),
 		credential_env: "test".into(),
 		credentials: Arc::new(Keys),

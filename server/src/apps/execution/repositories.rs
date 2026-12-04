@@ -160,6 +160,7 @@ pub(crate) mod references;
 pub(crate) mod approvals;
 
 pub(crate) mod reclamation;
+pub(crate) mod task_pods;
 
 pub(crate) mod capability_areas;
 pub(crate) mod sessions;

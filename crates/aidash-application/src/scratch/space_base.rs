@@ -1,0 +1,94 @@
+//! Store a Space Base as tenant-scoped, immutable blobs.
+use crate::{Error, Result, ports::blob_store::BlobStore};
+use aidash_domain::{capabilities::Digest, scratch::space_base::SpaceBaseManifest};
+use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncReadExt as _;
+
+pub async fn put_manifest(
+	store: &dyn BlobStore,
+	tenant: &str,
+	manifest: &SpaceBaseManifest,
+) -> Result<(Digest, u64)> {
+	let bytes = manifest.canonical_bytes();
+	let size = bytes.len() as u64;
+	let digest = Digest::from_bytes(Sha256::digest(&bytes).into());
+	store
+		.put_if_absent(tenant, digest, size, Box::pin(std::io::Cursor::new(bytes)))
+		.await?;
+	Ok((digest, size))
+}
+
+pub async fn read_manifest(
+	store: &dyn BlobStore,
+	tenant: &str,
+	digest: Digest,
+	size: u64,
+) -> Result<SpaceBaseManifest> {
+	let reader = store
+		.get(tenant, digest, None)
+		.await?
+		.ok_or_else(|| Error::NotFound("Space Base manifest".into()))?;
+	let mut bytes = Vec::new();
+	reader
+		.take(size.saturating_add(1))
+		.read_to_end(&mut bytes)
+		.await
+		.map_err(|e| Error::External(e.to_string()))?;
+	if bytes.len() as u64 != size {
+		return Err(Error::Invalid("Space Base manifest size mismatch".into()));
+	}
+	Ok(SpaceBaseManifest::read(&bytes, digest)?)
+}
+
+/// A committed change to apply to a retained upper before starting commands.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LayerPatch {
+	pub id: uuid::Uuid,
+	pub digest: String,
+	pub manifest_bytes: u64,
+}
+
+/// Immutable inputs for one Task Layer at its current execution generation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TaskPlacement {
+	#[serde(flatten)]
+	pub fence: aidash_domain::scratch::execution_pod::ExecutionFence,
+	pub scratch_space_id: uuid::Uuid,
+	pub layer_id: uuid::Uuid,
+	pub base_manifest: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub patch: Option<LayerPatch>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub inherited: Option<LayerPatch>,
+	pub manifest_bytes: u64,
+}
+
+/// Resolve existing placements for monitoring and cleanup without creating a new Pod.
+#[async_trait::async_trait]
+pub trait TaskPodDirectory: Send + Sync {
+	async fn expires_at(
+		&self,
+		fence: aidash_domain::scratch::execution_pod::ExecutionFence,
+		cleanup: bool,
+	) -> Result<i64>;
+
+	async fn placements(
+		&self,
+		space: Option<uuid::Uuid>,
+		run: Option<uuid::Uuid>,
+		operation: Option<uuid::Uuid>,
+	) -> Result<Vec<TaskPlacement>>;
+}
+
+/// Publish a manifest only against the current version observed by its author.
+/// Task Layers continue to reference the exact version chosen at placement.
+#[async_trait::async_trait]
+pub trait SpaceBaseRepository: Send + Sync {
+	async fn publish(
+		&self,
+		tenant: &str,
+		space: uuid::Uuid,
+		expected: Option<Digest>,
+		manifest: &SpaceBaseManifest,
+	) -> Result<Digest>;
+}

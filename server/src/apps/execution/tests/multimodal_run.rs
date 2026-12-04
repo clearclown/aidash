@@ -1328,8 +1328,8 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 		let input = request.json::<Value>().unwrap();
 		let space = input["scratch_space_id"].as_str().unwrap().to_owned();
 		let mut files = files.lock().unwrap();
-		let response = match request.uri.path() {
-			"/v2/files/write" => {
+		let response = match request.uri.path().splitn(5, '/').nth(4) {
+			Some("files/write") => {
 				assert_eq!(input["offset"], 0);
 				assert_eq!(input["final"], true);
 				let bytes = STANDARD.decode(input["data"].as_str().unwrap()).unwrap();
@@ -1337,17 +1337,18 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 				files.insert((space, input["path"].as_str().unwrap().to_owned()), bytes);
 				json!({"size":size})
 			}
-			"/v2/files/manifest" => {
+			Some("files/manifest") => {
 				let path = input["root"].as_str().unwrap();
 				let bytes = &files[&(space, path.to_owned())];
 				json!({"files":[{"path":path,"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}],"skipped_symlinks":[],"truncated":false})
 			}
-			"/v2/files/read" => {
+			Some("files/read") => {
 				let bytes = &files[&(space,input["path"].as_str().unwrap().to_owned())];
 				assert_eq!(input["offset"], 0);
 				json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
 			}
-			path => panic!("unexpected Pod request {path}"),
+			Some("runs/stop") => json!({"stopped": []}),
+			path => panic!("unexpected Pod request {path:?}"),
 		};
 		async move { reinhardt::Response::ok().with_json(&response).unwrap() }
 	}));

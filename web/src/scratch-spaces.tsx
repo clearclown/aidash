@@ -20,11 +20,13 @@ import {
   scratchRead,
   scratchSystemChanges,
   scratchAllocation,
-  scratchSystemReset,
   scratchSettings,
   scratchMemberAdd,
   scratchMemberRemove,
   scratchClear,
+  scratchLayers,
+  scratchLayerClear,
+  scratchLayerSystemChanges,
   scratchDelete,
   threadScratchClear,
 } from "./generated/aidash";
@@ -60,6 +62,91 @@ function serviceReasonKey(reason: string | null | undefined) {
     default:
       return "scratchServiceNotApproved";
   }
+}
+
+function TaskLayers({ space }: { space: string }) {
+  const { t } = useI18n();
+  const [task, setTask] = useState("");
+  const [clearing, setClearing] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const key = [space, dashboardContext(), transportGeneration()];
+  const layers = useQuery({
+    queryKey: ["scratch-layers", ...key],
+    queryFn: ({ signal }) => scratchLayers(space, { signal }),
+  });
+  const changes = useQuery({
+    queryKey: ["scratch-layer-system", ...key, task],
+    queryFn: ({ signal }) => scratchLayerSystemChanges(space, task, { signal }),
+    enabled: !!task,
+  });
+  async function clear(id: string) {
+    if (!window.confirm(t("scratchLayerClearConfirm").replace("{task}", id)))
+      return;
+    setClearing(true);
+    setFailed(false);
+    try {
+      await scratchLayerClear(space, id);
+      if (id === task) setTask("");
+      await layers.refetch();
+    } catch {
+      setFailed(true);
+    } finally {
+      setClearing(false);
+    }
+  }
+  return (
+    <section className="grid gap-2">
+      <strong>{t("scratchLayers")}</strong>
+      {layers.isSuccess && !layers.data.length && (
+        <Hint>{t("scratchLayersEmpty")}</Hint>
+      )}
+      {layers.data?.map((layer) => (
+        <div key={layer.task_id}>
+          <code>{layer.task_id}</code>
+          {" · "}
+          {layer.used_bytes == null
+            ? t("scratchLayerSizeUnknown")
+            : t("scratchLayerBytes").replace(
+                "{bytes}",
+                layer.used_bytes.toLocaleString(),
+              )}
+          <Button
+            onClick={() => setTask(task === layer.task_id ? "" : layer.task_id)}
+          >
+            {t("scratchLayerChanges")}
+          </Button>
+          {layer.may_clear && (
+            <Button
+              disabled={clearing}
+              onClick={() => void clear(layer.task_id)}
+            >
+              {t("scratchLayerClear")}
+            </Button>
+          )}
+          {layer.task_id === task && changes.isLoading && (
+            <Hint>{t("scratchLayerLoading")}</Hint>
+          )}
+          {layer.task_id === task &&
+            changes.data &&
+            (changes.data.length ? (
+              <ul>
+                {changes.data.map((change) => (
+                  <li key={change.path}>
+                    {change.removed ? "− " : ""}
+                    <code>{change.path}</code>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <Hint>{t("scratchLayerNoChanges")}</Hint>
+            ))}
+        </div>
+      ))}
+      {(layers.isError || (task && changes.isError) || failed) && (
+        <Notice role="alert">{t("scratchLayerError")}</Notice>
+      )}
+    </section>
+  );
 }
 
 function SystemChanges({ space }: { space: Space }) {
@@ -243,31 +330,9 @@ function Edit({
           {[health.cause, health.detail, health.asked]
             .filter(Boolean)
             .join(" · ")}
-          {health.cause === "broken_system" &&
-            health.asked === "manager" &&
-            health.pod_uid && (
-              <Button
-                type="button"
-                disabled={saving}
-                onClick={() => {
-                  const pod_uid = health.pod_uid;
-                  if (
-                    pod_uid &&
-                    window.confirm(t("scratchResetSystemConfirm"))
-                  ) {
-                    void act(async () => {
-                      await scratchSystemReset(space.id, {
-                        generation: space.wipe_generation,
-                        pod_uid,
-                      });
-                      await allocation.refetch();
-                    });
-                  }
-                }}
-              >
-                {t("scratchResetSystem")}
-              </Button>
-            )}
+          {health.cause === "broken_system" && health.asked === "manager" && (
+            <p>{t("scratchTaskLayerResetRequired")}</p>
+          )}
           {fixField && (
             <Button
               type="button"
@@ -420,6 +485,20 @@ function Edit({
         />{" "}
         {t("scratchDocker")}
       </label>
+      <label>
+        <input type="checkbox" disabled checked={false} />{" "}
+        {t("scratchSharedPod")}
+      </label>
+      <Hint>
+        {t(
+          settings.docker_enabled
+            ? "scratchSharedPodDocker"
+            : limits.ceilings.shared_pod_refusal === "isolation_unverified"
+              ? "scratchSharedPodUnverified"
+              : "scratchSharedPodDisabled",
+        )}{" "}
+        {t("scratchSharedPodMemory")}
+      </Hint>
       {!limits.ceilings.docker_allowed && (
         <Hint>{t("scratchDockerUnavailable")}</Hint>
       )}
@@ -486,6 +565,7 @@ function Edit({
           </Button>
         </>
       )}
+      <TaskLayers key={space.id} space={space.id} />
       <Hint>{t("scratchClearExplanation")}</Hint>
       <Button
         disabled={saving}

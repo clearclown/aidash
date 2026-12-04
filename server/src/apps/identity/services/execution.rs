@@ -984,7 +984,8 @@ impl WorkerAuthority {
 				let record = access
 					.tool_thread_record(run.thread_id, run.thread_id, "attachment", attachment_id)
 					.await?;
-				let pod = pods::settle_file_context(store, access, &metadata)
+				// A copy can be the Task's first Pod use, so it places the Task Pod.
+				let pod = pods::tool_context(store, access, &metadata)
 					.await?
 					.ok_or_else(|| {
 						Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into())
@@ -2799,6 +2800,35 @@ impl Guard {
 			run: run.clone(),
 			agent: entry.agent,
 		})
+	}
+	pub(crate) async fn mount_task_layer(
+		&self,
+		store: &Store,
+		tenant: &str,
+		first: bool,
+	) -> Result<()> {
+		use crate::apps::execution::repositories::{operations::pods, task_pods::stint};
+		if !stint::needs_mount(
+			store,
+			tenant,
+			self.scratch_space_id,
+			self.run.task_id,
+			first,
+		)
+		.await?
+		{
+			return Ok(());
+		}
+		let pod = pods::tool_context(store, &mut *self.access.write().await, &self.run.metadata())
+			.await?
+			.ok_or(Error::Forbidden)?;
+		let fence = pod.runtime.execution_fence().ok_or(Error::Forbidden)?;
+		pod.runtime
+			.try_ensure(&pod.settings)
+			.await
+			.map_err(|e| Error::External(e.to_string()))?;
+		stint::mounted(store, tenant, fence).await?;
+		Ok(())
 	}
 	pub async fn suspend(&self) -> Result<()> {
 		let mut access = self.access.write().await;

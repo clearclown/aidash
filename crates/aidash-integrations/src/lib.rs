@@ -1,6 +1,5 @@
 //! External service adapters implementing application ports.
 pub mod accept;
-pub mod acp;
 #[cfg(feature = "cloud-adapters")]
 mod broker;
 #[cfg(feature = "cloud-adapters")]

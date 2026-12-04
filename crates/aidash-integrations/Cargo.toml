@@ -10,14 +10,13 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-agent-client-protocol = "=5.6.1"
 reinhardt = { workspace = true, features = ["grpc-tls"], optional = true }
 prost = { version = "0.14", optional = true }
 tonic-prost = { version = "0.14", optional = true }
 bytes = "1"
 libc = "0.2"
 object_store = { version = "0.14.2", features = ["aws", "gcp"] }
-tokio-util = { version = "0.7", features = ["codec", "io"] }
+tokio-util = { version = "0.7", features = ["io"] }
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
 http-body-util = "0.1"
@@ -68,7 +67,7 @@ hayro = { version = "0.8", optional = true }
 aidash-runtime = { workspace = true, optional = true }
 
 async-nats = { version = "0.46", optional = true }
-futures-util = { workspace = true, features = ["sink"] }
+futures-util.workspace = true
 percent-encoding = "2"
 url = "2"
 

@@ -139,7 +139,9 @@ mod execution_pod_command_tests {
 				"execution-pod",
 				"ensure",
 				"--space",
-				"018f47b1-eef5-7b39-b6cb-73699f612481"
+				"018f47b1-eef5-7b39-b6cb-73699f612481",
+				"--task",
+				"018f47b1-eef5-7b39-b6cb-73699f612482",
 			])
 			.is_ok()
 		);

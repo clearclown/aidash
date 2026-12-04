@@ -348,43 +348,54 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 		let (released, dispatched, cancels) =
 			(released.clone(), dispatched.clone(), cancels.clone());
 		reinhardt::test::stub::StubRouter::new()
-			.post("/v2/pods/ensure", |_request| async {
-				Ok(reinhardt::Response::ok()
-					.with_json(&json!({"protocol":"aidash-runner/2","pod":"pod","claim":"claim"}))
-					.unwrap())
-			})
-			.post("/v2/previews/start", move |_request| {
-				let (released, dispatched) = (released.clone(), dispatched.clone());
-				async move {
-					dispatched.fetch_add(1, Ordering::SeqCst);
-					// The Runner answers once the port accepts connections.
-					while !released.load(Ordering::SeqCst) {
-						tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-					}
-					if failed_start {
-						return Ok(reinhardt::Response::new(
-							http::StatusCode::INTERNAL_SERVER_ERROR,
-						));
-					}
+			.post(
+				&format!("/v3/tasks/{}/pods/ensure", run.task_id),
+				|_request| async {
 					Ok(reinhardt::Response::ok()
-						.with_json(&json!({"operation_id":"preview","address":"10.0.0.9:3000"}))
+						.with_json(
+							&json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"}),
+						)
 						.unwrap())
-				}
-			})
-			.post("/v2/previews/stop", move |_request| {
-				let cancels = cancels.clone();
-				async move {
-					cancels.fetch_add(1, Ordering::SeqCst);
-					if fail_cancel {
-						return Ok(reinhardt::Response::new(
-							http::StatusCode::INTERNAL_SERVER_ERROR,
-						));
+				},
+			)
+			.post(
+				&format!("/v3/tasks/{}/previews/start", run.task_id),
+				move |_request| {
+					let (released, dispatched) = (released.clone(), dispatched.clone());
+					async move {
+						dispatched.fetch_add(1, Ordering::SeqCst);
+						// The Runner answers once the port accepts connections.
+						while !released.load(Ordering::SeqCst) {
+							tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+						}
+						if failed_start {
+							return Ok(reinhardt::Response::new(
+								http::StatusCode::INTERNAL_SERVER_ERROR,
+							));
+						}
+						Ok(reinhardt::Response::ok()
+							.with_json(&json!({"operation_id":"preview","address":"10.0.0.9:3000"}))
+							.unwrap())
 					}
-					Ok(reinhardt::Response::ok()
-						.with_json(&json!({"operation_id":"preview","status":"stopped"}))
-						.unwrap())
-				}
-			})
+				},
+			)
+			.post(
+				&format!("/v3/tasks/{}/previews/stop", run.task_id),
+				move |_request| {
+					let cancels = cancels.clone();
+					async move {
+						cancels.fetch_add(1, Ordering::SeqCst);
+						if fail_cancel {
+							return Ok(reinhardt::Response::new(
+								http::StatusCode::INTERNAL_SERVER_ERROR,
+							));
+						}
+						Ok(reinhardt::Response::ok()
+							.with_json(&json!({"operation_id":"preview","status":"stopped"}))
+							.unwrap())
+					}
+				},
+			)
 			.into_server_router()
 	};
 	let runner = reinhardt::test::fixtures::server::test_server_guard(router).await;
@@ -654,16 +665,22 @@ async fn pod_web_server() -> MockServiceWorker {
 /// address answers with the Web server's port, and a stop is confirmed.
 async fn preview_runner(address: String) -> MockServiceWorker {
 	let runner = MockServiceWorker::new();
-	runner.handle(rest::post("/v2/pods/ensure").respond(MockResponse::json(
-		json!({"protocol":"aidash-runner/2","pod":"pod","claim":"claim"}),
-	)));
-	runner.handle(rest::post("/v2/previews/start").respond(MockResponse::json(
-		json!({"operation_id":"preview","address":address}),
-	)));
-	runner.handle(rest::post("/v2/previews/stop").respond_with(|request| {
-		let body: Value = request.body_json().unwrap();
-		MockResponse::json(json!({"operation_id":body["operation_id"],"status":"stopped"}))
-	}));
+	runner.handle(
+		rest::post("/v3/tasks/:task/pods/ensure").respond(MockResponse::json(
+			json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"}),
+		)),
+	);
+	runner.handle(
+		rest::post("/v3/tasks/:task/previews/start").respond(MockResponse::json(
+			json!({"operation_id":"preview","address":address}),
+		)),
+	);
+	runner.handle(
+		rest::post("/v3/tasks/:task/previews/stop").respond_with(|request| {
+			let body: Value = request.body_json().unwrap();
+			MockResponse::json(json!({"operation_id":body["operation_id"],"status":"stopped"}))
+		}),
+	);
 	runner.start().await;
 	runner
 }
@@ -702,7 +719,7 @@ async fn start_live(
 
 fn stops_of(runner: &MockServiceWorker, id: Uuid) -> usize {
 	runner
-		.calls_to("/v2/previews/stop")
+		.calls_to("/v3/tasks/:task/previews/stop")
 		.all()
 		.iter()
 		.filter(|call| call.body_json::<Value>().unwrap()["operation_id"] == json!(id.to_string()))
@@ -859,7 +876,10 @@ async fn a_live_preview_reaches_its_pod_only_through_the_gateway_and_stops_when_
 		"a start never hands out an address for viewing: {started}"
 	);
 	let id: Uuid = serde_json::from_value(started["status"]["id"].clone()).unwrap();
-	let start = runner.calls_to("/v2/previews/start").first().unwrap();
+	let start = runner
+		.calls_to("/v3/tasks/:task/previews/start")
+		.first()
+		.unwrap();
 	let start: Value = start.body_json().unwrap();
 	assert_eq!(start["port"], port);
 	assert_eq!(start["operation_id"], id.to_string());
@@ -1018,7 +1038,7 @@ async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_sett
 		"{error}"
 	);
 	store.preview_pod_port = None;
-	assert_eq!(runner.calls_to("/v2/previews/start").count(), 0);
+	assert_eq!(runner.calls_to("/v3/tasks/:task/previews/start").count(), 0);
 
 	// One Live preview per Run: a second start replaces the first.
 	let first = start_live(&c, &store, &run, port).await.unwrap();
@@ -1060,7 +1080,7 @@ async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_sett
 	// The next sweep retries until the Runner confirms termination.
 	runner.reset_handlers();
 	runner.handle(
-		rest::post("/v2/previews/stop")
+		rest::post("/v3/tasks/:task/previews/stop")
 			.respond(MockResponse::json(json!({"error":"unavailable"})).with_status(503)),
 	);
 	let runtime = preview_runtime(&c, &store).await;
@@ -1071,10 +1091,12 @@ async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_sett
 		("stopped".into(), Some("absolute".into()), false)
 	);
 	runner.reset_handlers();
-	runner.handle(rest::post("/v2/previews/stop").respond_with(|request| {
-		let body: Value = request.body_json().unwrap();
-		MockResponse::json(json!({"operation_id":body["operation_id"],"status":"stopped"}))
-	}));
+	runner.handle(
+		rest::post("/v3/tasks/:task/previews/stop").respond_with(|request| {
+			let body: Value = request.body_json().unwrap();
+			MockResponse::json(json!({"operation_id":body["operation_id"],"status":"stopped"}))
+		}),
+	);
 	let prior_attempts = stops_of(&runner, second);
 	let runtime = preview_runtime(&c, &store).await;
 	wait_for_preview_stop(&c, &runner, second, prior_attempts + 1, true).await;

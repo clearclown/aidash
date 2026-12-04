@@ -98,6 +98,12 @@ def log(state, **fields):
             return
         _last_gap[key] = now
     record = dict(recorded_at=now, pod_uid=os.environ.get('AIDASH_POD_UID'), **fields)
+    try:
+        binding = json.loads((state / 'operations' / '.task-placement').read_bytes())
+    except FileNotFoundError:
+        pass
+    else:
+        record.update(task_id=binding['task_id'], task_generation=binding['task_generation'])
     line = json.dumps(record, separators=(',', ':')) + '\n'
     if len(line) > CHANGE_RECORD_BYTES:
         line = json.dumps(dict(recorded_at=now, pod_uid=record['pod_uid'],
