@@ -5,7 +5,7 @@ use aidash_domain::{
 	provider::ToolSpec,
 	tool::{
 		ToolContract, builtin_contract,
-		concurrency::{Resource, ResourceClaim},
+		concurrency::{OutputKind, Resource, ResourceClaim},
 	},
 };
 use async_trait::async_trait;
@@ -36,6 +36,7 @@ impl ExecutionTool for Fake {
 		self.claims.clone().map(|claims| ConcurrentCall {
 			claims,
 			output_bytes: self.output_bytes,
+			output: OutputKind::Text,
 		})
 	}
 }

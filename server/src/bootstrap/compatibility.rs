@@ -190,6 +190,8 @@ pub async fn egress_gateway(settings: ProjectSettings) -> Result<()> {
 	tasks.spawn_service(
 		"metrics",
 		super::runtime_task(crate::apps::execution::services::metrics::run(
+			None,
+			None,
 			coordinator.clone(),
 			vec![("egress", store.pool.clone())],
 		)),

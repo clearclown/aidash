@@ -47,7 +47,7 @@ impl Pod {
 
 fn gone() -> ExecutionPodError {
 	ExecutionPodError::Remote {
-		code: ExecutionPodErrorCode::Unknown("browser_not_started".into()),
+		code: ExecutionPodErrorCode::BrowserNotStarted,
 		message: "no browser".into(),
 	}
 }
@@ -224,8 +224,10 @@ impl Host {
 impl BrowserHost for Host {
 	async fn pod(&self) -> Result<Option<PodContext>> {
 		Ok(Some(PodContext {
+			admission: None,
 			runtime: self.pod.clone(),
 			settings: ExecutionPodSettings {
+				fallback_images: Vec::new(),
 				command_slots: 8,
 				scratch_space_id: "space".into(),
 				image: "image".into(),
@@ -529,7 +531,7 @@ async fn a_lost_answer_is_not_sent_again_and_other_runner_errors_name_their_code
 			message: "slow".into(),
 		}),
 		Err(ExecutionPodError::Remote {
-			code: ExecutionPodErrorCode::Unknown("browser_call_failed".into()),
+			code: ExecutionPodErrorCode::BrowserCallFailed,
 			message: "The browser call outcome is unknown".into(),
 		}),
 	]);

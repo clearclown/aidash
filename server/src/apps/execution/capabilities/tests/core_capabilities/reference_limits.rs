@@ -15,7 +15,7 @@ async fn a_reference_set_has_no_aggregate_cap_and_configuring_never_rewrites_ver
 	let stop = worker.stop.clone();
 	let mut bindings = vec![];
 	for index in 0..2 {
-		let bytes = "東京".repeat(5).into_bytes();
+		let bytes = format!("東京資料 {index}").into_bytes();
 		let (status, added) = tus_reference(
 			&c.app,
 			&c.token,
@@ -40,7 +40,7 @@ async fn a_reference_set_has_no_aggregate_cap_and_configuring_never_rewrites_ver
 		};
 		assert_eq!(ready["extraction_state"], "ready");
 		assert!(ready["extraction"].is_null());
-		bindings.push(json!({"reference_id":added["reference"]["reference_id"],"digest":added["reference"]["digest"],"path":format!("fixture-{index}.txt")}));
+		bindings.push(added["attachment"].clone());
 	}
 	let before =
 		c.f.registry
@@ -110,6 +110,10 @@ fn extraction_case(#[default("blank")] kind: &str) -> ExtractionCase {
 			.to_vec(),
 			"non_extractable",
 		),
+		"xlsx" => (
+			include_bytes!("../../../tests/fixtures/core-references.xlsx").to_vec(),
+			"ready",
+		),
 		"malformed" => (b"%PDF-1.7\nnot a PDF".to_vec(), "malformed"),
 		"unsupported" => (vec![0, 255, 0, 128], "unsupported"),
 		"text" => ("東京資料\n".repeat(10000).into_bytes(), "ready"),
@@ -124,6 +128,7 @@ fn extraction_case(#[default("blank")] kind: &str) -> ExtractionCase {
 #[case("malformed")]
 #[case("unsupported")]
 #[case("text")]
+#[case("xlsx")]
 #[tokio::test]
 async fn isolated_extraction_reports_its_state_without_losing_authorized_original(
 	#[future] runtime_fixture: CoreFixture,
@@ -133,8 +138,15 @@ async fn isolated_extraction_reports_its_state_without_losing_authorized_origina
 ) {
 	let c = Box::pin(runtime_fixture).await;
 	let ExtractionCase { bytes, expected } = extraction_case;
-	let (status, added) =
-		tus_reference(&c.app, &c.token, "fixture.pdf", "application/pdf", &bytes).await;
+	let (name, mime) = if kind == "xlsx" {
+		(
+			"fixture.xlsx",
+			"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+		)
+	} else {
+		("fixture.pdf", "application/pdf")
+	};
+	let (status, added) = tus_reference(&c.app, &c.token, name, mime, &bytes).await;
 	assert_eq!(status, 200, "{added}");
 	let path = format!(
 		"/api/references/{}",
@@ -168,6 +180,8 @@ async fn isolated_extraction_reports_its_state_without_losing_authorized_origina
 		);
 		assert_eq!(ready["skipped_pages"], json!([]), "{ready}");
 		assert!(!ready["extraction"].is_null());
+	} else if kind == "xlsx" {
+		assert!(ready["extraction"]["size"].as_u64().unwrap() > 0, "{ready}");
 	} else {
 		assert!(ready["extraction"].is_null());
 	}
@@ -186,6 +200,86 @@ async fn isolated_extraction_reports_its_state_without_losing_authorized_origina
 	);
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_textless_reference_document_renders_a_page_for_its_agent(
+	#[future] runtime_fixture: CoreFixture,
+	#[with("blank")] extraction_case: ExtractionCase,
+) {
+	use aidash_server::apps::registry::services::reference_documents::{extract, work_once};
+	let c = Box::pin(runtime_fixture).await;
+	let bytes = extraction_case.bytes;
+	let upload = tus_upload(&c.app, &c.token, "blank.pdf", "application/pdf", &bytes).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut model = c.f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+	model.id = "document-vision".into();
+	model.config["modalities"] = json!(["text", "image"]);
+	model.config["media_routes"] = json!([{"tag":"fixture/verified","formats":["image/png"],"source":"fixture","verified_at":chrono::Utc::now() - chrono::Duration::minutes(1),"expires_at":chrono::Utc::now() + chrono::Duration::hours(1)}]);
+	let (status, saved) = request(&c.app, &c.token, "POST", "/api/registry", json!(model)).await;
+	assert_eq!(status, 200, "{saved}");
+	let response = c.app.api_http.request(http::Method::POST,"/api/agents/personal")
+        .header("Authorization",format!("Bearer {}",c.token))
+        .header("Idempotency-Key",Uuid::new_v4().to_string())
+        .json(&json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Page reader"},"description":{"en":"Read a page"},"config":{"model":{"id":"document-vision","version":"1.0.0"},"instructions":"Read the reference document.","bindings":[],"remove_default":[]}},"documents":[{"name":"blank.pdf","media_type":"application/pdf","upload_id":upload}]}))
+        .send().await.unwrap();
+	assert_eq!(response.status_code(), 200, "{:?}", response.body());
+	let agent = response.json_value().unwrap();
+	let source = &agent["config"]["bindings"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|entry| entry["kind"] == "source")
+		.unwrap()["target"];
+	let approvals: Vec<_> = [&saved,source,&agent].into_iter().map(|entry|json!({"entry":{"id":entry["id"],"version":entry["version"]},"enabled":true,"expected_revision":0})).collect();
+	let (status, result) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"approvals":approvals}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	assert!(
+		work_once(&c.f.store, async |claimed| extract(&c.f.store, claimed)
+			.await)
+		.await
+		.unwrap()
+	);
+	let (status, claim) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/tasks/{}/claim", c.task),
+		json!({"revision":0,"agent":{"id":agent["id"],"version":agent["version"]}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{claim}");
+	let run = c.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let file = aidash_domain::registry::knowledge::delivery::file_id(
+		source["id"].as_str().unwrap(),
+		source["version"].as_str().unwrap(),
+		0,
+	);
+	let (status, page) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/executions/{}/files/read", run.id),
+		json!({"scope":"reference_documents","file_id":file,"representation":"page_image","page":1}),
+	)
+	.await;
+	assert_eq!(status, 200, "{page}");
+	assert_eq!(page["page_count"], 1, "{page}");
+	assert_eq!(
+		page["selection"]["source_digest"],
+		aidash_server::capabilities::objects::digest(&bytes)
+	);
+	assert_eq!(page["image"]["media_type"], "image/png");
+	assert!(page["image"]["size"].as_u64().unwrap() > 0);
 	c.close().await;
 }
 

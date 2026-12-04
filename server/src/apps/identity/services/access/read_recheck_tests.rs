@@ -1159,6 +1159,7 @@ async fn task_pod_space(fixture: &Fixture) -> Uuid {
 	.await
 	.unwrap();
 	let settings = aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings {
+		fallback_images: Vec::new(),
 		scratch_space_id: space.to_string(),
 		image: format!("sandbox@sha256:{}", "a".repeat(64)),
 		cpu: 1,
@@ -1191,16 +1192,14 @@ async fn background_targets_retire_after_runner_proof_and_keep_the_background_id
 	use aidash_application::ports::capabilities::read_recheck::{
 		Outcome, ReadRecheckRepository, Target,
 	};
-	use wiremock::{
-		Mock, MockServer, ResponseTemplate,
-		matchers::{body_partial_json, method, path},
-	};
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 
 	let mut fixture = fixture(database.await, 1).await;
 	let (operation, _) = running_targets(&fixture).await;
 	// Background proof goes to the Run's Task Pod, so place one in the Thread's Space.
-	let runner = MockServer::start().await;
-	fixture.use_runner(&runner.uri());
+	let runner = MockServiceWorker::new();
+	runner.start().await;
+	fixture.use_runner(&runner.url());
 	let space = task_pod_space(&fixture).await;
 	let pod_uid = Uuid::new_v4();
 	let left = format!("{operation}.left");
@@ -1215,31 +1214,40 @@ async fn background_targets_retire_after_runner_proof_and_keep_the_background_id
 		store: &fixture.store,
 	};
 	let target = Target::Operation(operation);
+	let expected = json!({"scratch_space_id":space,"run_id":fixture.run,
+		"operation_id":operation,"pod_uid":pod_uid});
 	let evidence = || {
-		Mock::given(method("POST"))
-			.and(path(format!("/v3/tasks/{}/background/ended", fixture.task)))
-			.and(body_partial_json(
-				json!({"scratch_space_id":space,"run_id":fixture.run,
-			"operation_id":operation,"pod_uid":pod_uid}),
-			))
+		let expected = expected.clone();
+		rest::post(format!("/v3/tasks/{}/background/ended", fixture.task)).matching(
+			move |request| {
+				request.body_json::<Value>().is_ok_and(|actual| {
+					expected
+						.as_object()
+						.unwrap()
+						.iter()
+						.all(|(key, value)| actual.get(key) == Some(value))
+				})
+			},
+		)
 	};
 
-	{
-		let _unproven = evidence()
-			.respond_with(ResponseTemplate::new(200).set_body_json(json!({"ended":false})))
+	// The first answer is checked and removed before the second is registered.
+	runner.handle(
+		evidence()
 			.expect(1)
-			.mount_as_scoped(&runner)
-			.await;
-		assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
-		assert!(runner.received_requests().await.unwrap().is_empty());
-		repository.maintain_read_recheck_targets().await.unwrap();
-		assert!(repository.targets().await.unwrap().contains(&target));
-	}
-	evidence()
-		.respond_with(ResponseTemplate::new(200).set_body_json(json!({"ended":true})))
-		.expect(1)
-		.mount(&runner)
-		.await;
+			.respond(MockResponse::json(json!({"ended":false}))),
+	);
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	assert!(runner.all_calls().is_empty());
+	repository.maintain_read_recheck_targets().await.unwrap();
+	assert!(repository.targets().await.unwrap().contains(&target));
+	runner.verify();
+	runner.reset_handlers();
+	runner.handle(
+		evidence()
+			.expect(1)
+			.respond(MockResponse::json(json!({"ended":true}))),
+	);
 	repository.maintain_read_recheck_targets().await.unwrap();
 	assert!(!repository.targets().await.unwrap().contains(&target));
 	assert_eq!(
@@ -1287,14 +1295,12 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 	use aidash_application::ports::capabilities::read_recheck::{
 		Outcome, ReadRecheckRepository, Target,
 	};
-	use wiremock::{
-		Mock, MockServer, ResponseTemplate,
-		matchers::{body_partial_json, method, path},
-	};
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 
 	let mut fixture = fixture(database.await, 1).await;
-	let runner = MockServer::start().await;
-	fixture.use_runner(&runner.uri());
+	let runner = MockServiceWorker::new();
+	runner.start().await;
+	fixture.use_runner(&runner.url());
 	let mut tx = fixture
 		.store
 		.control_pool
@@ -1316,6 +1322,7 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 	.unwrap();
 	let space = space_id.to_string();
 	let settings = aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings {
+		fallback_images: Vec::new(),
 		scratch_space_id: space.clone(),
 		image: format!("sandbox@sha256:{}", "a".repeat(64)),
 		cpu: 1,
@@ -1363,35 +1370,41 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
 
 	phase("COMPLETED").await.unwrap();
+	let expected = json!({"scratch_space_id": &space, "run_id": fixture.run, "placement": binding});
 	let stop = || {
-		Mock::given(method("POST"))
-			.and(path(format!(
-				"/v3/tasks/{}/runs/stop_sessions",
-				fixture.task
-			)))
-			.and(body_partial_json(
-				json!({"scratch_space_id": &space, "run_id": fixture.run, "placement":binding}),
-			))
+		let expected = expected.clone();
+		rest::post(format!("/v3/tasks/{}/runs/stop_sessions", fixture.task)).matching(
+			move |request| {
+				request.body_json::<Value>().is_ok_and(|actual| {
+					expected
+						.as_object()
+						.unwrap()
+						.iter()
+						.all(|(key, value)| actual.get(key) == Some(value))
+				})
+			},
+		)
 	};
-	{
-		let _failure = stop()
-			.respond_with(ResponseTemplate::new(503).set_body_json(json!({"code":"stop_failed"})))
+	// The failure is checked and removed before the success is registered.
+	runner.handle(
+		stop()
 			.expect(1)
-			.mount_as_scoped(&runner)
-			.await;
-		assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
-		assert!(runner.received_requests().await.unwrap().is_empty());
-		repository.maintain_read_recheck_targets().await.unwrap();
-	}
+			.respond(MockResponse::json(json!({"code":"stop_failed"})).with_status(503)),
+	);
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	assert!(runner.all_calls().is_empty());
+	repository.maintain_read_recheck_targets().await.unwrap();
+	runner.verify();
+	runner.reset_handlers();
 	let restarted = crate::apps::execution::repositories::operations::reconciliation::Repository {
 		store: &fixture.store,
 	};
 	assert!(restarted.targets().await.unwrap().contains(&target));
-	stop()
-		.respond_with(ResponseTemplate::new(200).set_body_json(json!({"stopped":[]})))
-		.expect(1)
-		.mount(&runner)
-		.await;
+	runner.handle(
+		stop()
+			.expect(1)
+			.respond(MockResponse::json(json!({"stopped":[]}))),
+	);
 	restarted.maintain_read_recheck_targets().await.unwrap();
 	assert!(!restarted.targets().await.unwrap().contains(&target));
 }
@@ -2444,13 +2457,10 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 		},
 	};
 	use aidash_integrations::runner::RunnerHttp;
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 	use std::sync::{
 		Arc,
 		atomic::{AtomicUsize, Ordering},
-	};
-	use wiremock::{
-		Mock, MockServer, Request, ResponseTemplate,
-		matchers::{method, path},
 	};
 
 	struct Keys;
@@ -2495,33 +2505,33 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 		.await
 		.unwrap();
 	assert!(repository.targets().await.unwrap().contains(&pending));
-	let server = MockServer::start().await;
+	let server = MockServiceWorker::new();
 	let calls = Arc::new(AtomicUsize::new(0));
 	let observed = calls.clone();
 	let run = fixture.run.to_string();
 	let scratch = space.to_string();
-	Mock::given(method("POST"))
-		.and(path("/v2/runs/stop"))
-		.respond_with(move |request: &Request| {
-			let body: Value = request.body_json().unwrap();
-			assert_eq!(
-				body,
-				json!({"scratch_space_id":scratch,"run_id":run,"reason":"run_authority_revoked"})
-			);
-			if observed.fetch_add(1, Ordering::SeqCst) == 0 {
-				ResponseTemplate::new(503)
-					.set_body_json(json!({"code":"runner_unavailable","message":"retry"}))
-			} else {
-				ResponseTemplate::new(200).set_body_json(json!({"stopped":["op"]}))
-			}
-		})
-		.expect(2)
-		.mount(&server)
-		.await;
+	server.handle(
+		rest::post("/v2/runs/stop")
+			.expect(2)
+			.respond_with(move |request| {
+				let body: Value = request.body_json().unwrap();
+				assert_eq!(
+					body,
+					json!({"scratch_space_id":scratch,"run_id":run,"reason":"run_authority_revoked"})
+				);
+				if observed.fetch_add(1, Ordering::SeqCst) == 0 {
+					MockResponse::json(json!({"code":"runner_unavailable","message":"retry"}))
+						.with_status(503)
+				} else {
+					MockResponse::json(json!({"stopped":["op"]}))
+				}
+			}),
+	);
+	server.start().await;
 	let runner = RunnerHttp {
 		directory: None,
 		placement: None,
-		endpoint: server.uri(),
+		endpoint: server.url(),
 		credential_env: "test".into(),
 		credentials: Arc::new(Keys),
 	};

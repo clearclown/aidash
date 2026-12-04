@@ -144,4 +144,7 @@ axum = "0.8"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 flate2 = "1"
-wiremock = "0.6"
+# HTTP fakes for adapter tests come from reinhardt-test's msw (Issue #1127).
+reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "b1941d9c2239319ce8cd93c1638b2fcee614fc27", default-features = false, features = [
+  "msw",
+] }

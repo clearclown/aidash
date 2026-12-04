@@ -3,7 +3,7 @@ use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0220_drive_read_dependencies", "execution")
-		.add_dependency("execution", "0206_capacity_limits_state")
+		.add_dependency("execution", "0208_dependency_outages_state")
 		.atomic(true)
 		.database_only(true)
 		.add_operation(Operation::CreateTable {

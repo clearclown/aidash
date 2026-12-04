@@ -629,3 +629,845 @@ async fn a_handover_is_answered_by_its_root_person_with_done_only(
 	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": false})).await;
 	assert_eq!(status, 409, "{body}");
 }
+
+use super::preview_tests::{
+	DASHBOARD, PreviewGateway, assert_confined, issue_ticket, offer_previews, ticket_parts,
+};
+use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+/// The port a started msw worker listens on, which the Live preview declares.
+fn port_of(worker: &MockServiceWorker) -> u16 {
+	reqwest::Url::parse(&worker.url()).unwrap().port().unwrap()
+}
+
+/// The preview's Web server inside the Pod: it sets headers of its own that
+/// the gateway must not pass through, and echoes what it receives.
+async fn pod_web_server() -> MockServiceWorker {
+	let app = MockServiceWorker::new();
+	app.handle(
+		rest::get("/").respond(
+			MockResponse::text("<html>live</html>")
+				.with_header("content-type", "text/html")
+				.with_header("content-security-policy", "default-src *")
+				.with_header("cross-origin-resource-policy", "cross-origin")
+				.with_header("set-cookie", "app=1; Path=/"),
+		),
+	);
+	app.handle(rest::get("/slot").respond(MockResponse::text("").with_status(204)));
+	app.handle(rest::post("/api/echo").respond_with(|request| {
+		MockResponse::text(request.body.clone().unwrap_or_default()).with_status(201)
+	}));
+	app.start().await;
+	app
+}
+
+/// The Runner's Execution Pod API for Live previews (#745): the preview's
+/// address answers with the Web server's port, and a stop is confirmed.
+async fn preview_runner(address: String) -> MockServiceWorker {
+	let runner = MockServiceWorker::new();
+	runner.handle(
+		rest::post("/v3/tasks/:task/pods/ensure").respond(MockResponse::json(
+			json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"}),
+		)),
+	);
+	runner.handle(
+		rest::post("/v3/tasks/:task/previews/start").respond(MockResponse::json(
+			json!({"operation_id":"preview","address":address}),
+		)),
+	);
+	runner.handle(
+		rest::post("/v3/tasks/:task/previews/stop").respond_with(|request| {
+			let body: Value = request.body_json().unwrap();
+			MockResponse::json(json!({"operation_id":body["operation_id"],"status":"stopped"}))
+		}),
+	);
+	runner.start().await;
+	runner
+}
+
+/// A store that reaches `runner` and offers previews, as the worker's would.
+fn runner_store(c: &CoreFixture, runner: &MockServiceWorker) -> aidash_server::store::Store {
+	let mut store = c.f.store.clone();
+	let mut profile = (*c.f.store.capabilities.0).clone();
+	profile.runner = Some(
+		serde_json::from_value(json!({
+			"endpoint": runner.url(), "token_env": "AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+			"image": "stub", "runtime_class": "stub", "namespace": "stub",
+		}))
+		.unwrap(),
+	);
+	store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	store.preview_domain = Some("localhost".into());
+	store
+}
+
+/// Start the Run's Live preview through the tool's path, after its admission.
+async fn start_live(
+	c: &CoreFixture,
+	store: &aidash_server::store::Store,
+	run: &aidash_server::domain::Run,
+	port: u16,
+) -> aidash_server::Result<Value> {
+	let authority =
+		aidash_server::authorization::services::execution::StepAuthority::begin(&c.f, run)
+			.await
+			.unwrap();
+	authority
+		.live_preview_start(store, run, "npm run dev", port)
+		.await
+}
+
+fn stops_of(runner: &MockServiceWorker, id: Uuid) -> usize {
+	runner
+		.calls_to("/v3/tasks/:task/previews/stop")
+		.all()
+		.iter()
+		.filter(|call| call.body_json::<Value>().unwrap()["operation_id"] == json!(id.to_string()))
+		.count()
+}
+
+/// A ticket exchange must bind a host-only viewing session and consume
+/// the ticket exactly once, while a request from a sibling consumes nothing.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_live_preview_ticket_opens_one_host_only_session(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let run = admit(&c).await;
+	let id = Uuid::new_v4();
+	insert_running(&c, id, run.id, "running").await;
+	offer_previews(&c);
+	let gateway = PreviewGateway::start(&c, None).await;
+	let issue = async || {
+		let (status, ticket) = issue_ticket(
+			&c,
+			"/api/previews/live-tickets",
+			json!({"live_preview_id":id}),
+		)
+		.await;
+		assert_eq!(status, 200, "{ticket}");
+		ticket_parts(&ticket)
+	};
+	let (host, ticket) = issue().await;
+	let path = format!("/__aidash/ticket?t={ticket}");
+	let refused = gateway
+		.request(reqwest::Method::GET, &host, &path, None)
+		.header("sec-fetch-site", "same-site")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(refused.status(), 403);
+	assert_confined(&refused, None);
+	let response = gateway.get(&host, &path, None).await;
+	assert_eq!(response.status(), 303);
+	assert_eq!(response.headers()["location"], "/");
+	assert_confined(&response, None);
+	let cookie = response.headers()["set-cookie"].to_str().unwrap();
+	assert!(cookie.starts_with("__Host-aidash-preview="));
+	for attribute in [
+		"Secure",
+		"Path=/",
+		"HttpOnly",
+		"SameSite=None",
+		"Max-Age=3600",
+	] {
+		assert!(
+			cookie.split("; ").any(|value| value == attribute),
+			"missing {attribute}"
+		);
+	}
+	assert!(!cookie.to_ascii_lowercase().contains("domain="));
+	assert_eq!(gateway.get(&host, &path, None).await.status(), 403);
+	let (same_host, expired) = issue().await;
+	assert_eq!(same_host, host);
+	sqlx::query(
+		"UPDATE core_preview_tickets SET expires_at = now() - interval '1 second' WHERE used_at IS NULL",
+	)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		gateway
+			.get(&host, &format!("/__aidash/ticket?t={expired}"), None)
+			.await
+			.status(),
+		403
+	);
+	let sessions: Vec<(String, String, i64)> =
+		sqlx::query_as("SELECT subject, origin, served_bytes FROM core_preview_sessions")
+			.fetch_all(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(sessions, vec![("alice".into(), DASHBOARD.into(), 0)]);
+	gateway.stop().await;
+	c.close().await;
+}
+
+/// Ticket, exchange and cookie for the Live preview `id`.
+async fn open_live(c: &CoreFixture, gateway: &PreviewGateway, id: Uuid) -> (String, String) {
+	let (status, issued) = issue_ticket(
+		c,
+		"/api/previews/live-tickets",
+		json!({"live_preview_id": id}),
+	)
+	.await;
+	assert_eq!(status, 200, "{issued}");
+	let (host, ticket) = ticket_parts(&issued);
+	let cookie = gateway.exchange(&host, &ticket).await;
+	(host, cookie)
+}
+
+/// Start the serving runtime. Its retention loop makes a pass on startup.
+async fn preview_runtime(
+	c: &CoreFixture,
+	store: &aidash_server::store::Store,
+) -> aidash_server::bootstrap::RuntimeTasks {
+	let mut federation = c.f.clone();
+	federation.store = store.clone();
+	aidash_server::bootstrap::RuntimeTasks::start(
+		federation,
+		0,
+		reinhardt::server::ShutdownCoordinator::new(std::time::Duration::from_secs(20)),
+		Some(aidash_server::sse::Service::new(Default::default())),
+	)
+	.await
+	.unwrap()
+}
+
+async fn wait_for_preview_stop(
+	c: &CoreFixture,
+	runner: &MockServiceWorker,
+	id: Uuid,
+	attempt: usize,
+	expect_proof: bool,
+) {
+	tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		loop {
+			if stops_of(runner, id) >= attempt && (!expect_proof || live_row(c, id).await.2) {
+				return;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("the retention pass should reach the Runner and apply its proof");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_live_preview_reaches_its_pod_only_through_the_gateway_and_stops_when_idle(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let run = admit(&c).await;
+	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let app = pod_web_server().await;
+	let port = port_of(&app);
+	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
+	let store = runner_store(&c, &runner);
+	offer_previews(&c);
+	let gateway = PreviewGateway::start(&c, None).await;
+
+	let started = start_live(&c, &store, &run, port).await.unwrap();
+	assert_eq!(started["status"]["state"], "running", "{started}");
+	assert!(
+		started.get("url").is_none() && !started.to_string().contains("127.0.0.1"),
+		"a start never hands out an address for viewing: {started}"
+	);
+	let id: Uuid = serde_json::from_value(started["status"]["id"].clone()).unwrap();
+	let start = runner
+		.calls_to("/v3/tasks/:task/previews/start")
+		.first()
+		.unwrap();
+	let start: Value = start.body_json().unwrap();
+	assert_eq!(start["port"], port);
+	assert_eq!(start["operation_id"], id.to_string());
+	let (host, cookie) = open_live(&c, &gateway, id).await;
+
+	// The viewer's credentials and addresses stay at the gateway.
+	let page = gateway
+		.request(reqwest::Method::GET, &host, "/?tab=1", Some(&cookie))
+		.header("accept", "text/html")
+		.header("authorization", "Bearer viewer-secret")
+		.header("x-forwarded-for", "203.0.113.9")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(page.status(), 200);
+	assert_confined(&page, Some(DASHBOARD));
+	let policy = page.headers()["content-security-policy"].to_str().unwrap();
+	assert!(
+		!policy.contains("default-src *"),
+		"the Pod cannot replace the confinement: {policy}"
+	);
+	assert_eq!(page.headers()["set-cookie"], "app=1; Path=/");
+	assert_eq!(page.text().await.unwrap(), "<html>live</html>");
+	let forwarded = app.calls_to("/").first().unwrap();
+	assert_eq!(forwarded.method, "GET");
+	assert!(forwarded.url.ends_with("/?tab=1"), "{}", forwarded.url);
+	assert_eq!(forwarded.headers["accept"], "text/html");
+	for name in [
+		"cookie",
+		"authorization",
+		"x-forwarded-for",
+		"sec-fetch-site",
+	] {
+		assert!(
+			!forwarded.headers.contains_key(name),
+			"{name} reached the Pod: {:?}",
+			forwarded.headers
+		);
+	}
+	assert!(
+		!format!("{:?}", forwarded.headers).contains(&cookie),
+		"the session never reaches the Pod"
+	);
+	let echoed = gateway
+		.request(reqwest::Method::POST, &host, "/api/echo", Some(&cookie))
+		.header("content-type", "application/json")
+		.body(r#"{"draft":1}"#)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(echoed.status(), 201);
+	assert_eq!(echoed.text().await.unwrap(), r#"{"draft":1}"#);
+
+	// Held back while a Read Recheck cannot be confirmed (ADR 0129).
+	let calls = app.all_calls().len();
+	sqlx::query("UPDATE core_live_previews SET unconfirmed_since = now() WHERE id = $1")
+		.bind(id)
+		.execute(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let held = gateway.get(&host, "/", Some(&cookie)).await;
+	assert_eq!(held.status(), 503);
+	assert_eq!(held.text().await.unwrap(), "preview unavailable");
+	assert_eq!(app.all_calls().len(), calls, "nothing reached the Pod");
+	sqlx::query("UPDATE core_live_previews SET unconfirmed_since = NULL WHERE id = $1")
+		.bind(id)
+		.execute(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(gateway.get(&host, "/", Some(&cookie)).await.status(), 200);
+
+	// A request refreshes the idle deadline at most once a minute.
+	sqlx::query(
+		"UPDATE core_live_previews SET last_request_at = now() - interval '120 seconds' WHERE id = $1",
+	)
+	.bind(id)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(gateway.get(&host, "/", Some(&cookie)).await.status(), 200);
+	let refreshed: bool = sqlx::query_scalar(
+		"SELECT last_request_at > now() - interval '30 seconds' FROM core_live_previews WHERE id = $1",
+	)
+	.bind(id)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(refreshed, "an active request moves the idle deadline");
+
+	// The Pod going away is a gateway error, not a stop.
+	app.stop().await;
+	let unreachable = gateway.get(&host, "/", Some(&cookie)).await;
+	assert_eq!(unreachable.status(), 502);
+	assert_eq!(live_row(&c, id).await.0, "running");
+
+	// Past the idle limit the next request stops it. The Runner must confirm termination.
+	sqlx::query(
+		"UPDATE core_live_previews SET last_request_at = now() - interval '901 seconds' WHERE id = $1",
+	)
+	.bind(id)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let idle = gateway.get(&host, "/", Some(&cookie)).await;
+	assert_eq!(idle.status(), 410);
+	assert_eq!(idle.text().await.unwrap(), "preview stopped");
+	assert_eq!(
+		live_row(&c, id).await,
+		("stopped".into(), Some("idle".into()), false)
+	);
+	assert_eq!(
+		gateway.get(&host, "/", Some(&cookie)).await.status(),
+		403,
+		"a stopped preview is no longer served"
+	);
+	assert_eq!(stops_of(&runner, id), 0);
+	let runtime = preview_runtime(&c, &store).await;
+	wait_for_preview_stop(&c, &runner, id, 1, true).await;
+	runtime.shutdown().await.unwrap();
+	assert_eq!(stops_of(&runner, id), 1, "the sweep asks the Runner");
+	assert_eq!(
+		live_row(&c, id).await,
+		("stopped".into(), Some("idle".into()), true)
+	);
+	let (status, body) = issue_ticket(
+		&c,
+		"/api/previews/live-tickets",
+		json!({"live_preview_id": id}),
+	)
+	.await;
+	assert_eq!(status, 404, "no ticket for a stopped preview: {body}");
+	gateway.stop().await;
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_settles_each(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let run = admit(&c).await;
+	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let app = pod_web_server().await;
+	let port = port_of(&app);
+	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
+	let mut store = runner_store(&c, &runner);
+	offer_previews(&c);
+	let gateway = PreviewGateway::start(&c, None).await;
+
+	// A Deployment that admits one Pod port refuses any other.
+	store.preview_pod_port = Some(3000);
+	let error = start_live(&c, &store, &run, port).await.unwrap_err();
+	assert!(
+		error.to_string().contains("PREVIEW_PORT_NOT_ALLOWED"),
+		"{error}"
+	);
+	store.preview_pod_port = None;
+	assert_eq!(runner.calls_to("/v3/tasks/:task/previews/start").count(), 0);
+
+	// One Live preview per Run: a second start replaces the first.
+	let first = start_live(&c, &store, &run, port).await.unwrap();
+	let first: Uuid = serde_json::from_value(first["status"]["id"].clone()).unwrap();
+	let second = start_live(&c, &store, &run, port).await.unwrap();
+	assert_eq!(second["status"]["state"], "running", "{second}");
+	let second: Uuid = serde_json::from_value(second["status"]["id"].clone()).unwrap();
+	assert_eq!(
+		live_row(&c, first).await,
+		("stopped".into(), Some("replaced".into()), true)
+	);
+	assert_eq!(stops_of(&runner, first), 1);
+	let running: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM core_live_previews WHERE run_id = $1 AND state = 'running'",
+	)
+	.bind(run.id)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(running, 1);
+
+	// The absolute limit stops it even while it is in use.
+	let (host, cookie) = open_live(&c, &gateway, second).await;
+	assert_eq!(gateway.get(&host, "/", Some(&cookie)).await.status(), 200);
+	sqlx::query(
+		"UPDATE core_live_previews SET expires_at = now() - interval '1 second' WHERE id = $1",
+	)
+	.bind(second)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let ended = gateway.get(&host, "/", Some(&cookie)).await;
+	assert_eq!(ended.status(), 410);
+	assert_eq!(
+		live_row(&c, second).await,
+		("stopped".into(), Some("absolute".into()), false)
+	);
+
+	// The next sweep retries until the Runner confirms termination.
+	runner.reset_handlers();
+	runner.handle(
+		rest::post("/v3/tasks/:task/previews/stop")
+			.respond(MockResponse::json(json!({"error":"unavailable"})).with_status(503)),
+	);
+	let runtime = preview_runtime(&c, &store).await;
+	wait_for_preview_stop(&c, &runner, second, 1, false).await;
+	runtime.shutdown().await.unwrap();
+	assert_eq!(
+		live_row(&c, second).await,
+		("stopped".into(), Some("absolute".into()), false)
+	);
+	runner.reset_handlers();
+	runner.handle(
+		rest::post("/v3/tasks/:task/previews/stop").respond_with(|request| {
+			let body: Value = request.body_json().unwrap();
+			MockResponse::json(json!({"operation_id":body["operation_id"],"status":"stopped"}))
+		}),
+	);
+	let prior_attempts = stops_of(&runner, second);
+	let runtime = preview_runtime(&c, &store).await;
+	wait_for_preview_stop(&c, &runner, second, prior_attempts + 1, true).await;
+	runtime.shutdown().await.unwrap();
+	assert_eq!(
+		live_row(&c, second).await,
+		("stopped".into(), Some("absolute".into()), true)
+	);
+	gateway.stop().await;
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_viewer_who_loses_read_stops_the_live_preview_at_the_next_request(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let mut c = capability_fixture.await;
+	let run = admit(&c).await;
+	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let app = pod_web_server().await;
+	let port = port_of(&app);
+	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
+	let store = runner_store(&c, &runner);
+	offer_previews(&c);
+	let gateway = PreviewGateway::start(&c, None).await;
+	let started = start_live(&c, &store, &run, port).await.unwrap();
+	let id: Uuid = serde_json::from_value(started["status"]["id"].clone()).unwrap();
+	let (host, cookie) = open_live(&c, &gateway, id).await;
+	assert_eq!(gateway.get(&host, "/", Some(&cookie)).await.status(), 200);
+	let calls = app.all_calls().len();
+
+	// Simulate an outage during the Run read in this disposable database.
+	let owner = sqlx::PgPool::connect(&c.owner_url).await.unwrap();
+	sqlx::query("ALTER TABLE task_executions RENAME TO unavailable_runs")
+		.execute(&owner)
+		.await
+		.unwrap();
+	let outage = gateway.get(&host, "/", Some(&cookie)).await;
+	sqlx::query("ALTER TABLE unavailable_runs RENAME TO task_executions")
+		.execute(&owner)
+		.await
+		.unwrap();
+	owner.close().await;
+	assert_eq!(outage.status(), 500);
+	assert_eq!(app.all_calls().len(), calls);
+	assert_eq!(live_row(&c, id).await, ("running".into(), None, false));
+	assert_eq!(gateway.get(&host, "/", Some(&cookie)).await.status(), 200);
+	let calls = app.all_calls().len();
+
+	c.policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"no-thread-read","effect":"deny","subjects":{"ids":["alice"]},
+		"actions":["thread.read"],"resources":{"kinds":["thread"]}
+	}));
+	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
+	let refused = gateway.get(&host, "/", Some(&cookie)).await;
+	assert_eq!(refused.status(), 403);
+	assert_eq!(app.all_calls().len(), calls, "nothing reached the Pod");
+	assert_eq!(
+		live_row(&c, id).await,
+		(
+			"stopped".into(),
+			Some("run_authority_revoked".into()),
+			false
+		)
+	);
+	gateway.stop().await;
+	c.close().await;
+}
+
+/// A development server's hot-reload socket: it accepts a WebSocket upgrade
+/// and echoes what it receives, and answers plain requests with a page. msw
+/// cannot switch protocols, so this one is a bare listener. It keeps every
+/// request head it received.
+async fn hot_reload_server() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let port = listener.local_addr().unwrap().port();
+	let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let seen = heads.clone();
+	tokio::spawn(async move {
+		loop {
+			let Ok((mut socket, _)) = listener.accept().await else {
+				return;
+			};
+			let seen = seen.clone();
+			tokio::spawn(async move {
+				let mut head = Vec::new();
+				let mut byte = [0_u8; 1];
+				while !head.ends_with(b"\r\n\r\n") {
+					if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+						return;
+					}
+					head.push(byte[0]);
+				}
+				let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+				seen.lock().unwrap().push(head.clone());
+				if !head.contains("upgrade: websocket") {
+					let _ = socket
+						.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npage")
+						.await;
+					return;
+				}
+				let _ = socket
+					.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nContent-Security-Policy: default-src *\r\n\r\n")
+					.await;
+				let mut buffer = [0_u8; 1024];
+				loop {
+					match socket.read(&mut buffer).await {
+						Ok(0) | Err(_) => return,
+						Ok(read) => {
+							if socket.write_all(&buffer[..read]).await.is_err() {
+								return;
+							}
+						}
+					}
+				}
+			});
+		}
+	});
+	(port, heads)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_hot_reload_socket_is_tunnelled_and_keeps_its_preview_slot_until_it_closes(
+	#[future] capability_fixture: CoreFixture,
+) {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	let c = capability_fixture.await;
+	let run = admit(&c).await;
+	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let (port, heads) = hot_reload_server().await;
+	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
+	let store = runner_store(&c, &runner);
+	offer_previews(&c);
+	// One slot for the preview, so the tunnel's hold on it is visible.
+	let gateway = PreviewGateway::start(&c, Some((8, 8, 1))).await;
+	let started = start_live(&c, &store, &run, port).await.unwrap();
+	let id: Uuid = serde_json::from_value(started["status"]["id"].clone()).unwrap();
+	let (host, cookie) = open_live(&c, &gateway, id).await;
+	tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+	let mut socket = tokio::net::TcpStream::connect(gateway.address)
+		.await
+		.unwrap();
+	socket
+		.write_all(
+			format!(
+				"GET /hmr HTTP/1.1\r\nHost: {host}\r\nCookie: {}={cookie}\r\nAuthorization: Bearer viewer-secret\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://{host}\r\n\r\n",
+				aidash_domain::preview::COOKIE
+			)
+			.as_bytes(),
+		)
+		.await
+		.unwrap();
+	let (status, headers, _) = super::preview_tests::read_response(&mut socket).await;
+	assert_eq!(status, 101);
+	assert_eq!(headers["upgrade"].to_ascii_lowercase(), "websocket");
+	assert_eq!(
+		headers["sec-websocket-accept"],
+		"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+	);
+	let policy = &headers["content-security-policy"];
+	assert!(
+		policy.contains(&format!("frame-ancestors {DASHBOARD};")),
+		"the gateway's policy, not the Pod's: {policy}"
+	);
+	assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+	socket.write_all(b"reload?").await.unwrap();
+	let mut echo = [0_u8; 7];
+	tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		socket.read_exact(&mut echo),
+	)
+	.await
+	.expect("the tunnel carries bytes both ways")
+	.unwrap();
+	assert_eq!(&echo, b"reload?");
+	let upgrade = heads
+		.lock()
+		.unwrap()
+		.iter()
+		.find(|head| head.starts_with("get /hmr"))
+		.cloned()
+		.unwrap();
+	assert!(
+		upgrade.contains("sec-websocket-key: dghlihnhbxbszsbub25jzq=="),
+		"{upgrade}"
+	);
+	assert!(!upgrade.contains("cookie"), "{upgrade}");
+	assert!(!upgrade.contains("viewer-secret"), "{upgrade}");
+
+	// The open tunnel holds the preview's only slot.
+	let mut other = tokio::net::TcpStream::connect(gateway.address)
+		.await
+		.unwrap();
+	let (status, _, body) =
+		super::preview_tests::on_connection(&mut other, &host, "/", Some(&cookie)).await;
+	assert_eq!((status, body.as_str()), (503, "preview_connection_limit"));
+	drop(socket);
+	let freed = async {
+		loop {
+			let mut stream = tokio::net::TcpStream::connect(gateway.address)
+				.await
+				.unwrap();
+			// A proxied body is streamed in chunks; the status is enough here.
+			let (status, _, _) =
+				super::preview_tests::on_connection(&mut stream, &host, "/", Some(&cookie)).await;
+			if status == 200 {
+				return;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	};
+	tokio::time::timeout(std::time::Duration::from_secs(10), freed)
+		.await
+		.expect("closing the tunnel gives its slot back");
+	gateway.stop().await;
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn connection_slots_bound_unsigned_clients_and_each_preview(
+	#[future] capability_fixture: CoreFixture,
+) {
+	use super::preview_tests::on_connection;
+	use aidash_domain::preview::PreviewLabel;
+	let c = capability_fixture.await;
+	let pod = pod_web_server().await;
+	let port = port_of(&pod);
+	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
+	let store = runner_store(&c, &runner);
+	let start = async |run| {
+		let started = start_live(&c, &store, &run, port).await.unwrap();
+		serde_json::from_value::<Uuid>(started["status"]["id"].clone()).unwrap()
+	};
+	let run = admit(&c).await;
+	let (status, new_task) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/threads/{}/tasks", run.thread_id),
+		json!({"title": "Second preview", "description": "Serve another page"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{new_task}");
+	let mut second_fixture = c.clone();
+	second_fixture.task = serde_json::from_value(new_task["id"].clone()).unwrap();
+	let first_preview = start(run).await;
+	let second_preview = start(admit(&second_fixture).await).await;
+	offer_previews(&c);
+	// Two connections before sign-in, three admitted, two for each preview.
+	let gateway = PreviewGateway::start(&c, Some((2, 3, 2))).await;
+	let (host, cookie) = open_live(&c, &gateway, first_preview).await;
+	let connect = || tokio::net::TcpStream::connect(gateway.address);
+	// The exchange's own connection gives its slot back once it closes.
+	tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+	// Each preview has its own few slots; the next connection is told to retry.
+	let mut first = connect().await.unwrap();
+	let mut second = connect().await.unwrap();
+	assert_eq!(
+		on_connection(&mut first, &host, "/slot", Some(&cookie))
+			.await
+			.0,
+		204
+	);
+	assert_eq!(
+		on_connection(&mut second, &host, "/slot", Some(&cookie))
+			.await
+			.0,
+		204
+	);
+	let mut third = connect().await.unwrap();
+	let (status, headers, body) = on_connection(&mut third, &host, "/slot", Some(&cookie)).await;
+	assert_eq!(status, 503, "{body}");
+	assert_eq!(body, "preview_connection_limit");
+	assert_eq!(headers["retry-after"], "5");
+	assert_eq!(headers["connection"], "close");
+	assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+	// A kept-alive connection serves its preview again without a new slot.
+	assert_eq!(
+		on_connection(&mut first, &host, "/slot", Some(&cookie))
+			.await
+			.0,
+		204
+	);
+	drop(first);
+	let mut fourth = connect().await.unwrap();
+	let freed = async {
+		loop {
+			let (status, _, _) = on_connection(&mut fourth, &host, "/slot", Some(&cookie)).await;
+			if status == 204 {
+				return;
+			}
+			fourth = connect().await.unwrap();
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	};
+	tokio::time::timeout(std::time::Duration::from_secs(10), freed)
+		.await
+		.expect("a closed connection gives its slot back");
+
+	// A second preview can serve while the first is full, up to the total ceiling.
+	let (page_host, page_cookie) = open_live(&c, &gateway, second_preview).await;
+	assert_ne!(page_host, host, "each Live preview has its own subdomain");
+	let mut fresh = connect().await.unwrap();
+	assert_eq!(
+		on_connection(&mut fresh, &page_host, "/slot", Some(&page_cookie))
+			.await
+			.0,
+		204,
+		"a connection of its own serves it"
+	);
+	let mut over_total_limit = connect().await.unwrap();
+	let (status, headers, body) = on_connection(
+		&mut over_total_limit,
+		&page_host,
+		"/slot",
+		Some(&page_cookie),
+	)
+	.await;
+	assert_eq!((status, body.as_str()), (503, "preview_gateway_busy"));
+	assert_eq!(headers["retry-after"], "5");
+
+	// A connection held for one preview may not carry another's requests.
+	let (status, headers, body) =
+		on_connection(&mut second, &page_host, "/slot", Some(&page_cookie)).await;
+	assert_eq!(status, 421, "{body}");
+	assert_eq!(body, "preview_misdirected");
+	assert_eq!(headers["connection"], "close");
+	let unknown = format!("{}.localhost", PreviewLabel::generate().unwrap().as_str());
+	let (status, _, body) = on_connection(&mut fourth, &unknown, "/slot", Some(&cookie)).await;
+	// File previews are retired, so an unknown host resolves to no viewable
+	// preview: the gateway answers 404 before it takes a slot.
+	assert_eq!(
+		(status, body.as_str()),
+		(404, "preview unavailable"),
+		"an unknown preview is refused before any slot"
+	);
+	drop((second, third, fourth, fresh));
+
+	// Before sign-in only a few connections are held; others are answered at once.
+	tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+	let idle = [connect().await.unwrap(), connect().await.unwrap()];
+	tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+	// The refusal answers the request head, so the client sends one.
+	let mut turned_away = connect().await.unwrap();
+	let (status, headers, body) = on_connection(&mut turned_away, &host, "/slot", None).await;
+	assert_eq!(status, 503);
+	assert_eq!(body, "preview_gateway_busy");
+	assert_eq!(headers["retry-after"], "5");
+	drop(idle);
+	let served = async {
+		loop {
+			let mut stream = connect().await.unwrap();
+			let (status, _, _) = on_connection(&mut stream, &host, "/slot", Some(&cookie)).await;
+			if status == 204 {
+				return;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	};
+	tokio::time::timeout(std::time::Duration::from_secs(10), served)
+		.await
+		.expect("the slots come back when the idle connections close");
+	gateway.stop().await;
+	c.close().await;
+}
+
+#[path = "live_previews/meter.rs"]
+mod meter_tests;

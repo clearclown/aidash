@@ -4,7 +4,7 @@ use super::super::{
 	repositories::scratch::{NativeScratchServices, ScratchAdapter, running_tasks_in_default},
 	serializers::scratch::{
 		ScratchClear, ScratchClearResult, ScratchCreate, ScratchLimits, ScratchSettingsUpdate,
-		ScratchView,
+		ScratchView, SystemChangeRow, SystemChangeRun, SystemChangesPage,
 	},
 };
 use crate::{
@@ -198,4 +198,288 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 		f.notify.notify_waiters();
 	}
 	Ok(response)
+}
+
+/// Check membership on both sides of the Runner read, closing each transaction before network I/O.
+pub(crate) async fn changes(
+	f: &Federation,
+	actor: Actor,
+	id: Uuid,
+	page: super::super::serializers::scratch::ChangePage,
+) -> Result<SystemChangesPage> {
+	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
+	use base64::Engine as _;
+	use std::collections::{BTreeMap, BTreeSet};
+	let Actor::Subject(identity) = actor else {
+		return Err(Error::Forbidden);
+	};
+
+	authorize_generation(f, &identity, id, page.generation).await?;
+	let runner = crate::bootstrap::operation_runner(&f.store)?;
+	let limit = page.limit.unwrap_or(25).clamp(1, 100) as usize;
+	let mut offset = page.offset;
+	let mut rows = Vec::new();
+	let mut names = BTreeSet::new();
+	let mut eof = false;
+	let mut chunk_limit = 65536u32;
+	let strings = |value: Option<&Value>| -> BTreeSet<String> {
+		value
+			.and_then(Value::as_array)
+			.map(|items| {
+				items
+					.iter()
+					.filter_map(Value::as_str)
+					.map(str::to_owned)
+					.collect()
+			})
+			.unwrap_or_default()
+	};
+	for _ in 0..8 {
+		let chunk = match page.run {
+			Some(run) => runner.change_log_for_run(&id.to_string(), run, offset, chunk_limit).await,
+			None => runner.change_log(&id.to_string(), offset, chunk_limit).await,
+		}
+		.map_err(|_| {
+			Error::Conflict(
+				"System Changes require an active Task Pod. Filter by Run if the Space has several Tasks".into(),
+			)
+		})?;
+		let bytes = base64::engine::general_purpose::STANDARD
+			.decode(chunk.data.as_bytes())
+			.map_err(|_| Error::Invalid("invalid System Change log".into()))?;
+		let start = chunk
+			.next_offset
+			.checked_sub(bytes.len() as u64)
+			.filter(|start| *start >= offset)
+			.ok_or_else(|| Error::Invalid("invalid System Change offset".into()))?;
+		let skipped = start > offset;
+		if skipped && page.run.is_none() {
+			rows.push(SystemChangeRow {
+				time: chrono::Utc::now().timestamp_millis() as f64 / 1000.0,
+				runs: Vec::new(),
+				operations: Vec::new(),
+				ambiguous: false,
+				gap: true,
+				added: Vec::new(),
+				modified: Vec::new(),
+				removed: Vec::new(),
+			});
+			if rows.len() >= limit {
+				offset = start;
+				break;
+			}
+		}
+		let mut consumed = 0usize;
+		for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+			if !line.ends_with(b"\n") {
+				break;
+			}
+			consumed += line.len();
+			let Ok(record) = serde_json::from_slice::<Value>(line) else {
+				continue;
+			};
+			let runs: BTreeSet<Uuid> = record
+				.get("run_ids")
+				.and_then(Value::as_array)
+				.map(|items| {
+					items
+						.iter()
+						.filter_map(Value::as_str)
+						.filter_map(|raw| Uuid::parse_str(raw).ok())
+						.collect()
+				})
+				.unwrap_or_else(|| {
+					record
+						.get("run_id")
+						.and_then(Value::as_str)
+						.and_then(|raw| Uuid::parse_str(raw).ok())
+						.into_iter()
+						.collect()
+				});
+			let changes = record.get("changes");
+			let gap = changes.is_none() || record.get("gap").is_some_and(|gap| !gap.is_null());
+			if page.run.is_some_and(|run| !runs.contains(&run)) {
+				continue;
+			}
+			if gap && page.run.is_some() {
+				continue;
+			}
+			names.extend(runs.iter().copied());
+			let mut operations = strings(record.get("operation_ids"));
+			if operations.is_empty()
+				&& let Some(operation) = record.get("operation_id").and_then(Value::as_str)
+			{
+				operations.insert(operation.to_owned());
+			}
+			rows.push(SystemChangeRow {
+				time: record
+					.get("recorded_at")
+					.and_then(Value::as_f64)
+					.unwrap_or(0.0),
+				runs: runs
+					.into_iter()
+					.map(|id| SystemChangeRun { id, name: None })
+					.collect(),
+				operations: operations.into_iter().collect(),
+				ambiguous: record.get("attribution").and_then(Value::as_str) == Some("ambiguous"),
+				gap,
+				added: changes
+					.map(|changes| strings(changes.get("added")))
+					.unwrap_or_default()
+					.into_iter()
+					.collect(),
+				modified: changes
+					.map(|changes| strings(changes.get("modified")))
+					.unwrap_or_default()
+					.into_iter()
+					.collect(),
+				removed: changes
+					.map(|changes| strings(changes.get("removed")))
+					.unwrap_or_default()
+					.into_iter()
+					.collect(),
+			});
+			if rows.len() >= limit {
+				break;
+			}
+		}
+		offset = start + consumed as u64;
+		eof = chunk.eof && consumed == bytes.len();
+		if rows.len() >= limit || eof {
+			break;
+		}
+		if skipped && bytes.is_empty() {
+			continue;
+		}
+		if consumed == 0 {
+			if chunk_limit < 262144 {
+				chunk_limit = 262144;
+				continue;
+			}
+			eof = chunk.eof;
+			break;
+		}
+	}
+	authorize_generation(f, &identity, id, page.generation).await?;
+	// Resolve names after the page is fixed, so the cursor stays stable.
+	let mut resolved: BTreeMap<Uuid, Option<String>> = BTreeMap::new();
+	for run in names {
+		if let Ok(scope) = f.store.run_tenancy(run).await
+			&& let Ok(record) = f.store.run(&scope, run).await
+		{
+			let name = match f.store.task(&scope, record.task_id).await {
+				Ok(task) if !task.title.trim().is_empty() => Some(task.title),
+				_ => Some(format!("{}@{}", record.agent_id, record.agent_version)),
+			};
+			resolved.insert(run, name);
+		}
+	}
+	for row in &mut rows {
+		for run in &mut row.runs {
+			run.name = resolved.get(&run.id).cloned().flatten();
+		}
+	}
+	Ok(SystemChangesPage {
+		rows,
+		next_offset: offset,
+		eof,
+	})
+}
+
+async fn authorize_generation(
+	f: &Federation,
+	identity: &crate::apps::identity::services::identity::SubjectIdentity,
+	id: Uuid,
+	generation: i64,
+) -> Result<()> {
+	let mut access = Access::begin(&f.store, identity).await?;
+	let mut services = NativeScratchServices {
+		policy: &f.config.scratch_policy,
+	};
+	let mut scope = ScratchAdapter {
+		access: &mut access,
+		services: &mut services,
+		person_override: None,
+	};
+	let result = app::read(&mut scope, id, Utc::now())
+		.await
+		.map_err(Error::from);
+	let space = access.finish(result).await?;
+	if space.wipe_pending() || space.wipe_generation != generation {
+		return Err(Error::Conflict(
+			"Scratch Space contents changed; refresh the list".into(),
+		));
+	}
+	Ok(())
+}
+
+pub(crate) async fn allocation(
+	f: &Federation,
+	actor: Actor,
+	id: Uuid,
+	generation: i64,
+) -> Result<crate::apps::execution::capabilities::serializers::capacity::AllocationHealth> {
+	use aidash_application::ports::capabilities::runner::RunnerTransport;
+	let Actor::Subject(identity) = actor else {
+		return Err(Error::Forbidden);
+	};
+	authorize_generation(f, &identity, id, generation).await?;
+	let runner = crate::bootstrap::operation_runner(&f.store)?;
+	let value = runner
+		.request(
+			"POST",
+			"/v2/pods/health",
+			Some(&json!({"scratch_space_id": id})),
+		)
+		.await;
+	authorize_generation(f, &identity, id, generation).await?;
+	Ok(serde_json::from_value(value?)?)
+}
+
+/// Queue consent for one failed Pod, under the same manager lock as a clear.
+/// The Runner journals the request immediately; the next admission rebuilds the system tree.
+pub(crate) async fn reset_system(
+	f: &Federation,
+	actor: Actor,
+	id: Uuid,
+	input: super::super::serializers::scratch::SystemReset,
+) -> Result<Value> {
+	use aidash_application::ports::capabilities::runner::RunnerTransport;
+	let Actor::Subject(identity) = actor else {
+		return Err(Error::Forbidden);
+	};
+	let mut access = Access::begin(&f.store, &identity).await?;
+	let mut services = NativeScratchServices {
+		policy: &f.config.scratch_policy,
+	};
+	let result = async {
+		let mut scope = ScratchAdapter {
+			access: &mut access,
+			services: &mut services,
+			person_override: None,
+		};
+		let space = app::require_clear(&mut scope, id).await?;
+		if space.wipe_pending()
+			|| space.wipe_generation != input.generation
+			|| space.state != ScratchState::Active
+		{
+			return Err(Error::Conflict(
+				"Scratch Space changed; refresh its status".into(),
+			));
+		}
+		let runner = crate::bootstrap::operation_runner(&f.store)?;
+		let receipt = runner
+			.request(
+				"POST",
+				"/v2/pods/request-system-reset",
+				Some(&json!({"scratch_space_id": id, "pod_uid": input.pod_uid})),
+			)
+			.await?;
+		if receipt["sent"] != true {
+			return Err(Error::Conflict("System reset was not acknowledged".into()));
+		}
+		Ok(json!({"sent":true}))
+	}
+	.await;
+	access.finish(result).await
 }

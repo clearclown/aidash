@@ -635,6 +635,35 @@ fn plugin(config: ToolConfig, schema: Value) -> Plugin {
 	}
 }
 
+#[rstest]
+#[case(json!({"on_trigger":null,"seconds":null}))]
+#[case(json!({"on_trigger":"00000000-0000-0000-0000-000000000000"}))]
+#[tokio::test]
+async fn strict_task_wait_with_no_trigger_waits_for_own_tasks(
+	fixture: Fixture,
+	#[case] input: Value,
+) {
+	let wait = builtins().remove("task_wait").unwrap();
+	super::check_call_arguments(&wait.specification().parameters, &input).unwrap();
+	let ctx = ToolContext {
+		run: &fixture.run,
+		operations: &fixture.operations,
+	};
+	assert_eq!(
+		wait.invoke(&ctx, input, "wait").await.unwrap(),
+		json!({"wait_seconds":300})
+	);
+}
+
+#[test]
+fn scratch_configuration_preserves_the_explicit_default_image() {
+	let mut input = json!({"execution_image":null,"scratch_space_id":null,"expected_revision":3});
+	let tool = &builtins()["scratch_space_configure"];
+	arguments::omit_optional_placeholders(&tool.schema, &mut input);
+	validate_arguments(&tool.schema, &input).unwrap();
+	assert_eq!(input, json!({"execution_image":null,"expected_revision":3}));
+}
+
 /// A schema mismatch names the field and what the schema expects, never the value.
 #[rstest]
 #[case::null(json!({"kind":"thread","id":null}), "invalid arguments: /id: expected string, got null")]

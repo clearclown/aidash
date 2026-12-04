@@ -204,14 +204,8 @@ pub trait StdioPluginSessions: Send + Sync {
 	) -> Result<Value>;
 }
 
-/// The Execution Pod a Run's stdio sessions start in.
-#[derive(Clone)]
-pub struct StdioPod {
-	pub runtime: Arc<dyn crate::ports::capabilities::execution_pod::ExecutionPodRuntime>,
-	pub settings: crate::ports::capabilities::execution_pod::ExecutionPodSettings,
-	/// The Run credential of ADR 0136, never stored.
-	pub credential: Option<crate::ports::capabilities::execution_pod::EgressCredential>,
-}
+/// Stdio sessions use the Run's admitted Execution Pod.
+pub use crate::ports::capabilities::pod_operations::PodContext as StdioPod;
 
 /// What a Run's stdio sessions need from the Deployment, under the Run's authority.
 #[async_trait]

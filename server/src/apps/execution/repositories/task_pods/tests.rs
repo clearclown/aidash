@@ -40,6 +40,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	.unwrap();
 	tx.commit().await.unwrap();
 	let settings = ExecutionPodSettings {
+		fallback_images: Vec::new(),
 		command_slots: 8,
 		scratch_space_id: space.to_string(),
 		image: format!("host/image@sha256:{}", "a".repeat(64)),

@@ -89,6 +89,21 @@ fn aggregate(path: &str, mut replies: Vec<Value>) -> Result<Value> {
 }
 
 impl RunnerHttp {
+	/// Read the byte stream from the Task Pod assigned to this Run.
+	pub async fn change_log_for_run(
+		&self,
+		scratch_space_id: &str,
+		run: uuid::Uuid,
+		offset: u64,
+		limit: u32,
+	) -> Result<ChangeLogChunk> {
+		self.pod_call(
+			"/v2/changes",
+			&json!({"scratch_space_id":scratch_space_id,"run_id":run,"offset":offset,"limit":limit}),
+		)
+		.await
+	}
+
 	/// Allocated bytes of the admitted Scratch Space volume, while its Pod is running.
 	pub async fn scratch_bytes(&self, scratch_space_id: uuid::Uuid) -> Result<u64> {
 		#[derive(serde::Deserialize)]
@@ -178,9 +193,10 @@ impl RunnerHttp {
 			// Allows standalone protocol fixtures to choose their wire version.
 			self.pod_http(path, &body, pod_timeout(path, &body)).await?
 		};
-		serde_json::from_value(reply)
-			.map_err(aidash_application::Error::from)
-			.map_err(Into::into)
+		serde_json::from_value(reply).map_err(|_| ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::RunnerProtocolMismatch,
+			message: format!("Runner response for {path} does not match the expected protocol"),
+		})
 	}
 
 	async fn at_placement(
@@ -356,7 +372,19 @@ impl ExecutionPodRuntime for RunnerHttp {
 
 	async fn try_ensure(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt> {
 		self.stage_base().await?;
-		self.pod_call("/v2/pods/ensure", settings).await
+		let receipt: PodReceipt = self.pod_call("/v2/pods/ensure", settings).await?;
+		let protocol = if self.placement.is_some() {
+			"aidash-runner/3"
+		} else {
+			"aidash-runner/2"
+		};
+		if receipt.protocol != protocol {
+			return Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::RunnerProtocolMismatch,
+				message: format!("Waiting for the Runner rollout to support {protocol}"),
+			});
+		}
+		Ok(receipt)
 	}
 	async fn execute(&self, request: &CommandRequest) -> Result<CommandResult> {
 		self.pod_call("/v2/commands/submit", request).await

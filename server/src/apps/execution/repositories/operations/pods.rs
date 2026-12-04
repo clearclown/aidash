@@ -138,8 +138,25 @@ async fn context(
 	let runner =
 		crate::apps::execution::repositories::task_pods::bound_runner(store, tenant, binding)
 			.await?;
+	let endpoint = runner.endpoint.clone();
 	let runtime: Arc<dyn ExecutionPodRuntime> = Arc::new(runner);
+	use crate::apps::execution::repositories::outages::{Gate, PodGates};
+	let pod = Gate::new(
+		&store.pool,
+		tenant,
+		"Execution Pod",
+		&[
+			&endpoint,
+			&settings.scratch_space_id,
+			&task.to_string(),
+			&space.wipe_generation.to_string(),
+			&serde_json::to_string(&settings)?,
+		],
+		run,
+	);
+	let runner = Gate::new(&store.pool, tenant, "Runner", &[&endpoint], run);
 	Ok(PodContext {
+		admission: Some(Arc::new(PodGates { pod, runner })),
 		runtime,
 		settings,
 		credential: Some(EgressCredential(credential)),
@@ -435,6 +452,43 @@ impl PodOperationRepository for Repository<'_> {
 
 	async fn save(&self, id: Uuid, expected: &str, state: &str, result: &Value) -> Result<bool> {
 		let mut tx = self.store.pool.begin(&MAINTENANCE).await?;
+		// Concurrent submit/reconcile workers may observe the same queued command.
+		// Keep the first refusal and emit one observation on the first actual receipt.
+		let prior: Option<Value> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("result"))
+				.from(Alias::new("core_operations"))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("state").eq(expected.to_owned()))
+				.and_where(Expr::cust(POD_ROWS))
+				.lock(reinhardt::query::LockType::NoKeyUpdate)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		let Some(prior) = prior else {
+			tx.commit().await?;
+			return Ok(false);
+		};
+		if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true {
+			tx.commit().await?;
+			return Ok(false);
+		}
+		let mut result = result.clone();
+		if let Some(since) = prior["admission_wait_since"].as_f64() {
+			result["admission_wait_since"] = serde_json::json!(since);
+		}
+		let admitted = matches!(
+			result["pod_status"].as_str(),
+			Some("queued" | "running" | "completed" | "timed_out" | "stopped")
+		) && !prior["pod_status"].is_string();
+		let seconds = admitted.then(|| {
+			result["admission_wait_since"]
+				.as_f64()
+				.map_or(0.0, |since| {
+					(chrono::Utc::now().timestamp_millis() as f64 / 1000.0 - since).max(0.0)
+				})
+		});
 		let run: Option<Uuid> = crate::database::native::query_scalar(
 			&Query::update()
 				.table(Alias::new("core_operations"))
@@ -462,6 +516,11 @@ impl PodOperationRepository for Repository<'_> {
 			.await?;
 		}
 		tx.commit().await?;
+		if run.is_some()
+			&& let Some(seconds) = seconds
+		{
+			metrics::histogram!("aidash_command_admission_wait_seconds").record(seconds);
+		}
 		Ok(run.is_some())
 	}
 }

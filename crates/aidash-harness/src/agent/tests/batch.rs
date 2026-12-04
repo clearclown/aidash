@@ -5,7 +5,7 @@ use aidash_application::ports::bindings::BindingResolver;
 use aidash_domain::provider::ToolSpec;
 use aidash_domain::tool::{
 	Concurrency, ToolContract, builtin_contract,
-	concurrency::{ConcurrentCall, Resource, ResourceClaim},
+	concurrency::{ConcurrentCall, OutputKind, Resource, ResourceClaim},
 };
 use futures_util::{FutureExt, future::BoxFuture};
 use std::collections::{BTreeMap, BTreeSet};
@@ -224,6 +224,7 @@ fn probe(lab: &Arc<Lab>, name: &'static str) -> Arc<dyn ExecutionTool> {
 	let working_area = || ConcurrentCall {
 		claims: vec![ResourceClaim::shared(Resource::WorkingArea)],
 		output_bytes: 64,
+		output: OutputKind::Text,
 	};
 	let (contract, claims) = match name {
 		"file_read" | "file_search" => (builtin_contract(name).unwrap(), Some(working_area())),
@@ -266,6 +267,7 @@ struct Invocation {
 	replay_safe: bool,
 	delivery_failures: u32,
 	delivery_pending: bool,
+	agent_refusal: bool,
 	uncertain_reason: Option<String>,
 }
 
@@ -351,6 +353,7 @@ impl Bench {
 				replay_safe: true,
 				delivery_failures: 0,
 				delivery_pending: false,
+				agent_refusal: false,
 				uncertain_reason: None,
 			},
 		);
@@ -613,6 +616,7 @@ impl ExecutionStore for Bench {
 			return Ok(InvocationOutcome {
 				status: status.into(),
 				result: existing.result.clone(),
+				agent_refusal: existing.agent_refusal,
 				uncertain_reason: existing.uncertain_reason.clone(),
 				retrying,
 				unexecuted: false,
@@ -627,33 +631,25 @@ impl ExecutionStore for Bench {
 				replay_safe,
 				delivery_failures: 0,
 				delivery_pending: false,
+				agent_refusal: false,
 				uncertain_reason: None,
 			},
 		);
 		Ok(InvocationOutcome {
 			status: "STARTED".into(),
 			result: None,
+			agent_refusal: false,
 			uncertain_reason: None,
 			retrying: false,
 			unexecuted: true,
 		})
 	}
-	async fn invocation_not_delivered(
-		&self,
-		_run: &Run,
-		token: Uuid,
-		key: &str,
-		failure: &Value,
-	) -> Result<u32> {
+	async fn invocation_not_delivered(&self, _run: &Run, token: Uuid, key: &str) -> Result<u32> {
 		assert_eq!(token, self.0.token);
 		let mut journal = self.0.journal.lock().unwrap();
 		let entry = journal.get_mut(key).unwrap();
 		entry.delivery_failures += 1;
 		entry.delivery_pending = true;
-		if entry.delivery_failures > aidash_domain::semantic::OUTAGE_RETRIES {
-			entry.status = "COMPLETED";
-			entry.result = Some(failure.clone());
-		}
 		Ok(entry.delivery_failures)
 	}
 	async fn invocation_refused(
@@ -731,6 +727,7 @@ impl ExecutionStore for Bench {
 					replay_safe: true,
 					delivery_failures: 0,
 					delivery_pending: false,
+					agent_refusal: false,
 					uncertain_reason: None,
 				});
 				assert_eq!(invocation.name, call.name);
@@ -741,6 +738,7 @@ impl ExecutionStore for Bench {
 				InvocationOutcome {
 					status: invocation.status.into(),
 					result: invocation.result.clone(),
+					agent_refusal: invocation.agent_refusal,
 					uncertain_reason: invocation.uncertain_reason.clone(),
 					retrying: std::mem::take(&mut invocation.delivery_pending),
 					unexecuted,
@@ -748,12 +746,13 @@ impl ExecutionStore for Bench {
 			})
 			.collect())
 	}
-	async fn invocation_finish(
+	async fn finish_tool_result(
 		&self,
 		_run: &Run,
 		token: Uuid,
 		key: &str,
 		output: &Value,
+		agent_refusal: bool,
 	) -> Result<Value> {
 		assert_eq!(token, self.0.token);
 		let mut flight = Flight::enter(&self.0.lab);
@@ -768,6 +767,7 @@ impl ExecutionStore for Bench {
 				assert_eq!(invocation.status, "STARTED");
 				invocation.status = "COMPLETED";
 				invocation.result = Some(output.clone());
+				invocation.agent_refusal = agent_refusal;
 				self.0
 					.finishes
 					.lock()
@@ -1682,10 +1682,10 @@ async fn sequential_tool_error_is_recorded_for_the_model() {
 }
 
 #[tokio::test]
-async fn a_batch_retries_not_delivered_calls_then_records_exhaustion() {
+async fn a_batch_retries_not_delivered_calls_and_recovers_without_replaying_its_sibling() {
 	let lab = Lab::new(|_, call| {
 		async move {
-			if call.path == "p1" {
+			if call.path == "p1" && call.attempt <= 6 {
 				Err(Error::ToolNotDelivered {
 					message: "connection refused".into(),
 					retry_after: None,
@@ -1702,24 +1702,15 @@ async fn a_batch_retries_not_delivered_calls_then_records_exhaustion() {
 		2,
 		Some(ToolSlots::new(2)),
 	);
-	for count in 1..=aidash_domain::semantic::OUTAGE_RETRIES {
+	for count in 1..=6 {
 		let result = advance(&bench, &mut run).await;
 		assert!(matches!(result, Err(Error::ToolRetry { count: actual, .. }) if actual == count));
 		run = bench.admitted_run();
 	}
 	advance(&bench, &mut run).await.unwrap();
 	assert_eq!(lab.attempts(&key(&run, 0)), 1);
-	assert_eq!(lab.attempts(&key(&run, 1)), 6);
-	assert_eq!(
-		adopted(&run),
-		expected(&[
-			(0, read("p0")),
-			(
-				1,
-				json!({"error":{"kind":"not_delivered","message":"connection refused"}})
-			)
-		])
-	);
+	assert_eq!(lab.attempts(&key(&run, 1)), 7);
+	assert_eq!(adopted(&run), expected(&[(0, read("p0")), (1, read("p1"))]));
 }
 
 #[tokio::test]

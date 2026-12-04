@@ -115,6 +115,31 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
+	contracts.path(document, views::scratch::reset_system, &["Uuid"])?;
+	contracts.request::<_, super::scratch::SystemReset>(document, views::scratch::reset_system)?;
+	contracts.response::<_, SentResponse>(
+		document,
+		views::scratch::reset_system,
+		200,
+		"application/json",
+	)?;
+	contracts.path(document, views::scratch::allocation, &["Uuid"])?;
+	contracts.query::<_, super::scratch::AllocationQuery>(document, views::scratch::allocation)?;
+	contracts
+		.response::<_, crate::apps::execution::capabilities::serializers::capacity::AllocationHealth>(
+			document,
+			views::scratch::allocation,
+			200,
+			"application/json",
+		)?;
+	contracts.path(document, views::scratch::changes, &["Uuid"])?;
+	contracts.query::<_, super::scratch::ChangePage>(document, views::scratch::changes)?;
+	contracts.response::<_, super::scratch::SystemChangesPage>(
+		document,
+		views::scratch::changes,
+		200,
+		"application/json",
+	)?;
 	contracts.path(document, views::scratch::read, &["Uuid"])?;
 	use crate::apps::execution::repositories::task_pods::inspection::{LayerUsage, SystemChange};
 	contracts.path(document, views::scratch::layers, &["Uuid"])?;

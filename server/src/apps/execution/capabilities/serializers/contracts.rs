@@ -371,6 +371,9 @@ pub struct OperationResult {
 	pub output: String,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub output_unchanged: bool,
+	/// Actual starting byte when an input offset was clamped or split a UTF-8 scalar.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub corrected_offset: Option<usize>,
 	pub next_offset: Option<usize>,
 	/// When a running command will be stopped. Absent before it starts and after it ends.
 	#[serde(default, skip_serializing_if = "Option::is_none")]

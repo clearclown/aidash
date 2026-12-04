@@ -35,6 +35,50 @@ use uuid::Uuid;
 /// Added when the tool is `Unsafe`: its effect may have committed in several steps.
 const PARTLY_HAPPENED: &str = " The call may have partly happened.";
 
+fn agent_fixable<T>(outcome: &Result<T>) -> bool {
+	matches!(
+		outcome,
+		Err(Error::Invalid(_)
+			| Error::Domain(aidash_domain::Error::Invalid(_))
+			| Error::Json(_)
+			| Error::NotFound(_))
+	)
+}
+
+fn observe_tool_result(
+	run: &mut Run,
+	call: &aidash_domain::provider::ToolCall,
+	result: &mut Value,
+	fixable: bool,
+) {
+	let Some(message) = result
+		.get("error")
+		.and_then(Value::as_str)
+		.filter(|_| fixable)
+	else {
+		run.recovery.repeated_refusal = None;
+		return;
+	};
+	match run
+		.recovery
+		.record_agent_refusal(&call.name, &call.arguments, message)
+	{
+		2 => {
+			result["warning"] = json!(
+				"The same call was refused twice. Change the arguments or use another approach. A third identical refusal will pause this Run."
+			)
+		}
+		3 => {
+			run.control = RunControl::Paused;
+			run.error = Some(format!(
+				"Repeat Pause: {} returned the same error three times. Review the tool results and resume the Run.",
+				call.name
+			));
+		}
+		_ => {}
+	}
+}
+
 /// The tool whose effect just ended.
 #[derive(Clone, Copy)]
 struct DeliveredTool<'a> {
@@ -113,21 +157,24 @@ impl<'a> Executor<'a> {
 				message,
 				retry_after,
 			}) => {
-				let failure = json!({"error":{"kind":"not_delivered","message":message}});
-				let count = store
-					.invocation_not_delivered(run, token, key, &failure)
-					.await?;
-				if count > aidash_domain::semantic::OUTAGE_RETRIES {
-					Ok(failure)
-				} else {
-					Err(Error::ToolRetry {
-						message,
-						count,
-						retry_after,
-					})
-				}
+				let count = store.invocation_not_delivered(run, token, key).await?;
+				Err(Error::ToolRetry {
+					message,
+					count,
+					retry_after,
+				})
 			}
-			Err(error @ Error::External(_)) => {
+			Err(Error::Port(source))
+				if source.is::<aidash_application::recovery::DependencyWait>()
+					|| source
+						.downcast_ref::<aidash_application::ports::capabilities::execution_pod::PodOutage>(
+						)
+						.is_some_and(|outage| !outage.may_have_run) =>
+			{
+				store.invocation_not_delivered(run, token, key).await?;
+				Err(Error::Port(source))
+			}
+			Err(error) if error.answer_may_be_lost() => {
 				store.invocation_answer_lost(run, token, key).await?;
 				Err(error)
 			}
@@ -150,6 +197,11 @@ impl<'a> Executor<'a> {
 				| Error::Domain(aidash_domain::Error::Invalid(message)),
 			) => {
 				tracing::info!(run_id = %run.id, tool = tool.name, %message, "tool call refused");
+				let message =
+					match aidash_application::capabilities::input_correction::guidance(&message) {
+						Some(guidance) => format!("{message}. {guidance}"),
+						None => message,
+					};
 				return Ok(Err(message));
 			}
 			// Arguments that do not deserialize are the model's to fix, not a
@@ -263,9 +315,12 @@ impl<'a> Executor<'a> {
 			context.compactions = context.compactions.saturating_add(1);
 			run.context = context;
 		}
-		store
-			.save_run(run, token, "execution.tool_recorded")
-			.await?;
+		let event = if run.control == RunControl::Paused {
+			"execution.repeat_paused"
+		} else {
+			"execution.tool_recorded"
+		};
+		store.save_run(run, token, event).await?;
 		if !batch.ranges.is_empty() {
 			aidash_application::context::record_stage("offload", "applied");
 			store.results_offloaded(run, &batch.ranges).await?;
@@ -280,10 +335,25 @@ impl<'a> Executor<'a> {
 		cursor: usize,
 		message: String,
 	) -> Result<()> {
+		self.record_refusal(run, token, call, cursor, message, false)
+			.await
+	}
+
+	async fn record_refusal(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		call: &aidash_domain::provider::ToolCall,
+		cursor: usize,
+		message: String,
+		fixable: bool,
+	) -> Result<()> {
+		let mut output = json!({"error": message});
+		observe_tool_result(run, call, &mut output, fixable);
 		let window = run.state.tool()?.request_window;
 		let first = run.context.journal.head.saturating_add(1);
 		let mut context = run.context.clone();
-		let event = ContextEvent::tool(call.clone(), json!({"error":message}));
+		let event = ContextEvent::tool(call.clone(), output);
 		let growth = context::tool_event_growth(&context, &event);
 		context.push(event);
 		run.state.tool_mut()?.request_tokens =
@@ -300,15 +370,17 @@ impl<'a> Executor<'a> {
 		call: &aidash_domain::provider::ToolCall,
 		cursor: usize,
 		unfinished_key: Option<&str>,
-		message: String,
+		refusal: (String, bool),
 	) -> Result<()> {
+		let (message, fixable) = refusal;
 		if let Some(key) = unfinished_key {
 			self.environment
 				.store()
-				.invocation_finish(run, token, key, &json!({"error":message}))
+				.finish_tool_result(run, token, key, &json!({"error":message}), fixable)
 				.await?;
 		}
-		self.tool_error(run, token, call, cursor, message).await
+		self.record_refusal(run, token, call, cursor, message, fixable)
+			.await
 	}
 	/// Execute the Tool Batch `[cursor, end)` and adopt its results in call
 	/// order. Returns `false`, having persisted nothing, when authority checks
@@ -338,6 +410,7 @@ impl<'a> Executor<'a> {
 		// Current authority precedes the journal, as on the sequential path. A
 		// resumed batch is already journaled: a revoked call records its denial.
 		let mut denied = vec![None; end - cursor];
+		let mut fixable = vec![false; end - cursor];
 		let response_epoch = run.state.tool()?.response_epoch;
 		for index in cursor..end {
 			// A person's decision is read before the gate, which would refuse the call again.
@@ -367,6 +440,7 @@ impl<'a> Executor<'a> {
 					break;
 				}
 				denied[index - cursor] = Some(message);
+				fixable[index - cursor] = true;
 				continue;
 			}
 			let Some(guard) = guard else { continue };
@@ -378,6 +452,7 @@ impl<'a> Executor<'a> {
 				index,
 				replay_safe: contract.replay_safe(),
 			};
+			fixable[index - cursor] = agent_fixable(&outcome.0);
 			match Self::tool_step_result(run, &key, tool, outcome) {
 				Ok(Ok(())) => {}
 				Ok(Err(message)) | Err(Error::NotFound(message)) => {
@@ -418,6 +493,9 @@ impl<'a> Executor<'a> {
 			let denial = denied[offset].take();
 			match outcome.status.as_str() {
 				"COMPLETED" => {
+					if denial.is_none() {
+						fixable[offset] = outcome.agent_refusal;
+					}
 					let result = outcome.result.clone().ok_or_else(|| {
 						Error::Conflict("completed invocation has no result".into())
 					})?;
@@ -446,6 +524,7 @@ impl<'a> Executor<'a> {
 					};
 					let outcome =
 						refusal_note::scoped(tool.admit(run, call.arguments.clone())).await;
+					fixable[offset] = agent_fixable(&outcome.0);
 					match Self::tool_step_result(run, key, delivered, outcome) {
 						Err(Error::AuthorityRefused(refusal)) => {
 							if refusal.check != RefusalCheck::RunAuthority {
@@ -476,45 +555,49 @@ impl<'a> Executor<'a> {
 					}
 				}
 			};
-			dispatch.push((offset, tool, input));
+			dispatch.push((offset, tool, input, fixable[offset]));
 		}
 		let slots = self.environment.tool_slots();
 		let admitted: &Run = run;
 		let keys = &keys;
-		let calls_in_flight = dispatch
-			.into_iter()
-			.map(|(offset, tool, input)| async move {
-				let key = &keys[offset];
-				// The slot covers every database connection of the call,
-				// including the one that records its result.
-				let _permit = match slots {
-					Some(slots) => Some(slots.acquire().await?),
-					None => None,
-				};
-				let output = match input {
-					Err(message) => json!({"error":message}),
-					Ok(input) => {
-						Self::tool_delivery_result(
-							store,
-							admitted,
-							token,
-							key,
-							DeliveredTool {
-								name: &calls[cursor + offset].name,
-								arguments: &calls[cursor + offset].arguments,
-								index: cursor + offset,
-								replay_safe: true,
-							},
-							refusal_note::scoped(tool.dispatch(admitted, input, key)).await,
-						)
-						.await?
-					}
-				};
-				let output = store
-					.invocation_finish(admitted, token, key, &output)
-					.await?;
-				Ok((offset, output))
-			});
+		let calls_in_flight =
+			dispatch
+				.into_iter()
+				.map(|(offset, tool, input, mut rejected)| async move {
+					let key = &keys[offset];
+					// The slot covers every database connection of the call,
+					// including the one that records its result.
+					let _permit = match slots {
+						Some(slots) => Some(slots.acquire().await?),
+						None => None,
+					};
+					let output = match input {
+						Err(message) => json!({"error":message}),
+						Ok(input) => {
+							let outcome =
+								refusal_note::scoped(tool.dispatch(admitted, input, key)).await;
+							rejected = agent_fixable(&outcome.0);
+							Self::tool_delivery_result(
+								store,
+								admitted,
+								token,
+								key,
+								DeliveredTool {
+									name: &calls[cursor + offset].name,
+									arguments: &calls[cursor + offset].arguments,
+									index: cursor + offset,
+									replay_safe: true,
+								},
+								outcome,
+							)
+							.await?
+						}
+					};
+					let output = store
+						.finish_tool_result(admitted, token, key, &output, rejected)
+						.await?;
+					Ok((offset, output, rejected))
+				});
 		// Read-only calls may be dropped on cancellation; nothing is adopted and
 		// the next step observes the cancelled Run. A newer input never
 		// interrupts a batch, as it never interrupts a sequential call, so no
@@ -533,7 +616,10 @@ impl<'a> Executor<'a> {
 		let mut failure: Option<Error> = None;
 		for result in finished {
 			match result {
-				Ok((offset, output)) => outputs[offset] = Some(output),
+				Ok((offset, output, rejected)) => {
+					outputs[offset] = Some(output);
+					fixable[offset] = rejected;
+				}
 				Err(Error::ToolRetry {
 					message,
 					count,
@@ -575,8 +661,9 @@ impl<'a> Executor<'a> {
 		capture_declared_coverage(&mut context, tools, false);
 		for (offset, output) in outputs.into_iter().enumerate() {
 			let call = &calls[cursor + offset];
-			let output =
+			let mut output =
 				output.ok_or_else(|| Error::Conflict("batched call has no result".into()))?;
+			observe_tool_result(run, call, &mut output, fixable[offset]);
 			let contract = tool(call)?.contract();
 			if contract
 				.behavior
@@ -3038,10 +3125,26 @@ connection: None,
 								let instruction = format!(
 									"The final answer was not published: {error}. Answer again with a valid attachment list."
 								);
-								let repeated = matches!(
-									run.context.events().next_back(),
-									Some(ContextEvent::GoalFeedback { instruction: last }) if *last == instruction
-								);
+								// StepState and Evidence wrap the instruction for the
+								// next request; only the last answer or Goal feedback
+								// says whether the model was already told this.
+								let repeated = run
+									.context
+									.events()
+									.rev()
+									.find(|event| {
+										matches!(
+											event,
+											ContextEvent::Assistant { .. }
+												| ContextEvent::GoalFeedback { .. }
+										)
+									})
+									.is_some_and(|event| {
+										matches!(
+											event,
+											ContextEvent::GoalFeedback { instruction: last } if *last == instruction
+										)
+									});
 								if repeated {
 									return Err(error.into());
 								}
@@ -3243,7 +3346,7 @@ connection: None,
 					} else {
 						aidash_domain::federation::tool_lists::UNAVAILABLE_TOOL.to_owned()
 					};
-					return self.tool_error(run, token, &call, cursor, message).await;
+					return self.record_refusal(run, token, &call, cursor, message, true).await;
 				};
 				if let Some((snapshot, budgets)) = deferred_exposure(run)? {
 					// Every call is checked against the Exposure set its request
@@ -3255,13 +3358,13 @@ connection: None,
 						} else {
 							format!("capability {} is not loaded; use capability_load", call.name)
 						};
-						return self.tool_error(run, token, &call, cursor, message).await;
+						return self.record_refusal(run, token, &call, cursor, message, true).await;
 					}
 				}
 				// Arguments that do not match the schema the model was shown make a Rejected Call
 				// before any check reads them (#1165).
 				if let Err(Error::Invalid(message)) = check_call_arguments(&tool.specification().parameters, &call.arguments) {
-					return self.tool_error(run, token, &call, cursor, message).await;
+					return self.record_refusal(run, token, &call, cursor, message, true).await;
 				}
 				let contract = tool.contract();
 				if !pending_selected_media(run.state.tool()?).is_empty() && !contract.behavior.permits(ToolUseMode::MediaPending) {
@@ -3281,10 +3384,11 @@ connection: None,
 							index: cursor,
 							replay_safe: contract.replay_safe(),
 						};
+						let fixable = agent_fixable(&outcome.0);
 						match Self::tool_step_result(run, &key, delivered, outcome)? {
 							Ok(value) => value,
 							Err(message) => return self
-								.tool_invocation_error(run, token, &$call, cursor, $unfinished, message)
+								.tool_invocation_error(run, token, &$call, cursor, $unfinished, (message, fixable))
 								.await,
 						}
 					}};
@@ -3463,7 +3567,7 @@ connection: None,
 					}
 				}
 				let invocation = if let Some(refused) = run.state.tool()?.connection.as_ref().and_then(|state|state.refused.clone()) {
-                    InvocationOutcome { status:"COMPLETED".into(), result:Some(refused), uncertain_reason: None, retrying: false, unexecuted: false }
+                    InvocationOutcome { agent_refusal: false, status:"COMPLETED".into(), result:Some(refused), uncertain_reason: None, retrying: false, unexecuted: false }
                 } else if tool.mcp_rounds() {
                     let Some(guard) = guard else { return self.tool_error(run, token, call, cursor, "MCP inputs require local authority".into()).await; };
                     let output = match self.mcp_call(run, token, mcp::Call { tool: tool.as_ref(), call, key: &key, agent: &agent, guard, visibility }).await {
@@ -3471,7 +3575,7 @@ connection: None,
                         Err(Error::Connection(_))=>run.state.tool()?.connection.as_ref().and_then(|state|state.refused.clone()).ok_or_else(||Error::Conflict("typed MCP refusal was not checkpointed".into()))?,
                         Err(error)=>return Err(error),
                     };
-                    InvocationOutcome { status: "COMPLETED".into(), result: Some(output), uncertain_reason: None, retrying: false, unexecuted: false }
+                    InvocationOutcome { agent_refusal: false, status: "COMPLETED".into(), result: Some(output), uncertain_reason: None, retrying: false, unexecuted: false }
                 } else {
                     store
 					.invocation_start(
@@ -3503,7 +3607,8 @@ connection: None,
 				let unfinished_key = (invocation.status != "COMPLETED").then_some(key.as_str());
 				let waited_output = run.state.tool_mut()?.wait_result.take();
 				let resumed_operation = waited_output.is_some();
-				let output = if let Some(output) = waited_output {
+				let mut fixable = invocation.agent_refusal;
+				let mut output = if let Some(output) = waited_output {
 					output
 				} else if invocation.status == "COMPLETED" {
 					invocation.result.ok_or_else(|| {
@@ -3515,6 +3620,7 @@ connection: None,
 					let (invoked, note) = invoke_sequential(
 						tool.as_ref(), run, call, &key, &contract, guard, visibility,
 					).await?;
+					fixable = agent_fixable(&invoked);
 					match invoked {
                         Ok(output) => {
                             if contract.behavior.tenant_tool_call() {
@@ -3526,6 +3632,7 @@ connection: None,
                         other => Self::tool_delivery_result(store, run, token, &key, DeliveredTool { name: &call.name, arguments: &call.arguments, index: cursor, replay_safe: contract.replay_safe() }, (other, note)).await?,
 					}
 				};
+				observe_tool_result(run, call, &mut output, fixable);
 				let mut selection = contract.behavior.model_media_selection(&call.arguments, &output);
 				if matches!(selection, Some(aidash_domain::media::ModelMedia::ScratchImage(_))) {
 					let entry = self.environment.catalog()
@@ -3550,7 +3657,7 @@ connection: None,
 								call,
 								cursor,
 								unfinished_key,
-								"model media input requires scoped file access".into(),
+								("model media input requires scoped file access".into(), false),
 							)
 							.await;
 					};
@@ -3587,7 +3694,7 @@ connection: None,
 						)
 					});
                 let output = if !reraised && invocation.status != "COMPLETED" && run.state.tool()?.connection.as_ref().is_none_or(|state|state.cause.is_none()) {
-                    store.invocation_finish(run, token, &key, &output).await?
+                    store.finish_tool_result(run, token, &key, &output, fixable).await?
                 } else { output };
                 let Some(output) = tool_step!(*call, self.connection_result(
 					run, token, connections::RefusedCall { call, tool: tool.as_ref(), guard, key: &key }, output,

@@ -125,12 +125,7 @@ impl StdioPluginHost for StdioHost {
 			Ok(context)
 		}
 		.await;
-		let context = access.finish(result).await?;
-		Ok(context.map(|context| StdioPod {
-			runtime: context.runtime,
-			settings: context.settings,
-			credential: context.credential,
-		}))
+		access.finish(result).await.map_err(Into::into)
 	}
 
 	async fn approved(&self) -> Result<bool> {

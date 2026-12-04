@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from allocation_usage import AllocationJournal, FINALIZER
 from runner_journal import Rejected, identity, save, sync_directory
 from execution_pod import (ExecutionPodController, ExecutionPodError, preview_ingress_from_legacy,
-                           v2_network_policy, v2_preview_ingress)
+                           v2_network_policy, v2_preview_ingress, quantity_bytes)
 
 TERMINAL = {"completed", "cancelled", "failed", "uncertain"}
 # A document operation's time follows its work (#1168 decision 6): this start-up
@@ -174,6 +174,7 @@ class Runner(AllocationJournal):
             if not isinstance(supplied, dict) or {'namespace', 'runtime_class', 'processes', 'host_tasks', 'node_selector', 'tolerations'} & supplied.keys():
                 raise ValueError('invalid Execution Pod configuration overrides')
             execution_config.update(supplied)
+        execution_config['node_guard_enabled'] = bool(config.get('node_guard'))
         self.execution_pods = ExecutionPodController(self, execution_config)
         self.admission_operation = None
         # Seeded by recover(), the final startup scan; until then only the
@@ -478,14 +479,6 @@ class Runner(AllocationJournal):
             return
         from task_layer import EMPTY_MANIFEST
         from task_pods import allocation_key
-        allocation = str(uuid.uuid4())
-        binding = dict(pod_id=allocation, layer_id=allocation, task_id=str(uuid.uuid4()),
-                       pod_generation=1, task_generation=1, scratch_space_id=str(uuid.uuid4()),
-                       base_manifest=EMPTY_MANIFEST, manifest_bytes=2)
-        scratch_id = allocation_key(binding)
-        controller = None
-        error = None
-        cache_full = False
         try:
             from task_pods import select_image_source
             config['resolved_image_source'] = select_image_source(self, config)
@@ -494,27 +487,49 @@ class Runner(AllocationJournal):
                 runtime = self.kube_json(['get', 'runtimeclass', config['docker_runtime_class'], '-o', 'json'])
                 if runtime.get('handler') != 'runsc-docker':
                     raise ValueError('Docker RuntimeClass does not use the verified raw-socket handler')
-            settings = {'scratch_space_id': scratch_id, 'image': self.config['image'],
-                        'cpu': min(self.config.get('cpu', 2), 2),
-                        'memory_bytes': min(self.config.get('memory_bytes', 2 << 30), 2 << 30),
-                        'capacity_bytes': config.get('admission_capacity_bytes', 5 << 30),
-                        'docker_enabled': False}
-            # The disposable startup admission precedes the server's lease loop.
-            self.task_pods.deadlines[(allocation, 1)] = int(time.time()) + 1900
-            controller = self.task_pods.controller(binding)
-            controller.admitted = True  # Only the disposable probe may run before admission.
-            controller.ensure(dict(settings, placement=binding))
         except Exception as failure:
-            error = str(failure) or type(failure).__name__
-            cache_full = isinstance(failure, ExecutionPodError) and failure.code == 'node_cache_full'
-        try:
-            if controller:
-                controller.delete(scratch_id)
-                self.task_pods.forget(binding)
-        except Exception as failure:
+            self.task_admission_waiting = False
+            self.execution_pods.admitted = False
+            self.execution_pods.admission_error = str(failure) or type(failure).__name__
+            print('Execution Pod admission failed: ' + self.execution_pods.admission_error,
+                  file=sys.stderr, flush=True)
+            return
+        for attempt in range(3):
+            allocation = str(uuid.uuid4())
+            binding = dict(pod_id=allocation, layer_id=allocation, task_id=str(uuid.uuid4()),
+                           pod_generation=1, task_generation=1, scratch_space_id=str(uuid.uuid4()),
+                           base_manifest=EMPTY_MANIFEST, manifest_bytes=2)
+            scratch_id = allocation_key(binding)
+            controller = None
+            error = None
             cache_full = False
-            detail = str(failure) or type(failure).__name__
-            error = (error + '; ' if error else '') + 'admission cleanup failed: ' + detail
+            try:
+                settings = {'scratch_space_id': scratch_id, 'image': self.config['image'],
+                            'cpu': min(self.config.get('cpu', 2), 2),
+                            'memory_bytes': min(self.config.get('memory_bytes', 2 << 30), 2 << 30),
+                            'capacity_bytes': config.get('admission_capacity_bytes', 5 << 30),
+                            'docker_enabled': False}
+                # The disposable startup admission precedes the server's lease loop.
+                self.task_pods.deadlines[(allocation, 1)] = int(time.time()) + 1900
+                controller = self.task_pods.controller(binding)
+                controller.admitted = True  # Only the disposable probe may run before admission.
+                controller.ensure(dict(settings, placement=binding, _admission=True))
+            except Exception as failure:
+                error = str(failure) or type(failure).__name__
+                cache_full = isinstance(failure, ExecutionPodError) and failure.code == 'node_cache_full'
+            try:
+                if controller:
+                    controller.delete(scratch_id)
+                    self.task_pods.forget(binding)
+            except Exception as failure:
+                cache_full = False
+                detail = str(failure) or type(failure).__name__
+                error = (error + '; ' if error else '') + 'admission cleanup failed: ' + detail
+                break
+            if not error or cache_full:
+                break
+            if attempt < 2:
+                time.sleep(10)
         self.task_admission_waiting = cache_full
         self.execution_pods.admitted = error is None
         self.execution_pods.admission_error = error
@@ -1028,10 +1043,13 @@ class Runner(AllocationJournal):
         record = {'operation_id': area, 'area_id': area, 'pod_uid': pod['metadata']['uid'],
                   'container_id': container_id, 'epoch': epoch, 'image': image,
                   'cluster_node': pod['spec']['nodeName']}
+        if action == 'v2_limits':
+            node = self.kube_json(['get', 'node', record['cluster_node'], '-o', 'json'])
+            fields['node_allocatable_bytes'] = int(quantity_bytes(node['status']['allocatable']['memory']))
         return self.guard(record, action, protocol='aidash-runner/2', pod_name=name,
                           container_name=container_name, cpu=settings['cpu'],
                           memory_bytes=settings['memory_bytes'], capacity_bytes=settings['capacity_bytes'],
-                          host_tasks=self.execution_pods.config.get('host_tasks', 512), **fields)
+                          **fields)
 
     def terminate_execution_pod(self, guard):
         name = guard['pod_name']
@@ -1517,6 +1535,17 @@ class Runner(AllocationJournal):
                     if not record.get('executed') and time.time() >= record['startup_at'] + START_LIMIT_SECONDS:
                         self.fail_start(operation, 'Sandbox startup timed out before dispatch')
                         return
+                    if record.get('identity_stop_pending'):
+                        pod = self.pod(operation)
+                        if (pod and pod.get('metadata', {}).get('uid') == record.get('pod_uid')
+                                and pod.get('status', {}).get('phase') not in ('Failed', 'Succeeded')):
+                            self.allocation_harvested(record)
+                            self.close_allocation(record)
+                            time.sleep(2)
+                            continue
+                        self.update(operation, status='uncertain', identity_stop_pending=False,
+                                    termination_confirmed=True, uncertain_at=time.time(), finished_at=time.time())
+                        return
                     self._reconcile_shell_once(operation)
                     return
                 except SandboxGone:
@@ -1531,7 +1560,10 @@ class Runner(AllocationJournal):
                     return
                 except StartupIdentityMismatch as error:
                     if self.get(operation).get('executed'):
-                        self.update(operation, status='uncertain', error=str(error)[-2000:])
+                        self.update(operation, status='cancelling', identity_stop_pending=True,
+                                    output_discarded=True, output_harvested=True, truncated=True, files=[],
+                                    error={'code': 'SANDBOX_LOST', 'message': str(error)[-2000:]})
+                        continue
                     else:
                         self.fail_start(operation, str(error))
                     return
@@ -1764,12 +1796,28 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + runner.token):
             raise Rejected(401, "runner authentication required")
         path = urlsplit(self.path).path
+        if self.command == 'GET' and path == '/v2/capacity-metrics':
+            return runner.task_pods.capacity_metrics()
+        if self.command == 'GET' and path == '/v2/allocations':
+            return runner.task_pods.allocation_list()
         if self.command == 'POST' and path == '/v3/legacy-spaces/purge':
             size = int(self.headers.get('Content-Length', '0'))
             if not 0 < size <= 512:
                 raise Rejected(413, 'legacy cleanup request limit')
             space = identity(json.loads(self.rfile.read(size))['scratch_space_id'])
             return runner.execution_pods.delete(space)
+        if self.command == 'POST' and path in ('/v2/pods/health', '/v2/pods/request-system-reset'):
+            size = int(self.headers.get('Content-Length', '0'))
+            if not 0 < size <= 512:
+                raise Rejected(413, 'allocation inspection request limit')
+            request = json.loads(self.rfile.read(size))
+            space = identity(request['scratch_space_id'])
+            if path == '/v2/pods/request-system-reset':
+                raise ExecutionPodError('settings_mismatch', 'Reset the affected Task Layer from the Scratch Space')
+            rows = runner.task_pods.allocation_list(space)
+            if len(rows) == 1:
+                return rows[0]
+            return dict(scratch_space_id=space, pod_uid=None, cause=None, asked=None, detail=None)
         if self.command == 'GET' and path in ('/v3/health', '/v2/health'):
             return {'protocol': 'aidash-runner/3', 'verified': runner.execution_pods.admitted,
                     'error': getattr(runner.execution_pods, 'admission_error', None)}
@@ -1950,7 +1998,9 @@ class Handler(BaseHTTPRequestHandler):
             data, status = self.handle_request(), 200
         except ExecutionPodError as error:
             status = (404 if error.code in ('command_not_found', 'browser_unavailable', 'browser_not_started') else
-                      503 if error.code in ('admission_unverified', 'startup_failed', 'pod_unavailable', 'pod_updating', 'node_cache_full',
+                      503 if error.code in ('queue_full', 'startup_timeout', 'volume_attach_failed', 'volume_mount_failed',
+                                            'image_missing', 'image_unauthorized', 'image_pull', 'crash_loop',
+                                            'unschedulable', 'node_lost', 'admission_unverified', 'startup_failed', 'pod_unavailable', 'pod_updating', 'node_cache_full',
                                             'change_log_unavailable') else 409)
             data = {'code': error.code, 'message': error.message}
         except Rejected as error:

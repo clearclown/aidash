@@ -228,6 +228,47 @@ class TaskPods:
         self.controllers[key].admitted = self.runner.execution_pods.admitted
         return self.controllers[key]
 
+    def observed_controllers(self):
+        from execution_pod import ExecutionPodController
+
+        for marker in sorted(self.root.glob('*/placement.json')):
+            try:
+                binding = json.loads(marker.read_bytes())
+            except FileNotFoundError:
+                continue
+            key = allocation_key(binding)
+            controller = self.controllers.get(key)
+            if controller is None:
+                root = marker.parent / key
+                if not root.is_dir():
+                    continue
+                backend = TaskBackend(self.runner, binding, root)
+                controller = ExecutionPodController(backend, self.runner.execution_pods.config)
+            yield binding, key, controller
+
+    def allocation_list(self, space=None):
+        rows = []
+        for binding, key, controller in self.observed_controllers():
+            if space is not None and binding['scratch_space_id'] != space:
+                continue
+            health = controller.allocation_health(key)
+            if health['pod_uid'] or health['cause']:
+                rows.append(dict(health, scratch_space_id=binding['scratch_space_id']))
+        return rows
+
+    def capacity_metrics(self):
+        total = self.runner.execution_pods.capacity_metrics()
+        for _, _, controller in self.observed_controllers():
+            sample = controller.capacity_metrics()
+            for field in ('unavailable', 'crashes_last_hour'):
+                total[field].update(sample[field])
+            for cause, age in sample['oldest_seconds'].items():
+                total['oldest_seconds'][cause] = max(total['oldest_seconds'].get(cause, 0), age)
+            total['max_crashes_last_hour'] = max(total['max_crashes_last_hour'], sample['max_crashes_last_hour'])
+            for field in ('sampled', 'over_memory'):
+                total[field] += sample[field]
+        return total
+
     def request(self, task, path, body, dispatch):
         from execution_pod import ExecutionPodError
         from runner_journal import save
@@ -326,6 +367,7 @@ class TaskPods:
                     'stale_generation', 'Stopped Task Pod requires a new generation'
                 )
             local = dict(body, scratch_space_id=allocation_key(binding))
+            local.pop('lease_expires_at')
             if path != '/v2/pods/ensure':
                 local.pop('placement')
             if path == '/v2/files/clear-thread':

@@ -648,7 +648,10 @@ fn not_delivered(cause: &str) -> Error {
 
 /// Runner codes that prove a call never reached the server.
 fn unsent(code: &ExecutionPodErrorCode) -> bool {
-	matches!(code, ExecutionPodErrorCode::Unknown(code) if code == "mcp_unavailable" || code == "mcp_busy")
+	matches!(
+		code,
+		ExecutionPodErrorCode::McpUnavailable | ExecutionPodErrorCode::McpBusy
+	)
 }
 
 /// A JSON-RPC answer to `tools/call` as [`PluginSessions`](crate::ports::tools::PluginSessions)
@@ -701,7 +704,7 @@ async fn prepare_start(
 			pod
 		}
 	};
-	pod.runtime.ensure(&pod.settings).await?;
+	pod.ensure().await?;
 	let restore = !state.restored.contains(&server.plugin);
 	let tree = state.host.plugin_files(&server.digest).await?;
 	// Without a saved version the live area stays as it is: a Run's area starts empty, and one

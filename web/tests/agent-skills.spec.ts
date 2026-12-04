@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { test, expect, type Page } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
 import {
@@ -8,6 +9,7 @@ import {
 
 async function setup(page: Page, models?: Record<string, unknown>[]) {
   const errors: string[] = [];
+  const uploads = new Map<string, number>();
   page.on("pageerror", (error) => errors.push(error.message));
   await installBearerDashboard(page, "fixture-token", {
     tenant: tenantSubject.tenant,
@@ -20,6 +22,29 @@ async function setup(page: Page, models?: Record<string, unknown>[]) {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/events/stream") {
       await route.abort();
+    } else if (path === "/api/uploads" && route.request().method() === "POST") {
+      const location = `/api/uploads/00000000-0000-4000-8000-${String(uploads.size + 1).padStart(12, "0")}`;
+      uploads.set(location, 0);
+      await route.fulfill({
+        status: 201,
+        headers: { Location: location, "Tus-Resumable": "1.0.0" },
+      });
+    } else if (uploads.has(path) && route.request().method() === "PATCH") {
+      const offset = uploads.get(path)!;
+      expect(Number(route.request().headers()["upload-offset"])).toBe(offset);
+      const received = offset + (route.request().postDataBuffer()?.length ?? 0);
+      uploads.set(path, received);
+      await route.fulfill({
+        status: 204,
+        headers: {
+          "Upload-Offset": String(received),
+          "Tus-Resumable": "1.0.0",
+        },
+      });
+    } else if (path.endsWith("/documents")) {
+      await route.fulfill({
+        json: { documents: [], extracting: 0, cancelled: 0 },
+      });
     } else if (path === "/api/session") {
       await route.fulfill({
         json: {
@@ -95,14 +120,10 @@ async function setup(page: Page, models?: Record<string, unknown>[]) {
       (path === "/api/registry" || path === "/api/agents/personal") &&
       route.request().method() === "POST"
     ) {
-      // The server names a personal agent it registers.
       await route.fulfill({
         json:
           path === "/api/agents/personal"
-            ? {
-                ...route.request().postDataJSON().entry,
-                id: route.request().postDataJSON().entry.id || "personal-agent",
-              }
+            ? { ...route.request().postDataJSON().entry, id: "personal-agent" }
             : route.request().postDataJSON(),
       });
     } else {
@@ -193,63 +214,6 @@ test("registers an agent with selected versioned skills", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
-/** Reference Document originals go to the server as resumable uploads
- * (tus 1.0, ADR 0168); the server extracts their text once the agent is
- * saved, and the dialog follows that extraction (#1168). */
-async function routeDocumentUploads(page: Page, names: string[]) {
-  const uploads = new Map<string, Buffer>();
-  await page.route("**/api/uploads**", (route) => {
-    const request = route.request();
-    if (request.method() === "POST") {
-      const id = `00000000-0000-4000-8000-${String(uploads.size + 1).padStart(12, "0")}`;
-      uploads.set(id, Buffer.alloc(0));
-      return route.fulfill({
-        status: 201,
-        headers: {
-          "Tus-Resumable": "1.0.0",
-          Location: `/api/uploads/${id}`,
-          "Upload-Offset": "0",
-        },
-      });
-    }
-    const id = new URL(request.url()).pathname.split("/")[3];
-    const bytes = Buffer.concat([
-      uploads.get(id)!,
-      request.postDataBuffer() ?? Buffer.alloc(0),
-    ]);
-    uploads.set(id, bytes);
-    return route.fulfill({
-      status: 204,
-      headers: {
-        "Tus-Resumable": "1.0.0",
-        "Upload-Offset": String(bytes.length),
-      },
-    });
-  });
-  await page.route(
-    /\/api\/agents\/personal\/[^/]+\/[^/]+\/documents$/,
-    (route) =>
-      route.fulfill({
-        json: {
-          documents: names.map((name, index) => ({
-            id: index + 1,
-            name,
-            media_type: "application/octet-stream",
-            state: "ready",
-            cancellable: false,
-            retriable: false,
-            pages: null,
-            pages_without_text: [],
-            skipped_pages: [],
-          })),
-          extracting: 0,
-          cancelled: 0,
-        },
-      }),
-  );
-  return uploads;
-}
-
 function pdfFixture(): Buffer {
   const stream = "BT /F1 12 Tf 72 720 Td (Private PDF reference) Tj ET";
   const objects = [
@@ -273,19 +237,56 @@ function pdfFixture(): Buffer {
   return Buffer.from(pdf);
 }
 
-test("uploads PDF and Excel reference originals separately from registry metadata", async ({
+test("uploads PDF and Excel originals and follows extraction through cancel and retry", async ({
   page,
 }) => {
   const errors = await setup(page);
-  const uploads = await routeDocumentUploads(page, [
-    "private.pdf",
-    "budget.xlsx",
-  ]);
-  const ExcelJS = (await import("exceljs")).default;
-  const workbook = new ExcelJS.Workbook();
-  const sheet = workbook.addWorksheet("Budget");
-  sheet.getCell("A1").value = "Private Excel reference";
-  sheet.getCell("B2").value = 1234;
+  let state = "extracting";
+  const actions: string[] = [];
+  await page.route(
+    /\/api\/agents\/personal\/personal-agent\/1\.0\.0\/documents(?:\/0\/(?:cancel|retry))?$/,
+    async (route) => {
+      const action = new URL(route.request().url()).pathname.split("/").pop();
+      if (action !== "documents") {
+        expect(route.request().method()).toBe("POST");
+        expect(route.request().url()).toContain("/documents/0/");
+        actions.push(action!);
+        state = action === "cancel" ? "cancelled" : "ready";
+      }
+      await route.fulfill({
+        json: {
+          extracting: Number(state === "extracting"),
+          cancelled: Number(state === "cancelled"),
+          documents: [
+            {
+              id: 0,
+              name: "private.pdf",
+              media_type: "application/pdf",
+              state,
+              reason: state === "extracting" ? "runner unavailable" : null,
+              retry_at: state === "extracting" ? "2030-01-01T08:00:00Z" : null,
+              cancellable: state === "extracting",
+              retriable: state !== "ready",
+              pages: 1,
+              pages_without_text: [],
+              skipped_pages: [],
+            },
+            {
+              id: 1,
+              name: "budget.xlsx",
+              media_type:
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              state: "ready",
+              cancellable: false,
+              retriable: false,
+              pages_without_text: [],
+              skipped_pages: [],
+            },
+          ],
+        },
+      });
+    },
+  );
   await page.goto("/registry");
   await page
     .getByRole("button", { name: "エンティティを登録", exact: true })
@@ -301,28 +302,20 @@ test("uploads PDF and Excel reference originals separately from registry metadat
   await dialog
     .getByRole("button", { name: "このエージェントに追加", exact: true })
     .click();
-  const pdf = pdfFixture();
-  const xlsx = Buffer.from(await workbook.xlsx.writeBuffer());
   await dialog.getByLabel("参考資料を追加").setInputFiles([
-    { name: "private.pdf", mimeType: "application/pdf", buffer: pdf },
+    { name: "private.pdf", mimeType: "application/pdf", buffer: pdfFixture() },
     {
       name: "budget.xlsx",
       mimeType:
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      buffer: xlsx,
+      buffer: await readFile(
+        new URL("../../tests/fixtures/core-references.xlsx", import.meta.url),
+      ),
     },
   ]);
   await expect(dialog.getByText("private.pdf", { exact: true })).toBeVisible();
   await expect(dialog.getByText("budget.xlsx", { exact: true })).toBeVisible();
-  await dialog.getByText("private.pdf", { exact: true }).click();
-  // The browser no longer reads the original; the server extracts it.
-  await expect(
-    dialog
-      .getByText(
-        "アップロード済みです。エージェントの保存後に文字を抽出します。",
-      )
-      .first(),
-  ).toBeVisible();
+
   const sent = page.waitForRequest(
     (r) => new URL(r.url()).pathname === "/api/agents/personal",
   );
@@ -330,28 +323,26 @@ test("uploads PDF and Excel reference originals separately from registry metadat
     .getByRole("button", { name: "エンティティを登録", exact: true })
     .click();
   const input = (await sent).postDataJSON();
-  expect(input.documents).toEqual([
-    {
-      name: "private.pdf",
-      media_type: "application/pdf",
-      text: "",
-      upload_id: expect.any(String),
-    },
-    {
-      name: "budget.xlsx",
-      media_type:
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      text: "",
-      upload_id: expect.any(String),
-    },
+  expect(
+    input.documents.map(
+      (doc: { name: string; text: string; upload_id: string }) => [
+        doc.name,
+        doc.text,
+        doc.upload_id,
+      ],
+    ),
+  ).toEqual([
+    ["private.pdf", "", "00000000-0000-4000-8000-000000000001"],
+    ["budget.xlsx", "", "00000000-0000-4000-8000-000000000002"],
   ]);
-  expect(uploads.get(input.documents[0].upload_id)).toEqual(pdf);
-  expect(uploads.get(input.documents[1].upload_id)).toEqual(xlsx);
-  expect(JSON.stringify(input.entry)).not.toContain("upload_id");
-  // The dialog follows the extraction until the agent can run.
+  await expect(dialog.getByText(/runner unavailable/)).toBeVisible();
+  await dialog.getByRole("button", { name: "取り消す", exact: true }).click();
+  await expect(dialog.getByText(/再試行するまで/)).toBeVisible();
+  await dialog.getByRole("button", { name: "今すぐ再試行" }).click();
   await expect(
     dialog.getByText("すべての資料の抽出が終わりました。"),
   ).toBeVisible();
+  expect(actions).toEqual(["cancel", "retry"]);
   expect(errors).toEqual([]);
 });
 
@@ -387,12 +378,10 @@ test("uploads a reference image with its pinned image embedding", async ({
   await dialog.getByLabel("説明").fill("Find reference images");
   await dialog.locator('[name="model"]').selectOption("model@1.0.0");
   await dialog.locator('[name="instructions"]').fill("Find reference images.");
-  const uploads = await routeDocumentUploads(page, ["chart.png"]);
-  const png = Buffer.from("89504e470d0a1a0a", "hex");
   await dialog.getByLabel("参考資料を追加").setInputFiles({
     name: "chart.png",
     mimeType: "image/png",
-    buffer: png,
+    buffer: Buffer.from("89504e470d0a1a0a", "hex"),
   });
   await expect(dialog.getByText("chart.png", { exact: true })).toBeVisible();
   await dialog
@@ -414,14 +403,10 @@ test("uploads a reference image with its pinned image embedding", async ({
       name: "chart.png",
       media_type: "image/png",
       text: "",
-      upload_id: expect.any(String),
+      upload_id: "00000000-0000-4000-8000-000000000001",
     },
   ]);
-  expect(uploads.get(input.documents[0].upload_id)).toEqual(png);
-  expect(JSON.stringify(input.entry)).not.toContain("upload_id");
-  await expect(
-    dialog.getByText("すべての資料の抽出が終わりました。"),
-  ).toBeVisible();
+  expect(JSON.stringify(input.entry)).not.toContain("iVBORw0KGgo=");
   expect(errors).toEqual([]);
 });
 

@@ -56,6 +56,26 @@ impl AuthorityFailure {
 	}
 }
 
+/// An explicit minimum delay returned by a provider.
+#[derive(Debug, thiserror::Error)]
+#[error("Provider returned HTTP {status} with a retry delay")]
+pub struct ProviderBackoff {
+	pub status: u16,
+	pub minimum: chrono::Duration,
+}
+
+/// A real retry is already scheduled for this authorized dependency.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{service} is waiting for recovery ({reason})")]
+pub struct DependencyWait {
+	pub service: String,
+	pub reason: String,
+	/// The manager or operator the representative asked for help, if any.
+	pub asked: Option<String>,
+	pub started_at: chrono::DateTime<chrono::Utc>,
+	pub next_try: chrono::DateTime<chrono::Utc>,
+}
+
 /// Adapter classification retains transport details outside the use case.
 #[derive(Debug)]
 pub enum ExecutionFailure {
@@ -79,6 +99,7 @@ pub enum ExecutionFailure {
 	/// The step is retried a bounded number of times, then waits out the
 	/// outage (ADR 0129).
 	ServiceOutage(String),
+	DependencyWait(DependencyWait),
 	/// The ChatGPT plan's usage limit is reached. OpenAI gives no reset time, so
 	/// the Run waits and tries again every hour (ADR 0129, amending ADR 0007).
 	PlanAllowance(String),
@@ -140,6 +161,7 @@ impl ExecutionFailure {
 			Self::DatabaseUnavailable => "the database is temporarily unavailable".into(),
 			Self::ToolRetry { message, .. } => message.clone(),
 			Self::DeciderOutage => "every Decider Route is unavailable".into(),
+			Self::DependencyWait(wait) => wait.to_string(),
 			Self::ServiceOutage(service) => format!("{service} is unavailable"),
 			Self::NodeUnreachable { node, .. } => {
 				format!("Node {node} could not be reached to confirm this. Try again.")
