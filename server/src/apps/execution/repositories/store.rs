@@ -4118,7 +4118,7 @@ impl Store {
 			human_interaction::validate_request(kind, prompt, run.id)?;
 		}
 		let (request, created) =
-			HumanRequestRecord::admit(tx, run.thread_id, run.id, kind, prompt, key).await?;
+			HumanRequestRecord::admit(tx, run.thread_id, run.id, kind, prompt, key, None).await?;
 		human_interaction::validate_replay(&request, run, kind, prompt)?;
 		if created {
 			event_records::append_run(

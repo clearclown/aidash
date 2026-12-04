@@ -88,6 +88,7 @@ impl HumanRequest {
 		kind: &str,
 		prompt: &str,
 		key: &str,
+		recipient: Option<&str>,
 	) -> Result<(Contract, bool)> {
 		let request = Contract {
 			id: Uuid::new_v4(),
@@ -100,7 +101,7 @@ impl HumanRequest {
 			answered_by: None,
 			answer_by: None,
 		};
-		Self::admit_home(tx, &request, key).await
+		Self::admit_record(tx, &request, key, recipient).await
 	}
 
 	/// Mirror a Home-owned request only under its real execution Run.
@@ -108,6 +109,15 @@ impl HumanRequest {
 		tx: &mut dyn TransactionExecutor,
 		request: &Contract,
 		key: &str,
+	) -> Result<(Contract, bool)> {
+		Self::admit_record(tx, request, key, None).await
+	}
+
+	async fn admit_record(
+		tx: &mut dyn TransactionExecutor,
+		request: &Contract,
+		key: &str,
+		recipient: Option<&str>,
 	) -> Result<(Contract, bool)> {
 		let thread = request.thread_id;
 		let run = request.run_id;
@@ -125,6 +135,7 @@ impl HumanRequest {
 					"prompt",
 					"request_key",
 					"created_at",
+					"participant_recipient",
 					"tenant",
 				]
 				.map(Alias::new),
@@ -137,6 +148,7 @@ impl HumanRequest {
 				IntoValue::into_value(prompt).into(),
 				IntoValue::into_value(key).into(),
 				IntoValue::into_value(request.created_at).into(),
+				IntoValue::into_value(recipient).into(),
 				crate::database::scope::tenant_of("task_executions", "id", run),
 			])
 			.expect("one value per column")
