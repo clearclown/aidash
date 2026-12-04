@@ -1501,10 +1501,32 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		ScriptReply::TimedOut => Some("COMMAND_TIMED_OUT"),
 		ScriptReply::NeverRan => Some("the script did not run: base64: command not found"),
 	};
+	let leases = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+	let observed = leases.clone();
 	runner.handle(
-		rest::post("/v3/tasks/:task/pods/ensure").respond(MockResponse::json(
-			json!({"protocol":"aidash-runner/3","pod":"duty-pod","claim":"duty-claim"}),
-		)),
+		rest::post("/v3/tasks/:task/pods/ensure").respond_with(move |request| {
+			let body: Value = request.body_json().unwrap();
+			let fence = &body["placement"]["fence"];
+			observed.lock().unwrap().insert(
+				fence["pod_id"].as_str().unwrap().to_owned(),
+				json!({"pod_id":fence["pod_id"],"generation":fence["pod_generation"],"ready":true}),
+			);
+			MockResponse::json(
+				json!({"protocol":"aidash-runner/3","pod":"duty-pod","claim":"duty-claim"}),
+			)
+		}),
+	);
+	runner.handle(rest::get("/v3/task-pods/leases").respond_with(move |_| {
+		let pods: Vec<_> = leases.lock().unwrap().values().cloned().collect();
+		MockResponse::json(
+			json!({"observed_at":Utc::now().timestamp(),"pods":pods,"warm_pool_size":0}),
+		)
+	}));
+	runner
+		.handle(rest::post("/v3/task-pods/leases/confirm").respond(MockResponse::json(json!({}))));
+	runner.handle(
+		rest::post("/v3/tasks/:task/layer/checkpoint")
+			.respond(MockResponse::json(json!({"local":false}))),
 	);
 	runner.handle(
 		rest::post("/v3/tasks/:task/commands/submit")
