@@ -236,7 +236,10 @@ it does not acquire resources reserved for another Tenant's nodes.
 To enable the v2 controller in Helm, configure `execution.pods.enabled`, a
 trusted digest-pinned `helperImage` built from the `pod-base` target of
 `runner/control.Dockerfile`, `storageClassName`, and the private IP
-`proxy.endpoint`, `proxy.namespace` and `proxy.podSelector`. Set `allowDocker`
+`proxy.endpoint`, `proxy.namespace` and `proxy.podSelector`. Update the Runner
+and its pinned helper image together when rolling out the node-derived process
+limits. Existing admitted Pods can retain their legacy helper while they drain.
+Set `allowDocker`
 only after provisioning the separate Docker RuntimeClass and Tenant-dedicated
 nodes. The controller performs a disposable admission test before serving v2
 requests and reports a typed failure if prerequisites or cleanup fail. For a

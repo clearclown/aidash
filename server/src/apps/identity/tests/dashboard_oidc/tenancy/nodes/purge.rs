@@ -1299,6 +1299,7 @@ async fn node_purge_starts_only_from_a_committed_request_or_due_deadline(
 #[case::corrupt_sibling_credential_reference("credential")]
 #[case::surviving_delegation("delegation")]
 #[case::contradictory_home_role("role")]
+#[case::conflicting_embedding_thread_and_run("embedding")]
 #[case::ack_without_stop("ack")]
 #[case::stop_without_ack("stop")]
 #[case::uncertain_ack_without_stop("uncertain_ack")]
@@ -1342,6 +1343,7 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 	let file = Uuid::new_v4();
 	object(&d, &tenant, work[0], file).await;
 	let metadata = Uuid::new_v4();
+	let mut displaced_journal = None;
 	let expected = match blocker {
 		"role" => {
 			let (journal, _, _) = sibling_reads(
@@ -1354,6 +1356,7 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 				sibling_credential,
 			)
 			.await;
+			displaced_journal = Some(journal);
 			let home = d
 				.federation
 				.config
@@ -1458,10 +1461,7 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 				.execute(d.federation.store.pool.fixture_driver()).await.unwrap();
 			"recovery registration dependency"
 		}
-		"live_preview" => {
-			// A preview Pod serves without a core operation; a stop requested at
-			// deletion still awaits the Runner's termination proof.
-			// Its Run already completed, so no Run cancellation stops the Pod.
+		"live_preview" | "embedding" => {
 			let (task, run) = (Uuid::new_v4(), Uuid::new_v4());
 			let pending = aidash_domain::run_state::encode(
 				&aidash_domain::run_state::RunState::Completed(
@@ -1476,10 +1476,34 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 				.deployment
 				.node(aidash_domain::nodes::NodeName::parse(&target).unwrap())
 				.to_string();
-			sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,$2,$3,'preview','preview','COMPLETED',1,'purge-target')").bind(task).bind(&tenant).bind(work[0]).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
+			sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,$2,$3,'Finished task','Purge fixture','COMPLETED',1,'purge-target')").bind(task).bind(&tenant).bind(work[0]).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
 			sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,$2,$3,$4,$5,$6,'fixture','1.0.0','COMPLETED',$7,1)").bind(run).bind(&tenant).bind(task).bind(work[0]).bind(&target).bind(&home).bind(&pending).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
-			sqlx::query("INSERT INTO core_live_previews (id,tenant,run_id,port,state,stop_reason,idle_seconds,absolute_seconds,started_at,last_request_at,expires_at,termination_confirmed,created_at,updated_at) SELECT $1,tenant,$2,3000,'stopped','run_authority_revoked',600,3600,clock_timestamp(),clock_timestamp(),clock_timestamp()+interval '1 hour',false,clock_timestamp(),clock_timestamp() FROM core_execution_scopes WHERE thread_id=$3").bind(metadata).bind(run).bind(work[0]).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
-			"Live preview termination proof"
+			if blocker == "embedding" {
+				// The usage row is charged to a Generation request, which pins a
+				// policy revision, so seed the policy, its history and the request
+				// before the usage itself.
+				sqlx::query("INSERT INTO generation_policies (tenant,id,revision,spec) VALUES ($1,'purge-fixture',1,'{}'::jsonb)")
+					.bind(&tenant)
+					.execute(d.federation.store.pool.fixture_driver()).await.unwrap();
+				sqlx::query("INSERT INTO generation_policy_history (tenant,policy_id,revision,spec,actor) VALUES ($1,'purge-fixture',1,'{}'::jsonb,'purge-target')")
+					.bind(&tenant)
+					.execute(d.federation.store.pool.fixture_driver()).await.unwrap();
+				sqlx::query("INSERT INTO generation_requests (id,tenant,policy_id,policy_revision,task_id,thread_id,credential_id,root_subject,subject_chain,agent_id,agent_version,definition,status,reason,depth,token_limit,quota_released,expires_at,home_node,node,foreign_intent) VALUES ($1,$2,'purge-fixture',1,$3,$4,$5,'purge-target',ARRAY['purge-target'],$6,'1.0.0','{}'::jsonb,'COMPLETED','purge fixture',1,100,true,now()+interval '1 hour',$7,$8,'{}'::jsonb)")
+					.bind(metadata).bind(&tenant).bind(task).bind(work[0]).bind(target_credential)
+					.bind(format!("purge-fixture-{metadata}")).bind(&home).bind(&target)
+					.execute(d.federation.store.pool.fixture_driver()).await.unwrap();
+				// The Thread and Run both exist in this Tenant, but give
+				// contradictory answers about who owns the usage row.
+				sqlx::query("INSERT INTO generation_embedding_usage (request_id,tenant,attempt_id,thread_id,run_id,purpose,provider_id,provider_version,request_bytes,reserved_tokens) VALUES ($1,$2,$3,$4,$5,'query','fixture','1.0.0',64,16)")
+					.bind(metadata).bind(&tenant).bind(Uuid::new_v4()).bind(work[1]).bind(run)
+					.execute(d.federation.store.pool.fixture_driver()).await.unwrap();
+				"conflicting embedding Thread and Run owners"
+			} else {
+				// The completed Run cannot stop a preview still awaiting
+				// the Runner's termination proof.
+				sqlx::query("INSERT INTO core_live_previews (id,tenant,run_id,port,state,stop_reason,idle_seconds,absolute_seconds,started_at,last_request_at,expires_at,termination_confirmed,created_at,updated_at) SELECT $1,tenant,$2,3000,'stopped','run_authority_revoked',600,3600,clock_timestamp(),clock_timestamp(),clock_timestamp()+interval '1 hour',false,clock_timestamp(),clock_timestamp() FROM core_execution_scopes WHERE thread_id=$3").bind(metadata).bind(run).bind(work[0]).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
+				"Live preview termination proof"
+			}
 		}
 		"coordinator" => {
 			sqlx::query("INSERT INTO atomic_coordinators (id,digest,manifest,seed,complete) VALUES ($1,'fixture','{}','fixture',false)").bind(metadata).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
@@ -1536,6 +1560,14 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 	);
 	assert_eq!(d.count(&format!("SELECT count(*) FROM authorization_credentials WHERE id='{target_credential}' OR id='{sibling_credential}'")).await,2);
 	match blocker {
+		"embedding" => assert_eq!(
+			d.count(&format!(
+				"SELECT count(*) FROM generation_embedding_usage WHERE request_id='{metadata}' AND run_id IS NOT NULL AND thread_id='{}'",
+				work[1]
+			))
+			.await,
+			1
+		),
 		"credential" => {
 			for table in [
 				"authorization_peer_mappings",
@@ -1565,6 +1597,40 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 			.execute(d.federation.store.pool.fixture_driver())
 			.await
 			.unwrap();
+	}
+	if let Some(journal) = displaced_journal {
+		// Restore the original Home address. The same deletion may now erase
+		// the target while the surviving Home's journal retains its identity.
+		let home = d
+			.federation
+			.config
+			.deployment
+			.node(aidash_domain::nodes::NodeName::parse(&sibling).unwrap())
+			.to_string();
+		sqlx::query("UPDATE semantic_remote_operations SET home_node=$2 WHERE id=$1")
+			.bind(journal)
+			.bind(home)
+			.execute(d.federation.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		let mut claimed = node_purge::claim(&d.federation.store).await.unwrap();
+		assert_eq!(claimed.len(), 1);
+		assert_eq!(claimed[0].id, deletion);
+		node_purge::purge_node(&d.federation.store, claimed.pop().unwrap())
+			.await
+			.unwrap();
+		assert!(!blob_path(storage.path(), &tenant, file).exists());
+		assert_eq!(
+			d.count(&format!(
+				"SELECT count(*) FROM node_deletions WHERE id='{deletion}' AND purged_at IS NOT NULL"
+			))
+			.await,
+			1
+		);
+		assert_eq!(
+			d.count(&format!("SELECT count(*) FROM semantic_remote_operations WHERE id='{journal}' AND state='INVALIDATED' AND receipt IS NULL")).await,
+			1
+		);
 	}
 	d.finish().await;
 }

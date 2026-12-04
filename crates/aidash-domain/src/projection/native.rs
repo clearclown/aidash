@@ -714,6 +714,7 @@ fn render_history(
 					&& matches!(
 						marker,
 						ContextEvent::CitationCorrectionRequired { .. }
+							| ContextEvent::TaskLayerNotice { .. }
 							| ContextEvent::GoalFeedback { .. }
 							| ContextEvent::UnassignedTasksTold { .. }
 					)
@@ -899,7 +900,7 @@ fn single<'a>(
 		| ContextEvent::RunMessageSummaryRequired { .. }
 		| ContextEvent::CitationCorrectionRequired { .. }
 		| ContextEvent::UnassignedTasksTold { .. }
-		| ContextEvent::GoalFeedback { .. } => markers.push(&entry.event),
+		| ContextEvent::TaskLayerNotice { .. } | ContextEvent::GoalFeedback { .. } => markers.push(&entry.event),
 		ContextEvent::StepState { .. } => {
 			history.extend(step_message(&entry.event));
 		}

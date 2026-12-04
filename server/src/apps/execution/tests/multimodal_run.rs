@@ -28,15 +28,14 @@ async fn media_run(
 	title: &str,
 	request: &str,
 	version: &str,
-	scratch_space: Option<Value>,
+	scratch_space_id: Option<Value>,
 ) -> aidash_server::domain::Run {
 	let (status, opened) = common::post(
 		app,
 		token,
 		"/api/threads",
-		json!({"title":title,"request":request,"target_kind":"node",
-			"target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"},
-			"scratch_space_id":scratch_space}),
+		json!({"title":title,"request":request,"target_kind":"node","scratch_space_id":scratch_space_id,
+			"target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{opened}");
@@ -1408,8 +1407,8 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 		let input = request.json::<Value>().unwrap();
 		let space = input["scratch_space_id"].as_str().unwrap().to_owned();
 		let mut files = files.lock().unwrap();
-		let response = match request.uri.path() {
-			"/v2/files/write" => {
+		let response = match request.uri.path().splitn(5, '/').nth(4) {
+			Some("files/write") => {
 				assert_eq!(input["offset"], 0);
 				assert_eq!(input["final"], true);
 				let bytes = STANDARD.decode(input["data"].as_str().unwrap()).unwrap();
@@ -1417,17 +1416,18 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 				files.insert((space, input["path"].as_str().unwrap().to_owned()), bytes);
 				json!({"size":size})
 			}
-			"/v2/files/manifest" => {
+			Some("files/manifest") => {
 				let path = input["root"].as_str().unwrap();
 				let bytes = &files[&(space, path.to_owned())];
 				json!({"files":[{"path":path,"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}],"skipped_symlinks":[],"truncated":false})
 			}
-			"/v2/files/read" => {
+			Some("files/read") => {
 				let bytes = &files[&(space,input["path"].as_str().unwrap().to_owned())];
 				assert_eq!(input["offset"], 0);
 				json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
 			}
-			path => panic!("unexpected Pod request {path}"),
+			Some("runs/stop") => json!({"stopped": []}),
+			path => panic!("unexpected Pod request {path:?}"),
 		};
 		async move { reinhardt::Response::ok().with_json(&response).unwrap() }
 	}));
@@ -1475,7 +1475,6 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 	let _pod = file_pod(&mut f).await;
 	let app = common::application(f.clone()).await;
 	let token = register_image_agents(&f, &app, &server.url).await;
-	let scratch_space = named_space(&app, &token).await;
 	let run = media_run(
 		&f,
 		&app,
@@ -1483,7 +1482,7 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 		"Thread image",
 		"Inspect the image",
 		"1.0.1",
-		Some(scratch_space),
+		Some(named_space(&app, &token).await),
 	)
 	.await;
 	let thread = run.thread_id.to_string();

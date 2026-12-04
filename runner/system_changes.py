@@ -1,6 +1,8 @@
 """Allocation-local inotify observer. Only supervisors outside the guest root use the socket."""
+import base64
 import ctypes
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,7 @@ DIRECTORY = 0x40000000
 OVERFLOW = 0x4000
 IGNORED = 0x8000
 EXCLUDED = {'scratch', 'work', 'proc', 'sys', 'dev', 'tmp', '.aidash-helpers', 'var/lib/docker'}
+CHANGE_RECORD_BYTES = 262144
 CHANGE_LOG_BYTES = 64 * 1024 * 1024
 CHANGE_LOG_FILES = 3
 GAP_SECONDS = 60
@@ -28,18 +31,62 @@ class WatchOverflow(Exception):
     pass
 
 
+def rotated_logs(path):
+    prefix = f'{path.name}.until-'
+    return sorted((int(item.name.removeprefix(prefix)), item)
+                  for item in path.parent.glob(prefix + '*')
+                  if item.name.removeprefix(prefix).isascii()
+                  and item.name.removeprefix(prefix).isdecimal())
+
+
 def rotate(path):
-    """Keep the current changes log and three rotated files."""
+    """Keep three immutable segments named by their absolute end offsets."""
     try:
-        if path.stat().st_size < CHANGE_LOG_BYTES:
-            return
+        size = path.stat().st_size
     except FileNotFoundError:
         return
-    for index in range(CHANGE_LOG_FILES - 1, 0, -1):
-        older = path.with_name(f'{path.name}.{index}')
-        if older.exists():
-            os.replace(older, path.with_name(f'{path.name}.{index + 1}'))
-    os.replace(path, path.with_name(f'{path.name}.1'))
+    if size < CHANGE_LOG_BYTES:
+        return
+    logs = rotated_logs(path)
+    offset = logs[-1][0] if logs else 0
+    os.replace(path, path.with_name(f'{path.name}.until-{offset + size}'))
+    for _, old in logs[:max(0, len(logs) + 1 - CHANGE_LOG_FILES)]:
+        old.unlink()
+
+
+def read_chunk(state, offset, limit):
+    path = state / 'changes.jsonl'
+    with open(state / 'changes.lock', 'a+b') as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        logs = rotated_logs(path)
+        end = logs[-1][0] if logs else 0
+        start = logs[0][0] - logs[0][1].stat().st_size if logs else 0
+        size = end + (path.stat().st_size if path.exists() else 0)
+        if offset > size:
+            raise ValueError('System Changes offset exceeds the current log')
+        offset = max(offset, start)
+        data = b''
+        if offset < size:
+            segment_start = start
+            for segment_end, segment in [*logs, (size, path)]:
+                if offset < segment_end:
+                    fd = os.open(segment, os.O_RDONLY | os.O_NOFOLLOW)
+                    with os.fdopen(fd, 'rb') as file:
+                        file.seek(offset - segment_start)
+                        data = file.read(limit)
+                        if len(data) == CHANGE_RECORD_BYTES and b'\n' not in data:
+                            # Older writers could emit an entire tree diff as one line.
+                            while not file.readline(CHANGE_RECORD_BYTES).endswith(b'\n'):
+                                if file.tell() >= segment_end - segment_start:
+                                    break
+                            offset = segment_start + file.tell()
+                            data = b''
+                    break
+                segment_start = segment_end
+        next_offset = offset + len(data)
+        return {'data': base64.b64encode(data).decode('ascii'),
+                'next_offset': next_offset, 'eof': next_offset >= size}
+
 
 
 def log(state, **fields):
@@ -51,11 +98,24 @@ def log(state, **fields):
             return
         _last_gap[key] = now
     record = dict(recorded_at=now, pod_uid=os.environ.get('AIDASH_POD_UID'), **fields)
+    try:
+        binding = json.loads((state / 'operations' / '.task-placement').read_bytes())
+    except FileNotFoundError:
+        pass
+    else:
+        record.update(task_id=binding['task_id'], task_generation=binding['task_generation'])
+    line = json.dumps(record, separators=(',', ':')) + '\n'
+    if len(line) > CHANGE_RECORD_BYTES:
+        line = json.dumps(dict(recorded_at=now, pod_uid=record['pod_uid'],
+                               gap='System Change record exceeded the read limit')) + '\n'
+
     def append():
-        rotate(state / 'changes.jsonl')
-        fd = os.open(state / 'changes.jsonl', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'a') as file:
-            file.write(json.dumps(record, separators=(',', ':')) + '\n')
+        with open(state / 'changes.lock', 'a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            rotate(state / 'changes.jsonl')
+            fd = os.open(state / 'changes.jsonl', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'a') as file:
+                file.write(line)
     try:
         append()
     except OSError as error:
@@ -177,6 +237,10 @@ class Tree:
                 if mask & DIRECTORY and mask & REMOVE:
                     for descendant, directory in list(self.directories.items()):
                         if directory == path or directory.startswith(path + '/'):
+                            if self.libc.inotify_rm_watch(self.fd, descendant) < 0:
+                                error = ctypes.get_errno()
+                                if error != errno.EINVAL:  # Kernel already removed the watch on deletion.
+                                    raise OSError(error, 'inotify_rm_watch')
                             del self.directories[descendant]
             if any(changes.values()):
                 runs = sorted({run for _, run in active.values()})
@@ -217,13 +281,6 @@ def observe(root, state):
     path.unlink(missing_ok=True)
     active = {}
     clients = set()
-    # Publish before the baseline walk so admission never rejects a command for a
-    # sample older than 3 s while a large tree is being scanned.
-    try:
-        publish_usage(state)
-    except (OSError, KeyError, ValueError, StopIteration) as error:
-        log(state, gap=f'Pod usage sample unavailable: {error}')
-    threading.Thread(target=publish_usage_forever, args=(state,), name='pod-usage', daemon=True).start()
     tree = Tree(root)
 
     def drain():
@@ -269,6 +326,8 @@ def observe(root, state):
 
 def serve():
     state = Path('/scratch-system')
+    # Keep sampling throughout observation retries and baseline scans.
+    threading.Thread(target=publish_usage_forever, args=(state,), name='pod-usage', daemon=True).start()
     delay = 1
     while True:
         try:

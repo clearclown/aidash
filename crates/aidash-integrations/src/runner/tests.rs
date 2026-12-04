@@ -96,6 +96,8 @@ async fn fixture() -> (Server, RunnerHttp, Arc<Keys>) {
 	}));
 	let keys = Arc::new(Keys(RwLock::new(Some("before-rotation".into()))));
 	let client = RunnerHttp {
+		directory: None,
+		placement: None,
 		endpoint,
 		credential_env: "RUNNER_KEY".into(),
 		credentials: keys.clone(),
@@ -118,6 +120,8 @@ async fn pod_timeout_remains_a_transport_error_with_route_and_deadline() {
 		axum::serve(listener, app).await.unwrap()
 	}));
 	let client = RunnerHttp {
+		directory: None,
+		placement: None,
 		endpoint,
 		credential_env: "RUNNER_KEY".into(),
 		credentials: Arc::new(Keys(RwLock::new(Some("before-rotation".into())))),
@@ -229,6 +233,8 @@ async fn missing_credentials_keep_the_existing_runtime_unavailable_error() {
 #[tokio::test]
 async fn non_tls_non_loopback_endpoints_are_rejected_before_any_request(#[case] endpoint: &str) {
 	let client = RunnerHttp {
+		directory: None,
+		placement: None,
 		endpoint: endpoint.into(),
 		credential_env: "RUNNER_KEY".into(),
 		credentials: Arc::new(Keys(RwLock::new(None))),
@@ -241,6 +247,8 @@ async fn non_tls_non_loopback_endpoints_are_rejected_before_any_request(#[case] 
 #[tokio::test]
 async fn the_configured_cluster_runner_requires_a_credential_before_connecting() {
 	let client = RunnerHttp {
+		directory: None,
+		placement: None,
 		endpoint: "http://app-execution-runner.application.svc.cluster.local:8949".into(),
 		credential_env: "RUNNER_KEY".into(),
 		credentials: Arc::new(Keys(RwLock::new(None))),
@@ -298,6 +306,8 @@ async fn execution_pod_v2_transports_process_credentials_and_file_bytes() {
 		axum::serve(listener, app).await.unwrap()
 	}));
 	let client = RunnerHttp {
+		directory: None,
+		placement: None,
 		endpoint,
 		credential_env: "RUNNER_KEY".into(),
 		credentials: Arc::new(Keys(RwLock::new(Some("before-rotation".into())))),
@@ -360,6 +370,8 @@ async fn execution_pod_routes_exchange_their_v2_wire_contracts() {
 		axum::serve(listener, app).await.unwrap()
 	}));
 	let client = RunnerHttp {
+		directory: None,
+		placement: None,
 		endpoint,
 		credential_env: "RUNNER_KEY".into(),
 		credentials: Arc::new(Keys(RwLock::new(Some("before-rotation".into())))),

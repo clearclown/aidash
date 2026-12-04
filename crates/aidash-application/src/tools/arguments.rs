@@ -64,7 +64,8 @@ pub(super) fn omit_optional_placeholders(schema: &Value, input: &mut Value) {
 					|| field["minLength"]
 						.as_u64()
 						.is_some_and(|minimum| minimum > 0);
-				if value.is_null()
+				if (value.is_null()
+					&& jsonschema::validator_for(field).is_ok_and(|schema| !schema.is_valid(value)))
 					|| (value.as_str() == Some("") && empty_invalid)
 					|| (optional_uuid
 						&& value

@@ -138,6 +138,8 @@ def enter_user_root(root, cwd, docker_enabled, *, probe_ceiling=None):
     os.chroot(root)
     enter_working_directory('/work', cwd)
     drop_user_capabilities(docker_enabled)
+    if 'AIDASH_POD_PLACEMENT' in os.environ:
+        os.environ.update(package_environment())
 
 
 def enter_working_directory(root, cwd):
@@ -201,6 +203,14 @@ def save_image_environment(store, environ):
         temporary.unlink(missing_ok=True)
 
 
+def package_environment():
+    root = '/var/cache/aidash-packages'
+    return {'PIP_CACHE_DIR': root + '/pip', 'UV_CACHE_DIR': root + '/uv',
+            'npm_config_cache': root + '/npm', 'YARN_CACHE_FOLDER': root + '/yarn',
+            'npm_config_store_dir': root + '/pnpm', 'CARGO_HOME': '/var/lib/aidash-cargo',
+            'GOMODCACHE': root + '/go-mod'}
+
+
 def image_environment(root):
     import json
     fd = os.open(os.path.join(os.path.dirname(root), 'environment.json'), os.O_RDONLY | os.O_NOFOLLOW)
@@ -220,6 +230,8 @@ def image_environment(root):
             environment[key] = os.environ[key]
     if 'HTTPS_PROXY' in os.environ:
         environment['NODE_USE_ENV_PROXY'] = '1'
+    if 'AIDASH_POD_PLACEMENT' in os.environ:
+        environment.update(package_environment())
     return environment
 
 
@@ -299,6 +311,7 @@ def bootstrap_ready():
 def bootstrap():
     import resource
     import signal
+    import time
     from pathlib import Path
     uid = os.environ.get('AIDASH_POD_UID', '')
     if not uid or len(uid.encode('utf-8')) > 256:
@@ -319,9 +332,18 @@ def bootstrap():
         output.mkdir(mode=0o700)
     except OSError:
         pass
-    # A busy gVisor node can refuse one bind mount while the same target
-    # succeeds a moment later; an already mounted target is kept.
-    import time
+    if 'AIDASH_POD_PLACEMENT' in os.environ:
+        import json
+        import runpy
+        while not Path(TASK_BINDING).is_file():
+            time.sleep(.1)
+        layer = runpy.run_path('/.aidash-helpers/task_layer.py')
+        binding = json.loads(Path(TASK_BINDING).read_bytes())
+        layer['mount_task_layer'](Path('/scratch-system'), Path('/space-base'), Path('/task-image'),
+                                  binding['base_manifest'], os.environ['AIDASH_IMAGE_ID'],
+                                  binding.get('patch'),
+                                  binding.get('inherited'))
+        configure_guest_apt('/scratch-system/image-root/rootfs')
     for attempt in range(3):
         try:
             mount_rootfs(os.environ.get('AIDASH_DOCKER_ENABLED') == 'true')
@@ -344,6 +366,27 @@ def bootstrap():
     while True:
         signal.pause()
 
+
+
+TASK_BINDING = '/scratch-system/operations/.task-placement'
+
+
+def claim_task(value):
+    import json
+    import tempfile
+    from pathlib import Path
+    identity = json.loads(os.environ['AIDASH_POD_PLACEMENT'])
+    if any(value.get(k) != v for k, v in identity.items()) or not value.get('task_id') or not value.get('task_generation'):
+        raise ValueError('Task placement does not match the Pod')
+    path = Path(TASK_BINDING)
+    with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
+        tmp.write(json.dumps(value).encode())
+        tmp.flush()
+        try:
+            os.link(tmp.name, path)
+        except FileExistsError:
+            if json.loads(path.read_bytes()) != value:
+                raise ValueError('Task Pod already belongs to a different generation') from None
 
 
 def configure_guest_apt(root):
@@ -493,12 +536,20 @@ if __name__ == '__main__':
         bootstrap()
     elif sys.argv[1:] == ['ready']:
         raise SystemExit(0 if bootstrap_ready() else 1)
-    elif sys.argv[1:] == ['init']:
-        copied = initialize_system_root('/', '/scratch-image',
-                                        reset=os.environ.get('AIDASH_RESET_SYSTEM') == 'true',
-                                        image_identity=os.environ['AIDASH_IMAGE_ID'], reset_request=os.environ.get('AIDASH_RESET_REQUEST'))
-        if copied or not (Path('/scratch-image') / 'environment.json').exists():
-            save_image_environment('/scratch-image', os.environ)
+    elif sys.argv[1:] == ['checkpoint-layer']:
+        import runpy
+        runpy.run_path('/.aidash-helpers/layer_checkpoint.py', run_name='__main__')
+    elif len(sys.argv) == 3 and sys.argv[1] == 'claim-task':
+        import json
+        claim_task(json.loads(sys.argv[2]))
+    elif len(sys.argv) >= 5 and sys.argv[1] == 'fenced-exec':
+        import json
+        import time
+        if time.time() >= int(sys.argv[3]) or json.loads(sys.argv[2]) != json.loads(Path(TASK_BINDING).read_bytes()):
+            raise SystemExit('stale Task Pod generation')
+        os.execvp(sys.argv[4], sys.argv[4:])
+    elif sys.argv[1:] == ['image-environment']:
+        save_image_environment('/run/aidash-image', os.environ)
     elif len(sys.argv) >= 6 and sys.argv[1] == 'chroot' and sys.argv[2] in ('docker', 'normal'):
         chroot_command(sys.argv[3], sys.argv[4], sys.argv[5:], sys.argv[2] == 'docker')
     else:

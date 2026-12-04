@@ -2099,7 +2099,10 @@ fn decider_bindings_reject_deletion_widening_and_tool_only_fields() {
 // Tool Batch concurrency is pinned with the Run: a Run admitted before its
 // provider declared SharedRead keeps the operation Sequential, and Registry
 // configuration may only lower the provider's declaration.
-use aidash_domain::tool::{Concurrency, concurrency::ConcurrentCall};
+use aidash_domain::tool::{
+	Concurrency,
+	concurrency::{ConcurrentCall, OutputKind},
+};
 
 /// A provider bound like the Node's: its contract is the provider's current one.
 struct CurrentProviders;
@@ -2159,6 +2162,7 @@ impl ExecutionTool for SharedReader {
 		Some(ConcurrentCall {
 			claims: vec![],
 			output_bytes: 0,
+			output: OutputKind::Text,
 		})
 	}
 	async fn invoke(&self, _: &Run, input: Value, _: &str) -> Result<Value> {

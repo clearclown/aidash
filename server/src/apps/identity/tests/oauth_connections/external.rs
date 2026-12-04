@@ -13,13 +13,10 @@ use aidash_server::{
 	tool::{PluginTool, Tool, ToolContext},
 };
 use async_trait::async_trait;
+use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
-use wiremock::{
-	Mock, MockServer, Request, ResponseTemplate,
-	matchers::{header, method, path},
-};
 
 // The fixture authenticates the test proxy credential. All service admission,
 // chain-root resolution, grant checks and accounting are the native implementation.
@@ -55,9 +52,11 @@ impl ScopeAuthority for Authority {
 	}
 }
 
-// Terminate TLS in front of wiremock so registration exercises the production
+// Terminate TLS in front of the msw worker so registration exercises the production
 // HTTPS requirement and both callers reach the same protected resource.
-async fn tls_upstream(mock: &MockServer) -> (String, reqwest::Client, tokio::task::JoinHandle<()>) {
+async fn tls_upstream(
+	mock: &MockServiceWorker,
+) -> (String, reqwest::Client, tokio::task::JoinHandle<()>) {
 	use tokio_rustls::{
 		TlsAcceptor,
 		rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer},
@@ -78,7 +77,7 @@ async fn tls_upstream(mock: &MockServer) -> (String, reqwest::Client, tokio::tas
 	let acceptor = TlsAcceptor::from(Arc::new(config));
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let origin = format!("https://{}", listener.local_addr().unwrap());
-	let upstream = *mock.address();
+	let upstream: std::net::SocketAddr = mock.url().trim_start_matches("http://").parse().unwrap();
 	let server = tokio::spawn(async move {
 		let mut jobs = tokio::task::JoinSet::new();
 		loop {
@@ -108,17 +107,19 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 ) {
 	let (mut f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let mock = MockServer::start().await;
-	let issuer = mock.uri();
+	let mock = MockServiceWorker::new();
+	mock.start().await;
+	let issuer = mock.url();
 	let (origin, upstream, tls) = tls_upstream(&mock).await;
 	let resource = format!("{origin}/api");
-	Mock::given(method("POST"))
-		.and(path("/token"))
-		.and(header("authorization", "Basic Y2xpZW50OnNlY3JldA=="))
-		.respond_with(|request: &Request| {
-			let body = String::from_utf8_lossy(&request.body);
+	mock.handle(
+		rest::post("/token")
+			.header("authorization", "Basic Y2xpZW50OnNlY3JldA==")
+			.expect(3)
+			.respond_with(|request| {
+			let body = request.body.clone().unwrap_or_default();
 			if body.contains("refresh_token=rotated") {
-				return ResponseTemplate::new(400).set_body_json(json!({"error":"invalid_grant"}));
+				return MockResponse::json(json!({"error":"invalid_grant"})).with_status(400);
 			}
 			let (token, ttl) = if body.contains("grant_type=authorization_code") {
 				assert!(body.contains("code_verifier="));
@@ -131,21 +132,22 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 				("fresh", 3600)
 			};
 			assert!(!body.contains("resource="));
-			ResponseTemplate::new(200).set_body_json(
+			MockResponse::json(
 				json!({"token_type":"Bearer","access_token":token,"refresh_token":if token=="old" {"rotating"}else{"rotated"},"expires_in":ttl}),
 			)
-		})
-		.expect(3)
-		.mount(&mock)
-		.await;
+		}),
+	);
 	for (verb, route) in [("GET", "/api/service"), ("POST", "/api/tool")] {
-		Mock::given(method(verb))
-			.and(path(route))
-			.and(header("authorization", "Bearer fresh"))
-			.respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true})))
-			.expect(1)
-			.mount(&mock)
-			.await;
+		let handler = match verb {
+			"GET" => rest::get(route),
+			_ => rest::post(route),
+		};
+		mock.handle(
+			handler
+				.header("authorization", "Bearer fresh")
+				.expect(1)
+				.respond(MockResponse::json(json!({"ok":true}))),
+		);
 	}
 	let (_, token, _) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let handoff =
@@ -337,7 +339,7 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 	stop.send(true).unwrap();
 	gateway.await.unwrap().unwrap();
 	tls.abort();
-	mock.verify().await;
+	mock.verify();
 	drop(context);
 	common::cleanup(f, &url, &schema).await;
 }

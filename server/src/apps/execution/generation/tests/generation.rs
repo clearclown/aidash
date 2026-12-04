@@ -85,6 +85,22 @@ async fn generation_policy_is_revisioned_and_requests_reserve_deduplicated_quota
 	let generated = &assignment["generation"];
 	assert_eq!(generated["status"], "PENDING_APPROVAL");
 	assert_eq!(generated["definition"]["config"]["model"]["id"], "model");
+	let changed = request(
+		&app,
+		&token,
+		"POST",
+		&path,
+		json!({"policy_id":"research","reason":"different request for this task"}),
+	)
+	.await;
+	assert_eq!(changed.0, 409, "{changed:?}");
+	assert!(
+		changed
+			.1
+			.to_string()
+			.contains("different generation request"),
+		"{changed:?}"
+	);
 	let repeated = request(&app, &token, "POST", &path, body).await;
 	assert_eq!(repeated, (200, assignment));
 	let (_, policies) = request(

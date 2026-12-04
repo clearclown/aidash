@@ -373,6 +373,54 @@ async fn task_model_options_obey_the_sending_deployments_remote_agent_visibility
 		"{options}"
 	);
 
+	// The receiving Node owns the choice. Withdrawing its model approval
+	// removes that exact option on the next request from the same Home.
+	let receiver_authorization = aidash_server::authorization::Authorization {
+		pool: pair.destination_runtime.store.pool.clone(),
+	};
+	let model = aidash_server::registry::EntityRef {
+		id: "model".into(),
+		version: "1.0.0".into(),
+	};
+	receiver_authorization
+		.set_catalog("acme", &receiver.node, &model, 1, false, "fixture")
+		.await
+		.unwrap();
+	let withdrawn = assert_json(
+		pair.source
+			.subject
+			.post(&path, &input, "json")
+			.await
+			.unwrap(),
+		200,
+	);
+	let references = |options: &Value| {
+		options
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|item| item["model"].clone())
+			.collect::<Vec<_>>()
+	};
+	let mut still_approved = references(&options);
+	still_approved.retain(|reference| *reference != json!(model));
+	assert_eq!(references(&withdrawn), still_approved);
+	receiver_authorization
+		.set_catalog("acme", &receiver.node, &model, 2, true, "fixture")
+		.await
+		.unwrap();
+	assert_eq!(
+		references(&assert_json(
+			pair.source
+				.subject
+				.post(&path, &input, "json")
+				.await
+				.unwrap(),
+			200,
+		)),
+		references(&options)
+	);
+
 	let mut policy = pair.source.policy.clone();
 	policy["policies"].as_array_mut().unwrap().push(json!({
 		"id":"hide-remote-agent","effect":"deny","subjects":{"any":true},

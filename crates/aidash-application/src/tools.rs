@@ -538,7 +538,6 @@ impl Builtin {
 		mut input: Value,
 		key: &str,
 	) -> Result<Value> {
-		arguments::omit_optional_placeholders(&self.schema, &mut input);
 		if !aidash_domain::tool::conductor::permits(
 			&ctx.run.agent_id,
 			&ctx.run.agent_version,
@@ -546,6 +545,7 @@ impl Builtin {
 		) {
 			return Err(Error::Forbidden);
 		}
+		arguments::omit_optional_placeholders(&self.schema, &mut input);
 		validate_arguments(&self.schema, &input)?;
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
 		// replaced it (#1008, ADR 0140).

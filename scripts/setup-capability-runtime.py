@@ -54,6 +54,8 @@ def main():
     parser.add_argument("--observe-allocations", action="store_true",
                         help="Capture allowlisted provider evidence before the controller observes it")
     parser.add_argument('--execution-pods', action='store_true', help='Enable protocol 2 admission')
+    parser.add_argument('--prepare-execution-pod-cache', action='store_true',
+                        help='Install and describe the node cache before the CI Pod dependencies exist')
     parser.add_argument('--helper-image', help='Digest-pinned Execution Pod base image built with --target pod-base')
     parser.add_argument('--base-apply-immediately', action='store_true',
                         help='Apply Execution Pod base changes immediately')
@@ -172,11 +174,26 @@ Path('/opt/aidash').mkdir(exist_ok=True)
     run(docker + ["python3", "-c", "from pathlib import Path; import sys; Path('/opt/aidash/node_guard.py').write_bytes(sys.stdin.buffer.read())"],
         data=(ROOT / "runner" / "node_guard.py").read_bytes())
 
+    prepare_cache = args.execution_pods or args.prepare_execution_pod_cache
+    cache_path = '/var/lib/aidash-node-cache'
+    cache_bytes = str(200 << 30)
+    if prepare_cache:
+        for module in ('node_cache', 'base_transfer', 'runner_journal'):
+            run(docker + ['python3', '-c',
+                          "from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())",
+                          '/opt/aidash/' + module + '.py'],
+                data=(ROOT / 'runner' / (module + '.py')).read_bytes())
+
+    cache_environment = (
+        f'Environment=AIDASH_NODE_CACHE={cache_path} AIDASH_NODE_CACHE_BYTES={cache_bytes}'
+        if prepare_cache else ''
+    )
     service = f"""[Unit]
 Description=Aidash isolated runtime writer guardian
 After=containerd.service
 [Service]
 Environment=AIDASH_CTR_BINARY={ctr}
+{cache_environment}
 
 ExecStart=/usr/bin/python3 /opt/aidash/node_guard.py watch
 Restart=always
@@ -210,7 +227,10 @@ WantedBy=multi-user.target
     profile = {
         "admission": True, "storage": str(directory / "objects"), "outbound_origins": [],
         "working_bytes": 1073741824, "temporary_bytes": 268435456,
-        "cpu": 2, "memory_bytes": 2147483648, "processes": 128,
+        # A CI kind node cannot place a 2 CPU Pod beside its system Pods; keep
+        # the test installation at one CPU so the admission and runtime Pods
+        # fit. Production profiles are separate and keep their own sizes.
+        "cpu": 1, "memory_bytes": 2147483648, "processes": 128,
         "operation_seconds": 120, "maximum_seconds": 600,
         "idle_seconds": args.idle_seconds, "recovery_seconds": 604800, "grant_seconds": 3600,
         "approval_seconds": 86400, "output_bytes": 8388608, "staging_seconds": 86400,
@@ -223,8 +243,18 @@ WantedBy=multi-user.target
         },
     }
     write_private(directory / "profile.json", json.dumps(profile, indent=2) + "\n")
+    cache = {
+        'cache_node': node,
+        'cache_command': docker + ['env', 'AIDASH_CTR_BINARY=' + ctr,
+                                   'AIDASH_NODE_CACHE=' + cache_path,
+                                   'AIDASH_NODE_CACHE_BYTES=' + cache_bytes,
+                                   'python3', '-I', '/opt/aidash/node_cache.py'],
+    }
+    if args.prepare_execution_pod_cache:
+        write_private(directory / 'execution-pod-cache.json', json.dumps(cache, indent=2) + '\n')
     if args.execution_pods:
-        execution_pods = {'enabled': True, 'helper_image': args.helper_image, 'storage_class': args.storage_class,
+        execution_pods = {'enabled': True, **cache,
+                          'helper_image': args.helper_image, 'storage_class': args.storage_class,
                           'base_apply_immediately': args.base_apply_immediately,
                           'proxy_endpoint': args.proxy_endpoint, 'proxy_namespace': args.proxy_namespace,
                           'proxy_selector': selector, 'docker_runtime_class': 'aidash-gvisor-docker',

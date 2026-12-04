@@ -24,6 +24,9 @@ use uuid::Uuid;
 
 pub(crate) enum Operation {
 	Create(ScratchCreate),
+	Layers(Uuid),
+	SystemChanges(Uuid, Uuid),
+	ClearLayer(Uuid, Uuid),
 	List(NodeName),
 	Limits(NodeName),
 	Read(Uuid),
@@ -42,7 +45,11 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 	let mut access = Access::begin(&f.store, &identity).await?;
 	let mutation = !matches!(
 		&op,
-		Operation::List(_) | Operation::Read(_) | Operation::Limits(_)
+		Operation::Layers(_)
+			| Operation::SystemChanges(_, _)
+			| Operation::List(_)
+			| Operation::Read(_)
+			| Operation::Limits(_)
 	);
 	let result: Result<Value> = async {
 		let mut services = NativeScratchServices {
@@ -139,6 +146,40 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					running_tasks,
 				})?
 			}
+			Operation::Layers(id) => {
+				app::read(&mut scope, id, now).await?;
+				serde_json::to_value(
+					crate::apps::execution::repositories::task_pods::inspection::list(
+						&f.store,
+						scope.access,
+						id,
+					)
+					.await?,
+				)?
+			}
+			Operation::SystemChanges(id, task) => {
+				app::read(&mut scope, id, now).await?;
+				serde_json::to_value(
+					crate::apps::execution::repositories::task_pods::inspection::system_changes(
+						&f.store,
+						scope.access,
+						id,
+						task,
+					)
+					.await?,
+				)?
+			}
+			Operation::ClearLayer(id, task) => {
+				app::read(&mut scope, id, now).await?;
+				crate::apps::execution::repositories::task_pods::inspection::clear(
+					&f.store,
+					scope.access,
+					id,
+					task,
+				)
+				.await?;
+				json!({"sent":true})
+			}
 			Operation::ClearThread(thread) => {
 				super::super::repositories::scratch::request_thread_wipe(scope.access, thread)
 					.await?;
@@ -194,17 +235,40 @@ pub(crate) async fn changes(
 			.unwrap_or_default()
 	};
 	for _ in 0..8 {
-		let chunk = runner
-			.change_log(&id.to_string(), offset, chunk_limit)
-			.await
-			.map_err(|_| {
-				Error::Conflict(
-					"System Changes are unavailable while the Execution Pod is offline".into(),
-				)
-			})?;
+		let chunk = match page.run {
+			Some(run) => runner.change_log_for_run(&id.to_string(), run, offset, chunk_limit).await,
+			None => runner.change_log(&id.to_string(), offset, chunk_limit).await,
+		}
+		.map_err(|_| {
+			Error::Conflict(
+				"System Changes require an active Task Pod. Filter by Run if the Space has several Tasks".into(),
+			)
+		})?;
 		let bytes = base64::engine::general_purpose::STANDARD
 			.decode(chunk.data.as_bytes())
 			.map_err(|_| Error::Invalid("invalid System Change log".into()))?;
+		let start = chunk
+			.next_offset
+			.checked_sub(bytes.len() as u64)
+			.filter(|start| *start >= offset)
+			.ok_or_else(|| Error::Invalid("invalid System Change offset".into()))?;
+		let skipped = start > offset;
+		if skipped && page.run.is_none() {
+			rows.push(SystemChangeRow {
+				time: chrono::Utc::now().timestamp_millis() as f64 / 1000.0,
+				runs: Vec::new(),
+				operations: Vec::new(),
+				ambiguous: false,
+				gap: true,
+				added: Vec::new(),
+				modified: Vec::new(),
+				removed: Vec::new(),
+			});
+			if rows.len() >= limit {
+				offset = start;
+				break;
+			}
+		}
 		let mut consumed = 0usize;
 		for line in bytes.split_inclusive(|byte| *byte == b'\n') {
 			if !line.ends_with(b"\n") {
@@ -279,10 +343,13 @@ pub(crate) async fn changes(
 				break;
 			}
 		}
-		offset += consumed as u64;
+		offset = start + consumed as u64;
 		eof = chunk.eof && consumed == bytes.len();
 		if rows.len() >= limit || eof {
 			break;
+		}
+		if skipped && bytes.is_empty() {
+			continue;
 		}
 		if consumed == 0 {
 			if chunk_limit < 262144 {
@@ -295,21 +362,27 @@ pub(crate) async fn changes(
 	}
 	authorize_generation(f, &identity, id, page.generation).await?;
 	// Resolve names after the page is fixed, so the cursor stays stable.
-	let mut resolved: BTreeMap<Uuid, Option<String>> = BTreeMap::new();
-	for run in names {
-		if let Ok(scope) = f.store.run_tenancy(run).await
-			&& let Ok(record) = f.store.run(&scope, run).await
-		{
-			let name = match f.store.task(&scope, record.task_id).await {
-				Ok(task) if !task.title.trim().is_empty() => Some(task.title),
-				_ => Some(format!("{}@{}", record.agent_id, record.agent_version)),
-			};
-			resolved.insert(run, name);
+	let mut resolved = BTreeMap::new();
+	if !names.is_empty() {
+		let tenancy = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
+		let mut access = Access::begin(&f.store, &identity).await?;
+		for run in names {
+			if let Ok(record) = f.store.run(&tenancy, run).await
+				&& let Ok(task) = access.task_read(record.task_id).await
+			{
+				let name = if task.title.trim().is_empty() {
+					format!("{}@{}", record.agent_id, record.agent_version)
+				} else {
+					task.title
+				};
+				resolved.insert(run, name);
+			}
 		}
+		access.finish(Ok(())).await?;
 	}
 	for row in &mut rows {
 		for run in &mut row.runs {
-			run.name = resolved.get(&run.id).cloned().flatten();
+			run.name = resolved.get(&run.id).cloned();
 		}
 	}
 	Ok(SystemChangesPage {

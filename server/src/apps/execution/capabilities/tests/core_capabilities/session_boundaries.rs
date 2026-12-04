@@ -264,8 +264,11 @@ async fn every_eligible_approver_sees_a_waiting_approval_and_a_late_one_is_told_
 	let (_, alice_inbox) = common::get(&c.app, &c.token, inbox).await;
 	let decide = |choice: &str| json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"choice":choice});
 	let path = format!("/api/capabilities/approvals/{id}/decide");
-	let (carol_status, carol_decision) =
-		common::post(&c.app, &carol, &path, decide("allow_once")).await;
+	let (status, refused) = common::post(&c.app, &carol, &path, decide("allow_always")).await;
+	assert_eq!(status, 403, "{refused}");
+	let grant = json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"choice":"allow_run",
+		"targets":["https://example.com"],"expires_at":chrono::Utc::now()+chrono::Duration::minutes(5)});
+	let (carol_status, carol_decision) = common::post(&c.app, &carol, &path, grant).await;
 	let (bob_status, bob_decision) = common::post(&c.app, &bob, &path, decide("deny")).await;
 	let (_, bob_after) = common::get(&c.app, &bob, inbox).await;
 	let (_, bob_all) = common::get(&c.app, &bob, "/api/capabilities/approvals").await;
@@ -306,6 +309,45 @@ async fn every_eligible_approver_sees_a_waiting_approval_and_a_late_one_is_told_
 		"only who decided keeps a decided approval: {bob_all}"
 	);
 	assert!(listed(&carol_all), "{carol_all}");
+	let grant_id = carol_decision["grant_id"].as_str().unwrap();
+	let revoke = format!("/api/capabilities/grants/{grant_id}/revoke");
+	let decision = json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1});
+	let revoked = common::post(&c.app, &bob, &revoke, decision.clone()).await;
+	assert_eq!(revoked.0, 200, "{}", revoked.1);
+	assert_eq!(revoked.1["state"], "revoked");
+	assert_eq!(common::post(&c.app, &bob, &revoke, decision).await, revoked);
+	let (status, next) = common::post(
+		&c.app,
+		&c.token,
+		&format!("/api/executions/{}/outbound", run.id),
+		json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/next"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{next}");
+	assert_eq!(next["status"], "approval_required");
+	let expired = next["approval_id"]
+		.as_str()
+		.unwrap()
+		.parse::<Uuid>()
+		.unwrap();
+	assert_eq!(
+		sqlx::query(
+			"UPDATE core_records SET expires_at = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE id = $1"
+		)
+		.bind(expired)
+		.execute(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+		.rows_affected(),
+		1
+	);
+	let path = format!("/api/capabilities/approvals/{expired}/decide");
+	let (status, refusal) = common::post(&c.app, &bob, &path, decide("allow_once")).await;
+	assert_eq!(status, 409, "{refusal}");
+	assert!(
+		refusal.to_string().contains("APPROVAL_STALE_OR_EXPIRED"),
+		"{refusal}"
+	);
 	c.close().await;
 }
 

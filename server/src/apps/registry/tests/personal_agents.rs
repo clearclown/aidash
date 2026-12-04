@@ -12,12 +12,15 @@ mod native_database;
 mod provider_fixtures;
 
 use aidash_server::apps::registry::models::{
-	AgentKnowledge, AgentKnowledgeImage, AgentKnowledgeText,
+	AgentKnowledge, AgentKnowledgeExtraction, AgentKnowledgeImage, AgentKnowledgeText,
 };
 use aidash_server::{context, harness::Harness, knowledge, registry::Entry, tool};
 use endpoint::assert_json;
 use execution_fixtures::{ExecutionFixture, execution};
 use reinhardt::db::orm::Model;
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, IntoValue, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
 use reinhardt::test::APIClient;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -559,9 +562,16 @@ async fn reference_document_originals_are_kept_per_version_and_none_for_a_refusa
 		.unwrap();
 	assert_eq!(installed.status_code(), 200, "{:?}", installed.body());
 	let installed = installed.json_value().unwrap();
-	let copy: (Uuid,String) = sqlx::query_as("SELECT object_id, original_sha256 FROM agent_knowledge_extractions WHERE agent_id=$1 AND agent_version=$2")
-		.bind(installed["entry"]["id"].as_str().unwrap()).bind(installed["entry"]["version"].as_str().unwrap())
-		.fetch_one(f.store.pool.fixture_driver()).await.unwrap();
+	let copy_query = Query::select()
+		.columns(["object_id", "original_sha256"].map(Alias::new))
+		.from(Alias::new(AgentKnowledgeExtraction::table_name()))
+		.and_where(Expr::col("agent_id").eq(installed["entry"]["id"].as_str().unwrap()))
+		.and_where(Expr::col("agent_version").eq(installed["entry"]["version"].as_str().unwrap()))
+		.to_string(PostgresQueryBuilder);
+	let copy: (Uuid, String) = sqlx::query_as(&copy_query)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	assert!(!kept.contains(&copy.0));
 	assert_eq!(
 		copy.1,
@@ -569,8 +579,11 @@ async fn reference_document_originals_are_kept_per_version_and_none_for_a_refusa
 	);
 	assert_eq!(originals().await.len(), 3);
 	// Reclaim both registrations. The installed version must still read the bytes.
-	sqlx::query("DELETE FROM agent_knowledge_extractions WHERE object_id = ANY($1)")
-		.bind(&kept)
+	let delete = Query::delete()
+		.from_table(Alias::new(AgentKnowledgeExtraction::table_name()))
+		.and_where(Expr::col("object_id").is_in(kept.iter().copied().map(IntoValue::into_value)))
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&delete)
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
@@ -744,13 +757,17 @@ async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
 		json!([{"name":"chart.png"}])
 	);
 	// Observe a full collection pass by giving it an unreferenced sibling.
+	let objects_query = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("core_objects"))
+		.and_where(Expr::col("kind").eq("reference_document"))
+		.order_by(Alias::new("id"), Order::Asc)
+		.to_string(PostgresQueryBuilder);
 	let objects = || async {
-		sqlx::query_scalar::<_, Uuid>(
-			"SELECT id FROM core_objects WHERE kind='reference_document' ORDER BY id",
-		)
-		.fetch_all(runtime.store.pool.fixture_driver())
-		.await
-		.unwrap()
+		sqlx::query_scalar::<_, Uuid>(&objects_query)
+			.fetch_all(runtime.store.pool.fixture_driver())
+			.await
+			.unwrap()
 	};
 	let original = objects().await;
 	assert_eq!(original.len(), 1);
@@ -762,8 +779,11 @@ async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
 	let siblings = objects().await;
 	assert_eq!(siblings.len(), 2);
 	let orphan = siblings.into_iter().find(|id| *id != original[0]).unwrap();
-	sqlx::query("DELETE FROM agent_knowledge_extractions WHERE object_id=$1")
-		.bind(orphan)
+	let delete = Query::delete()
+		.from_table(Alias::new(AgentKnowledgeExtraction::table_name()))
+		.and_where(Expr::col("object_id").eq(orphan.into_value()))
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&delete)
 		.execute(runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();

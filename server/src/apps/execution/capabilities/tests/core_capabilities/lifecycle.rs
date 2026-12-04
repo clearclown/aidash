@@ -32,7 +32,7 @@ async fn assert_question_closed(c: &CoreFixture, id: Uuid) {
 	);
 }
 
-fn blob_path(c: &CoreFixture, digest: &str) -> std::path::PathBuf {
+pub(super) fn blob_path(c: &CoreFixture, digest: &str) -> std::path::PathBuf {
 	let tenant = aidash_server::capabilities::objects::digest(b"acme");
 	c.root
 		.join("tenants")

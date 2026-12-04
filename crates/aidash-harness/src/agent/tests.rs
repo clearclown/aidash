@@ -7695,29 +7695,6 @@ async fn arguments_outside_the_schema_are_a_rejected_call(
 }
 
 #[rstest]
-fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fixture) {
-	let run = &mut fixture.run;
-	let call = ToolCall {
-		id: "1".into(),
-		name: "file_read".into(),
-		arguments: json!({"offset":-1}),
-	};
-	let error = json!({"error":"offset must be positive"});
-	for trusted in [true, false, true] {
-		let mut output = error.clone();
-		observe_tool_result(run, &call, &mut output, trusted);
-		assert!(output.get("warning").is_none());
-	}
-	let mut second = error.clone();
-	observe_tool_result(run, &call, &mut second, true);
-	assert!(second.get("warning").is_some());
-	assert_eq!(run.control, RunControl::Active);
-	observe_tool_result(run, &call, &mut error.clone(), true);
-	assert_eq!(run.control, RunControl::Paused);
-	assert!(run.error.as_deref().unwrap().contains("Repeat Pause"));
-}
-
-#[rstest]
 #[case::explicit_handoff("work_handoff", json!({"instruction":"prepare the report"}))]
 #[case::approved_goal("goal_propose", json!({"goal":"prepare the report"}))]
 #[tokio::test]
@@ -7786,4 +7763,27 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.recovery.handoff_task, None);
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+#[rstest]
+fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fixture) {
+	let run = &mut fixture.run;
+	let call = ToolCall {
+		id: "1".into(),
+		name: "file_read".into(),
+		arguments: json!({"offset":-1}),
+	};
+	let error = json!({"error":"offset must be positive"});
+	for trusted in [true, false, true] {
+		let mut output = error.clone();
+		observe_tool_result(run, &call, &mut output, trusted);
+		assert!(output.get("warning").is_none());
+	}
+	let mut second = error.clone();
+	observe_tool_result(run, &call, &mut second, true);
+	assert!(second.get("warning").is_some());
+	assert_eq!(run.control, RunControl::Active);
+	observe_tool_result(run, &call, &mut error.clone(), true);
+	assert_eq!(run.control, RunControl::Paused);
+	assert!(run.error.as_deref().unwrap().contains("Repeat Pause"));
 }

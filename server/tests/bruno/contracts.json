@@ -22380,7 +22380,7 @@
                 "$ref": "#/components/schemas/Outcome"
               },
               "reason": {
-                "$ref": "#/components/schemas/Reason"
+                "$ref": "#/components/schemas/Reason2"
               }
             },
             "required": ["component", "outcome", "reason", "detail"],
@@ -22459,7 +22459,7 @@
             "description": "A plugin name: 1-64 characters of `a-z0-9.-`, starting and ending alphanumeric, with neither\n`--` nor `..`.",
             "type": "string"
           },
-          "Reason": {
+          "Reason2": {
             "oneOf": [
               {
                 "enum": [
@@ -30108,6 +30108,11 @@
                 },
                 "type": "array"
               },
+              "task_layer_stint": {
+                "description": "The Stint whose layer reconciliation and notices were saved with this Run.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "team_tasks": {
                 "description": "The active team's Task failures also wake its Conductor.",
                 "items": {
@@ -32705,6 +32710,24 @@
                     "type": "string"
                   },
                   "kind": {
+                    "enum": ["task_layer_notice"],
+                    "type": "string"
+                  },
+                  "stint": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "stint", "instruction"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "instruction": {
+                    "type": "string"
+                  },
+                  "kind": {
                     "enum": ["goal_feedback"],
                     "type": "string"
                   }
@@ -33426,7 +33449,7 @@
                 "$ref": "#/components/schemas/Outcome"
               },
               "reason": {
-                "$ref": "#/components/schemas/Reason"
+                "$ref": "#/components/schemas/Reason2"
               }
             },
             "required": ["component", "outcome", "reason", "detail"],
@@ -34497,7 +34520,7 @@
             "additionalProperties": false,
             "type": "object"
           },
-          "Reason": {
+          "Reason2": {
             "oneOf": [
               {
                 "enum": [
@@ -34761,6 +34784,11 @@
                   "$ref": "#/components/schemas/StandingDecline"
                 },
                 "type": "array"
+              },
+              "task_layer_stint": {
+                "description": "The Stint whose layer reconciliation and notices were saved with this Run.",
+                "format": "uuid",
+                "type": ["string", "null"]
               },
               "team_tasks": {
                 "description": "The active team's Task failures also wake its Conductor.",
@@ -49310,6 +49338,11 @@
                 },
                 "type": "array"
               },
+              "task_layer_stint": {
+                "description": "The Stint whose layer reconciliation and notices were saved with this Run.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "team_tasks": {
                 "description": "The active team's Task failures also wake its Conductor.",
                 "items": {
@@ -50723,6 +50756,10 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "shared_pod": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -50732,7 +50769,8 @@
               "external_services",
               "cpu_millis",
               "memory_bytes",
-              "docker_enabled"
+              "docker_enabled",
+              "shared_pod"
             ],
             "type": "object"
           },
@@ -50954,6 +50992,19 @@
               {
                 "properties": {
                   "kind": {
+                    "enum": ["shared_pod_unavailable"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "$ref": "#/components/schemas/SharedPodRefusal"
+                  }
+                },
+                "required": ["kind", "reason"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
                     "enum": ["docker_not_allowed"],
                     "type": "string"
                   }
@@ -50972,6 +51023,15 @@
                 "type": "object"
               }
             ]
+          },
+          "SharedPodRefusal": {
+            "description": "Deployment policy and isolation qualification are independent requirements.",
+            "enum": [
+              "deployment_disabled",
+              "isolation_unverified",
+              "docker_mode"
+            ],
+            "type": "string"
           }
         },
         "schema": {
@@ -51088,6 +51148,10 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "shared_pod": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -51097,7 +51161,8 @@
               "external_services",
               "cpu_millis",
               "memory_bytes",
-              "docker_enabled"
+              "docker_enabled",
+              "shared_pod"
             ],
             "type": "object"
           },
@@ -51266,6 +51331,9 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "shared_pod_refusal": {
+                "$ref": "#/components/schemas/SharedPodRefusal"
               }
             },
             "required": [
@@ -51275,6 +51343,7 @@
               "daily_sent_bytes",
               "daily_received_bytes",
               "docker_allowed",
+              "shared_pod_refusal",
               "all_hosts_allowed"
             ],
             "type": "object"
@@ -51290,6 +51359,15 @@
             },
             "required": ["ceilings", "tenant_hosts"],
             "type": "object"
+          },
+          "SharedPodRefusal": {
+            "description": "Deployment policy and isolation qualification are independent requirements.",
+            "enum": [
+              "deployment_disabled",
+              "isolation_unverified",
+              "docker_mode"
+            ],
+            "type": "string"
           }
         },
         "schema": {
@@ -51406,6 +51484,10 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "shared_pod": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -51415,7 +51497,8 @@
               "external_services",
               "cpu_millis",
               "memory_bytes",
-              "docker_enabled"
+              "docker_enabled",
+              "shared_pod"
             ],
             "type": "object"
           },
@@ -51664,6 +51747,19 @@
               {
                 "properties": {
                   "kind": {
+                    "enum": ["shared_pod_unavailable"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "$ref": "#/components/schemas/SharedPodRefusal"
+                  }
+                },
+                "required": ["kind", "reason"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
                     "enum": ["docker_not_allowed"],
                     "type": "string"
                   }
@@ -51682,6 +51778,15 @@
                 "type": "object"
               }
             ]
+          },
+          "SharedPodRefusal": {
+            "description": "Deployment policy and isolation qualification are independent requirements.",
+            "enum": [
+              "deployment_disabled",
+              "isolation_unverified",
+              "docker_mode"
+            ],
+            "type": "string"
           }
         },
         "schema": {
@@ -53971,6 +54076,11 @@
                   "$ref": "#/components/schemas/StandingDecline"
                 },
                 "type": "array"
+              },
+              "task_layer_stint": {
+                "description": "The Stint whose layer reconciliation and notices were saved with this Run.",
+                "format": "uuid",
+                "type": ["string", "null"]
               },
               "team_tasks": {
                 "description": "The active team's Task failures also wake its Conductor.",
@@ -64770,6 +64880,21 @@
     "responses": {
       "200": {
         "definitions": {
+          "ConflictKind": {
+            "enum": [
+              "both_modified",
+              "modify_delete",
+              "add_add",
+              "binary",
+              "lockfile",
+              "format_parse_failure",
+              "csv_header_changed",
+              "csv_cell_changed",
+              "notebook_missing_cell_ids",
+              "notebook_outputs_changed"
+            ],
+            "type": "string"
+          },
           "DriveMutationResult": {
             "anyOf": [
               {
@@ -64816,6 +64941,12 @@
               },
               {
                 "properties": {
+                  "evidence": {
+                    "items": {
+                      "$ref": "#/components/schemas/Evidence2"
+                    },
+                    "type": "array"
+                  },
                   "paths": {
                     "items": {
                       "type": "string"
@@ -64851,6 +64982,71 @@
             },
             "required": ["drive_id", "version", "paths"],
             "type": "object"
+          },
+          "Evidence2": {
+            "properties": {
+              "current_digest": {
+                "type": ["string", "null"]
+              },
+              "current_version": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "drive_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "expected_digest": {
+                "type": ["string", "null"]
+              },
+              "expected_version": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/Reason"
+              },
+              "mergeable": {
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              },
+              "proposed_digest": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "drive_id",
+              "path",
+              "kind",
+              "expected_version",
+              "current_version",
+              "expected_digest",
+              "current_digest",
+              "proposed_digest",
+              "mergeable"
+            ],
+            "type": "object"
+          },
+          "Reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "read_changed",
+                  "prefix_membership_changed",
+                  "write_base_changed",
+                  "csv_key_changed",
+                  "ancestor_disconnected",
+                  "content_unavailable",
+                  "goal_evidence_required"
+                ],
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/ConflictKind"
+              }
+            ]
           }
         },
         "schema": {
@@ -65189,6 +65385,21 @@
     "responses": {
       "200": {
         "definitions": {
+          "ConflictKind": {
+            "enum": [
+              "both_modified",
+              "modify_delete",
+              "add_add",
+              "binary",
+              "lockfile",
+              "format_parse_failure",
+              "csv_header_changed",
+              "csv_cell_changed",
+              "notebook_missing_cell_ids",
+              "notebook_outputs_changed"
+            ],
+            "type": "string"
+          },
           "DrivePublication": {
             "oneOf": [
               {
@@ -65206,6 +65417,12 @@
               },
               {
                 "properties": {
+                  "evidence": {
+                    "items": {
+                      "$ref": "#/components/schemas/Evidence2"
+                    },
+                    "type": "array"
+                  },
                   "paths": {
                     "items": {
                       "type": "string"
@@ -65241,6 +65458,71 @@
             },
             "required": ["drive_id", "version", "paths"],
             "type": "object"
+          },
+          "Evidence2": {
+            "properties": {
+              "current_digest": {
+                "type": ["string", "null"]
+              },
+              "current_version": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "drive_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "expected_digest": {
+                "type": ["string", "null"]
+              },
+              "expected_version": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/Reason"
+              },
+              "mergeable": {
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              },
+              "proposed_digest": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "drive_id",
+              "path",
+              "kind",
+              "expected_version",
+              "current_version",
+              "expected_digest",
+              "current_digest",
+              "proposed_digest",
+              "mergeable"
+            ],
+            "type": "object"
+          },
+          "Reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "read_changed",
+                  "prefix_membership_changed",
+                  "write_base_changed",
+                  "csv_key_changed",
+                  "ancestor_disconnected",
+                  "content_unavailable",
+                  "goal_evidence_required"
+                ],
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/ConflictKind"
+              }
+            ]
           }
         },
         "schema": {
@@ -65850,366 +66132,6 @@
     },
     "source": "server/src/apps/registry/views/personal_agents.rs",
     "uuid_parameters": []
-  },
-  {
-    "json": false,
-    "method": "GET",
-    "name": "deployment-outages",
-    "path": "/api/deployment/outages",
-    "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "OutageRow": {
-            "description": "A Deployment Administrator's view of one open dependency outage.",
-            "properties": {
-              "asked": {
-                "description": "Who the representative asked for help, when it did.",
-                "type": ["string", "null"]
-              },
-              "id": {
-                "type": "string"
-              },
-              "kind": {
-                "type": "string"
-              },
-              "next_try": {
-                "format": "date-time",
-                "type": "string"
-              },
-              "reason": {
-                "type": "string"
-              },
-              "representative": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "since": {
-                "format": "date-time",
-                "type": "string"
-              },
-              "tenant": {
-                "type": "string"
-              },
-              "waiting": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "id",
-              "tenant",
-              "kind",
-              "reason",
-              "since",
-              "next_try",
-              "representative",
-              "waiting"
-            ],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "items": {
-            "$ref": "#/components/schemas/OutageRow"
-          },
-          "type": "array"
-        }
-      }
-    },
-    "source": "server/src/apps/execution/capabilities/views/capacity.rs",
-    "uuid_parameters": []
-  },
-  {
-    "json": false,
-    "method": "GET",
-    "name": "deployment-allocations",
-    "path": "/api/deployment/allocations",
-    "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "AllocationHealth": {
-            "properties": {
-              "asked": {
-                "type": ["string", "null"]
-              },
-              "cause": {
-                "type": ["string", "null"]
-              },
-              "commands": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "detail": {
-                "type": ["string", "null"]
-              },
-              "memory_bytes": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "memory_limit": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "pod_uid": {
-                "type": ["string", "null"]
-              },
-              "process_limit": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "scratch_space_id": {
-                "type": "string"
-              },
-              "threads": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              }
-            },
-            "required": [
-              "scratch_space_id",
-              "pod_uid",
-              "cause",
-              "asked",
-              "detail",
-              "memory_bytes",
-              "memory_limit",
-              "threads",
-              "process_limit",
-              "commands"
-            ],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "items": {
-            "$ref": "#/components/schemas/AllocationHealth"
-          },
-          "type": "array"
-        }
-      }
-    },
-    "source": "server/src/apps/execution/capabilities/views/capacity.rs",
-    "uuid_parameters": []
-  },
-  {
-    "json": false,
-    "method": "GET",
-    "name": "scratch-system-changes",
-    "path": "/api/scratch-spaces/{id}/system-changes",
-    "query_parameters": ["generation", "limit", "offset", "run"],
-    "responses": {
-      "200": {
-        "definitions": {
-          "SystemChangeRow": {
-            "description": "One parsed System Change record, in log order.",
-            "properties": {
-              "added": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "ambiguous": {
-                "type": "boolean"
-              },
-              "gap": {
-                "type": "boolean"
-              },
-              "modified": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "operations": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "removed": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "runs": {
-                "items": {
-                  "$ref": "#/components/schemas/SystemChangeRun"
-                },
-                "type": "array"
-              },
-              "time": {
-                "format": "double",
-                "type": "number"
-              }
-            },
-            "required": [
-              "time",
-              "runs",
-              "operations",
-              "ambiguous",
-              "gap",
-              "added",
-              "modified",
-              "removed"
-            ],
-            "type": "object"
-          },
-          "SystemChangeRun": {
-            "description": "One Run named in a System Change record.",
-            "properties": {
-              "id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "name": {
-                "description": "The Task title, or the Agent and version when the Task has no title.",
-                "type": ["string", "null"]
-              }
-            },
-            "required": ["id", "name"],
-            "type": "object"
-          },
-          "SystemChangesPage": {
-            "description": "A stable page of System Change records. `next_offset` is a byte cursor into\nthe append-only log, so appended records never shift an earlier page.",
-            "properties": {
-              "eof": {
-                "type": "boolean"
-              },
-              "next_offset": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "rows": {
-                "items": {
-                  "$ref": "#/components/schemas/SystemChangeRow"
-                },
-                "type": "array"
-              }
-            },
-            "required": ["rows", "next_offset", "eof"],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/SystemChangesPage"
-        }
-      }
-    },
-    "source": "server/src/apps/workspaces/views/scratch.rs",
-    "uuid_parameters": ["id"]
-  },
-  {
-    "json": false,
-    "method": "GET",
-    "name": "scratch-allocation",
-    "path": "/api/scratch-spaces/{id}/allocation",
-    "query_parameters": ["generation"],
-    "responses": {
-      "200": {
-        "definitions": {
-          "AllocationHealth": {
-            "properties": {
-              "asked": {
-                "type": ["string", "null"]
-              },
-              "cause": {
-                "type": ["string", "null"]
-              },
-              "commands": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "detail": {
-                "type": ["string", "null"]
-              },
-              "memory_bytes": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "memory_limit": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "pod_uid": {
-                "type": ["string", "null"]
-              },
-              "process_limit": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "scratch_space_id": {
-                "type": "string"
-              },
-              "threads": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              }
-            },
-            "required": [
-              "scratch_space_id",
-              "pod_uid",
-              "cause",
-              "asked",
-              "detail",
-              "memory_bytes",
-              "memory_limit",
-              "threads",
-              "process_limit",
-              "commands"
-            ],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/AllocationHealth"
-        }
-      }
-    },
-    "source": "server/src/apps/workspaces/views/scratch.rs",
-    "uuid_parameters": ["id"]
-  },
-  {
-    "json": true,
-    "method": "POST",
-    "name": "scratch-system-reset",
-    "path": "/api/scratch-spaces/{id}/system-reset",
-    "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "SentResponse": {
-            "properties": {
-              "sent": {
-                "type": "boolean"
-              }
-            },
-            "required": ["sent"],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/SentResponse"
-        }
-      }
-    },
-    "source": "server/src/apps/workspaces/views/scratch.rs",
-    "uuid_parameters": ["id"]
   },
   {
     "json": false,
@@ -69269,6 +69191,466 @@
       }
     },
     "source": "server/src/apps/workspaces/views/management.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "deployment-allocations",
+    "path": "/api/deployment/allocations",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AllocationHealth": {
+            "properties": {
+              "asked": {
+                "type": ["string", "null"]
+              },
+              "cause": {
+                "type": ["string", "null"]
+              },
+              "commands": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "detail": {
+                "type": ["string", "null"]
+              },
+              "memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "memory_limit": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "pod_uid": {
+                "type": ["string", "null"]
+              },
+              "process_limit": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "scratch_space_id": {
+                "type": "string"
+              },
+              "threads": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              }
+            },
+            "required": [
+              "scratch_space_id",
+              "pod_uid",
+              "cause",
+              "asked",
+              "detail",
+              "memory_bytes",
+              "memory_limit",
+              "threads",
+              "process_limit",
+              "commands"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/AllocationHealth"
+          },
+          "type": "array"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/capabilities/views/capacity.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "deployment-outages",
+    "path": "/api/deployment/outages",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "OutageRow": {
+            "description": "A Deployment Administrator's view of one open dependency outage.",
+            "properties": {
+              "asked": {
+                "description": "Who the representative asked for help, when it did.",
+                "type": ["string", "null"]
+              },
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "next_try": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "representative": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "since": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              },
+              "waiting": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "tenant",
+              "kind",
+              "reason",
+              "since",
+              "next_try",
+              "representative",
+              "waiting"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/OutageRow"
+          },
+          "type": "array"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/capabilities/views/capacity.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "scratch-allocation",
+    "path": "/api/scratch-spaces/{id}/allocation",
+    "query_parameters": ["generation"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AllocationHealth": {
+            "properties": {
+              "asked": {
+                "type": ["string", "null"]
+              },
+              "cause": {
+                "type": ["string", "null"]
+              },
+              "commands": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "detail": {
+                "type": ["string", "null"]
+              },
+              "memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "memory_limit": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "pod_uid": {
+                "type": ["string", "null"]
+              },
+              "process_limit": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "scratch_space_id": {
+                "type": "string"
+              },
+              "threads": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              }
+            },
+            "required": [
+              "scratch_space_id",
+              "pod_uid",
+              "cause",
+              "asked",
+              "detail",
+              "memory_bytes",
+              "memory_limit",
+              "threads",
+              "process_limit",
+              "commands"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/AllocationHealth"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "scratch-layers",
+    "path": "/api/scratch-spaces/{id}/layers",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "LayerUsage": {
+            "properties": {
+              "may_clear": {
+                "type": "boolean"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "used_bytes": {
+                "description": "Allocated PVC bytes, absent if the measurement could not be obtained.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              }
+            },
+            "required": ["task_id", "used_bytes", "may_clear"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/LayerUsage"
+          },
+          "type": "array"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "DELETE",
+    "name": "scratch-layer-clear",
+    "path": "/api/scratch-spaces/{id}/layers/{task}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SentResponse": {
+            "properties": {
+              "sent": {
+                "type": "boolean"
+              }
+            },
+            "required": ["sent"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/SentResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id", "task"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "scratch-layer-system-changes",
+    "path": "/api/scratch-spaces/{id}/layers/{task}/system-changes",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SystemChange": {
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "removed": {
+                "type": "boolean"
+              }
+            },
+            "required": ["path", "removed"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/SystemChange"
+          },
+          "type": "array"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id", "task"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "scratch-system-changes",
+    "path": "/api/scratch-spaces/{id}/system-changes",
+    "query_parameters": ["generation", "limit", "offset", "run"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SystemChangeRow": {
+            "description": "One parsed System Change record, in log order.",
+            "properties": {
+              "added": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "ambiguous": {
+                "type": "boolean"
+              },
+              "gap": {
+                "type": "boolean"
+              },
+              "modified": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "operations": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "removed": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "runs": {
+                "items": {
+                  "$ref": "#/components/schemas/SystemChangeRun"
+                },
+                "type": "array"
+              },
+              "time": {
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "time",
+              "runs",
+              "operations",
+              "ambiguous",
+              "gap",
+              "added",
+              "modified",
+              "removed"
+            ],
+            "type": "object"
+          },
+          "SystemChangeRun": {
+            "description": "One Run named in a System Change record.",
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "name": {
+                "description": "The Task title, or the Agent and version when the Task has no title.",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["id", "name"],
+            "type": "object"
+          },
+          "SystemChangesPage": {
+            "description": "A stable page of System Change records. `next_offset` is a byte cursor into\nthe append-only log, so appended records never shift an earlier page.",
+            "properties": {
+              "eof": {
+                "type": "boolean"
+              },
+              "next_offset": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "rows": {
+                "items": {
+                  "$ref": "#/components/schemas/SystemChangeRow"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["rows", "next_offset", "eof"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/SystemChangesPage"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "scratch-system-reset",
+    "path": "/api/scratch-spaces/{id}/system-reset",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SentResponse": {
+            "properties": {
+              "sent": {
+                "type": "boolean"
+              }
+            },
+            "required": ["sent"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/SentResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
     "uuid_parameters": ["id"]
   }
 ]

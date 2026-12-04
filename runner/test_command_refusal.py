@@ -1,3 +1,4 @@
+from task_pod_fixtures import runner_for_controller, task_body, task_route
 import io
 import json
 from types import SimpleNamespace
@@ -37,10 +38,10 @@ def test_refusal_reports_an_existing_accepted_operation_without_mutation(tmp_pat
 def test_refusal_http_route_persists_an_unsent_command(tmp_path):
     controller = ExecutionPodController(SimpleNamespace(root=tmp_path), {}, admitted=False)
     handler = object.__new__(Handler)
-    body = json.dumps({'operation_id': OPERATION, 'scratch_space_id': 's', 'run_id': 'r'}).encode()
-    handler.server = SimpleNamespace(runner=SimpleNamespace(token='x' * 32, execution_pods=controller))
+    body = json.dumps(task_body({'operation_id': OPERATION, 'scratch_space_id': 's', 'run_id': 'r'})).encode()
+    handler.server = SimpleNamespace(runner=runner_for_controller(controller))
     handler.command = 'POST'
-    handler.path = '/v2/commands/refuse'
+    handler.path = task_route('commands/refuse')
     handler.headers = {'Authorization': 'Bearer ' + 'x' * 32, 'Content-Length': str(len(body))}
     handler.rfile = io.BytesIO(body)
     assert handler.handle_request() == {'refused': True}

@@ -1115,6 +1115,75 @@ async fn dispose(f: aidash_server::federation::Federation, url: &str, schema: &s
 
 #[rstest::rstest]
 #[tokio::test]
+async fn semantic_search_accounts_for_provenance_before_calling_the_provider(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+	let provider = MockServiceWorker::new();
+	provider.handle(
+		rest::post("/v1/embeddings").respond(MockResponse::json(json!({
+			"model":"fixture","data":[{"index":0,"embedding":[1.0,0.0,0.0]}],
+			"usage":{"prompt_tokens":1,"total_tokens":1}
+		}))),
+	);
+	provider.start().await;
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let endpoint = provider.url();
+	let (_, token, task) = common::bootstrap(&f, &app, &endpoint).await;
+	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	configure(&f, &token, thread, &spec(&endpoint), 0).await;
+	let text = "Index this passage. ".repeat(60);
+	let entry = put(&app, &token, thread, "passage", &text, 0).await;
+	semantic::worker::sweep(&f.store).await.unwrap();
+	let path = format!("/api/threads/{thread}/semantic/search");
+	let queries = || {
+		provider
+			.calls_to("/v1/embeddings")
+			.all()
+			.into_iter()
+			.filter(|call| call.body_json::<Value>().unwrap()["input"] == "vehicle")
+			.count()
+	};
+	let (status, refused) = common::post(
+		&app,
+		&token,
+		&path,
+		json!({"query":"vehicle","limit":1,"max_tokens":1}),
+	)
+	.await;
+	assert_eq!(status, 400, "{refused}");
+	assert!(
+		refused.to_string().contains("cannot hold provenance"),
+		"{refused}"
+	);
+	assert_eq!(queries(), 0);
+
+	let (status, full) = search(&app, &token, thread).await;
+	assert_eq!(status, 200, "{full}");
+	assert_eq!(full["matches"][0]["entry_id"], entry["id"]);
+	assert_eq!(full["matches"][0]["text"], text);
+	let budget = full["estimated_tokens"].as_u64().unwrap() - 32;
+	let (status, limited) = common::post(
+		&app,
+		&token,
+		&path,
+		json!({"query":"vehicle","limit":1,"max_tokens":budget}),
+	)
+	.await;
+	assert_eq!(status, 200, "{limited}");
+	assert_eq!(limited["truncated"], true);
+	assert_eq!(limited["matches"], json!([]));
+	assert!(limited["estimated_tokens"].as_u64().unwrap() <= budget);
+	assert_eq!(queries(), 2);
+	dispose(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready(
 	#[future(awt)]
 	#[from(common::native_application)]

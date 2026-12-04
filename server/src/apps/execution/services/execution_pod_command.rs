@@ -1,4 +1,4 @@
-//! Operator diagnostic for starting a Scratch Space's Execution Pod.
+//! Operator diagnostic for starting an assigned Task's Execution Pod.
 use crate::apps::{
 	execution::repositories::scope_egress::ScratchAuthority, workspaces::repositories::scratch,
 };
@@ -30,7 +30,18 @@ impl CapabilityCommand for Command {
 			.arg_required_else_help(true)
 			.subcommand(
 				clap::Command::new("ensure")
-					.about("Ensure the Scratch Space's Execution Pod is ready")
+					.arg(
+						clap::Arg::new("task")
+							.long("task")
+							.required(true)
+							.value_parser(clap::value_parser!(Uuid)),
+					)
+					.arg(
+						clap::Arg::new("layer-bytes")
+							.long("layer-bytes")
+							.value_parser(clap::value_parser!(u64)),
+					)
+					.about("Ensure an assigned Task Pod is ready")
 					.arg(
 						clap::Arg::new("space")
 							.long("space")
@@ -61,7 +72,14 @@ impl CapabilityCommand for Command {
 				crate::database::runtime::connect_command(&config.database_url, 4).await?;
 			let pool = connection.into_postgres().ok_or(Error::Forbidden)?;
 			let store = Store::from_pool(pool, config.deployment.clone()).await?;
-			let result = run(&store, &config.scratch_policy, space).await;
+			let result = run(
+				&store,
+				&config.scratch_policy,
+				space,
+				*args.get_one::<Uuid>("task").ok_or(Error::Forbidden)?,
+				args.get_one::<u64>("layer-bytes").copied(),
+			)
+			.await;
 			store.pool.close().await;
 			store.control_pool.close().await;
 			store.restoration_pool.close().await;
@@ -73,7 +91,33 @@ impl CapabilityCommand for Command {
 	}
 }
 
-async fn run(store: &Store, policy: &ScratchOperatorPolicy, id: Uuid) -> Result<&'static str> {
+async fn run(
+	store: &Store,
+	policy: &ScratchOperatorPolicy,
+	id: Uuid,
+	task: Uuid,
+	bytes: Option<u64>,
+) -> Result<&'static str> {
+	let mut waiting = false;
+	loop {
+		if let Some(result) = try_place(store, policy, id, task, bytes).await? {
+			return Ok(result);
+		}
+		if !waiting {
+			eprintln!("Waiting for Task Pod capacity");
+			waiting = true;
+		}
+		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+	}
+}
+
+async fn try_place(
+	store: &Store,
+	policy: &ScratchOperatorPolicy,
+	id: Uuid,
+	task: Uuid,
+	bytes: Option<u64>,
+) -> Result<Option<&'static str>> {
 	let tenant = scratch::tenant_by_id(&store.pool, id).await?;
 	let mut tx = store.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
 	let space = scratch::read(&mut *tx, &tenant, id)
@@ -89,7 +133,6 @@ async fn run(store: &Store, policy: &ScratchOperatorPolicy, id: Uuid) -> Result<
 			scratch_space: id,
 		})
 		.await?;
-	let runner = crate::bootstrap::operation_runner(store)?;
 	let image = &store
 		.capabilities
 		.0
@@ -97,8 +140,39 @@ async fn run(store: &Store, policy: &ScratchOperatorPolicy, id: Uuid) -> Result<
 		.as_ref()
 		.ok_or_else(|| Error::Invalid("Runner unavailable".into()))?
 		.image;
-	let settings = pod_settings(&space, &tenant, policy, image)?;
-	ensure_output(&runner, &settings).await
+	use crate::apps::execution::models::task_pods::TaskLayer;
+	use crate::apps::execution::repositories::task_pods;
+	use reinhardt::db::orm::Model;
+	let mut settings = pod_settings(&space, &tenant, policy, image)?;
+	let mut tx = store
+		.control_pool
+		.begin(&TenancyScope::tenant(&tenant)?)
+		.await?;
+	let layers = TaskLayer::objects()
+		.filter(TaskLayer::field_scratch_space_id().eq(id))
+		.filter(TaskLayer::field_task_id().eq(task))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
+	if layers.is_empty() {
+		return Err(Error::NotFound("Task Layer in Scratch Space".into()));
+	}
+	if let Some(bytes) = bytes {
+		task_pods::expand(&mut *tx, &tenant, id, task, bytes, settings.capacity_bytes).await?;
+	}
+	let Some(binding) = task_pods::place(store, &mut tx, &tenant, id, task, &settings).await?
+	else {
+		// Commit any pool retirement or successful PVC expansion before waiting.
+		tx.commit().await?;
+		return Ok(None);
+	};
+	let size = aidash_domain::scratch::execution_pod::PodCapacity::default();
+	settings.cpu = size.cpu_millis / 1000;
+	settings.memory_bytes = size.memory_bytes;
+	settings.capacity_bytes = task_pods::layer_bytes(&mut *tx, binding.layer_id).await?;
+	tx.commit().await?;
+	let runner = task_pods::bound_runner(store, &tenant, binding).await?;
+	ensure_output(&runner, &settings).await.map(Some)
 }
 
 pub(crate) fn pod_settings(
@@ -115,6 +189,9 @@ pub(crate) fn pod_settings(
 	}
 	let (ceilings, hosts) = scratch::effective_policy(policy, tenant);
 	let settings = space.settings.effective_for(&ceilings, &hosts);
+	if let Some(reason) = settings.shared_pod_refusal(&ceilings) {
+		return Err(Error::Conflict(reason.to_string()));
+	}
 	if settings.docker_enabled && !ceilings.docker_allowed {
 		return Err(Error::Forbidden);
 	}
@@ -128,11 +205,6 @@ pub(crate) fn pod_settings(
 	}
 	// The Runner protocol accepts whole cores only. Never exceed the Space's limit.
 	let cpu = settings.cpu_millis / 1000;
-	if cpu == 0 {
-		return Err(Error::Invalid(
-			"Execution Pod requires at least 1000 millicores".into(),
-		));
-	}
 	let mut fallback_images = policy
 		.tenant_images
 		.get(tenant)
@@ -191,14 +263,11 @@ mod tests {
 	use super::*;
 	use aidash_application::ports::Credentials;
 	use aidash_integrations::runner::RunnerHttp;
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 	use serde_json::{Value, json};
 	use std::sync::{
 		Arc,
 		atomic::{AtomicUsize, Ordering},
-	};
-	use wiremock::{
-		Mock, MockServer, Request, ResponseTemplate,
-		matchers::{method, path},
 	};
 
 	struct Keys;
@@ -214,7 +283,14 @@ mod tests {
 		let id = Uuid::new_v4();
 		let parsed = Command
 			.cli()
-			.try_get_matches_from(["execution-pod", "ensure", "--space", &id.to_string()])
+			.try_get_matches_from([
+				"execution-pod",
+				"ensure",
+				"--space",
+				&id.to_string(),
+				"--task",
+				&Uuid::new_v4().to_string(),
+			])
 			.unwrap();
 		let id = *parsed
 			.subcommand_matches("ensure")
@@ -245,8 +321,19 @@ mod tests {
 		assert_eq!(settings.cpu, 2);
 		assert_eq!(settings.memory_bytes, 99);
 		assert_eq!(settings.image, "default-image");
+		space.settings.shared_pod = true;
+		assert!(matches!(
+			pod_settings(&space, "acme", &policy, "default-image"),
+			Err(Error::Conflict(_))
+		));
+		space.settings.shared_pod = false;
 		space.settings.cpu_millis = 999;
-		assert!(pod_settings(&space, "acme", &policy, "default-image",).is_err());
+		assert_eq!(
+			pod_settings(&space, "acme", &policy, "default-image")
+				.unwrap()
+				.cpu,
+			0
+		);
 	}
 
 	#[tokio::test]
@@ -258,6 +345,8 @@ mod tests {
 				"ensure",
 				"--space",
 				"00000000-0000-0000-0000-000000000000",
+				"--task",
+				"00000000-0000-0000-0000-000000000001",
 			])
 			.unwrap();
 		let id = parsed
@@ -267,28 +356,33 @@ mod tests {
 			.unwrap();
 		let calls = Arc::new(AtomicUsize::new(0));
 		let counter = calls.clone();
-		let server = MockServer::start().await;
-		Mock::given(method("POST"))
-			.and(path("/v2/pods/ensure"))
-			.respond_with(move |request: &Request| {
-				let body: Value = request.body_json().unwrap();
-				assert!(body.get("egress_credential").is_none());
-				match counter.fetch_add(1, Ordering::SeqCst) {
-					0 => ResponseTemplate::new(200).set_body_json(
-						json!({"protocol":"aidash-runner/2", "pod":"secret-canary", "claim":"secret-canary"}),
-					),
-					1 => ResponseTemplate::new(400).set_body_json(
-						json!({"code":"invalid_request", "message":"secret-canary"}),
-					),
-					_ => ResponseTemplate::new(400)
-						.set_body_json(json!({"code":"secret-canary", "message":"secret-canary"})),
-				}
-			})
-			.expect(3)
-			.mount(&server)
-			.await;
+		let server = MockServiceWorker::new();
+		server.handle(
+			rest::post("/v2/pods/ensure")
+				.expect(3)
+				.respond_with(move |request| {
+					let body: Value = request.body_json().unwrap();
+					assert!(body.get("egress_credential").is_none());
+					match counter.fetch_add(1, Ordering::SeqCst) {
+						0 => MockResponse::json(
+							json!({"protocol":"aidash-runner/2", "pod":"secret-canary", "claim":"secret-canary"}),
+						),
+						1 => MockResponse::json(
+							json!({"code":"invalid_request", "message":"secret-canary"}),
+						)
+						.with_status(400),
+						_ => MockResponse::json(
+							json!({"code":"secret-canary", "message":"secret-canary"}),
+						)
+						.with_status(400),
+					}
+				}),
+		);
+		server.start().await;
 		let runner = RunnerHttp {
-			endpoint: server.uri(),
+			directory: None,
+			placement: None,
+			endpoint: server.url(),
 			credential_env: "test".into(),
 			credentials: Arc::new(Keys),
 		};

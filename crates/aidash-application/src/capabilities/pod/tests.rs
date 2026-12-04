@@ -294,9 +294,6 @@ impl ExecutionPodRuntime for Runtime {
 	async fn viewer_heartbeat(&self, _: &str, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn reset(&self, _: &ExecutionPodSettings) -> PodResult<PodReceipt> {
-		unimplemented!()
-	}
 	async fn stop(&self, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
@@ -578,6 +575,28 @@ async fn a_prepared_command_starts_the_pod_and_carries_the_run_credential() {
 }
 
 #[tokio::test]
+async fn node_cache_full_keeps_the_command_prepared_until_capacity_returns() {
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::NodeCacheFull,
+		message: "node cache full".into(),
+	});
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	{
+		let waiting = repository.operation.lock().unwrap();
+		assert_eq!(waiting.state, "prepared");
+		assert_eq!(waiting.result["waiting_reason"], "node cache full");
+	}
+	assert!(runtime.requests.lock().unwrap().is_empty());
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state, "running");
+	assert!(active.result.get("waiting_reason").is_none());
+	assert_eq!(runtime.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_lost_submit_reply_is_resent_unchanged() {
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));
 	runtime.reply(Err(ExecutionPodError::Transport(Error::External(
@@ -596,20 +615,62 @@ async fn a_lost_submit_reply_is_resent_unchanged() {
 #[tokio::test]
 async fn a_full_queue_keeps_the_operation_available_for_retry() {
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));
-	runtime.reply(Err(ExecutionPodError::Remote {
-		code: ExecutionPodErrorCode::QueueFull,
-		message: "too many commands".into(),
-	}));
-	assert!(matches!(
-		drive(&repository, Uuid::from_u128(7)).await,
-		Err(Error::Port(_))
-	));
+	let queue_full = || {
+		Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::QueueFull,
+			message: "too many commands".into(),
+		})
+	};
+	runtime.reply(queue_full());
+	let Err(Error::Port(wait)) = drive(&repository, Uuid::from_u128(7)).await else {
+		panic!("queue full should wait");
+	};
+	let first_wait = wait
+		.downcast_ref::<crate::recovery::DependencyWait>()
+		.unwrap();
 	let saved = repository.operation.lock().unwrap().clone();
 	assert_eq!(saved.state, "submitted");
 	assert_eq!(saved.result["dispatch_pending"], true);
+	assert_eq!(
+		saved.result["admission_wait_since"],
+		json!(first_wait.started_at.timestamp_millis() as f64 / 1000.0)
+	);
+
+	// Exercise a retry of a wait created much earlier, without relying on wall-clock timing.
+	repository.operation.lock().unwrap().result["admission_wait_since"] = json!(1_700_000_000.0);
+	runtime.reply(queue_full());
+	let Err(Error::Port(wait)) = drive(&repository, saved.id).await else {
+		panic!("a second refusal should still wait");
+	};
+	let retry = wait
+		.downcast_ref::<crate::recovery::DependencyWait>()
+		.unwrap();
+	assert_eq!(retry.started_at.timestamp(), 1_700_000_000);
 	runtime.reply(Ok(reply("running")));
 	drive(&repository, saved.id).await.unwrap();
 	assert_eq!(repository.operation.lock().unwrap().state, "running");
+}
+
+#[tokio::test]
+async fn a_missing_pod_is_ensured_again_before_resubmitting_the_same_command() {
+	let id = Uuid::from_u128(7);
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	runtime.reply(Err(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::PodUnavailable,
+		message: "Pod not ready".into(),
+	}));
+	assert!(matches!(drive(&repository, id).await, Err(Error::Port(_))));
+	assert_eq!(
+		repository.operation.lock().unwrap().result["pod_admission_pending"],
+		true
+	);
+
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, id).await.unwrap();
+	assert_eq!(runtime.calls(), ["ensure", "execute", "ensure", "execute"]);
+	let requests = runtime.requests.lock().unwrap();
+	assert_eq!(requests[0], requests[1]);
+	assert!(repository.operation.lock().unwrap().result["pod_admission_pending"].is_null());
 }
 
 #[tokio::test]

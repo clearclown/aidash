@@ -822,6 +822,19 @@ def migrate_legacy():
                     MIGRATION_WARNED.add(path)
 
 
+def cache_sweeper():
+    # Filesystem accounting runs independently of the writer watchdog.
+    while True:
+        try:
+            result = subprocess.run([sys.executable, '-I', str(Path(__file__).with_name('node_cache.py')), 'sweep'],
+                                    timeout=300, check=False)
+            if result.returncode not in (0, 75):
+                print('Node cache sweep failed', file=sys.stderr, flush=True)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            print('Node cache sweep: ' + str(error), file=sys.stderr, flush=True)
+        time.sleep(30)
+
+
 def watch():
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (ROOT / 'watch.lock').open('a') as lock:
@@ -829,6 +842,8 @@ def watch():
         # Slow native teardown cannot postpone physical writer deadline scans.
         # The existing watchdog owns this worker and its durable retry queue.
         threading.Thread(target=cleanup_loop, daemon=True).start()
+        if os.environ.get('AIDASH_NODE_CACHE'):
+            threading.Thread(target=cache_sweeper, daemon=True).start()
         while True:
             migrate_legacy()
             for path in ROOT.glob('*.json'):

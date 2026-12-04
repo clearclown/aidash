@@ -10,7 +10,7 @@ reinhardt-admin startapp distribution --with-pages
 ```
 
 The reference scaffolds use templates from Reinhardt revision
-`b6a006a769ca340c22a51e67fef1bb4be1dc3039`. The package remains a named member
+`b1941d9c2239319ce8cd93c1638b2fcee614fc27`. The package remains a named member
 of the Enterprise workspace and retains its service/protocol/migration identity.
 
 ```text
