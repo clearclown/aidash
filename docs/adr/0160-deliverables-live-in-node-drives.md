@@ -23,3 +23,7 @@ The Completion Message includes the Task's published Drive versions, any Scratch
 ## Consequences
 
 Node files can outlive a Thread and be found by meaning. The Drive's history stores changed paths and retains the immutable content needed by Deliverables. A Task may publish to the Node Drive without waiting for a Goal verdict. A reader must still have access to the Drive and folder when opening a historical result.
+
+## Amendment (2026-12-02, #1241)
+
+[ADR 0182](0182-drive-publication-checks-what-was-read-and-merges-by-file-kind.md): publications that carry read dependencies are also checked for what they read, and conflicting paths are merged by file kind where possible.

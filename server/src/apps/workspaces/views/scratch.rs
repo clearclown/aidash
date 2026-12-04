@@ -166,3 +166,40 @@ pub async fn remove(
 ) -> ViewResult<Response> {
 	crate::http::json(execute(&runtime, actor, Operation::Delete(id)).await)
 }
+
+#[get(
+	"/api/scratch-spaces/{id}/layers",
+	name = "scratch-layers",
+	auth = "protected"
+)]
+pub async fn layers(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+) -> ViewResult<Response> {
+	crate::http::json(execute(&runtime, actor, Operation::Layers(id)).await)
+}
+#[get(
+	"/api/scratch-spaces/{id}/layers/{task}/system-changes",
+	name = "scratch-layer-system-changes",
+	auth = "protected"
+)]
+pub async fn system_changes(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path((id, task)): Path<(Uuid, Uuid)>,
+) -> ViewResult<Response> {
+	crate::http::json(execute(&runtime, actor, Operation::SystemChanges(id, task)).await)
+}
+#[delete(
+	"/api/scratch-spaces/{id}/layers/{task}",
+	name = "scratch-layer-clear",
+	auth = "protected"
+)]
+pub async fn clear_layer(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path((id, task)): Path<(Uuid, Uuid)>,
+) -> ViewResult<Response> {
+	crate::http::json(execute(&runtime, actor, Operation::ClearLayer(id, task)).await)
+}

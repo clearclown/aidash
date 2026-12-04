@@ -102,6 +102,10 @@ pub enum IndexSelection {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Publish {
+	/// Destination CSV paths and their key columns. A successful publication
+	/// remembers the declaration for subsequent merges of the same file.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub csv_keys: BTreeMap<String, String>,
 	pub sources: FileSelector,
 	pub destination: String,
 	pub base_version: PublishBase,

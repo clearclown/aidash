@@ -1157,3 +1157,23 @@ _Avoid_: commitment (fine in prose), fingerprint
 **Claim**:
 A hash naming one Task whose completion or Run finalization a participant's changes include. A participant checks a paired obligation against its counterpart's Claims without seeing its changes.
 _Avoid_: obligation (the pairing rule itself), assertion
+
+**Execution Pod** (supersedes the earlier entry, #1233):
+The gVisor-isolated Pod in which one running Task's commands, interpreter sessions, stdio MCP servers and Live previews run, for the Scratch Space that Task works in. A Scratch Space has as many as it has running Tasks, within its capacity, and none while nothing runs. A Pod starts when its Task needs one and stops when the Task waits or ends, unless a Background process started with a time limit or a Live preview is still within its limit. It sees the Space Base read-only and writes only to its Task Layer. It can reach nothing but the Egress gateway, nothing but the Preview gateway reaches it, and no Tenant Secret ever enters it. Where the Deployment allows it, a Scratch Space may instead let several of its Tasks share one Pod, each still writing only to its own Task Layer.
+_Avoid_: the Scratch Space's Pod (a Space has many), sandbox (unqualified), runner pod, container, workstation
+
+**Task Layer** (#1240):
+Where everything one Task writes in its Scratch Space goes, including installed system packages. It starts from its parent Task's layer, or from the Space Base for a Root Task, and no other Task can change it. When the Task completes, its changes are Folded; when it fails or is cancelled, they are not. What could not be Folded stays until a participant of the Thread clears it or the Thread is deleted; nothing removes it on a timer.
+_Avoid_: sandbox, overlay, working copy, Working Area (removed), scratch directory
+
+**Space Base** (#1240):
+The content of a Scratch Space that every Task in it sees, read-only: what completed Tasks Folded there, on top of the Space's image. A Task sees the version that was current when it started, and takes in newer changes it did not touch itself at the start of each Stint.
+_Avoid_: shared directory, base image (the image alone), snapshot (fine in prose)
+
+**Shared Directory** (#1240):
+The directory of a Scratch Space (`/work/shared`) that Tasks choose to write when they mean to share something, such as a common clone or tool. What a Task writes there reaches the Space Base when the Task completes, and the last Task to complete wins; it is never shared while Tasks run.
+_Avoid_: shared workspace, `/work/shared` (fine in prose), cache (caches are shared differently)
+
+**Fold** (#1240):
+Bringing a completed Task Layer's changes into its parent Task's layer, or into the Space Base for a Task without a parent. Changes another Task made to the same file meanwhile are merged when the file's kind allows it and reported as a conflict otherwise; regenerable trees such as installed dependencies and build output are never Folded.
+_Avoid_: commit, sync, merge (one step of a Fold), publish (that is the Drive)

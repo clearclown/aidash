@@ -40,6 +40,7 @@ async fn a_command_ensures_the_pod_and_records_what_the_runner_ran(#[future] pod
 	assert_eq!(ensure[0]["scratch_space_id"], space.to_string());
 	assert_eq!(ensure[0]["image"], "stub");
 	assert_eq!(ensure[0]["tenant_id"], "acme");
+	assert_eq!(ensure[0]["placement"]["task_id"], run.task_id.to_string());
 	assert!(ensure[0]["cpu"].as_u64().unwrap() >= 1, "{}", ensure[0]);
 	// One submit, naming the operation, its Run and a Run-bound credential.
 	let submits = p.runner.bodies("/v2/commands/submit");
@@ -56,9 +57,8 @@ async fn a_command_ensures_the_pod_and_records_what_the_runner_ran(#[future] pod
 	let call = p
 		.runner
 		.worker
-		.all_calls()
-		.into_iter()
-		.find(|call| call.url == "/v2/commands/submit")
+		.calls_to(format!("/v3/tasks/{}/commands/submit", run.task_id))
+		.first()
 		.unwrap();
 	assert_eq!(
 		call.headers.get("authorization").map(String::as_str),

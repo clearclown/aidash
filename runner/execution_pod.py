@@ -202,14 +202,16 @@ def system_tree_index(root):
     root = Path(root)
     index = {}
     excluded = {'scratch', 'work', 'proc', 'dev', 'tmp', 'sys', '.aidash-helpers'}
+    external_mounts = {Path('var/lib'): 'docker', Path('var/cache'): 'aidash-packages'}
     for directory, dirs, files, fd in os.fwalk(root, follow_symlinks=False):
         relative = Path(directory).relative_to(root)
         if relative == Path('.'):
             dirs[:] = [name for name in dirs if name not in excluded]
             files = [name for name in files if name not in excluded]
-        if relative == Path('var/lib'):
-            dirs[:] = [name for name in dirs if name != 'docker']
-            files = [name for name in files if name != 'docker']
+        external_mount = external_mounts.get(relative)
+        if external_mount:
+            dirs[:] = [name for name in dirs if name != external_mount]
+            files = [name for name in files if name != external_mount]
         for name in sorted(dirs + files):
             try:
                 entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -333,6 +335,8 @@ def execution_manifests(settings, config):
     from urllib.parse import urlsplit
     from control import scratch_resource_name
 
+    if settings.get('shared_pod', False) is not False:
+        raise ValueError('Shared Task Pod isolation has not been verified')
     name = scratch_resource_name(settings['scratch_space_id'])
     for image in (settings['image'], config['helper_image']):
         if not isinstance(image, str) or not re.search(r'@sha256:[0-9a-f]{64}$', image):
@@ -375,10 +379,6 @@ def execution_manifests(settings, config):
     security = {'runAsUser': 0, 'allowPrivilegeEscalation': False,
                 'capabilities': {'drop': ['ALL'], 'add': capabilities},
                 'seccompProfile': {'type': 'RuntimeDefault'}}
-    image_security = {'runAsUser': 0, 'allowPrivilegeEscalation': False,
-                     'capabilities': {'drop': ['ALL'],
-                                      'add': ['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID']},
-                     'seccompProfile': {'type': 'RuntimeDefault'}}
     init_security = {'runAsUser': 0, 'allowPrivilegeEscalation': False,
                      'capabilities': {'drop': ['ALL']},
                      'seccompProfile': {'type': 'RuntimeDefault'}}
@@ -415,12 +415,11 @@ def execution_manifests(settings, config):
                     'volumeMounts': [{'name': 'helpers', 'mountPath': '/helpers'},
                                      {'name': 'scratch', 'mountPath': '/scratch-system'}]},
                    {'name': 'image-root', 'image': settings['image'],
-                    'command': base_command('init'), 'terminationMessagePolicy': 'FallbackToLogsOnError',
+                    'command': base_command('image-environment'), 'terminationMessagePolicy': 'FallbackToLogsOnError',
                     'env': [{'name': key, 'value': ''} for key in ('LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'PYTHONHOME')] +
-                           [{'name': 'AIDASH_RESET_SYSTEM', 'value': str(bool(settings.get('_reset_system'))).lower()},
-                            {'name': 'AIDASH_IMAGE_ID', 'value': settings['image']}],
-                    'securityContext': image_security, 'resources': {'limits': limits},
-                    'volumeMounts': [{'name': 'scratch', 'mountPath': '/scratch-image', 'subPath': 'image-root'},
+                           [{'name': 'AIDASH_IMAGE_ID', 'value': settings['image']}],
+                    'securityContext': init_security, 'resources': {'limits': limits},
+                    'volumeMounts': [{'name': 'image-env', 'mountPath': '/run/aidash-image'},
                                      {'name': 'helpers', 'mountPath': '/.aidash-helpers', 'readOnly': True}]},
                ],
                'containers': [{'name': 'execution', 'image': config['helper_image'],
@@ -451,6 +450,8 @@ def execution_manifests(settings, config):
         # Loopback (Live previews) and the gateway itself must not be sent through the proxy.
         bypass = 'localhost,127.0.0.1,::1,' + urlsplit(config['proxy_endpoint']).hostname
         podspec['containers'][0]['env'] += [{'name': key, 'value': bypass} for key in ('NO_PROXY', 'no_proxy')]
+    from task_pods import configure_task_pod
+    configure_task_pod(claim, pod, settings, settings['placement'], config)
     return claim, pod
 
 
@@ -797,7 +798,8 @@ class ExecutionPodController:
             if not problem and (state.get('crash_action', {}).get('cause') == 'broken_system'
                                 or state.get('crash_action', {}).get('at', 0) > time.time() - 3600):
                 problem = state['crash_action']
-            result = dict(scratch_space_id=scratch, pod_uid=uid or problem.get('uid'), cause=problem.get('cause'),
+            problem_uid = problem.get('uid') or problem.get('failed_uid')
+            result = dict(scratch_space_id=scratch, pod_uid=uid or problem_uid, cause=problem.get('cause'),
                           asked=problem.get('asked'), detail=problem.get('detail'))
             cached = self.room_samples.get(scratch)
             if cached and cached[0] == uid and 0 <= time.time() - cached[2].get('sampled_at', 0) <= 15:
@@ -1033,7 +1035,7 @@ class ExecutionPodController:
                 if not metadata.get('uid') or not node or epoch < 1:
                     time.sleep(.2)
                     continue
-                claim = self._get('pvc', name)
+                claim = self._get('pvc', self.config.get('claim_name', name))
                 if not claim or not claim.get('spec', {}).get('volumeName'):
                     time.sleep(.2)
                     continue
@@ -1330,7 +1332,7 @@ print(json.dumps(r))'''
                 raise ValueError('invalid image status')
         except Exception as error:
             raise ExecutionPodError('image_status_unavailable', 'Could not verify the system image identity') from error
-        return {'protocol': 'aidash-runner/2', 'pod': name, 'claim': name, 'image_changed': changed}
+        return {'protocol': 'aidash-runner/2', 'pod': name, 'claim': self.config.get('claim_name', name), 'image_changed': changed}
 
     def ensure(self, settings):
         with self._space_lock(settings['scratch_space_id']):
@@ -1351,6 +1353,8 @@ print(json.dumps(r))'''
         import time
 
         if not self.admitted:
+            if getattr(getattr(self.backend, 'runner', None), 'task_admission_waiting', False):
+                raise ExecutionPodError('node_cache_full', 'node cache full')
             raise ExecutionPodError('admission_unverified', 'Execution Pod admission has not been verified')
         claim, pod = execution_manifests(settings, self.config)
         name = pod['metadata']['name']
@@ -1389,8 +1393,10 @@ print(json.dumps(r))'''
             'aidash.run/command-slots': str(max(1, min(2 * settings['cpu'], settings['memory_bytes'] // (512 << 20),
                                                        settings.get('command_slots', 32), self.config.get('max_command_slots', 32)))),
         }
+        if 'placement' in settings:
+            pod['metadata']['annotations']['aidash.run/task-placement'] = json.dumps(settings['placement'], sort_keys=True)
         self._require_space_termination_confirmed(settings['scratch_space_id'])
-        existing_claim = self._get('pvc', name)
+        existing_claim = self._get('pvc', self.config.get('claim_name', name))
         if existing_claim is None:
             try:
                 self.backend.kube(['create', '-f', '-'], json.dumps(claim).encode())
@@ -1400,9 +1406,16 @@ print(json.dumps(r))'''
                 raise ExecutionPodError('volume_unprovisionable', volume_refusal(settings, str(error))) from None
         else:
             current = existing_claim['spec']['resources']['requests']['storage']
-            if quantity_bytes(current) != settings['capacity_bytes']:
+            if 'placement' in settings and quantity_bytes(current) < settings['capacity_bytes']:
+                patch = {'spec': {'resources': {'requests': {'storage': str(settings['capacity_bytes'])}}}}
+                self.backend.kube(['patch', 'pvc', self.config.get('claim_name', name), '--type=merge', '-p', json.dumps(patch)])
+            elif quantity_bytes(current) != settings['capacity_bytes']:
                 raise ExecutionPodError('capacity_mismatch', 'Scratch Space capacity differs from the existing claim')
         existing_pod = self._get('pod', name)
+        admitted = self._admitted_uid(settings['scratch_space_id'])
+        if admitted and (existing_pod or {}).get('metadata', {}).get('uid') != admitted:
+            self.stop(settings['scratch_space_id'], reason='pod_lost')
+            raise ExecutionPodError('stale_generation', 'Admitted Pod disappeared or changed')
         if (fallback and existing_pod and existing_pod['metadata']['uid'] == fallback['failed_uid']):
             if not existing_pod['metadata'].get('deletionTimestamp'):
                 if state.get('guard'):
@@ -1435,10 +1448,15 @@ print(json.dumps(r))'''
             if status.get('phase') in ('Failed', 'Succeeded') or 'terminated' in execution.get('state', {}):
                 # Retire the exact guarded writer and interrupt its command journal before replacement.
                 self.stop(settings['scratch_space_id'], reason='pod_lost')
-                existing_pod = None
+                raise ExecutionPodError('stale_generation', 'Pod ended; waiting for a new server generation')
         if existing_pod is None:
+            if existing_claim is not None and 'placement' in settings:
+                pruners = self.backend.kube_json(['get', 'pods', '-l',
+                    'aidash.run/layer-pruner=' + settings['placement']['layer_id'], '-o', 'json'])
+                if any(p.get('status', {}).get('phase') not in ('Succeeded', 'Failed') for p in pruners['items']):
+                    raise ExecutionPodError('pod_unavailable', 'Task Layer cleanup is finishing')
             self._terminate_recorded_pod(settings['scratch_space_id'])
-            pod['metadata']['annotations']['aidash.run/epoch'] = str(self.reserve_epoch(settings['scratch_space_id']))
+            pod['metadata']['annotations']['aidash.run/epoch'] = str(settings['placement']['pod_generation'])
             self.backend.kube(['create', '-f', '-'], json.dumps(pod).encode())
             self.touch_space(settings['scratch_space_id'])
         elif self._pod_update_due(settings['scratch_space_id'], existing_pod, time.time()):
@@ -1501,9 +1519,16 @@ print(json.dumps(r))'''
             return self._pod_receipt(name, requested_image)
         try:
             self._admit_pod(name, settings)
+            if 'placement' in settings:
+                from task_pods import prepare_node_cache
+                prepare_node_cache(self.backend, self.config, name, settings, self._check_startup_problem)
+                if (existing_pod or {}).get('metadata', {}).get('annotations', {}).get('aidash.run/waiting-reason'):
+                    self.backend.kube(['annotate', 'pod', name, 'aidash.run/waiting-reason-'], check=False)
+                if settings['placement']['task_id'] is None:
+                    return {'pooled': True}
             # Run requests can retry a pending allocation. Startup canaries are
-            # retired after one attempt, so allow the initial image copy to finish.
-            ready_seconds = 300 if settings['scratch_space_id'].startswith('admission-') else 5
+            # retired between attempts, so allow the first mount to finish.
+            ready_seconds = 300 if (settings.get('_admission') or settings['scratch_space_id'].startswith('admission-')) else 5
             try:
                 self.backend.kube(['wait', '--for=condition=Ready', 'pod/' + name,
                                    '--timeout=' + str(ready_seconds) + 's'], timeout=ready_seconds + 10)
@@ -1524,7 +1549,11 @@ print(json.dumps(r))'''
         except PodStartupWait:
             self._log_canary_failure(name, settings)
             raise
-        except ExecutionPodError:
+        except ExecutionPodError as error:
+            if error.code == 'node_cache_full':
+                self.backend.kube(['annotate', 'pod', name, 'aidash.run/waiting-reason=node cache full',
+                                   '--overwrite'], check=False)
+                raise
             self._log_canary_failure(name, settings)
             try:
                 self.stop(settings['scratch_space_id'])
@@ -1535,7 +1564,7 @@ print(json.dumps(r))'''
         except Exception as error:
             detail = str(error).strip() or type(error).__name__
             # A Pod that waited on a volume the cluster could not provision says so.
-            refusal = self._claim_refusal(name)
+            refusal = self._claim_refusal(self.config.get('claim_name', name))
             self._log_canary_failure(name, settings)
             try:
                 self.stop(settings['scratch_space_id'])
@@ -1562,7 +1591,7 @@ print(json.dumps(r))'''
 
     def _log_canary_failure(self, name, settings):
         # Keep disposable admission diagnostics in the Runner log before cleanup.
-        if not settings['scratch_space_id'].startswith('admission-'):
+        if not (settings.get('_admission') or settings['scratch_space_id'].startswith('admission-')):
             return
         import json
         import sys
@@ -1695,6 +1724,8 @@ print(json.dumps(r))'''
             self.viewers.pop(scratch_space_id, None)
         if queue:
             queue.close(wait=False)
+        if hasattr(self.backend, 'mark_stopped'):
+            self.backend.mark_stopped(reason)
         return {'stopped': True}
 
     # Statuses with which the API server rejects a request without acting on it. Any other failure,
@@ -1873,7 +1904,7 @@ print(json.dumps(r))'''
         from control import save, scratch_resource_name
         name = scratch_resource_name(scratch_space_id)
         with self._space_lock(scratch_space_id):
-            claim = self._get('pvc', name)
+            claim = self._get('pvc', self.config.get('claim_name', name))
             if claim and claim.get('spec', {}).get('volumeName'):
                 self._volume_for_purge(claim)
             journal_paths = self._space_journal_paths(scratch_space_id)
@@ -1932,7 +1963,7 @@ print(json.dumps(r))'''
         name = scratch_resource_name(scratch_space_id)
         path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
         state = json.loads(path.read_bytes()) if path.exists() else {}
-        claim = self._get('pvc', name)
+        claim = self._get('pvc', self.config.get('claim_name', name))
         volume = self._volume_for_purge(claim) if claim and claim.get('spec', {}).get('volumeName') else None
         if volume:
             self._record_volume(scratch_space_id, volume)
@@ -1944,7 +1975,7 @@ print(json.dumps(r))'''
         self._terminate_recorded_pod(scratch_space_id)
         self.backend.kube(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
         self._clear_space_unconfirmed(scratch_space_id)
-        self.backend.kube(['delete', 'pvc', name, '--ignore-not-found', '--wait=true'])
+        self.backend.kube(['delete', 'pvc', self.config.get('claim_name', name), '--ignore-not-found', '--wait=true'])
         if volume:
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
@@ -3971,9 +4002,11 @@ print(json.dumps(r))'''
         scratch = settings['scratch_space_id']
         name = scratch_resource_name(scratch)
         with self._space_lock(scratch):
-            if self._get('pvc', name) is None:
+            claim = self._get('pvc', self.config.get('claim_name', name))
+            if claim is None:
                 return {'cleared': True}
-            self.ensure(settings)
+            if 'placement' not in settings:
+                self.ensure(settings)
             return self.file_operation('clear_thread', {
                 'scratch_space_id': scratch, 'thread_id': request['thread_id'],
             })
@@ -4123,17 +4156,6 @@ print(json.dumps(r))'''
                     raise ExecutionPodError('stop_failed', 'Could not stop background process: ' + str(error)) from error
                 time.sleep(.1)
 
-    def reset(self, settings):
-        with self._space_lock(settings['scratch_space_id']):
-            return self._reset(settings)
-
-    def _reset(self, settings):
-        if not self.admitted:
-            raise ExecutionPodError('admission_unverified', 'Execution Pod admission has not been verified')
-        self.stop(settings['scratch_space_id'], reason='pod_reset')
-        result = self.ensure(dict(settings, _reset_system=True))
-        return dict(result, reset=True)
-
     def change_log(self, scratch_space_id, offset=0, limit=65536):
         import json
         from control import scratch_resource_name
@@ -4163,23 +4185,6 @@ print(json.dumps(r))'''
                 timestamp = max(timestamp, state.get('last_command_at', timestamp))
             state['last_command_at'] = timestamp
             save(path, state)
-
-    def reserve_epoch(self, scratch_space_id):
-        import json
-        import time
-        from control import save, scratch_resource_name
-        name = scratch_resource_name(scratch_space_id)
-        directory = self.backend.root / 'execution-v2-spaces'
-        with self.lock:
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            path = directory / (name + '.json')
-            state = json.loads(path.read_bytes()) if path.exists() else {
-                'scratch_space_id': scratch_space_id, 'last_command_at': time.time()}
-            state['epoch'] = state.get('epoch', 0) + 1
-            state.pop('guard', None)
-            state.pop('admitted_pod_uid', None)
-            save(path, state)
-            return state['epoch']
 
     def viewer_heartbeat(self, scratch_space_id, viewer_id, *, now=None):
         import time
@@ -4263,7 +4268,7 @@ print(json.dumps(r))'''
                         if held:
                             continue
                         with self.lock:
-                            if current - space['last_command_at'] < 1800:
+                            if current - space['last_command_at'] < 300:
                                 continue
                             viewers = self.viewers.get(scratch_id, {})
                             self.viewers[scratch_id] = {key: expiry for key, expiry in viewers.items() if expiry > current}

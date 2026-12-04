@@ -1831,6 +1831,11 @@ impl Store {
 			)));
 		}
 		let t: Task = { let query_bind_1 = id; let query_bind_2 = revision; let query_bind_3 = owner; let query_bind_4 = next; aidash_server::database::query_as(&reinhardt::query::Query::update().table(reinhardt::query::Alias::new("tasks")).value_expr(reinhardt::query::Alias::new("status"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into()])).value_expr(reinhardt::query::Alias::new("owner"), SimpleExpr::CustomWithExpr("(CASE WHEN ? = 'OPEN' THEN NULL ELSE ? END)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into(), Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).and_where(SimpleExpr::CustomWithExpr("(id = ? AND revision = ? AND (owner = ? OR (owner IS NULL AND status = 'OPEN' AND ? IN ('CANCELLED', 'FAILED'))))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_3.to_owned()).into(), Expr::value(query_bind_4.as_str()).into()])).returning_all().to_string(reinhardt::query::PostgresQueryBuilder)).fetch_optional(&mut **tx).await? }.ok_or_else(|| Error::Conflict("task revision changed".into()))?;
+		if matches!(after, TaskStatus::Cancelled | TaskStatus::Failed)
+			|| before == TaskStatus::Failed
+		{
+			super::task_pods::stint::park_pending(tx, &t).await?;
+		}
 		self.event(tx, Some(t.thread_id), "task.updated", json!(t))
 			.await?;
 		Ok(t)
@@ -2339,13 +2344,19 @@ impl Store {
 				.await?
 			};
 		}
+		let mut completion = completion.clone();
+		if !impossible && remote_run_fence.is_none() {
+			super::task_pods::fold::complete(self, tx, &t, &mut completion.text).await?;
+		} else if impossible {
+			super::task_pods::stint::park_pending(tx, &t).await?;
+		}
 		crate::apps::workspaces::models::Message::append_completion(
 			&mut **tx,
 			&t,
 			owner,
 			key,
 			publication.run,
-			completion,
+			&completion,
 		)
 		.await?;
 		self.record_output_in(
@@ -2387,20 +2398,33 @@ impl Store {
 			.fetch_one(&mut **tx)
 			.await?
 		};
-		self.event(
-			tx,
-			Some(t.thread_id),
-			if impossible {
-				"task.failed"
-			} else {
-				"task.completed"
-			},
-			// The dashboard reads the Task row from completion events, as it
-			// does from `task.updated` (notifications, Duty provenance).
-			json!({"task":t,"message_id":completion.message_id}),
-		)
-		.await?;
-		Ok((t, completion.clone()))
+		let event = self
+			.event(
+				tx,
+				Some(t.thread_id),
+				if impossible {
+					"task.failed"
+				} else {
+					"task.completed"
+				},
+				// The dashboard reads the Task row from completion events, as it
+				// does from `task.updated` (notifications, Duty provenance).
+				json!({"task":t,"message_id":completion.message_id}),
+			)
+			.await?;
+		if !impossible && t.parent_id.is_some() {
+			crate::database::native::query(
+				&Query::update()
+					.table("execution_task_layers")
+					.value("completion_sequence", event.sequence)
+					.and_where(Expr::col("task_id").eq(Expr::value(t.id)))
+					.and_where(Expr::col("result_version_id").is_not_null())
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **tx)
+			.await?;
+		}
+		Ok((t, completion))
 	}
 
 	pub async fn events(
@@ -5039,6 +5063,7 @@ impl Store {
 		.fetch_optional(&mut **tx)
 		.await? }
 		.ok_or_else(|| Error::Conflict("task revision changed".into()))?;
+		super::task_pods::stint::park_pending(tx, &updated).await?;
 		self.event(tx, Some(updated.thread_id), "task.updated", json!(updated))
 			.await?;
 		Ok(updated)
