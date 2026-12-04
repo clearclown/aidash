@@ -1341,7 +1341,7 @@ async fn connection_slots_bound_unsigned_clients_and_each_preview(
 		&c.token,
 		"POST",
 		&format!("/api/threads/{}/tasks", run.thread_id),
-		json!({"title": "Second preview", "description": "Serve another page"}),
+		json!({"title": "Second preview", "description": "Serve another page", "parent_id": run.task_id}),
 	)
 	.await;
 	assert_eq!(status, 200, "{new_task}");
