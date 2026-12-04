@@ -878,7 +878,10 @@ pub async fn search(
 	let started = std::time::Instant::now();
 	// Return what was found when the slice ends, with a cursor to continue.
 	// Always make some progress first.
-	let budget = std::time::Duration::from_secs(scope.limits()?.search_seconds);
+	let limits = scope.limits()?;
+	let budget = std::time::Duration::from_secs(limits.search_seconds);
+	let page_budget = limits.search_bytes.saturating_sub(2768);
+	let mut page_bytes = 0;
 	let mut scanned = false;
 	let mut matches = vec![];
 	let mut unavailable: Vec<Value> = vec![];
@@ -918,12 +921,16 @@ pub async fn search(
 				{
 					// A full page must not lose what it found: stop here with a cursor, and
 					// the next page, which starts empty, reports this file and moves on.
-					if matches.len() + unavailable.len() >= limit {
+					let item = json!({"file_id":file.file_id,"error":"SEARCH_LINE_LIMIT"});
+					let bytes = page_bytes + item.to_string().len() + 1;
+					if matches.len() + unavailable.len() >= limit || bytes > page_budget {
 						cursor.line = index;
 						exhausted = false;
 						break;
 					}
-					unavailable.push(json!({"file_id":file.file_id,"error":"SEARCH_LINE_LIMIT"}));
+					page_bytes = bytes;
+					unavailable.push(item);
+					scanned = true;
 					break;
 				}
 				Err(error) => return Err(error),
@@ -943,18 +950,14 @@ pub async fn search(
 					));
 				}
 				let item = json!({"file_id":file.file_id,"error":"REPRESENTATION_UNAVAILABLE"});
-				let bytes = matches
-					.iter()
-					.chain(&unavailable)
-					.map(|v: &Value| v.to_string().len())
-					.sum::<usize>() + item.to_string().len();
-				if matches.len() + unavailable.len() >= limit
-					|| bytes > scope.limits()?.search_bytes.saturating_sub(2768)
-				{
+				let bytes = page_bytes + item.to_string().len() + 1;
+				if matches.len() + unavailable.len() >= limit || bytes > page_budget {
 					cursor.line = index;
 					exhausted = false;
 					break;
 				}
+				page_bytes = bytes;
+				scanned = true;
 				unavailable.push(item);
 				break;
 			};
@@ -972,14 +975,8 @@ pub async fn search(
 					end -= 1;
 				}
 				let item = json!({"file_id":file.file_id,"path":file.path,"digest":file.digest,"location":{"line":index+1,"source":file.provenance},"snippet":&line[..end]});
-				let byte_count = matches
-					.iter()
-					.chain(&unavailable)
-					.map(|v: &Value| v.to_string().len())
-					.sum::<usize>() + item.to_string().len();
-				if matches.len() + unavailable.len() >= limit
-					|| byte_count > scope.limits()?.search_bytes.saturating_sub(2768)
-				{
+				let byte_count = page_bytes + item.to_string().len() + 1;
+				if matches.len() + unavailable.len() >= limit || byte_count > page_budget {
 					if matches.is_empty() && unavailable.is_empty() {
 						return Err(Error::Invalid(
 							"SEARCH_RESULT_LIMIT: one match exceeds the configured page budget"
@@ -990,6 +987,7 @@ pub async fn search(
 					exhausted = false;
 					break;
 				}
+				page_bytes = byte_count;
 				matches.push(item);
 			}
 			cursor.line = index + 1;

@@ -57,16 +57,16 @@ pub fn plan_tool_batch(
 		// Measure the bounded result in the request estimator. Free text reserves
 		// the worst encoding, every byte a control character escaped at each
 		// level. A structured result's bound is already the encoded page (a
-		// search page is JSON), so re-escaping it would charge six times its
-		// size and no search could ever share a batch with a read.
+		// search page is JSON). Reserve up to two provider bytes per JSON
+		// byte for quotes and backslashes when the page enters a string.
+		let bytes = concurrent
+			.output_bytes
+			.saturating_add(RESULT_ENVELOPE_BYTES);
 		let filler = match concurrent.output {
-			OutputKind::Json => "a",
-			OutputKind::Text => "\u{1}",
+			OutputKind::Json => "a".repeat(bytes.saturating_mul(2)),
+			OutputKind::Text => "\u{1}".repeat(bytes),
 		};
-		let event = ContextEvent::tool(
-			call.clone(),
-			json!({"bound": filler.repeat(concurrent.output_bytes + RESULT_ENVELOPE_BYTES)}),
-		);
+		let event = ContextEvent::tool(call.clone(), json!({"bound": filler}));
 		let growth = context::tool_event_growth(&probe, &event);
 		let remaining = calls.len() - (index + 1);
 		let maximum = budget

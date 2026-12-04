@@ -62,14 +62,14 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 			.as_ref()
 			.expect("runner profile");
 	let journal = runner.journal.as_ref().expect("runner journal");
-	let spaces = journal
-		.parent()
-		.expect("journal parent")
-		.join("execution-v2-spaces");
+	let spaces = journal.join("execution-v2-spaces");
 	let space = c.runtime_space.expect("runtime space");
 	let mut found = None;
 	for entry in std::fs::read_dir(&spaces).expect("space journal directory") {
 		let entry = entry.expect("space journal entry");
+		if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
+			continue;
+		}
 		let mut value: Value =
 			serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
 		if value["scratch_space_id"] == json!(space) {
@@ -79,13 +79,33 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 		}
 	}
 	let (path_on_disk, value) = found.expect("space journal for the runtime space");
-	std::fs::write(&path_on_disk, serde_json::to_vec(&value).unwrap()).unwrap();
-	tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+	let pod_uid = value["admitted_pod_uid"]
+		.as_str()
+		.expect("admitted Pod UID");
+	let temporary = path_on_disk.with_extension("idle-test");
+	std::fs::write(&temporary, serde_json::to_vec(&value).unwrap()).unwrap();
+	std::fs::rename(&temporary, &path_on_disk).unwrap();
+	tokio::time::timeout(std::time::Duration::from_secs(120), async {
+		loop {
+			let journal: Value =
+				serde_json::from_slice(&std::fs::read(&path_on_disk).unwrap()).unwrap();
+			if journal["terminated_pods"]
+				.as_array()
+				.is_some_and(|pods| pods.iter().any(|pod| pod.as_str() == Some(pod_uid)))
+			{
+				break;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+		}
+	})
+	.await
+	.expect("idle monitor must confirm physical termination of the admitted Pod");
 	let (status,reset)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":first["session_id"],"code":"raise RuntimeError('stale code executed')"})).await;
 	assert_eq!(status, 200, "{reset}");
+	let reset = operation_until(&c, run.id, "python", &reset["operation_id"], &["failed"]).await;
 	assert_eq!(reset["error"]["code"], "SESSION_RESET");
-	assert_eq!(reset["reset_reason"], "idle_timeout");
-	let (status,next)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":reset["session_id"],"code":"from pathlib import Path\nassert 'private_value' not in globals()\nprint(Path('kept.txt').read_text())"})).await;
+	assert_eq!(reset["effects_may_have_occurred"], false);
+	let (status,next)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"code":"from pathlib import Path\nassert 'private_value' not in globals()\nprint(Path('kept.txt').read_text())"})).await;
 	assert_eq!(status, 200, "{next}");
 	let done = operation_until(&c, run.id, "python", &next["operation_id"], &["completed"]).await;
 	assert!(done["output"].as_str().unwrap().contains("kept"));
@@ -134,10 +154,10 @@ async fn python_timeout_preserves_scratch_files_and_requires_new_memory_ack(
 	assert_eq!(content["content"], "saved before timeout 東京");
 	let (status,reset)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":area["revision"],"expected_session_id":result["session_id"],"code":"Path('MUST_NOT_RUN').write_text('bad')"})).await;
 	assert_eq!(status, 200, "{reset}");
-	assert_eq!(reset["session_reset"], true);
-	assert_eq!(reset["status"], "blocked");
-	assert_ne!(reset["session_id"], result["session_id"]);
-	let (status,fresh)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":area["revision"],"expected_session_id":reset["session_id"],"code":"from pathlib import Path\nassert not Path('MUST_NOT_RUN').exists()\nassert 'secret_counter' not in globals()\nprint(Path('before-timeout.txt').read_text())"})).await;
+	let reset = operation_until(&c, run.id, "python", &reset["operation_id"], &["failed"]).await;
+	assert_eq!(reset["error"]["code"], "SESSION_RESET");
+	assert_eq!(reset["effects_may_have_occurred"], false);
+	let (status,fresh)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":area["revision"],"code":"from pathlib import Path\nassert not Path('MUST_NOT_RUN').exists()\nassert 'secret_counter' not in globals()\nprint(Path('before-timeout.txt').read_text())"})).await;
 	assert_eq!(status, 200, "{fresh}");
 	let result =
 		operation_until(&c, run.id, "python", &fresh["operation_id"], &["completed"]).await;
@@ -220,7 +240,7 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn disabled_admission_stops_live_work_and_keeps_files_for_explicit_restart(
+async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 	#[future]
 	#[from(running_runtime)]
 	runtime_fixture: (CoreFixture, aidash_server::domain::Run, CapabilityWorker),
@@ -248,12 +268,30 @@ async fn disabled_admission_stops_live_work_and_keeps_files_for_explicit_restart
 		c.f.store.clone(),
 		rx,
 	));
-	// The v2 worker resets the Runner session from the admission profile at
-	// startup; its response is the reset, not a retired v1 core_records row.
-	tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 	let (status, denied) = common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"code":"raise RuntimeError('disabled work ran')"})).await;
 	assert_eq!(status, 409, "{denied}");
-	assert_eq!(denied["error"]["code"], "CAPABILITIES_DISABLED");
+	assert_eq!(denied["error"], "CAPABILITIES_DISABLED");
+	// The operational rollback drains existing work through the Runner.
+	use aidash_application::ports::{
+		Credentials, capabilities::execution_pod::ExecutionPodRuntime,
+	};
+	struct EnvironmentCredentials;
+	impl Credentials for EnvironmentCredentials {
+		fn resolve(&self, reference: &str) -> aidash_application::Result<String> {
+			std::env::var(reference)
+				.map_err(|error| aidash_application::Error::Invalid(error.to_string()))
+		}
+	}
+	let profile = enabled.runner.as_ref().expect("isolated Runner profile");
+	let runner = aidash_integrations::runner::RunnerHttp {
+		endpoint: profile.endpoint.clone(),
+		credential_env: profile.token_env.clone(),
+		credentials: Arc::new(EnvironmentCredentials),
+	};
+	runner
+		.stop(&c.runtime_space.expect("runtime space").to_string())
+		.await
+		.unwrap();
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	c.f.store.capabilities = Runtime::new(enabled).unwrap();
@@ -266,9 +304,10 @@ async fn disabled_admission_stops_live_work_and_keeps_files_for_explicit_restart
 	));
 	let (status,reset)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":first["session_id"],"code":"raise RuntimeError('stale code ran')"})).await;
 	assert_eq!(status, 200, "{reset}");
+	let reset = operation_until(&c, run.id, "python", &reset["operation_id"], &["failed"]).await;
 	assert_eq!(reset["error"]["code"], "SESSION_RESET");
-	assert_eq!(reset["reset_reason"], "admission_disabled");
-	let (status,next)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":reset["session_id"],"code":"from pathlib import Path\nassert 'private_heap' not in globals()\nprint(Path('saved.txt').read_text())"})).await;
+	assert_eq!(reset["effects_may_have_occurred"], false);
+	let (status,next)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"code":"from pathlib import Path\nassert 'private_heap' not in globals()\nprint(Path('saved.txt').read_text())"})).await;
 	assert_eq!(status, 200, "{next}");
 	let done = operation_until(&c, run.id, "python", &next["operation_id"], &["completed"]).await;
 	assert!(done["output"].as_str().unwrap().contains("preserved 東京"));

@@ -4294,6 +4294,24 @@ class StartupAdmissionTest(unittest.TestCase):
         self.assertEqual(runner.execution_pods.ensure.call_count, 2)
         self.assertEqual(runner.execution_pods.delete.call_count, 2)
 
+    def test_failed_admission_with_unconfirmed_cleanup_stops_retries(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from control import Runner
+        runner = object.__new__(Runner)
+        runner.config = {'image': 'image@sha256:' + 'a' * 64}
+        runner.execution_pods = SimpleNamespace(
+            config={'enabled': True}, admitted=False, sweep_canaries=Mock(),
+            ensure=Mock(side_effect=[RuntimeError('network probe failed'), None]),
+            delete=Mock(side_effect=[RuntimeError('volume retirement unconfirmed'), None]))
+        with patch('control.time.sleep'):
+            runner.activate_execution_pods()
+        self.assertFalse(runner.execution_pods.admitted)
+        self.assertIn('admission cleanup failed: volume retirement unconfirmed',
+                      runner.execution_pods.admission_error)
+        runner.execution_pods.ensure.assert_called_once()
+        runner.execution_pods.delete.assert_called_once()
+
     def test_self_test_enables_only_after_success_and_cleanup(self):
         from types import SimpleNamespace
         from unittest.mock import Mock

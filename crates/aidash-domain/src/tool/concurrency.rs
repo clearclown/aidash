@@ -180,7 +180,7 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 			Some(ConcurrentCall {
 				claims: vec![ResourceClaim::shared(Resource::PinnedSkills)],
 				output_bytes: entries * SKILL_METADATA_BYTES,
-				output: OutputKind::Json,
+				output: OutputKind::Text,
 			})
 		}
 		"skill_load" => {
@@ -196,7 +196,7 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 				output_bytes: SKILL_INSTRUCTION_BYTES
 					+ SKILL_METADATA_BYTES
 					+ SKILL_PACKAGE_FILES * SKILL_INVENTORY_ENTRY_BYTES,
-				output: OutputKind::Json,
+				output: OutputKind::Text,
 			})
 		}
 		_ => None,

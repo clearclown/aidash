@@ -489,7 +489,6 @@ class Runner(AllocationJournal):
         for attempt in range(3):
             scratch_id = 'admission-' + str(uuid.uuid4())
             error = None
-            admission_failed = False
             try:
                 settings = {'scratch_space_id': scratch_id, 'image': self.config['image'],
                             'cpu': min(self.config.get('cpu', 2), 2),
@@ -498,7 +497,6 @@ class Runner(AllocationJournal):
                             'docker_enabled': False}
                 self.execution_pods.ensure(settings)
             except Exception as failure:
-                admission_failed = True
                 error = str(failure) or type(failure).__name__
                 print(f'Execution Pod admission attempt {attempt + 1} failed: ' + error,
                       file=sys.stderr, flush=True)
@@ -507,10 +505,9 @@ class Runner(AllocationJournal):
             except Exception as failure:
                 detail = str(failure) or type(failure).__name__
                 error = (error + '; ' if error else '') + 'admission cleanup failed: ' + detail
-            # Retry only a failed admission. A cleanup failure after a
-            # successful admission keeps the first result: a second Pod would
-            # leave the first one's unfenced volume behind.
-            if error is None or not admission_failed:
+                # A fresh canary cannot confirm retirement of the previous one.
+                break
+            if error is None:
                 break
             if attempt < 2:
                 time.sleep(10)
