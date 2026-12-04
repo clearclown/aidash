@@ -233,6 +233,21 @@ pub fn legacy_file_entries(validation: &DefinitionValidation, node: &str) -> Res
 			entry.schema = spec.parameters.clone();
 		}
 	}
+	let mut pdf_reader = entries(validation, node)?
+		.into_iter()
+		.find(|e| e.id == "aidash.file_read")
+		.ok_or_else(|| crate::Error::Invalid("missing file_read declaration".into()))?;
+	pdf_reader.version = "1.2.0".into();
+	pdf_reader.description.insert("en".into(), "Read authorized text or metadata. Give file_id for a Reference file, or path for a file relative to the Scratch Space root. Give scope=reference_documents with a file_id from your Reference Documents' table of contents to read one of them. Use drive={node,path,version?} to read a Drive File. Continue text reads with next_offset. Use model_input to select a Scratch Space image, or use it with the exact digest of a Reference or Drive file. Use page_image with page (counted from 1) to see one page of a PDF Reference file, Reference Document or Drive file as an image in the next inference, for pages whose text is missing or whose layout matters.".into());
+	if let Some(props) = pdf_reader.schema["properties"].as_object_mut() {
+		props.remove("visual");
+		props.remove("attachment_id");
+		if let Some(page) = props.get_mut("page") {
+			page["description"] =
+				json!("With representation=page_image: the PDF page to draw, counted from 1.");
+		}
+	}
+	old.push(pdf_reader);
 	Ok(old)
 }
 const ATTACHMENT_COPY_1_0_0: &str = "Copy a visible Thread Attachment into the Working Area. Supply the current area revision and a unique idempotency key. The File records its source message and attachment.";
@@ -623,21 +638,24 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 	(reference.version == current.version
 		|| pre_scratch_tool_version(operation) == Some(reference.version.as_str())
 		|| reference.version == "1.0.0"
-		|| (reference.version == "1.2.0" && reference.id == "aidash.subnode_task")
-		|| (matches!(
-			reference.id.as_str(),
-			"aidash.workspace_read"
-				| "aidash.workspace_search"
-				| "aidash.workspace_message"
-				| "aidash.memory_mutate"
-				| "aidash.subnode_task"
-				| "aidash.task_create"
-				| "aidash.task_delegate"
-				| "aidash.duty_create"
-				| "aidash.duty_update"
-				| "aidash.task_assign"
-				| "aidash.workspace_wait"
-		) && reference.version == "1.1.0")
+		|| (reference.version == "1.2.0"
+			&& matches!(
+				reference.id.as_str(),
+				"aidash.subnode_task" | "aidash.file_read"
+			)) || (matches!(
+		reference.id.as_str(),
+		"aidash.workspace_read"
+			| "aidash.workspace_search"
+			| "aidash.workspace_message"
+			| "aidash.memory_mutate"
+			| "aidash.subnode_task"
+			| "aidash.task_create"
+			| "aidash.task_delegate"
+			| "aidash.duty_create"
+			| "aidash.duty_update"
+			| "aidash.task_assign"
+			| "aidash.workspace_wait"
+	) && reference.version == "1.1.0")
 		|| (reference.version == "1.0.1"
 			&& matches!(
 				reference.id.as_str(),
