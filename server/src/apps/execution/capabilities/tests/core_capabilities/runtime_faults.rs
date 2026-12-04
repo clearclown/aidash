@@ -106,13 +106,23 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 				.as_array()
 				.is_some_and(|pods| pods.iter().any(|pod| pod.as_str() == Some(pod_uid)))
 			{
-				break;
+				let current =
+					c.f.store
+						.placements(Some(space), Some(run.id), None)
+						.await
+						.unwrap();
+				if current.iter().any(|pod| {
+					pod.fence.pod_id == placement.fence.pod_id
+						&& pod.fence.pod_generation > placement.fence.pod_generation
+				}) {
+					break;
+				}
 			}
 			tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 		}
 	})
 	.await
-	.expect("idle monitor must confirm physical termination of the admitted Pod");
+	.expect("idle monitor and lease reconciliation must retire the admitted Pod generation");
 	let (status,reset)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":first["session_id"],"code":"raise RuntimeError('stale code executed')"})).await;
 	assert_eq!(status, 200, "{reset}");
 	let reset = operation_until(&c, run.id, "python", &reset["operation_id"], &["failed"]).await;

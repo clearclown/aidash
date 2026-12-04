@@ -973,7 +973,11 @@ async fn withdrawn_dispatched_receipt_is_durably_acknowledged_after_retry(
 		assert!(
 			requests.iter().all(|request| matches!(
 				request["path"].as_str(),
-				Some("/v1/health" | "/v1/allocations/receipts" | "/v2/runs/stop")
+				Some(
+					"/v1/health"
+						| "/v1/allocations/receipts"
+						| "/v2/runs/stop" | "/v3/task-pods/leases"
+				)
 			)),
 			"never-dispatched cleanup must only perform housekeeping: {requests:?}"
 		);
