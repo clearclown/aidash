@@ -1786,7 +1786,7 @@ async fn a_failed_modern_sample_ends_the_call_without_a_continuation(
 	.unwrap();
 	assert_eq!(persisted.len(), sample_requests);
 	for (outcome, ended) in persisted {
-		assert_eq!(outcome, "refused");
+		assert_eq!(outcome, "failed");
 		assert!(ended);
 	}
 	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
