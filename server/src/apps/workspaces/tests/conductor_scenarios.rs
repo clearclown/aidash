@@ -66,7 +66,11 @@ impl Scenario {
 		script: Vec<Value>,
 		topology: Start,
 	) -> Self {
-		let (runtime, _, _) = fixture.runtime.parts();
+		use reinhardt::Injectable;
+
+		let runtime = Federation::inject(&fixture.application.context)
+			.await
+			.unwrap();
 		Self::open_on(
 			runtime,
 			fixture.application.clone(),
@@ -1297,7 +1301,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		"the asking Participant answered the receiving Conductor"
 	);
 	if by_member {
-		scenario.responses.lock().unwrap().extend([
+		receiver_responses.lock().unwrap().extend([
 			say("All twelve receipts use yen."),
 			say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),
 		]);
@@ -1312,7 +1316,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				returned = true;
 				break;
 			}
-			worker.worker_once().await.unwrap();
+			tick(&worker).await;
 		}
 		assert!(
 			returned,
@@ -1586,7 +1590,7 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 	assert!(
 		overview["nodes"]
 			.as_array()
-			.unwrap()
+			.unwrap_or_else(|| panic!("missing Nodes in the Configurator overview: {overview}"))
 			.iter()
 			.any(|entry| entry["name"] == json!(node.node)),
 		"{overview}"
