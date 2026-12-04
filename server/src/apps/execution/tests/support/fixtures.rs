@@ -19,7 +19,6 @@ use uuid::Uuid;
 pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run, at_bound: bool) {
 	use aidash_domain::{RunState, WaitingState};
 
-	let now = chrono::Utc::now();
 	let RunState::Waiting(wait) = &mut run.state else {
 		panic!("expected a Provider wait: {run:?}");
 	};
@@ -32,11 +31,18 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	else {
 		panic!("expected a Provider Outage Wait: {wait:?}");
 	};
+	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
+	// The scheduler uses PostgreSQL time and the gate uses the server clock.
+	let database_now: chrono::DateTime<chrono::Utc> =
+		sqlx::query_scalar("SELECT CLOCK_TIMESTAMP()")
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+	let now = database_now.min(chrono::Utc::now());
 	*wake_at = now;
 	if at_bound {
 		*started_at = now - aidash_domain::run_state::OUTAGE_BOUND;
 	}
-	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
 	let (outage_id, mut outage): (String, Value) = sqlx::query_as(
 		"SELECT id, state FROM dependency_outages WHERE kind = 'Provider' AND state #>> '{open,representative}' = $1 FOR UPDATE",
 	)
