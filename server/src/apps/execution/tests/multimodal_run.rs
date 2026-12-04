@@ -309,7 +309,6 @@ async fn verify_attachment_labels_count_toward_admission(
 			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 			"model",
 			"1.0.1",
-			None,
 		)
 		.await
 		.unwrap();
