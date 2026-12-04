@@ -370,7 +370,7 @@ pub(crate) async fn receive(
 	description: &aidash_domain::federation::execution::Description,
 ) -> Result<()> {
 	use aidash_application::threads::mutations;
-	use aidash_domain::{NewTask, tool::conductor};
+	use aidash_domain::NewTask;
 	let Some(handoff) = &description.node_handoff else {
 		return Ok(());
 	};
@@ -415,10 +415,11 @@ pub(crate) async fn receive(
 	.execute(&mut **access.tx)
 	.await?;
 	access.tx.forget_thread_owner(thread.id);
+	let agent = &description.inspection.binding_snapshot.agent;
 	let owner = aidash_domain::qualified_agent(
 		&f.config.deployment.node(receiver.clone()),
-		conductor::ID,
-		conductor::VERSION,
+		&agent.id,
+		&agent.version,
 	);
 	// The grant already creates its one execution. claim_in would start a second Run.
 	crate::database::native::query(
