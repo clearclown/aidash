@@ -18,8 +18,8 @@ docker exec "$node" ctr -n k8s.io images tag "$image" "$helper"
 docker exec "$node" sh -eu -c '
   apt-get install -y --no-install-recommends lvm2
   echo "activation { udev_sync = 0 udev_rules = 0 }" > /etc/lvm/lvmlocal.conf
-  # Sparse: only the image copies actually write, but the volume group must
-  # hold every 5 GiB test volume at once, so the loop is sized for nine.
+  # Sparse backing leaves room for two 20 GiB Task Pod volumes and
+  # TopoLVM overhead while test teardown catches up.
   truncate -s 48G /var/lib/aidash-test-volumes.img
   loop=$(losetup --find --show /var/lib/aidash-test-volumes.img)
   echo "$loop" > /var/lib/aidash-test-loop
