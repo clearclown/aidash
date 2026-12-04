@@ -39,14 +39,39 @@ pub struct HarnessManagement {
 	runtime: Federation,
 	event_streams: crate::sse::Service,
 	catalog: std::sync::Arc<dyn aidash_application::ports::ModelCatalog>,
+	catalog_fixture: Option<reinhardt::Depends<CatalogForTest>>,
 }
+
+/// Per-application model catalog and clock for deterministic HTTP tests.
+#[doc(hidden)]
+pub struct CatalogForTest {
+	source: std::sync::Arc<dyn aidash_application::ports::ModelCatalog>,
+	cache: aidash_application::catalog::CatalogCache,
+	clock: Box<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
+}
+impl CatalogForTest {
+	#[doc(hidden)]
+	pub fn new_for_test(
+		source: std::sync::Arc<dyn aidash_application::ports::ModelCatalog>,
+		clock: impl Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync + 'static,
+	) -> Self {
+		Self {
+			source,
+			cache: aidash_application::catalog::CatalogCache::new(),
+			clock: Box::new(clock),
+		}
+	}
+}
+
 #[injectable(scope = "request")]
 pub async fn provide(
 	#[inject] runtime: Federation,
 	#[inject] event_streams: reinhardt::Depends<crate::sse::Service>,
+	#[inject] catalog_fixture: Option<reinhardt::Depends<CatalogForTest>>,
 ) -> HarnessManagement {
 	HarnessManagement {
 		catalog: crate::bootstrap::model_catalog(runtime.client.clone()),
+		catalog_fixture,
 		runtime,
 		event_streams: (*event_streams).clone(),
 	}
@@ -237,6 +262,12 @@ impl HarnessManagement {
 	pub(crate) async fn openrouter_models(
 		&self,
 	) -> Result<aidash_domain::catalog::CatalogSnapshot> {
+		if let Some(fixture) = &self.catalog_fixture {
+			return Ok(fixture
+				.cache
+				.get(fixture.source.as_ref(), &fixture.clock)
+				.await?);
+		}
 		Ok(OPENROUTER_CATALOG
 			.get(self.catalog.as_ref(), chrono::Utc::now)
 			.await?)

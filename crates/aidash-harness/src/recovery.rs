@@ -61,15 +61,30 @@ fn track_outage<'a>(run: &'a mut Run, service: &str, now: DateTime<Utc>) -> &'a 
 /// and before its step runs. The Run then keeps what it waits for: an Outage
 /// Wait moves its next check and names the service failing now, and any other
 /// wait keeps its state while its wake-up is held until that check.
+/// What a caller waits on: the dependency, its cadence, whether the short
+/// retries are spent, and the cause and owner the requester should see.
+struct OutageWait<'a> {
+	service: &'a str,
+	cadence: OutageCadence,
+	short_retries_exhausted: bool,
+	cause: Option<String>,
+	asked: Option<String>,
+}
+
 async fn wait_outage(
 	store: &dyn ExecutionRecoveryStore,
 	run: &mut Run,
 	token: Uuid,
-	service: &str,
-	cadence: OutageCadence,
-	short_retries_exhausted: bool,
+	wait: OutageWait<'_>,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
+	let OutageWait {
+		service,
+		cadence,
+		short_retries_exhausted,
+		cause,
+		asked,
+	} = wait;
 	let outage = track_outage(run, service, now);
 	let started_at = outage.started_at;
 	let Some(wake_at) = cadence.next_wake(started_at, now) else {
@@ -83,6 +98,8 @@ async fn wait_outage(
 			started_at: since,
 			wake_at: next,
 			cadence: every,
+			cause: current_cause,
+			asked: current_asked,
 			..
 		} = wait.as_mut()
 		{
@@ -90,6 +107,8 @@ async fn wait_outage(
 			*since = started_at;
 			*next = wake_at;
 			*every = cadence;
+			*current_cause = cause;
+			*current_asked = asked;
 		} else {
 			// Activation wakes a wait no earlier than its retry (`activation::due`).
 			run.recovery.retry = Some(RetryState {
@@ -104,6 +123,8 @@ async fn wait_outage(
 			wake_at,
 			resume,
 			cadence,
+			cause,
+			asked,
 		})?;
 	}
 	store.save(run, token, "execution.outage_waiting").await?;
@@ -212,9 +233,13 @@ pub async fn recover(
 				store,
 				&mut current,
 				token,
-				SEMANTIC_CONTEXT_OUTAGE,
-				OutageCadence::Service,
-				true,
+				OutageWait {
+					service: SEMANTIC_CONTEXT_OUTAGE,
+					cadence: OutageCadence::Service,
+					short_retries_exhausted: true,
+					cause: Some("the semantic context service is unavailable".to_owned()),
+					asked: None,
+				},
 				now,
 			)
 			.await?
@@ -256,9 +281,13 @@ pub async fn recover(
 				store,
 				&mut current,
 				token,
-				DECIDER,
-				OutageCadence::Service,
-				false,
+				OutageWait {
+					service: DECIDER,
+					cadence: OutageCadence::Service,
+					short_retries_exhausted: false,
+					cause: Some("every Decider Route is unavailable".to_owned()),
+					asked: None,
+				},
 				now,
 			)
 			.await?
@@ -289,9 +318,13 @@ pub async fn recover(
 			store,
 			&mut current,
 			token,
-			&service,
-			OutageCadence::Service,
-			false,
+			OutageWait {
+				service: &service,
+				cadence: OutageCadence::Service,
+				short_retries_exhausted: false,
+				cause: Some(failure.message()),
+				asked: None,
+			},
 			now,
 		)
 		.await?
@@ -327,6 +360,58 @@ pub async fn recover(
 				authority.refusal(),
 			)
 			.await?;
+	} else if let ExecutionFailure::DependencyWait(ref wait) = failure {
+		if wait.service == DECIDER {
+			current.recovery.decider_retry = current.recovery.decider_retry.saturating_add(1);
+		}
+		let deadline = wait.started_at + aidash_domain::run_state::OUTAGE_BOUND;
+		if now >= deadline {
+			store
+				.pause(
+					&current,
+					token,
+					&wait.to_string(),
+					"execution.service_unavailable",
+					None,
+				)
+				.await?;
+			return Ok(false);
+		}
+		let at = wait.next_try.min(deadline);
+		current.error = Some(wait.to_string());
+		current.recovery.retry = None;
+		if let RunState::Waiting(existing) = &mut current.state {
+			if let WaitingState::Outage {
+				service,
+				started_at,
+				wake_at,
+				cause,
+				asked,
+				..
+			} = existing.as_mut()
+			{
+				service.clone_from(&wait.service);
+				*started_at = wait.started_at;
+				*wake_at = at;
+				*cause = Some(wait.reason.clone());
+				*asked = wait.asked.clone();
+			} else {
+				current.recovery.retry = Some(RetryState { count: 0, at });
+			}
+		} else {
+			current.suspend(|resume| WaitingState::Outage {
+				service: wait.service.clone(),
+				started_at: wait.started_at,
+				wake_at: at,
+				resume,
+				cadence: OutageCadence::Service,
+				cause: Some(wait.reason.clone()),
+				asked: wait.asked.clone(),
+			})?;
+		}
+		store
+			.save(&current, token, "execution.outage_waiting")
+			.await?;
 	} else if let ExecutionFailure::ServiceOutage(ref service) = failure {
 		// A service that will come back by itself: retry after 2, 4, 8, 16
 		// and 32 s, then wait it out (ADR 0129).
@@ -345,9 +430,13 @@ pub async fn recover(
 			store,
 			&mut current,
 			token,
-			service,
-			OutageCadence::Service,
-			true,
+			OutageWait {
+				service,
+				cadence: OutageCadence::Service,
+				short_retries_exhausted: true,
+				cause: Some(failure.message()),
+				asked: None,
+			},
 			now,
 		)
 		.await?
@@ -372,9 +461,13 @@ pub async fn recover(
 				store,
 				&mut current,
 				token,
-				BUDGET,
-				OutageCadence::Budget,
-				false,
+				OutageWait {
+					service: BUDGET,
+					cadence: OutageCadence::Budget,
+					short_retries_exhausted: false,
+					cause: Some(message.clone()),
+					asked: None,
+				},
 				now,
 			)
 			.await?
@@ -391,9 +484,13 @@ pub async fn recover(
 			store,
 			&mut current,
 			token,
-			PLAN_ALLOWANCE,
-			OutageCadence::PlanAllowance,
-			false,
+			OutageWait {
+				service: PLAN_ALLOWANCE,
+				cadence: OutageCadence::PlanAllowance,
+				short_retries_exhausted: false,
+				cause: Some(message.clone()),
+				asked: None,
+			},
 			now,
 		)
 		.await?
@@ -426,30 +523,53 @@ pub async fn recover(
 		&& current.control != RunControl::Cancelled
 		&& !current.state.failure_delivery()
 	{
-		let backoff = std::time::Duration::from_secs(2_u64.pow(count.min(5)));
-		let delay = backoff.max(
-			retry_after
-				.unwrap_or_default()
-				.min(std::time::Duration::from_secs(32)),
-		);
-		current.recovery.retry = Some(RetryState {
-			count,
-			at: now + chrono::Duration::seconds(delay.as_secs() as i64),
+		let started_at = track_outage(&mut current, "Tool endpoint", now).started_at;
+		let deadline = started_at + aidash_domain::run_state::OUTAGE_BOUND;
+		let backoff = if count <= OUTAGE_RETRIES {
+			2_i64.pow(count)
+		} else {
+			300
+		};
+		// Each persisted retry gets independent jitter. A service's stated
+		// minimum always wins, including when it exceeds our 24-hour bound.
+		let permille = 800 + (Uuid::new_v4().as_u128() % 401) as i64;
+		let local = chrono::Duration::milliseconds(backoff * permille);
+		let minimum = retry_after.map_or(Some(chrono::Duration::zero()), |delay| {
+			chrono::Duration::from_std(delay).ok()
 		});
+		let next = minimum.and_then(|min| now.checked_add_signed(min.max(local)));
+		let Some(at) = next.filter(|at| *at <= deadline) else {
+			store
+				.pause(
+					&current,
+					token,
+					message,
+					"execution.service_unavailable",
+					None,
+				)
+				.await?;
+			return Ok(false);
+		};
+		current.recovery.retry = Some(RetryState { count, at });
 		current.error = Some(message.clone());
 		store.save(&current, token, "execution.retrying").await?;
 		return Ok(true);
 	} else if matches!(
 		failure,
-		ExecutionFailure::Deferred | ExecutionFailure::DatabaseUnavailable
+		ExecutionFailure::Deferred
+			| ExecutionFailure::DatabaseUnavailable
+			| ExecutionFailure::TaskPodCapacityPending
 	) {
-		let database = matches!(failure, ExecutionFailure::DatabaseUnavailable);
+		let waiting = matches!(
+			failure,
+			ExecutionFailure::DatabaseUnavailable | ExecutionFailure::TaskPodCapacityPending
+		);
 		current.recovery.retry = Some(RetryState {
-			// A database outage spends none of the attempts that bound a real failure.
-			count: if database { attempts - 1 } else { attempts },
+			// Waiting for a resource spends none of the attempts that bound a step failure.
+			count: if waiting { attempts - 1 } else { attempts },
 			at: now + chrono::Duration::seconds(1),
 		});
-		if database {
+		if waiting {
 			// Say what the Run waits for instead of showing the error of an earlier step.
 			current.error = Some(failure.message());
 		}

@@ -290,9 +290,6 @@ impl ExecutionPodRuntime for Pod {
 	async fn viewer_heartbeat(&self, _: &str, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn reset(&self, _: &ExecutionPodSettings) -> PodResult<PodReceipt> {
-		unimplemented!()
-	}
 	async fn stop(&self, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
@@ -329,8 +326,11 @@ impl Host {
 impl StdioPluginHost for Host {
 	async fn pod(&self) -> Result<Option<StdioPod>> {
 		Ok(Some(StdioPod {
+			admission: None,
+			browser_credential: String::new(),
 			runtime: self.pod.clone(),
 			settings: ExecutionPodSettings {
+				fallback_images: Vec::new(),
 				command_slots: 8,
 				scratch_space_id: "space".into(),
 				image: "image".into(),
@@ -367,10 +367,10 @@ impl StdioPluginHost for Host {
 			},
 		])
 	}
-	async fn load_data(&self, _: &PluginName) -> Result<Option<Vec<PluginFile>>> {
+	async fn load_data(&self, _: &StdioPod, _: &PluginName) -> Result<Option<Vec<PluginFile>>> {
 		Ok(self.saved.lock().unwrap().clone())
 	}
-	async fn save_data(&self, _: &PluginName, files: Vec<PluginFile>) -> Result<()> {
+	async fn save_data(&self, _: &StdioPod, _: &PluginName, files: Vec<PluginFile>) -> Result<()> {
 		if *self.forbidden.lock().unwrap() {
 			return Err(Error::Forbidden);
 		}
@@ -640,7 +640,7 @@ async fn a_lost_answer_is_uncertain_and_the_next_call_starts_a_new_session_witho
 	// Arrange
 	let (pod, _, _, sessions) = setup();
 	pod.answer(Err(ExecutionPodError::Remote {
-		code: ExecutionPodErrorCode::Unknown("mcp_call_failed".into()),
+		code: ExecutionPodErrorCode::McpCallFailed,
 		message: "MCP call outcome is unknown".into(),
 	}));
 
@@ -685,7 +685,7 @@ async fn a_session_that_is_gone_proves_the_call_was_not_delivered() {
 	// Arrange
 	let (pod, _, _, sessions) = setup();
 	pod.answer(Err(ExecutionPodError::Remote {
-		code: ExecutionPodErrorCode::Unknown("mcp_unavailable".into()),
+		code: ExecutionPodErrorCode::McpUnavailable,
 		message: "MCP session is not running".into(),
 	}));
 
@@ -1167,7 +1167,7 @@ async fn a_session_whose_pod_was_replaced_is_accounted_for_by_the_runs_stop() {
 	bound.list(run(), &server(), &node()).await.unwrap();
 	*pod.stop_fails.lock().unwrap() = true;
 	pod.answer(Err(ExecutionPodError::Remote {
-		code: ExecutionPodErrorCode::Unknown("mcp_call_failed".into()),
+		code: ExecutionPodErrorCode::McpCallFailed,
 		message: "MCP call outcome is unknown".into(),
 	}));
 	let lost = bound

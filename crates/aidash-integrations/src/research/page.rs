@@ -45,6 +45,10 @@ impl Resolver for PublicDns {
 			.await
 			.map_err(|_| Failure::ProviderRequestRejected)?
 			.collect::<Vec<_>>();
+		#[cfg(feature = "test-support")]
+		if !addresses.is_empty() && super::test_support::permitted(host, port) {
+			return Ok(addresses);
+		}
 		if addresses.is_empty()
 			|| addresses.len() > 32
 			|| addresses.iter().any(|address| !public_ip(address.ip()))
@@ -73,12 +77,21 @@ impl Default for PageReader {
 			timeout: TIMEOUT,
 			max_raw_bytes: MAX_RAW_BYTES,
 			max_pdf_bytes: MAX_PDF_BYTES,
-			// A binary that cannot name itself fails each PDF read instead.
-			pdf: Arc::new(ChildEngine::new(
-				std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aidash")),
-			)),
+			pdf: default_pdf_engine(),
 		}
 	}
+}
+
+/// One bounded child of this binary per PDF. A binary that cannot name itself
+/// fails each PDF read instead. Test harnesses can point to the Aidash binary.
+fn default_pdf_engine() -> Arc<dyn PdfEngine> {
+	#[cfg(feature = "test-support")]
+	if let Some(program) = super::test_support::pdf_child() {
+		return Arc::new(ChildEngine::new(program));
+	}
+	Arc::new(ChildEngine::new(
+		std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aidash")),
+	))
 }
 
 /// A retrieved body: a page already extracted, or a PDF still to parse.

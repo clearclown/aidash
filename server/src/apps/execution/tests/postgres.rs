@@ -556,13 +556,7 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 		.unwrap();
 	assert_eq!(
 		store
-			.invocation_not_delivered(
-				&ACME,
-				&leased,
-				token,
-				"not-delivered",
-				&json!({"error":{"kind":"not_delivered","message":"refused"}})
-			)
+			.invocation_not_delivered(&ACME, &leased, token, "not-delivered",)
 			.await
 			.unwrap(),
 		1
@@ -583,7 +577,6 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 		.invocation_answer_lost(&ACME, &leased, token, "answer-lost")
 		.await
 		.unwrap();
-	let failed = json!({"error":{"kind":"not_delivered","message":"refused"}});
 	store
 		.invocation_start(
 			&ACME,
@@ -599,7 +592,7 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 	for attempt in 1..=6 {
 		assert_eq!(
 			store
-				.invocation_not_delivered(&ACME, &leased, token, "exhausted", &failed)
+				.invocation_not_delivered(&ACME, &leased, token, "exhausted")
 				.await
 				.unwrap(),
 			attempt
@@ -654,8 +647,8 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 		)
 		.await
 		.unwrap();
-	assert_eq!(exhausted.status, "COMPLETED");
-	assert_eq!(exhausted.result, Some(failed));
+	assert_eq!(exhausted.status, "STARTED");
+	assert!(exhausted.result.is_none());
 	let retry = store
 		.invocation_start(
 			&ACME,
@@ -1842,7 +1835,7 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 		.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry(
 			"skill",
 			"bundled-skill",
-			json!({"instructions":"Read references/guide.md","files":[{"path":"references/guide.md","content":"界".repeat(3000)}]}),
+			json!({"instructions":"Read references/guide.md","files":[{"path":"references/guide.md","content":format!("前置き{}", "界".repeat(3000))}]}),
 		))
 		.await
 		.unwrap();
@@ -1866,7 +1859,7 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 		tool_calls: vec![aidash_server::provider::ToolCall {
 			id: "read-guide".into(),
 			name: "skill_read".into(),
-			arguments: json!({"skill":{"id":"bundled-skill","version":"1.0.0"},"path":"references/guide.md","offset":0,"max_chars":8000}),
+			arguments: json!({"skill":{"id":"bundled-skill","version":"1.0.0"},"path":"references/guide.md","offset":3,"max_chars":8000}),
 		}],
 		..Default::default()
 	};
@@ -1921,7 +1914,9 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 	let text = result["text"].as_str().unwrap();
 	assert!(!text.is_empty() && text.len() < 8000);
 	assert_eq!(result["budget_limited"], true);
-	assert_eq!(result["next_offset"], text.chars().count());
+	assert_eq!(text, "界".repeat(text.chars().count()));
+	assert_eq!(result["offset"], 3);
+	assert_eq!(result["next_offset"], 3 + text.chars().count());
 	assert!(json!(run.state)["data"]["request_tokens"].as_u64().unwrap() <= 10000);
 	cleanup(store, &url, &schema).await;
 }

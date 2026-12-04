@@ -218,6 +218,16 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0204_drive_copy_contract"),
 	("execution", "0205_capacity_limits"),
 	("execution", "0206_capacity_limits_state"),
+	("execution", "0207_dependency_outages"),
+	("execution", "0208_dependency_outages_state"),
+	("execution", "0220_drive_read_dependencies"),
+	("execution", "0221_drive_read_dependencies_state"),
+	("execution", "0225_task_execution_pods"),
+	("execution", "0226_task_execution_pod_state"),
+	("execution", "0235_task_layer_fold"),
+	("execution", "0236_task_layer_fold_state"),
+	("execution", "0237_completion_fold_leftovers"),
+	("execution", "0238_completion_fold_leftovers_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -350,6 +360,16 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0204_drive_copy_contract"),
 	("execution", "0205_capacity_limits"),
 	("execution", "0206_capacity_limits_state"),
+	("execution", "0207_dependency_outages"),
+	("execution", "0208_dependency_outages_state"),
+	("execution", "0220_drive_read_dependencies"),
+	("execution", "0221_drive_read_dependencies_state"),
+	("execution", "0225_task_execution_pods"),
+	("execution", "0226_task_execution_pod_state"),
+	("execution", "0235_task_layer_fold"),
+	("execution", "0236_task_layer_fold_state"),
+	("execution", "0237_completion_fold_leftovers"),
+	("execution", "0238_completion_fold_leftovers_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -422,6 +442,16 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0204_drive_copy_contract"),
 	("execution", "0205_capacity_limits"),
 	("execution", "0206_capacity_limits_state"),
+	("execution", "0207_dependency_outages"),
+	("execution", "0208_dependency_outages_state"),
+	("execution", "0220_drive_read_dependencies"),
+	("execution", "0221_drive_read_dependencies_state"),
+	("execution", "0225_task_execution_pods"),
+	("execution", "0226_task_execution_pod_state"),
+	("execution", "0235_task_layer_fold"),
+	("execution", "0236_task_layer_fold_state"),
+	("execution", "0237_completion_fold_leftovers"),
+	("execution", "0238_completion_fold_leftovers_state"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -585,7 +615,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0104_reference_document_text_state"]);
 	assert_eq!(head("identity"), ["0130_goal_judge_model"]);
-	assert_eq!(head("execution"), ["0206_capacity_limits_state"]);
+	assert_eq!(head("execution"), ["0238_completion_fold_leftovers_state"]);
 	assert_eq!(head("knowledge"), ["0068_drive_index_files_state"]);
 	assert_eq!(head("workspaces"), ["0073_thread_scratch_wipes"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
@@ -599,7 +629,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		152
+		157
 	);
 	let tables = migrations
 		.iter()
@@ -880,14 +910,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0207_policy_probe")
+		.get_migration("execution", "0239_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0206_capacity_limits_state".to_owned()
+			"0238_completion_fold_leftovers_state".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -1014,6 +1044,16 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_dependency_outages"),
+			("execution", "0208_dependency_outages_state"),
+			("execution", "0220_drive_read_dependencies"),
+			("execution", "0221_drive_read_dependencies_state"),
+			("execution", "0225_task_execution_pods"),
+			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
+			("execution", "0236_task_layer_fold_state"),
+			("execution", "0237_completion_fold_leftovers"),
+			("execution", "0238_completion_fold_leftovers_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -1584,7 +1624,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		152
+		157
 	);
 }
 
@@ -2889,6 +2929,16 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_dependency_outages"),
+			("execution", "0208_dependency_outages_state"),
+			("execution", "0220_drive_read_dependencies"),
+			("execution", "0221_drive_read_dependencies_state"),
+			("execution", "0225_task_execution_pods"),
+			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
+			("execution", "0236_task_layer_fold_state"),
+			("execution", "0237_completion_fold_leftovers"),
+			("execution", "0238_completion_fold_leftovers_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -3025,7 +3075,7 @@ async fn native_context_policy_sql_matches_rust(#[future] fresh_database: Migrat
 		json!({"version":"context-recovery/1","reread_summary_threshold":1}),
 		json!({"version":"context-recovery/1","summary":{"model":{"id":"model","version":"1.0.0"}}}),
 	] {
-		let config = json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Work","context_policy":policy});
+		let config = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","context_policy":policy});
 		let rust = serde_json::from_value::<aidash_domain::registry::bindings::AgentBindings>(
 			config.clone(),
 		)
@@ -5674,6 +5724,16 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0204_drive_copy_contract"),
 	("execution", "0205_capacity_limits"),
 	("execution", "0206_capacity_limits_state"),
+	("execution", "0207_dependency_outages"),
+	("execution", "0208_dependency_outages_state"),
+	("execution", "0220_drive_read_dependencies"),
+	("execution", "0221_drive_read_dependencies_state"),
+	("execution", "0225_task_execution_pods"),
+	("execution", "0226_task_execution_pod_state"),
+	("execution", "0235_task_layer_fold"),
+	("execution", "0236_task_layer_fold_state"),
+	("execution", "0237_completion_fold_leftovers"),
+	("execution", "0238_completion_fold_leftovers_state"),
 ];
 
 struct SourceLifetimeMigration {
@@ -6272,6 +6332,16 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_dependency_outages"),
+			("execution", "0208_dependency_outages_state"),
+			("execution", "0220_drive_read_dependencies"),
+			("execution", "0221_drive_read_dependencies_state"),
+			("execution", "0225_task_execution_pods"),
+			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
+			("execution", "0236_task_layer_fold_state"),
+			("execution", "0237_completion_fold_leftovers"),
+			("execution", "0238_completion_fold_leftovers_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6418,6 +6488,16 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_dependency_outages"),
+			("execution", "0208_dependency_outages_state"),
+			("execution", "0220_drive_read_dependencies"),
+			("execution", "0221_drive_read_dependencies_state"),
+			("execution", "0225_task_execution_pods"),
+			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
+			("execution", "0236_task_layer_fold_state"),
+			("execution", "0237_completion_fold_leftovers"),
+			("execution", "0238_completion_fold_leftovers_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6572,6 +6652,16 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_dependency_outages"),
+			("execution", "0208_dependency_outages_state"),
+			("execution", "0220_drive_read_dependencies"),
+			("execution", "0221_drive_read_dependencies_state"),
+			("execution", "0225_task_execution_pods"),
+			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
+			("execution", "0236_task_layer_fold_state"),
+			("execution", "0237_completion_fold_leftovers"),
+			("execution", "0238_completion_fold_leftovers_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7066,6 +7156,16 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_dependency_outages"),
+			("execution", "0208_dependency_outages_state"),
+			("execution", "0220_drive_read_dependencies"),
+			("execution", "0221_drive_read_dependencies_state"),
+			("execution", "0225_task_execution_pods"),
+			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
+			("execution", "0236_task_layer_fold_state"),
+			("execution", "0237_completion_fold_leftovers"),
+			("execution", "0238_completion_fold_leftovers_state"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -7164,6 +7264,16 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_dependency_outages"),
+			("execution", "0208_dependency_outages_state"),
+			("execution", "0220_drive_read_dependencies"),
+			("execution", "0221_drive_read_dependencies_state"),
+			("execution", "0225_task_execution_pods"),
+			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
+			("execution", "0236_task_layer_fold_state"),
+			("execution", "0237_completion_fold_leftovers"),
+			("execution", "0238_completion_fold_leftovers_state"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -7244,6 +7354,16 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_dependency_outages"),
+			("execution", "0208_dependency_outages_state"),
+			("execution", "0220_drive_read_dependencies"),
+			("execution", "0221_drive_read_dependencies_state"),
+			("execution", "0225_task_execution_pods"),
+			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
+			("execution", "0236_task_layer_fold_state"),
+			("execution", "0237_completion_fold_leftovers"),
+			("execution", "0238_completion_fold_leftovers_state"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -7324,6 +7444,16 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_dependency_outages"),
+			("execution", "0208_dependency_outages_state"),
+			("execution", "0220_drive_read_dependencies"),
+			("execution", "0221_drive_read_dependencies_state"),
+			("execution", "0225_task_execution_pods"),
+			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
+			("execution", "0236_task_layer_fold_state"),
+			("execution", "0237_completion_fold_leftovers"),
+			("execution", "0238_completion_fold_leftovers_state"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -7516,6 +7646,16 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_dependency_outages"),
+			("execution", "0208_dependency_outages_state"),
+			("execution", "0220_drive_read_dependencies"),
+			("execution", "0221_drive_read_dependencies_state"),
+			("execution", "0225_task_execution_pods"),
+			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
+			("execution", "0236_task_layer_fold_state"),
+			("execution", "0237_completion_fold_leftovers"),
+			("execution", "0238_completion_fold_leftovers_state"),
 		])
 		.await;
 
@@ -7623,6 +7763,16 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_dependency_outages"),
+			("execution", "0208_dependency_outages_state"),
+			("execution", "0220_drive_read_dependencies"),
+			("execution", "0221_drive_read_dependencies_state"),
+			("execution", "0225_task_execution_pods"),
+			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
+			("execution", "0236_task_layer_fold_state"),
+			("execution", "0237_completion_fold_leftovers"),
+			("execution", "0238_completion_fold_leftovers_state"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -8255,6 +8405,16 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_dependency_outages"),
+			("execution", "0208_dependency_outages_state"),
+			("execution", "0220_drive_read_dependencies"),
+			("execution", "0221_drive_read_dependencies_state"),
+			("execution", "0225_task_execution_pods"),
+			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
+			("execution", "0236_task_layer_fold_state"),
+			("execution", "0237_completion_fold_leftovers"),
+			("execution", "0238_completion_fold_leftovers_state"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -8444,4 +8604,147 @@ async fn task_model_approval_migration_widens_only_within_the_tenant(
 	);
 	let changed:i64=sqlx::query_scalar("SELECT count(*) FROM authorization_catalog_history WHERE entry_id='task-model-test' AND actor='migration:identity/0119_model_approval_scope'").fetch_one(&mut *tx).await.unwrap();
 	assert_eq!(changed, 2);
+}
+
+/// Every migration except `removed` and those that come after them through
+/// their dependencies, in plan order.
+fn history_before(
+	plan: &MigrationPlan,
+	removed: &[(&str, &str)],
+) -> Vec<reinhardt::db::migrations::Migration> {
+	let mut excluded: BTreeSet<(String, String)> = plan
+		.migrations
+		.iter()
+		.filter(|migration| {
+			removed.iter().any(|(app, first)| {
+				migration.app_label == *app && migration.name.as_str() >= *first
+			})
+		})
+		.map(|migration| (migration.app_label.clone(), migration.name.clone()))
+		.collect();
+	loop {
+		let before = excluded.len();
+		for migration in &plan.migrations {
+			if migration
+				.dependencies
+				.iter()
+				.any(|dependency| excluded.contains(dependency))
+			{
+				excluded.insert((migration.app_label.clone(), migration.name.clone()));
+			}
+		}
+		if excluded.len() == before {
+			break;
+		}
+	}
+	plan.migrations
+		.iter()
+		.filter(|migration| {
+			!excluded.contains(&(migration.app_label.clone(), migration.name.clone()))
+		})
+		.cloned()
+		.collect()
+}
+
+/// ADR 0138: removing Research deletes its approvals, observation records and
+/// Approval Rules. Tool call and outbound approval data survives the upgrade.
+#[rstest]
+#[tokio::test]
+async fn removing_research_deletes_web_disclosure_approvals_and_their_rules_only(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange: the history just before the Research removal.
+	let fixture = fresh_database.await;
+	let mut plan = MigrationPlan::new();
+	plan.migrations =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	plan.sort().unwrap();
+	let baseline = history_before(
+		&plan,
+		&[
+			("execution", "0141_remove_research"),
+			("identity", "0085_remove_research_approvals"),
+		],
+	);
+	assert!(baseline.len() < plan.migrations.len());
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor.apply_migrations(&baseline).await.unwrap();
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let (disclosure, outbound) = (Uuid::new_v4(), Uuid::new_v4());
+	for (id, kind) in [(disclosure, "disclosure"), (outbound, "outbound")] {
+		sqlx::query("INSERT INTO core_records (id,tenant,owner,kind,state,revision,data) VALUES ($1,'acme','alice',$2,'pending',1,'{}'::jsonb)")
+			.bind(id)
+			.bind(kind)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+	}
+	let (page_population, tool_population) = (Uuid::new_v4(), Uuid::new_v4());
+	for (approval, kind) in [
+		(page_population, "page_reading"),
+		(tool_population, "tool_call"),
+	] {
+		sqlx::query("INSERT INTO approval_observation_population (approval,tenant,approval_type,kind,settlement,created_at) VALUES ($1,'acme','capability',$2,'pending',now())")
+			.bind(approval)
+			.bind(kind)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+	}
+	for approval in [disclosure, page_population, tool_population] {
+		sqlx::query("INSERT INTO approval_observations (id,tenant,approval,approval_type,workspace_id,credential_id,subject,frame,settlement,lease_revision,created_at) VALUES ($1,'acme',$2,'capability',$3,$4,'alice','{}'::jsonb,'pending',0,now())")
+			.bind(Uuid::new_v4())
+			.bind(approval)
+			.bind(Uuid::new_v4())
+			.bind(Uuid::new_v4())
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+	}
+	for kind in ["web_search", "page_reading", "tool_call"] {
+		sqlx::query("INSERT INTO identity_approval_rules (tenant,id,subject,kind,target,effect,created_at) VALUES ('acme',$1,'alice',$2,'\"every\"'::jsonb,'allow',now())")
+			.bind(Uuid::new_v4())
+			.bind(kind)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	// Act
+	executor.apply_migrations(&plan.migrations).await.unwrap();
+
+	// Assert
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let records: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM core_records")
+		.fetch_all(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(records, [outbound]);
+	let population: Vec<Uuid> =
+		sqlx::query_scalar("SELECT approval FROM approval_observation_population")
+			.fetch_all(&mut *tx)
+			.await
+			.unwrap();
+	assert_eq!(population, [tool_population]);
+	let observations: Vec<Uuid> = sqlx::query_scalar("SELECT approval FROM approval_observations")
+		.fetch_all(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(observations, [tool_population]);
+	let rules: Vec<String> = sqlx::query_scalar("SELECT kind FROM identity_approval_rules")
+		.fetch_all(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(rules, ["tool_call"]);
+	tx.rollback().await.unwrap();
 }

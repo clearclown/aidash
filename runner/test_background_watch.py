@@ -212,7 +212,7 @@ def test_background_start_reports_the_pod_process_limit(controller, monkeypatch,
         else:
             controller.start_mcp(dict(request, install='', command=['mcp'], env={}, plugin_data='/scratch'))
     assert caught.value.code == 'pod_process_limit'
-    assert 'v2_processes = 64' in caught.value.message
+    assert '64 threads' in caught.value.message
     thread.assert_not_called()
 
 
@@ -247,7 +247,7 @@ def test_mcp_bridge_spawn_failure_reports_the_running_pods_process_limit(
     with pytest.raises(ExecutionPodError) as caught:
         controller.start_mcp(dict(request, **config))
     assert caught.value.code == 'pod_process_limit'
-    assert 'v2_processes = 32' in caught.value.message
+    assert '32 threads' in caught.value.message
     assert controller.command_result(operation)['error_code'] == 'pod_process_limit'
 
 
@@ -270,15 +270,15 @@ def test_preview_exit_status_does_not_impersonate_the_mcp_spawn_refusal(controll
 
 
 @pytest.mark.parametrize(('kind', 'cgroup', 'diagnostic', 'expected_limit'), [
-    ('preview', ('v2', '32', '32'), '', 'v2_processes = 32'),
-    ('preview', ('v1', '16', '16'), '', 'pids.max = 16'),
+    ('preview', ('v2', '32', '32'), '', '32 threads'),
+    ('preview', ('v1', '16', '16'), '', 'Sentry host thread limit (pids.max)'),
     ('preview', ('v2', '31', '32'), '/bin/sh: 0: Cannot fork', None),
-    ('preview', ('v1', '31', 'max'), '/bin/sh: 0: Cannot fork', 'v2_processes = 32'),
-    ('preview', None, 'bash: fork: retry: Resource temporarily unavailable', 'v2_processes = 32'),
-    ('preview', None, 'sh: fork failed: EAGAIN', 'v2_processes = 32'),
+    ('preview', ('v1', '31', 'max'), '/bin/sh: 0: Cannot fork', '32 threads'),
+    ('preview', None, 'bash: fork: retry: Resource temporarily unavailable', '32 threads'),
+    ('preview', None, 'sh: fork failed: EAGAIN', '32 threads'),
     ('preview', None, 'read: Resource temporarily unavailable', None),
     ('preview', None, 'python: server could not bind its port', None),
-    ('mcp_session', ('v1', '31', 'max'), '/bin/sh: 0: Cannot fork', 'v2_processes = 32'),
+    ('mcp_session', ('v1', '31', 'max'), '/bin/sh: 0: Cannot fork', '32 threads'),
     ('mcp_session', None, 'server configuration is invalid', None),
 ])
 def test_startup_shell_failure_uses_process_limit_evidence(

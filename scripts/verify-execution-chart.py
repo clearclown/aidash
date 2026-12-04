@@ -45,7 +45,6 @@ nodes:
   kubeadmConfigPatches:
   - |
     kind: KubeletConfiguration
-    podPidsLimit: 1024
 ''')
     kube = ['kubectl', '--kubeconfig', kubeconfig]
     created = False

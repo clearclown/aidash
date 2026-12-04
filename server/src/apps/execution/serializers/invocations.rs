@@ -23,6 +23,9 @@ pub struct Invocation {
 	pub delivery_pending: bool,
 	#[serde(skip)]
 	#[schemars(skip)]
+	pub agent_refusal: bool,
+	#[serde(skip)]
+	#[schemars(skip)]
 	pub uncertain_reason: Option<String>,
 	pub created_at: DateTime<Utc>,
 }
@@ -35,6 +38,7 @@ crate::native_record!(Invocation {
 	result,
 	replay_safe,
 	delivery_failures,
+	agent_refusal,
 	delivery_pending,
 	uncertain_reason,
 	created_at
@@ -57,6 +61,7 @@ impl From<InvocationRecord> for Invocation {
 			result: record.result.map(|value| value.into_inner()),
 			replay_safe: record.replay_safe,
 			delivery_failures: record.delivery_failures,
+			agent_refusal: record.agent_refusal,
 			delivery_pending: record.delivery_pending,
 			uncertain_reason: record.uncertain_reason,
 			created_at: record.created_at,
@@ -89,6 +94,7 @@ impl From<aidash_domain::invocation::InvocationSummary> for Invocation {
 			result: value.result,
 			replay_safe: value.replay_safe,
 			delivery_failures: 0,
+			agent_refusal: false,
 			delivery_pending: false,
 			uncertain_reason: None,
 			created_at: value.created_at,

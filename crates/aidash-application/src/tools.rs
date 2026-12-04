@@ -506,11 +506,23 @@ pub struct Builtin {
 	pub schema: Value,
 }
 impl Builtin {
-	pub fn specification(&self) -> ToolSpec {
+	/// The immutable Registry declaration: its hand-written schema bytes never
+	/// change because the model now accepts null for an omitted option.
+	pub fn declaration(&self) -> ToolSpec {
 		ToolSpec {
 			name: self.name.into(),
 			description: self.description.into(),
 			parameters: self.schema.clone(),
+		}
+	}
+	/// What the model is offered: optional properties also accept null.
+	pub fn specification(&self) -> ToolSpec {
+		let mut parameters = self.schema.clone();
+		arguments::nullable_optional_properties(&mut parameters);
+		ToolSpec {
+			name: self.name.into(),
+			description: self.description.into(),
+			parameters,
 		}
 	}
 	pub fn contract(&self) -> aidash_domain::tool::ToolContract {
@@ -520,7 +532,13 @@ impl Builtin {
 		self.contract().replay_safe()
 	}
 
-	pub async fn invoke(&self, ctx: &ToolContext<'_>, input: Value, key: &str) -> Result<Value> {
+	pub async fn invoke(
+		&self,
+		ctx: &ToolContext<'_>,
+		mut input: Value,
+		key: &str,
+	) -> Result<Value> {
+		arguments::omit_optional_placeholders(&self.schema, &mut input);
 		validate_arguments(&self.schema, &input)?;
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
 		// replaced it (#1008, ADR 0140).

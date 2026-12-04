@@ -289,7 +289,7 @@ impl ExecutionStore for RunStore {
 		attempt: InferenceAttemptId,
 	) -> Result<Value> {
 		self.store
-			.finish_invocation(&self.scope, run, token, key, result, Some(attempt))
+			.finish_invocation(&self.scope, run, token, key, result, Some(attempt), false)
 			.await
 			.map_err(Into::into)
 	}
@@ -398,20 +398,15 @@ impl ExecutionStore for RunStore {
 		Ok(InvocationOutcome {
 			status: result.status,
 			result: result.result,
+			agent_refusal: result.agent_refusal,
 			uncertain_reason: result.uncertain_reason,
 			retrying: result.delivery_pending,
 			unexecuted: false,
 		})
 	}
-	async fn invocation_not_delivered(
-		&self,
-		run: &Run,
-		token: Uuid,
-		key: &str,
-		failure: &Value,
-	) -> Result<u32> {
+	async fn invocation_not_delivered(&self, run: &Run, token: Uuid, key: &str) -> Result<u32> {
 		self.store
-			.invocation_not_delivered(&self.scope, run, token, key, failure)
+			.invocation_not_delivered(&self.scope, run, token, key)
 			.await
 			.map_err(Into::into)
 	}
@@ -487,6 +482,7 @@ impl ExecutionStore for RunStore {
 				.map(|(invocation, unexecuted)| InvocationOutcome {
 					status: invocation.status,
 					result: invocation.result,
+					agent_refusal: invocation.agent_refusal,
 					uncertain_reason: invocation.uncertain_reason,
 					retrying: invocation.delivery_pending,
 					unexecuted,
@@ -500,14 +496,16 @@ impl ExecutionStore for RunStore {
 			.await
 			.map_err(Into::into)
 	}
-	async fn invocation_finish(
+	async fn finish_tool_result(
 		&self,
 		run: &Run,
 		token: Uuid,
 		key: &str,
 		output: &Value,
+		agent_refusal: bool,
 	) -> Result<Value> {
-		Store::invocation_finish(&self.store, &self.scope, run, token, key, output)
+		self.store
+			.finish_invocation(&self.scope, run, token, key, output, None, agent_refusal)
 			.await
 			.map_err(Into::into)
 	}
@@ -1079,7 +1077,19 @@ impl Environment<'_> {
 			Arc::new(aidash_integrations::decision::ByteBudget),
 			DECIDER_TIMEOUT,
 		)?;
+		let tenant = authority.guard.tenant().await;
+		let recovery = super::outages::Gate::new(
+			&self.federation.store.pool,
+			&tenant,
+			"Decider",
+			&[
+				&decider.pin.configuration_digest,
+				&decider.config.provider_credential,
+			],
+			run.id,
+		);
 		Ok(aidash_application::ports::decision::DecisionPorts {
+			recovery: Some(Box::new(recovery)),
 			authority: Box::new(
 				crate::apps::execution::repositories::decisions::ApprovalAuthority {
 					config: decider.config.clone(),
@@ -1384,6 +1394,7 @@ impl ExecutionEnvironment for Environment<'_> {
 		attachments: &[String],
 	) -> Result<()> {
 		use aidash_application::deliverables::DeliverablePort;
+		self.federation.store.stdio_sessions.close(run.id).await;
 		completion.deliverable.outside_versions = self
 			.federation
 			.store
@@ -1438,18 +1449,28 @@ impl ExecutionEnvironment for Environment<'_> {
 		// Carries this node's Cache Salt Keys for Native Runs.
 		// The Provider Credential pin is read in the step's own Tenant scope
 		// (#521); without an admitted authority no Tenant is usable.
-		crate::bootstrap::admitted_model_provider(
+		let tenant = step_tenant(
+			self.authority
+				.as_ref()
+				.map(|authority| authority.guard.tenancy()),
+		);
+		let inner = crate::bootstrap::admitted_model_provider(
 			&self.federation.store,
-			model,
+			model.clone(),
 			Some(self.step_run.id),
-			step_tenant(
-				self.authority
-					.as_ref()
-					.map(|authority| authority.guard.tenancy()),
-			),
+			tenant.clone(),
 			None,
-		)
-		.map_err(Into::into)
+		)?;
+		if tenant.is_empty() {
+			return Ok(inner);
+		}
+		Ok(Arc::new(super::outages::RunProvider {
+			store: self.federation.store.clone(),
+			run: self.step_run.id,
+			tenant,
+			config: model,
+			inner,
+		}))
 	}
 	async fn poll_operation(&self, run: &Run, operation: &str, input: Value) -> Result<Value> {
 		if run.id != self.step_run.id || !matches!(operation, "shell_poll" | "python_poll") {

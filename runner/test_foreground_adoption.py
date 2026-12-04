@@ -41,7 +41,8 @@ class ForegroundAdoptionTest(unittest.TestCase):
                 def kube(args, data=None, **kwargs):
                     helper = args[args.index('/.aidash-helpers/sandbox_v2.py') + 1]
                     if helper == 'stop':
-                        sandbox_v2.stop_operation(args[-1])
+                        # The stop helper takes the operation first and the Pod UID last.
+                        sandbox_v2.stop_operation(args[args.index('stop') + 1])
                         return SimpleNamespace(returncode=0, stdout=b'')
                     if helper == 'results':
                         operations = json.loads(data)

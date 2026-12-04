@@ -248,7 +248,7 @@ fn unsent(code: &ExecutionPodErrorCode) -> bool {
 
 /// Runner codes saying the call may have run in the browser but its answer was lost.
 fn outcome_unknown(code: &ExecutionPodErrorCode) -> bool {
-	matches!(code, ExecutionPodErrorCode::Unknown(code) if code == "browser_call_failed")
+	matches!(code, ExecutionPodErrorCode::BrowserCallFailed)
 }
 
 fn not_delivered(cause: impl std::fmt::Display) -> Error {
@@ -285,10 +285,14 @@ async fn ensure_started(state: &mut RunBrowser, run: Uuid) -> Result<()> {
 			}),
 		_ => None,
 	};
-	pod.runtime
-		.ensure(&pod.settings)
-		.await
-		.map_err(not_delivered)?;
+	pod.ensure().await.map_err(|error| match error {
+		ExecutionPodError::Transport(Error::Port(source))
+			if source.is::<crate::recovery::DependencyWait>() =>
+		{
+			Error::Port(source)
+		}
+		other => not_delivered(other),
+	})?;
 	let started = pod
 		.runtime
 		.browser_start(&BrowserStartRequest {
