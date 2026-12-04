@@ -95,7 +95,7 @@ test("subject dashboard completes a conversation and clears expired access", asy
     ) => ({
       expected_revision: revision,
       bundle: {
-        tenant,
+        ...initial.bundle,
         subjects: { ...initial.bundle.subjects, ...subjects },
         policies: [
           {
@@ -236,6 +236,21 @@ test("subject dashboard completes a conversation and clears expired access", asy
     await dialog.getByLabel("回答", { exact: true }).fill("Confirmed");
     await dialog.getByRole("button", { name: "送信", exact: true }).click();
     await expect(dialog).toHaveCount(0);
+    await page.getByRole("button", { name: "判断待ち 1", exact: true }).click();
+    const goalApproval = page
+      .getByRole("region", { name: "あなたの承認待ち" })
+      .getByRole("article", { name: "ツール呼び出しの承認" })
+      .filter({ hasText: "Deliver the confirmed answer." });
+    const decision = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        /^\/api\/capabilities\/approvals\/[^/]+\/decide$/.test(
+          new URL(response.url()).pathname,
+        ),
+    );
+    await goalApproval.getByRole("button", { name: "今回だけ許可" }).click();
+    const decided = await decision;
+    expect(decided.status(), await decided.text()).toBe(200);
     await expect
       .poll(
         async () => {
