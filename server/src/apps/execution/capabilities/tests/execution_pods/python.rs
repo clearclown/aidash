@@ -21,7 +21,7 @@ fn answer_cell(
 	answer: impl Fn(Value) -> MockResponse + Send + Sync + 'static,
 ) {
 	p.runner.worker.handle(
-		rest::post("/v2/python/cell")
+		rest::post("/v3/tasks/:task/python/cell")
 			.matching(move |request: &InterceptedRequest| {
 				request.body_json::<Value>().unwrap_or_default()["code"] == code
 			})

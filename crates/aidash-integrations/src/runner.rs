@@ -7,7 +7,14 @@ use aidash_application::{
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
+pub struct BoundTaskPod {
+	pub placement: aidash_application::scratch::space_base::TaskPlacement,
+	pub tenant: String,
+	pub blobs: Arc<dyn aidash_application::ports::blob_store::BlobStore>,
+}
 pub struct RunnerHttp {
+	pub directory: Option<Arc<dyn aidash_application::scratch::space_base::TaskPodDirectory>>,
+	pub placement: Option<BoundTaskPod>,
 	pub endpoint: String,
 	pub credential_env: String,
 	pub credentials: Arc<dyn Credentials>,

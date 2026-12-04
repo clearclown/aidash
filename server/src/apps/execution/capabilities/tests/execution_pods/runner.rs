@@ -127,6 +127,13 @@ fn broken() -> MockResponse {
 	MockResponse::text("upstream connection reset").with_status(502)
 }
 
+fn task_route(path: &str) -> String {
+	match path.strip_prefix("/v2/") {
+		Some(route) => format!("/v3/tasks/:task/{route}"),
+		None => path.to_owned(),
+	}
+}
+
 impl FakeRunner {
 	pub fn new() -> Self {
 		let runner = Self {
@@ -154,9 +161,9 @@ impl FakeRunner {
 	/// Recorded bodies sent to `path`, oldest first.
 	pub fn bodies(&self, path: &str) -> Vec<Value> {
 		self.worker
-			.all_calls()
+			.calls_to(task_route(path))
+			.all()
 			.into_iter()
-			.filter(|call| call.url == path)
 			.map(|call| call.body_json::<Value>().unwrap_or(Value::Null))
 			.collect()
 	}
@@ -171,12 +178,18 @@ impl FakeRunner {
 		answer: impl Fn(&mut State, &Value) -> MockResponse + Send + Sync + 'static,
 	) {
 		let state = self.state.clone();
-		self.worker.handle(
-			rest::post(path).respond_with(move |request: &InterceptedRequest| {
-				let body = request.body_json::<Value>().unwrap_or(Value::Null);
-				answer(&mut state.lock().unwrap(), &body)
-			}),
-		);
+		self.worker
+			.handle(rest::post(task_route(path)).respond_with(
+				move |request: &InterceptedRequest| {
+					let mut body = request.body_json::<Value>().unwrap_or(Value::Null);
+					if path.starts_with("/v2/")
+						&& let Some(fields) = body.as_object_mut()
+					{
+						fields.remove("lease_expires_at");
+					}
+					answer(&mut state.lock().unwrap(), &body)
+				},
+			));
 	}
 
 	fn get_route(
@@ -280,7 +293,7 @@ impl FakeRunner {
 		});
 		self.route("/v2/pods/ensure", |state, _| match &state.ensure_error {
 			Some(answer) => error(answer.clone()),
-			None => reply(json!({"protocol":"aidash-runner/2","pod":"pod-1","claim":"claim-1"})),
+			None => reply(json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":"claim-1"})),
 		});
 		self.route("/v2/commands/submit", |state, body| {
 			if let Some(answer) = &state.submit_error {

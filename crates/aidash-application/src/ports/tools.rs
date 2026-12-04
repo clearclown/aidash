@@ -222,9 +222,18 @@ pub trait StdioPluginHost: Send + Sync {
 	/// The files of the Tenant's stored plugin copy.
 	async fn plugin_files(&self, digest: &str) -> Result<Vec<PluginFile>>;
 	/// The plugin's saved `${PLUGIN_DATA}`, paths relative to the data directory.
-	async fn load_data(&self, plugin: &PluginName) -> Result<Option<Vec<PluginFile>>>;
+	async fn load_data(
+		&self,
+		pod: &StdioPod,
+		plugin: &PluginName,
+	) -> Result<Option<Vec<PluginFile>>>;
 	/// Replace the plugin's saved `${PLUGIN_DATA}` with checked content, all or nothing.
-	async fn save_data(&self, plugin: &PluginName, files: Vec<PluginFile>) -> Result<()>;
+	async fn save_data(
+		&self,
+		pod: &StdioPod,
+		plugin: &PluginName,
+		files: Vec<PluginFile>,
+	) -> Result<()>;
 	/// Record in the Run's events that the plugin's data was not saved; the previous version
 	/// stays.
 	async fn data_not_saved(&self, plugin: &PluginName, cause: &str);

@@ -1501,11 +1501,13 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		ScriptReply::TimedOut => Some("COMMAND_TIMED_OUT"),
 		ScriptReply::NeverRan => Some("the script did not run: base64: command not found"),
 	};
-	runner.handle(rest::post("/v2/pods/ensure").respond(MockResponse::json(
-		json!({"protocol":"aidash-runner/2","pod":"duty-pod","claim":"duty-claim"}),
-	)));
 	runner.handle(
-		rest::post("/v2/commands/submit")
+		rest::post("/v3/tasks/:task/pods/ensure").respond(MockResponse::json(
+			json!({"protocol":"aidash-runner/3","pod":"duty-pod","claim":"duty-claim"}),
+		)),
+	);
+	runner.handle(
+		rest::post("/v3/tasks/:task/commands/submit")
 			.expect(1)
 			.respond_with(|request| {
 				let body: Value = request.body_json().unwrap();
@@ -1513,7 +1515,7 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 			}),
 	);
 	runner.handle(
-		rest::post("/v2/commands/result").respond_with(move |request| {
+		rest::post("/v3/tasks/:task/commands/result").respond_with(move |request| {
 			let body: Value = request.body_json().unwrap();
 			let status = if matches!(reply, ScriptReply::TimedOut) {
 				"timed_out"
@@ -1526,7 +1528,9 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 			}))
 		}),
 	);
-	runner.handle(rest::post("/v2/runs/stop").respond(MockResponse::json(json!({"stopped":[]}))));
+	runner.handle(
+		rest::post("/v3/tasks/:task/runs/stop").respond(MockResponse::json(json!({"stopped":[]}))),
+	);
 	runner.handle(
 		rest::get("/v1/health").respond(MockResponse::json(json!({"instance":RUNNER_INSTANCE}))),
 	);
@@ -1587,7 +1591,7 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 	assert!(waited, "the script must wait for the Pod result");
 	assert_eq!(runner.calls_to(CHAT).count(), 0);
 	let submitted: Value = runner
-		.calls_to("/v2/commands/submit")
+		.calls_to("/v3/tasks/:task/commands/submit")
 		.first()
 		.unwrap()
 		.body_json()

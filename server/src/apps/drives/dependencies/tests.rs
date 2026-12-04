@@ -1,0 +1,294 @@
+//! Deterministic publication interleavings on the real temporal manifest.
+use super::*;
+use crate::{
+	apps::{drives::tools, execution::test_database},
+	authorization::{Authorization, identity::SubjectIdentity},
+	store::Store,
+};
+use aidash_application::drive::Change;
+use aidash_domain::drive::{BaseVersion, NewFile, PublishBase};
+use reinhardt::db::orm::Model;
+use serde_json::{Value as Json, json};
+
+// The execution store tests load the same fixtures privately.
+#[allow(clippy::duplicate_mod)]
+#[path = "../../execution/tests/run_fixtures.rs"]
+mod run_fixtures;
+
+struct Fixture {
+	store: Store,
+	identity: SubjectIdentity,
+	node: NodeName,
+	database: test_database::DatabaseFixture,
+}
+
+impl Fixture {
+	async fn new(database: test_database::DatabaseFixture) -> Self {
+		database.tenant("acme").await;
+		let pool = database.pool().await;
+		let store = Store::from_pool(
+			pool.fixture_driver().clone(),
+			"aidash://drive-test".parse().unwrap(),
+		)
+		.await
+		.unwrap();
+		let auth = Authorization { pool };
+		let policy = json!({
+			"tenant":"acme",
+			"subjects":{"alice":{"kind":"user"}},
+			"policies":[{"id":"work","effect":"allow","subjects":{"any":true},
+						"actions":["*"],"resources":{"kinds":["*"]}}]
+		});
+		auth.replace(
+			"acme",
+			0,
+			serde_json::from_value(policy).unwrap(),
+			"fixture",
+		)
+		.await
+		.unwrap();
+		let credential = auth
+			.issue_credential("acme", "alice", 3600, "fixture")
+			.await
+			.unwrap();
+		let identity = SubjectIdentity {
+			http_session: None,
+			tenant: "acme".into(),
+			subject: "alice".into(),
+			credential_id: credential.credential.id,
+		};
+		let mut tx = database.begin_fixture().await;
+		for nibble in ["a", "b"] {
+			db::insert(
+				tx.as_mut(),
+				"core_blobs",
+				["tenant", "digest", "size"],
+				["acme".into(), nibble.repeat(64).into(), 1_i64.into()],
+			)
+			.await
+			.unwrap();
+		}
+		tx.commit().await.unwrap();
+		Self {
+			store,
+			identity,
+			node: NodeName::derived("acme"),
+			database,
+		}
+	}
+
+	async fn run(&self) -> Run {
+		let mut row = run_fixtures::run();
+		row.home_node = format!("{}/{}", self.store.deployment, self.node);
+		crate::apps::execution::models::Run::objects()
+			.create_with_conn(&mut self.database.lease.handle(), &row)
+			.await
+			.unwrap();
+		self.store
+			.run(&aidash_application::tenancy::TEST_FIXTURE, row.id)
+			.await
+			.unwrap()
+	}
+
+	async fn read(&self, run: &Run, path: &str, pin: bool, prefix: bool) -> Json {
+		let access = Access::begin(&self.store, &self.identity).await.unwrap();
+		let input = json!({
+			"drive":{"node":self.node,"path":path},
+			"representation":"metadata",
+			"pin_snapshot":pin,
+			"snapshot_prefix":prefix
+		});
+		tools::invoke(&self.store, access, run, "file_read", input, "read")
+			.await
+			.unwrap()
+	}
+
+	async fn publish(
+		&self,
+		run: &Run,
+		base: BaseVersion,
+		path: &str,
+		nibble: Option<&str>,
+		operation: Uuid,
+	) -> db::Publication {
+		let mut access = Access::begin(&self.store, &self.identity).await.unwrap();
+		let deps = observations(access.tx.as_mut(), "acme", run.id)
+			.await
+			.unwrap();
+		let (drive, grant, evidence) = lock_and_validate(&mut access, &self.node, &deps)
+			.await
+			.unwrap();
+		let change = match nibble {
+			None => Change::Trash { path: path.into() },
+			Some(n) => Change::Put {
+				path: path.into(),
+				digest: n.repeat(64),
+				size: 1,
+				media_type: "text/plain".into(),
+				index: false,
+			},
+		};
+		let result = db::publish_checked(
+			access.tx.as_mut(),
+			&drive,
+			&grant,
+			&PublishBase::Paths(BTreeMap::from([(path.into(), base)])),
+			vec![change],
+			db::Provenance {
+				author: "alice",
+				requester: "alice",
+				task_id: Some(run.task_id),
+				run_id: Some(run.id),
+				operation_id: Some(operation),
+			},
+			evidence,
+		)
+		.await;
+		access.finish(result).await.unwrap()
+	}
+}
+fn published(result: db::Publication) -> i64 {
+	let db::Publication::Published { version } = result else {
+		panic!("{result:?}")
+	};
+	version.version
+}
+fn conflicts(result: db::Publication) -> Vec<Evidence> {
+	let db::Publication::Conflict { evidence, .. } = result else {
+		panic!("{result:?}")
+	};
+	evidence
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn two_tasks_read_each_others_files_before_writing_disjoint_paths(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	let f = Fixture::new(database.await).await;
+	let seed = f.run().await;
+	let new = BaseVersion::New(NewFile::New);
+	let one = published(f.publish(&seed, new, "a", Some("a"), Uuid::new_v4()).await);
+	let two = published(f.publish(&seed, new, "b", Some("a"), Uuid::new_v4()).await);
+	let (left, right) = (f.run().await, f.run().await);
+	assert_eq!(
+		f.read(&left, "b", false, false).await["added_in_version"],
+		two
+	);
+	assert_eq!(
+		f.read(&right, "a", false, false).await["added_in_version"],
+		one
+	);
+	let op = Uuid::new_v4();
+	let three = published(
+		f.publish(&left, BaseVersion::Version(two), "a", Some("b"), op)
+			.await,
+	);
+	let evidence = conflicts(
+		f.publish(
+			&right,
+			BaseVersion::Version(two),
+			"b",
+			Some("b"),
+			Uuid::new_v4(),
+		)
+		.await,
+	);
+	assert_eq!(evidence.len(), 1);
+	assert_eq!(evidence[0].path, "a");
+	assert_eq!(evidence[0].kind, Reason::ReadChanged);
+	assert_eq!(evidence[0].expected_version, Some(one));
+	assert_eq!(evidence[0].current_version, three);
+	// Replaying the committed operation also succeeds after its input is stale.
+	let four = published(
+		f.publish(
+			&seed,
+			BaseVersion::Version(two),
+			"b",
+			Some("b"),
+			Uuid::new_v4(),
+		)
+		.await,
+	);
+	let replay = f
+		.publish(&left, BaseVersion::Version(two), "a", Some("b"), op)
+		.await;
+	let db::Publication::Published { version } = replay else {
+		panic!("{replay:?}")
+	};
+	assert_eq!(version.version, three);
+	assert_eq!(version.paths, ["a"]);
+	let mut access = Access::begin(&f.store, &f.identity).await.unwrap();
+	let (drive, _) = db::drive(&mut access, &f.node, false).await.unwrap();
+	assert_eq!(drive.head, four);
+	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn pinned_reads_reject_recreation_absence_and_prefix_phantoms(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	let f = Fixture::new(database.await).await;
+	let (seed, reader) = (f.run().await, f.run().await);
+	let new = BaseVersion::New(NewFile::New);
+	let base = published(
+		f.publish(&seed, new, "file", Some("a"), Uuid::new_v4())
+			.await,
+	);
+	assert_eq!(
+		f.read(&reader, "file", true, false).await["added_in_version"],
+		base
+	);
+	assert_eq!(
+		f.read(&reader, "missing", false, false).await["status"],
+		"absent"
+	);
+	assert_eq!(
+		f.read(&reader, "folder", false, true).await["members"],
+		json!({})
+	);
+	published(
+		f.publish(
+			&seed,
+			BaseVersion::Version(base),
+			"file",
+			None,
+			Uuid::new_v4(),
+		)
+		.await,
+	);
+	let recreated = published(
+		f.publish(&seed, new, "file", Some("a"), Uuid::new_v4())
+			.await,
+	);
+	for path in ["missing", "folder/new", "folder-other/ignored"] {
+		published(f.publish(&seed, new, path, Some("a"), Uuid::new_v4()).await);
+	}
+	assert_eq!(
+		f.read(&reader, "file", false, false).await["added_in_version"],
+		base
+	);
+	assert_eq!(
+		f.read(&reader, "missing", false, false).await["status"],
+		"absent"
+	);
+	let rows = conflicts(
+		f.publish(&reader, new, "result", Some("b"), Uuid::new_v4())
+			.await,
+	);
+	let by_path: BTreeMap<_, _> = rows.iter().map(|r| (r.path.as_str(), r)).collect();
+	assert_eq!(
+		by_path.keys().copied().collect::<Vec<_>>(),
+		["file", "folder/new", "missing"]
+	);
+	let file = by_path["file"];
+	assert_eq!(file.expected_digest, file.current_digest);
+	assert_eq!(file.current_version, recreated);
+	assert_eq!(by_path["folder/new"].kind, Reason::PrefixMembershipChanged);
+	assert_eq!(by_path["missing"].expected_digest, None);
+	assert_eq!(
+		f.read(&seed, "result", false, false).await["status"],
+		"absent"
+	);
+}

@@ -240,6 +240,35 @@ async fn retain_drive(
 			// Completion Messages and Correction Requests retain the versions
 			// published by their Tasks. Keep any entry in those snapshots.
 			let pinned = !db::rows::<serde_json::Value>(tx, &pinned).await?.is_empty();
+			// A Run pin is released when the Run ends. Keep the trash row so
+			// the ordinary sweep can reclaim it after that point.
+			let active = Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.and_where(db::col("tenant").eq(Expr::value(tenant)))
+				.and_where(db::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+				.to_owned();
+			let pins = db::select("drive_snapshot_pins", tenant)
+				.and_where(db::col("drive_id").eq(Expr::value(drive.id)))
+				.and_where(db::col("version").gte(Expr::value(entry.file.added_in_version)))
+				.and_where(db::col("version").lt(Expr::value(end)))
+				.and_where(db::col("run_id").in_subquery(active))
+				.limit(1)
+				.to_owned();
+			if !pinned && !db::rows::<serde_json::Value>(tx, &pins).await?.is_empty() {
+				db::update(
+					tx,
+					"drive_trash",
+					tenant,
+					expired.id,
+					[(
+						"expires_at",
+						Expr::value(now + chrono::Duration::hours(1)).into(),
+					)],
+				)
+				.await?;
+				continue;
+			}
 			db::delete(
 				tx,
 				"drive_trash",

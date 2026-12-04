@@ -1394,6 +1394,7 @@ impl ExecutionEnvironment for Environment<'_> {
 		attachments: &[String],
 	) -> Result<()> {
 		use aidash_application::deliverables::DeliverablePort;
+		self.federation.store.stdio_sessions.close(run.id).await;
 		completion.deliverable.outside_versions = self
 			.federation
 			.store

@@ -294,9 +294,6 @@ impl ExecutionPodRuntime for Runtime {
 	async fn viewer_heartbeat(&self, _: &str, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn reset(&self, _: &ExecutionPodSettings) -> PodResult<PodReceipt> {
-		unimplemented!()
-	}
 	async fn stop(&self, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
@@ -575,6 +572,28 @@ async fn a_prepared_command_starts_the_pod_and_carries_the_run_credential() {
 	let saved = repository.operation.lock().unwrap().clone();
 	assert!(saved.result.get("dispatch_pending").is_none());
 	assert!(!saved.result.to_string().contains("run-credential"));
+}
+
+#[tokio::test]
+async fn node_cache_full_keeps_the_command_prepared_until_capacity_returns() {
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::NodeCacheFull,
+		message: "node cache full".into(),
+	});
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	{
+		let waiting = repository.operation.lock().unwrap();
+		assert_eq!(waiting.state, "prepared");
+		assert_eq!(waiting.result["waiting_reason"], "node cache full");
+	}
+	assert!(runtime.requests.lock().unwrap().is_empty());
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state, "running");
+	assert!(active.result.get("waiting_reason").is_none());
+	assert_eq!(runtime.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

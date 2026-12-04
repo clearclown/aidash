@@ -214,3 +214,56 @@ pub struct DrivePassagesRow {
 	#[field]
 	pub vector: Json<Value>,
 }
+
+#[model(app_label = "execution", table_name = "drive_read_dependencies")]
+#[derive(Serialize, Deserialize)]
+pub struct DriveReadDependenciesRow {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub run_id: Uuid,
+	#[field]
+	pub drive_id: Uuid,
+	#[field]
+	pub version: i64,
+	#[field(field_type = "text")]
+	pub path: String,
+	#[field]
+	pub prefix: bool,
+	#[field(field_type = "text")]
+	pub observation_hash: String,
+	#[field]
+	pub members: Json<Value>,
+}
+
+#[model(app_label = "execution", table_name = "drive_snapshot_pins")]
+#[derive(Serialize, Deserialize)]
+pub struct DriveSnapshotPinsRow {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub run_id: Uuid,
+	#[field]
+	pub drive_id: Uuid,
+	#[field]
+	pub version: i64,
+}
+
+#[model(app_label = "execution", table_name = "drive_csv_keys")]
+#[derive(Serialize, Deserialize)]
+pub struct DriveCsvKeysRow {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub drive_id: Uuid,
+	#[field(field_type = "text")]
+	pub path: String,
+	#[field(field_type = "text")]
+	pub key_column: String,
+}
