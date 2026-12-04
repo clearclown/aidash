@@ -210,7 +210,10 @@ WantedBy=multi-user.target
     profile = {
         "admission": True, "storage": str(directory / "objects"), "outbound_origins": [],
         "working_bytes": 1073741824, "temporary_bytes": 268435456,
-        "cpu": 2, "memory_bytes": 2147483648, "processes": 128,
+        # A CI kind node cannot place a 2 CPU Pod beside its system Pods; keep
+        # the test installation at one CPU so the admission and runtime Pods
+        # fit. Production profiles are separate and keep their own sizes.
+        "cpu": 1, "memory_bytes": 2147483648, "processes": 128,
         "operation_seconds": 120, "maximum_seconds": 600,
         "idle_seconds": args.idle_seconds, "recovery_seconds": 604800, "grant_seconds": 3600,
         "approval_seconds": 86400, "output_bytes": 8388608, "staging_seconds": 86400,

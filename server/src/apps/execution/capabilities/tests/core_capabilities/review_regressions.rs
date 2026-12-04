@@ -330,7 +330,8 @@ async fn full_mount_fixture(
 		.sum();
 	assert!(profile.working_bytes > 1);
 	// The admitted Binding remains exact when runtime availability changes.
-	// These calls must enforce writable capacity before leaving a dispatch intent.
+	// Pod commands use the Scratch Space volume. A missing Runner refuses the call
+	// at either edge of the old Working Area mount budget.
 	profile.runner = None;
 	c.f.store.capabilities = Runtime::new(profile).unwrap();
 	c.app.context.set_singleton(c.f.clone());
@@ -339,13 +340,12 @@ async fn full_mount_fixture(
 
 #[rstest::rstest]
 #[cfg(feature = "capability-runtime-tests")]
-#[case(0, "WORKING_QUOTA_EXCEEDED")]
-#[case(1, "RUNTIME_UNAVAILABLE")]
+#[case(0)]
+#[case(1)]
 #[tokio::test]
-async fn mounted_skills_require_writable_capacity_before_operation_commit(
+async fn missing_pod_runner_refuses_operation_at_either_mount_budget(
 	#[future] full_mount_fixture: (CoreFixture, aidash_server::domain::Run),
 	#[case] writable_bytes: u64,
-	#[case] expected_error: &str,
 ) {
 	let (mut c, run) = Box::pin(full_mount_fixture).await;
 	let mut profile = (*c.f.store.capabilities.0).clone();
@@ -365,7 +365,7 @@ async fn mounted_skills_require_writable_capacity_before_operation_commit(
 		denied["error"]["code"]
 			.as_str()
 			.unwrap()
-			.starts_with(expected_error),
+			.starts_with("RUNTIME_UNAVAILABLE"),
 		"{denied}"
 	);
 	let (_, area) = request(
@@ -754,6 +754,8 @@ async fn command_cleanup_fixture(
 			schema,
 			owner_url: application.runtime.owner_url().to_owned(),
 			root,
+			#[cfg(feature = "capability-runtime-tests")]
+			runtime_space: None,
 		},
 		area,
 		id,

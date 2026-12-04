@@ -692,6 +692,32 @@ class ExecutionPodControllerTest(unittest.TestCase):
             output += ''.join(p.read_text(errors='replace') for p in Path(directory).rglob('*') if p.is_file())
             self.assertNotIn(token, output)
 
+    def test_canary_has_time_to_finish_its_first_image_copy(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController, execution_manifests
+
+        settings = {'scratch_space_id': 'admission-cold', 'image': 'image@sha256:' + 'a' * 64,
+                    'cpu': 1, 'memory_bytes': 2 << 30, 'capacity_bytes': 5 << 30,
+                    'docker_enabled': False}
+        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
+                  'namespace': 'sandbox'}
+        _, pod = execution_manifests(settings, config)
+        pod['metadata']['uid'] = 'canary'
+        with tempfile.TemporaryDirectory() as directory:
+            backend = Mock(root=Path(directory))
+            def kube(args, *_, timeout=45):
+                if args[0] == 'wait' and timeout < 60:
+                    raise RuntimeError('image copy still in progress')
+            backend.kube.side_effect = kube
+            controller = ExecutionPodController(backend, config, admitted=True)
+            controller._get = Mock(side_effect=[None, None, None, pod])
+            controller._admit_pod = Mock()
+            controller._verify_running_pod = Mock(return_value='canary')
+            controller._pod_receipt = Mock(return_value={'pod': pod['metadata']['name']})
+            self.assertEqual(controller.ensure(settings)['pod'], pod['metadata']['name'])
+
     def test_ensure_is_idempotent_and_stop_preserves_claim(self):
         import json
         import tempfile
@@ -4655,17 +4681,54 @@ class GuardV2TerminationTest(unittest.TestCase):
 
 
 class StartupAdmissionTest(unittest.TestCase):
-    def test_failed_self_test_leaves_v2_closed_and_deletes_probe(self):
+    def test_failed_self_test_leaves_v2_closed_and_deletes_every_probe(self):
         from types import SimpleNamespace
-        from unittest.mock import Mock
+        from unittest.mock import Mock, patch
         from control import Runner
         runner = object.__new__(Runner)
         runner.config = {'image': 'image@sha256:' + 'a' * 64, 'cpu': 2, 'memory_bytes': 2 << 30}
         runner.execution_pods = SimpleNamespace(config={'enabled': True, 'helper_image': 'helper@sha256:' + 'b' * 64},
             admitted=False, sweep_canaries=Mock(), ensure=Mock(side_effect=RuntimeError('network probe failed')), delete=Mock())
-        runner.activate_execution_pods()
+        with patch('control.time.sleep'):
+            runner.activate_execution_pods()
         self.assertFalse(runner.execution_pods.admitted)
         self.assertIn('network probe failed', runner.execution_pods.admission_error)
+        # A failed admission gets two retries with a fresh Pod and volume.
+        self.assertEqual(runner.execution_pods.ensure.call_count, 3)
+        self.assertEqual(runner.execution_pods.delete.call_count, 3)
+
+    def test_a_transient_start_failure_is_retried(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from control import Runner
+        runner = object.__new__(Runner)
+        runner.config = {'image': 'image@sha256:' + 'a' * 64, 'cpu': 2, 'memory_bytes': 2 << 30}
+        runner.execution_pods = SimpleNamespace(config={'enabled': True, 'helper_image': 'helper@sha256:' + 'b' * 64},
+            admitted=False, sweep_canaries=Mock(),
+            ensure=Mock(side_effect=[RuntimeError('waiting on PID 10: WaitPID failed: EOF'), None]), delete=Mock())
+        with patch('control.time.sleep'):
+            runner.activate_execution_pods()
+        self.assertTrue(runner.execution_pods.admitted)
+        self.assertIsNone(runner.execution_pods.admission_error)
+        self.assertEqual(runner.execution_pods.ensure.call_count, 2)
+        self.assertEqual(runner.execution_pods.delete.call_count, 2)
+
+    def test_failed_admission_with_unconfirmed_cleanup_stops_retries(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from control import Runner
+        runner = object.__new__(Runner)
+        runner.config = {'image': 'image@sha256:' + 'a' * 64}
+        runner.execution_pods = SimpleNamespace(
+            config={'enabled': True}, admitted=False, sweep_canaries=Mock(),
+            ensure=Mock(side_effect=[RuntimeError('network probe failed'), None]),
+            delete=Mock(side_effect=[RuntimeError('volume retirement unconfirmed'), None]))
+        with patch('control.time.sleep'):
+            runner.activate_execution_pods()
+        self.assertFalse(runner.execution_pods.admitted)
+        self.assertIn('admission cleanup failed: volume retirement unconfirmed',
+                      runner.execution_pods.admission_error)
+        runner.execution_pods.ensure.assert_called_once()
         runner.execution_pods.delete.assert_called_once()
 
     def test_self_test_enables_only_after_success_and_cleanup(self):

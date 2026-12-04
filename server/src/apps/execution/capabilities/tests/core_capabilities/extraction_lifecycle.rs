@@ -2,6 +2,8 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 
+const ORIGINAL: &[u8] = include_bytes!("../../../tests/fixtures/dispatch.xlsx");
+
 struct ExtractionFixture {
 	c: CoreFixture,
 	record_id: Uuid,
@@ -46,9 +48,15 @@ fn extraction_lifecycle_fixture(
 	let runtime_fixture = Box::pin(runtime_fixture);
 	async move {
 		let mut c = runtime_fixture.await;
-		let bytes = b"%PDF-original bytes stay available";
-		let (status, added) =
-			tus_reference(&c.app, &c.token, "original.txt", "text/plain", bytes).await;
+
+		let (status, added) = tus_reference(
+			&c.app,
+			&c.token,
+			"dispatch.xlsx",
+			"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+			ORIGINAL,
+		)
+		.await;
 		assert_eq!(status, 200, "{added}");
 		let id: Uuid = serde_json::from_value(added["reference"]["reference_id"].clone()).unwrap();
 		let path = format!("/api/references/{id}");
@@ -176,22 +184,15 @@ fn extraction_lifecycle_fixture(
 			}
 			.unwrap();
 			if case == "revoked_intent" {
-				{
-					let query_bind_1 = id;
-					sqlx::query(
-						&Query::update()
-							.table(Alias::new("core_records"))
-							.value(Alias::new("state"), "revoked")
-							.and_where(
-								Expr::col(Alias::new("id"))
-									.eq(Expr::value(query_bind_1.to_owned())),
-							)
-							.to_string(PostgresQueryBuilder),
-					)
-					.execute(c.f.store.pool.fixture_driver())
-					.await
-				}
-				.unwrap();
+				let (status, response) = request(
+					&c.app,
+					&c.token,
+					"POST",
+					&format!("{path}/revoke"),
+					json!({"expected_revision":added["reference"]["revision"]}),
+				)
+				.await;
+				assert_eq!(status, 200, "{response}");
 			}
 		}
 		if disabled {
@@ -355,7 +356,7 @@ async fn extraction_releases_terminal_runner_payloads_and_rollback_starts_no_new
 	assert_eq!(status, 200, "{original}");
 	assert_eq!(
 		STANDARD.decode(original["data"].as_str().unwrap()).unwrap(),
-		b"original bytes stay available"
+		ORIGINAL
 	);
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();

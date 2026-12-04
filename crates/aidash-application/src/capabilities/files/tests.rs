@@ -579,6 +579,39 @@ async fn a_full_page_is_returned_with_a_cursor_when_the_next_file_has_a_very_lon
 	assert_eq!(found, ["a.md", "c.md"]);
 	assert_eq!(unavailable, 1, "the long line is reported once");
 }
+#[tokio::test]
+async fn unavailable_search_results_are_paged_within_the_byte_limit() {
+	let (mut scope, mut area, _) = fixture(&vec![b'x'; 70_000]);
+	let entries: Vec<_> = (0..400)
+		.map(|index| reference_file(&format!("{index:03}.txt"), Uuid::new_v4()))
+		.collect();
+	area.manifest = json!(entries);
+	let mut input = FileSearch {
+		query: "needle".into(),
+		mode: SearchMode::Literal,
+		scope: FileScope::References,
+		path: None,
+		cursor: None,
+		limit: None,
+	};
+	let budget = scope.limits().unwrap().search_bytes;
+	let mut ids = BTreeSet::new();
+	for _ in 0..8 {
+		let page = search(&mut scope, &area, input.clone()).await.unwrap();
+		assert!(page.to_string().len() <= budget);
+		for item in page["unavailable"].as_array().unwrap() {
+			assert_eq!(item["error"], "SEARCH_LINE_LIMIT");
+			assert!(ids.insert(item["file_id"].as_str().unwrap().to_owned()));
+		}
+		input.cursor = page["next_cursor"].as_str().map(str::to_owned);
+		if input.cursor.is_none() {
+			break;
+		}
+	}
+	assert_eq!(ids.len(), entries.len());
+	assert!(input.cursor.is_none());
+}
+
 /// A Reference file of the Area's set, taken from Reference record `record`.
 fn reference_file(path: &str, record: Uuid) -> FileEntry {
 	FileEntry {
