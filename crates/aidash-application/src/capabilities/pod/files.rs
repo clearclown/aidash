@@ -64,7 +64,8 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 		input.representation,
 		Some(Representation::Metadata | Representation::ModelInput)
 	) {
-		if input.offset.is_some() || input.max_bytes.is_some() {
+		let has_range = input.offset.is_some() || input.max_bytes.is_some();
+		if has_range && matches!(input.representation, Some(Representation::ModelInput)) {
 			return Err(Error::Invalid(
 				"Scratch Space image reads do not accept text ranges".into(),
 			));
@@ -91,10 +92,14 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 		} else {
 			None
 		};
-		return Ok(json!({
+		let mut result = json!({
 			"metadata":{"scratch_path":input.path,"digest":digest,"size":bytes.len(),"media_type":media_type},
 			"selection":selection
-		}));
+		});
+		if has_range {
+			result["input_correction"] = json!({"ignored":{"offset":input.offset,"max_bytes":input.max_bytes},"reason":"metadata has no text range"});
+		}
+		return Ok(result);
 	}
 
 	// A larger request reads the Run's most; `truncated` and `next_offset` say
@@ -103,18 +108,30 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 	if limit == 0 {
 		return Err(Error::Invalid("INVALID_READ_RANGE".into()));
 	}
-	let offset = input.offset.unwrap_or(0);
+	// Three leading bytes cover every UTF-8 scalar that can straddle the offset.
+	let requested = input.offset.unwrap_or(0);
+	let read_start = requested.saturating_sub(3);
 	let request = FileReadRequest {
 		scratch_space_id: context.scratch_space_id().to_owned(),
 		path: input.path.clone(),
-		offset: Some(offset),
-		limit: u32::try_from(limit.min(CHUNK_BYTES)).expect("bounded read"),
+		offset: Some(read_start),
+		limit: u32::try_from(limit.saturating_add(3).min(CHUNK_BYTES)).expect("bounded read"),
 	};
 	let chunk = in_pod!(context, context.runtime.file_read(&request))?;
 	let bytes = STANDARD
 		.decode(&chunk.data)
 		.map_err(|_| Error::External("invalid Runner file encoding".into()))?;
-	let text = match std::str::from_utf8(&bytes) {
+	let base = read_start.min(chunk.size);
+	let mut start = usize::try_from(requested.min(chunk.size) - base).expect("at most three bytes");
+	if start > bytes.len() {
+		return Err(Error::External("incomplete Runner file range".into()));
+	}
+	while !crate::capabilities::projection::boundary(&bytes, start) {
+		start -= 1;
+	}
+	let offset = base + start as u64;
+	let bytes = &bytes[start..bytes.len().min(start.saturating_add(limit))];
+	let text = match std::str::from_utf8(bytes) {
 		Ok(text) => text,
 		// A character cut by the end of the range is read next time.
 		Err(error) if error.error_len().is_none() => {
@@ -133,14 +150,18 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 		));
 	}
 	let more = end < chunk.size;
-	Ok(json!({
+	let mut result = json!({
 		"path": input.path,
 		"content": text,
 		"encoding": "utf8",
 		"size": chunk.size,
 		"next_offset": more.then_some(end),
 		"truncated": more,
-	}))
+	});
+	if requested != offset {
+		result["input_correction"] = json!({"field":"offset","requested":requested,"used":offset});
+	}
+	Ok(result)
 }
 
 /// Snapshot a single named file. Verify the bytes after the chunked read
@@ -225,16 +246,24 @@ pub async fn search(
 	input: ScratchSearch,
 	limits: crate::ports::capabilities::files::Limits,
 ) -> Result<Value> {
-	let limit = input.limit.unwrap_or(SEARCH_RESULTS);
-	if !(1..=SEARCH_RESULTS).contains(&limit)
+	let requested = input.limit.unwrap_or(SEARCH_RESULTS);
+	let limit = requested.min(SEARCH_RESULTS);
+	if limit == 0
 		|| input.query.len() > 1024
 		|| (input.query.is_empty() && !matches!(input.mode, SearchMode::Path))
 	{
-		return Err(Error::Invalid("INVALID_SEARCH_BUDGET".into()));
+		return Err(Error::Invalid("INVALID_SEARCH_BUDGET: limit must be positive and query at most 1024 bytes. Use mode path for an empty query, for example {\"mode\":\"path\",\"query\":\"\",\"limit\":20}.".into()));
 	}
 	if let Some(path) = &input.path {
 		aidash_domain::registry::rules::validate_path(path)?;
 	}
+	let with_correction = |mut result: Value| {
+		if requested != limit {
+			result["input_correction"] =
+				json!({"field":"limit","requested":requested,"used":limit});
+		}
+		result
+	};
 	let max_bytes = limits.search_bytes;
 	let query = search_digest(&input);
 	let after = input
@@ -286,11 +315,11 @@ pub async fn search(
 			None
 		};
 		let next_cursor = next.map(|path| encode_cursor(&query, SearchPosition { path, line: 0 }));
-		return Ok(json!({
+		return Ok(with_correction(json!({
 			"matches": page,
 			"truncated": next_cursor.is_some(),
 			"next_cursor": next_cursor,
-		}));
+		})));
 	}
 	let request = FileSearchRequest {
 		scratch_space_id: context.scratch_space_id().to_owned(),
@@ -330,11 +359,11 @@ pub async fn search(
 		));
 	}
 	let next_cursor = next.map(|position| encode_cursor(&query, position));
-	Ok(json!({
+	Ok(with_correction(json!({
 		"matches": page,
 		"truncated": cut || found.truncated || next_cursor.is_some(),
 		"next_cursor": next_cursor,
-	}))
+	})))
 }
 
 /// What a Scratch Space cursor is bound to: the same query over the same selection.

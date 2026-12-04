@@ -257,6 +257,7 @@ impl RawRun {
 		}
 		// Resuming lifts the refusal, so the call is paused on no longer. Declined calls stay
 		// until the worker has answered them.
+		let repeated = recovery.repeated_refusal.take().is_some();
 		let had_call = recovery.paused_call.take().is_some();
 		let had_outage = recovery.outage.take().is_some();
 		let had_suspension = recovery.account_suspension_epoch.take().is_some();
@@ -275,7 +276,7 @@ impl RawRun {
 			recovery.retry = None;
 			recovery.node_retry = 0;
 			Ok(Some(encode(&state, &recovery)?))
-		} else if had_call || had_outage || had_suspension {
+		} else if repeated || had_call || had_outage || had_suspension {
 			Ok(Some(encode(&state, &recovery)?))
 		} else {
 			Ok(None)

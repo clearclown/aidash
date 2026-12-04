@@ -156,9 +156,10 @@ impl RunnerHttp {
 				message: message.into(),
 			});
 		}
-		serde_json::from_value(value)
-			.map_err(aidash_application::Error::from)
-			.map_err(Into::into)
+		serde_json::from_value(value).map_err(|_| ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::RunnerProtocolMismatch,
+			message: format!("Runner response for {path} does not match the expected protocol"),
+		})
 	}
 	/// Stop a Background process through `path` and wait until the Runner shows
 	/// it ended: a stop route answers `stopping` as soon as it signals the
@@ -202,7 +203,14 @@ impl RunnerHttp {
 #[async_trait]
 impl ExecutionPodRuntime for RunnerHttp {
 	async fn ensure(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt> {
-		self.pod_call("/v2/pods/ensure", settings).await
+		let receipt: PodReceipt = self.pod_call("/v2/pods/ensure", settings).await?;
+		if receipt.protocol != "aidash-runner/2" {
+			return Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::RunnerProtocolMismatch,
+				message: "Waiting for the Runner rollout to support aidash-runner/2".into(),
+			});
+		}
+		Ok(receipt)
 	}
 	async fn execute(&self, request: &CommandRequest) -> Result<CommandResult> {
 		self.pod_call("/v2/commands/submit", request).await

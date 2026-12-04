@@ -134,11 +134,15 @@ existing commands. The copied system tree lives separately on the same PVC.
 Installed packages survive Pod restarts. The Runner receipt reports `image_changed`
 when the requested image differs from the image used to initialize the tree;
 unknown legacy image identity also reports a change. Reset replaces the system
-tree from the requested image and preserves `/scratch`. The change log records cheap mtime/size diffs
-at active-command transitions and periodically while commands run. An interval
-with one command is attributed to its Run; overlapping commands produce an
-`ambiguous` record listing the Runs. The index does not capture every possible
-metadata-only change, and a sudden Pod loss can lose the latest interval.
+tree from the requested image and preserves `/scratch`. One inotify watcher
+per Pod records System Changes as they happen: it watches each directory for
+create, delete and close-write events, scans a newly created directory once,
+and walks the whole tree only at Pod start or after an inotify overflow. A
+record with one running command names its Run; overlapping commands produce an
+`ambiguous` record listing the Runs. The log rotates at 64 MiB and keeps four
+files; repeated observer failures write a gap line at most once a minute. The
+observer cannot see metadata-only changes made without a watched event, and a
+sudden Pod loss can lose the latest interval.
 
 Foreground commands queue beyond the Scratch Space's configured command slots
 (32 by default for a Node default space and eight for a named space). Python
@@ -232,7 +236,10 @@ it does not acquire resources reserved for another Tenant's nodes.
 To enable the v2 controller in Helm, configure `execution.pods.enabled`, a
 trusted digest-pinned `helperImage` built from the `pod-base` target of
 `runner/control.Dockerfile`, `storageClassName`, and the private IP
-`proxy.endpoint`, `proxy.namespace` and `proxy.podSelector`. Set `allowDocker`
+`proxy.endpoint`, `proxy.namespace` and `proxy.podSelector`. Update the Runner
+and its pinned helper image together when rolling out the node-derived process
+limits. Existing admitted Pods can retain their legacy helper while they drain.
+Set `allowDocker`
 only after provisioning the separate Docker RuntimeClass and Tenant-dedicated
 nodes. The controller performs a disposable admission test before serving v2
 requests and reports a typed failure if prerequisites or cleanup fail. For a
@@ -821,3 +828,53 @@ thread tool set; core working-area capabilities require an explicitly
 admitted local thread. Use the scoped file-transfer protocol to exchange files
 between those local threads. Cross-node Bindings do not manufacture a local
 conversation or authorize private working data.
+
+### Execution Pod capacity and startup failures
+
+The server reads the Runner's capacity metrics every 15 seconds. Use
+`aidash_runner_capacity_sample_available` to check that the scrape succeeded.
+`aidash_execution_pods_sampled` counts allocations with a fresh Command Admission
+observation. `aidash_execution_pods_over_memory_threshold` counts those at or
+above 80% memory. Idle Pods without recent commands have no admission observation.
+
+`aidash_scratch_space_unavailable{reason}` counts spaces with a recorded startup
+failure. `aidash_scratch_space_unavailable_seconds{reason}` reports the age of
+the oldest failure of each kind. For mount or attach failures, inspect the PVC
+and Kubernetes events for the current Pod UID. For an unauthorized image,
+check the registry credentials. For a missing image, ask the Scratch Space
+manager to select an available digest. A normal mount retry preserves the PVC.
+
+`aidash_execution_pod_crashes_last_hour{cause}` counts observed exits.
+After an OOM the next allocation starts with half the effective foreground
+command cap, rounded down to at least one. It regains a slot every five
+OOM-free minutes. After three OOMs in one hour, review the Space's memory
+setting with its manager. With the Prometheus Operator installed, enable
+`executionAlerts.enabled` for startup and repeated-crash alerts.
+
+Deployment Administrators can open **Deployment → Outages** to see the Tenant,
+dependency, number of waiting Runs, representative and next retry. A normal
+dependency call elects the representative. If it stops responding, its lease
+expires and another Run can take over. A successful Provider retry releases up to five waiting Runs. The next group
+waits until every call in the current group succeeds or its Run leaves the wait.
+A renewed Provider outage parks the remaining Runs again. Each resumed step rechecks its authority.
+
+Use `aidash_outages_open{kind}`, `aidash_outage_runs_waiting{kind,reason}`
+and `aidash_outage_oldest_seconds{kind}` to monitor incidents. Check
+`aidash_outage_sample_available` for the freshness of the database sample.
+With `executionAlerts.enabled`, a shared Outage lasting thirty minutes
+also raises an alert. The metrics carry aggregate counts, and the
+administrator endpoint carries the per-incident details.
+
+The histogram `aidash_command_admission_wait_seconds` measures the first
+queue-full refusal through the first journaled admission receipt. Commands
+admitted immediately contribute zero. Runner journal times `running_at` and
+`terminal_at` measure execution separately.
+
+The Scratch Space allocation shows the recovery owner and reason. A manager
+can request a system reset for a specifically identified broken allocation.
+The next admission replaces that system tree once and preserves files under
+`/scratch`. A repeated request for the same failed Pod preserves edits made
+after that reset. If the node is lost, the Runner waits five minutes and
+requires guard confirmation that the old writer stopped. It allows normal
+Pod replacement for non-host-pinned GCE PD, EBS and Azure Disk CSI volumes.
+Other drivers wait for node recovery or operator verification.

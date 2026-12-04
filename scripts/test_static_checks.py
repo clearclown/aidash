@@ -68,6 +68,18 @@ class Tree:
         self._dir.cleanup()
 
 
+class RunnerCodeTests(unittest.TestCase):
+    def test_a_new_refusal_needs_a_typed_consumer(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("crates/aidash-application/src/ports/capabilities/execution_pod.rs",
+                   '"busy" => Self::Busy,')
+        tree.write("runner/api.py", 'raise ExecutionPodError("busy", "wait")')
+        self.assertEqual(static_checks.check_runner_codes(tree.root), [])
+        tree.write("runner/api.py", 'raise ExecutionPodError("changed", "wait")')
+        self.assertIn("changed", static_checks.check_runner_codes(tree.root)[0])
+
+
 class MigrationTests(unittest.TestCase):
     def tree(self, head="0002_b", count=1, probe="0003", parent="0002_b"):
         tree = Tree()

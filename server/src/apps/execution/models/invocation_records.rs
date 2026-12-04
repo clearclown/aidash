@@ -15,9 +15,11 @@ impl Invocation {
 		run: Uuid,
 		key: &str,
 		result: &Value,
+		agent_refusal: bool,
 	) -> Result<bool> {
 		let (sql, values) = Query::update()
 			.table(Alias::new(Self::table_name()))
+			.value(Alias::new("agent_refusal"), agent_refusal)
 			.value_expr(Alias::new("status"), Expr::value("COMPLETED"))
 			.value_expr(Alias::new("result"), Expr::value(result.clone()))
 			.value(Alias::new("delivery_pending"), false)

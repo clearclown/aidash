@@ -221,7 +221,17 @@ pub trait DecisionJournal: Send + Sync {
 
 /// The Decider of one hook bound to one Run and the Node adapters that serve its
 /// decisions during one step.
+#[async_trait]
+pub trait ApprovalRecovery: Send + Sync {
+	async fn judge(
+		&self,
+		gate: &crate::decision::DecisionGate<'_>,
+		judgement: &crate::decision::Judgement<'_>,
+	) -> Result<crate::decision::Ruling>;
+}
+
 pub struct DecisionPorts<'a> {
+	pub recovery: Option<Box<dyn ApprovalRecovery + 'a>>,
 	pub decider: BoundDecider,
 	pub definition: aidash_domain::registry::Entry,
 	pub authority: Box<dyn DecisionAuthority + 'a>,

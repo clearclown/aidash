@@ -2190,7 +2190,10 @@ fn controlled_context_router(
 					received.len()
 				};
 				let message = if count <= tool_rounds.load(std::sync::atomic::Ordering::Acquire) {
-					json!({"role":"assistant","content":null,"tool_calls":[{"id":format!("observe-{count}"),"type":"function","function":{"name":"workspace_observe","arguments":"{}"}}]})
+					// Each round only moves the Run to its next step. Distinct arguments keep
+					// the refused calls from tripping Repeat Pause on identical refusals.
+					let arguments = json!({ "round": count }).to_string();
+					json!({"role":"assistant","content":null,"tool_calls":[{"id":format!("observe-{count}"),"type":"function","function":{"name":"workspace_observe","arguments":arguments}}]})
 				} else {
 					json!({"content":"Complete"})
 				};

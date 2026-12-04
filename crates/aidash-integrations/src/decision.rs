@@ -376,9 +376,10 @@ impl RouteDispatch {
 			let mut response_failure = if matches!(status, 400 | 401 | 402 | 403 | 413) {
 				Some(DispatchError::Refused(status))
 			} else if !response.status().is_success() {
-				Some(DispatchError::ProviderFailure(Error::External(format!(
-					"decision provider returned HTTP {status}"
-				))))
+				Some(DispatchError::ProviderFailure(Error::ProviderRejected {
+					status,
+					reason: "decision provider refused the request".into(),
+				}))
 			} else {
 				None
 			};
