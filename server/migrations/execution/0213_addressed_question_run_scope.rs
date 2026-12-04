@@ -4,7 +4,7 @@ use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0213_addressed_question_run_scope", "execution")
-        .add_dependency("execution", "0210_conducted_members_state")
+        .add_dependency("execution", "0212_conducted_members_state")
         .atomic(true)
         .database_only(true)
         .add_operation(Operation::DropConstraintDefinition {
