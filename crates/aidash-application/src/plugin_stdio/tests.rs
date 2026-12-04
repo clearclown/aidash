@@ -290,9 +290,6 @@ impl ExecutionPodRuntime for Pod {
 	async fn viewer_heartbeat(&self, _: &str, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn reset(&self, _: &ExecutionPodSettings) -> PodResult<PodReceipt> {
-		unimplemented!()
-	}
 	async fn stop(&self, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
@@ -370,10 +367,10 @@ impl StdioPluginHost for Host {
 			},
 		])
 	}
-	async fn load_data(&self, _: &PluginName) -> Result<Option<Vec<PluginFile>>> {
+	async fn load_data(&self, _: &StdioPod, _: &PluginName) -> Result<Option<Vec<PluginFile>>> {
 		Ok(self.saved.lock().unwrap().clone())
 	}
-	async fn save_data(&self, _: &PluginName, files: Vec<PluginFile>) -> Result<()> {
+	async fn save_data(&self, _: &StdioPod, _: &PluginName, files: Vec<PluginFile>) -> Result<()> {
 		if *self.forbidden.lock().unwrap() {
 			return Err(Error::Forbidden);
 		}

@@ -56,33 +56,45 @@ fn patch_runner(patch_dispatch: PatchDispatch) -> Arc<reinhardt::ServerRouter> {
 	let receipt = std::sync::Mutex::new(None);
 	Arc::new(
 		reinhardt::test::stub::StubRouter::new()
-			.post("/v2/files/patch", move |request: reinhardt::Request| {
-				let input = request.json::<Value>().unwrap();
-				let apply = input["apply"].as_bool().expect("Runner patch mode");
-				let claim: Uuid = serde_json::from_value(input["claim_id"].clone()).unwrap();
-				let mut saved = receipt.lock().unwrap();
-				if apply {
-					assert!(saved.replace(claim).is_none(), "patch was dispatched twice");
-				} else {
-					assert_eq!(*saved, Some(claim));
-				}
-				let (entered, release) = (entered.clone(), release.clone());
-				async move {
+			.post(
+				"/v3/tasks/{task}/files/patch",
+				move |request: reinhardt::Request| {
+					let input = request.json::<Value>().unwrap();
+					assert_eq!(
+						request.uri.path(),
+						format!(
+							"/v3/tasks/{}/files/patch",
+							input["placement"]["task_id"].as_str().unwrap()
+						)
+					);
+					let apply = input["apply"].as_bool().expect("Runner patch mode");
+					let claim: Uuid = serde_json::from_value(input["claim_id"].clone()).unwrap();
+					let mut saved = receipt.lock().unwrap();
 					if apply {
-						entered.notify_one();
-						release.notified().await;
-						// The helper applied the patch and retained its receipt, but
-						// the original exec lost its response.
-						Ok(reinhardt::Response::new(reinhardt::StatusCode::CONFLICT)
-							.with_json(&json!({"code":"file_helper_failed","message":"lost reply"}))
-							.unwrap())
+						assert!(saved.replace(claim).is_none(), "patch was dispatched twice");
 					} else {
-						Ok(reinhardt::Response::ok()
-							.with_json(&json!({"changed":["notes.txt"]}))
-							.unwrap())
+						assert_eq!(*saved, Some(claim));
 					}
-				}
-			})
+					let (entered, release) = (entered.clone(), release.clone());
+					async move {
+						if apply {
+							entered.notify_one();
+							release.notified().await;
+							// The helper applied the patch and retained its receipt, but
+							// the original exec lost its response.
+							Ok(reinhardt::Response::new(reinhardt::StatusCode::CONFLICT)
+								.with_json(
+									&json!({"code":"file_helper_failed","message":"lost reply"}),
+								)
+								.unwrap())
+						} else {
+							Ok(reinhardt::Response::ok()
+								.with_json(&json!({"changed":["notes.txt"]}))
+								.unwrap())
+						}
+					}
+				},
+			)
 			.into_server_router(),
 	)
 }

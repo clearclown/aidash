@@ -172,11 +172,21 @@ Path('/opt/aidash').mkdir(exist_ok=True)
     run(docker + ["python3", "-c", "from pathlib import Path; import sys; Path('/opt/aidash/node_guard.py').write_bytes(sys.stdin.buffer.read())"],
         data=(ROOT / "runner" / "node_guard.py").read_bytes())
 
+    if args.execution_pods:
+        for module in ('node_cache', 'base_transfer', 'runner_journal'):
+            run(docker + ['python3', '-c',
+                          "from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())",
+                          '/opt/aidash/' + module + '.py'],
+                data=(ROOT / 'runner' / (module + '.py')).read_bytes())
+
+    cache_environment = ('Environment=AIDASH_NODE_CACHE=/var/lib/aidash-node-cache AIDASH_NODE_CACHE_BYTES='
+                         + str(200 << 30)) if args.execution_pods else ''
     service = f"""[Unit]
 Description=Aidash isolated runtime writer guardian
 After=containerd.service
 [Service]
 Environment=AIDASH_CTR_BINARY={ctr}
+{cache_environment}
 
 ExecStart=/usr/bin/python3 /opt/aidash/node_guard.py watch
 Restart=always
@@ -227,7 +237,12 @@ WantedBy=multi-user.target
     }
     write_private(directory / "profile.json", json.dumps(profile, indent=2) + "\n")
     if args.execution_pods:
-        execution_pods = {'enabled': True, 'helper_image': args.helper_image, 'storage_class': args.storage_class,
+        execution_pods = {'enabled': True, 'cache_node': node,
+                          'cache_command': docker + ['env', 'AIDASH_CTR_BINARY=' + ctr,
+                                                     'AIDASH_NODE_CACHE=/var/lib/aidash-node-cache',
+                                                     'AIDASH_NODE_CACHE_BYTES=' + str(200 << 30),
+                                                     'python3', '-I', '/opt/aidash/node_cache.py'],
+                          'helper_image': args.helper_image, 'storage_class': args.storage_class,
                           'base_apply_immediately': args.base_apply_immediately,
                           'proxy_endpoint': args.proxy_endpoint, 'proxy_namespace': args.proxy_namespace,
                           'proxy_selector': selector, 'docker_runtime_class': 'aidash-gvisor-docker',

@@ -89,7 +89,7 @@ function Allocations() {
           </TableHeader>
           <TableBody>
             {query.data.map((row) => (
-              <TableRow key={row.scratch_space_id}>
+              <TableRow key={`${row.scratch_space_id}/${row.pod_uid}`}>
                 <TableCell>{row.scratch_space_id}</TableCell>
                 <TableCell>{row.pod_uid ?? "—"}</TableCell>
                 <TableCell>

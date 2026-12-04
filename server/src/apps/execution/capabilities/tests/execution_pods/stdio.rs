@@ -165,9 +165,9 @@ async fn a_run_reuses_its_stdio_session_and_stops_it_at_completion(#[future] pod
 			"tools/call"
 		]
 	);
-	assert_eq!(
-		p.runner.bodies("/v2/mcp/stop"),
-		[json!({"operation_id":start["operation_id"]})]
-	);
+	let stops = p.runner.bodies("/v2/mcp/stop");
+	assert_eq!(stops.len(), 1);
+	assert_eq!(stops[0]["operation_id"], start["operation_id"]);
+	assert_eq!(stops[0]["placement"]["task_id"], run.task_id.to_string());
 	p.close().await;
 }

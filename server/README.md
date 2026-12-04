@@ -157,3 +157,5 @@ contract.
 ## Generated with
 
 This project was created using `reinhardt-admin startproject`.
+
+Use `execution-pod ensure --space <space-uuid> --task <task-uuid>` to check an assigned Task Pod. Add `--layer-bytes <bytes>` to expand its PVC within the Space storage budget. The StorageClass must support volume expansion.

@@ -83,8 +83,46 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 			"provide only the Drive file selector".into(),
 		));
 	};
-	let (drive, grant) = db::drive(access, &NodeName::parse(&location.node)?, false).await?;
-	let entry = db::file(access, &drive, &grant, &location.path, location.version).await?;
+	let prefix = input.snapshot_prefix.unwrap_or(false);
+	let pin = prefix || input.pin_snapshot.unwrap_or(false);
+	let node = NodeName::parse(&location.node)?;
+	let (mut drive, grant) = db::drive(access, &node, false).await?;
+	let version = if pin {
+		// Pinning contends with retention. Release that lock before loading a
+		// manifest, streaming file bytes or drawing a PDF page.
+		let mut lease = Access::under_lease_on(access, &store.control_pool).await?;
+		drive = db::by_node(lease.tx.as_mut(), &grant.tenant, &node, true).await?;
+		let path = location.path.trim_matches('/');
+		if !grant.authority().reads(drive.closed, path) {
+			return lease.finish(Err(Error::Forbidden)).await;
+		}
+		let result =
+			super::dependencies::version(&mut lease, run, &drive, &grant, location.version, true)
+				.await;
+		lease.finish(result).await?.0
+	} else {
+		super::dependencies::version(access, run, &drive, &grant, location.version, false)
+			.await?
+			.0
+	};
+	if prefix {
+		return super::dependencies::prefix(access, run, &drive, &grant, &location, version).await;
+	}
+	let path = aidash_domain::drive::path(&location.path)?;
+	let Some(entry) = db::find_file(access, &drive, &grant, path, Some(version)).await? else {
+		super::dependencies::record(access, run, &drive, path, version, false, &[]).await?;
+		return Ok(json!({"status":"absent","path":path,"version":version}));
+	};
+	super::dependencies::record(
+		access,
+		run,
+		&drive,
+		path,
+		version,
+		false,
+		std::slice::from_ref(&entry),
+	)
+	.await?;
 	if input
 		.expected_digest
 		.as_ref()

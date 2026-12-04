@@ -46,6 +46,35 @@
     "execution": {
       "type": "object",
       "properties": {
+        "pods": {
+          "type": "object",
+          "properties": {
+            "storageProfile": {
+              "enum": ["auto", "local", "network"],
+              "default": "auto"
+            },
+            "imageSource": {
+              "enum": ["auto", "imageVolume", "nodeCache"],
+              "default": "auto"
+            },
+            "allowSharedTaskPods": {
+              "type": "boolean",
+              "default": false
+            },
+            "warmPoolSize": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 16,
+              "default": 2
+            },
+            "nodeCacheBytes": {
+              "description": "Shared per-node budget for package caches, image digests and Space Bases. A hard limit requires a dedicated filesystem or project quota of this size.",
+              "type": "integer",
+              "minimum": 1,
+              "default": 214748364800
+            }
+          }
+        },
         "paths": {
           "type": "object",
           "properties": {

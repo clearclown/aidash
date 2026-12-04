@@ -48,3 +48,7 @@ A Run that a Remote Grant started works in the receiving Node's Delegated Run Sc
 ## Amendment (2026-11-26, #1020)
 
 [ADR 0162](0162-each-node-has-a-shared-scratch-space.md) defines the Node's shared default space, access, work directories and explicit clearing. It replaces the dedicated Thread and Delegated Run space model.
+
+## Amendment (2026-12-02, #1233)
+
+[ADR 0180](0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md): each Task writes to its own Task Layer and Folds on completion; Tasks no longer coordinate a shared filesystem. [ADR 0181](0181-each-running-task-gets-its-own-execution-pod.md): each running Task gets its own Execution Pod, the image is no longer copied, and the Space Base is a content-addressed snapshot.

@@ -18,3 +18,7 @@ Tasks start in `/work/threads/<thread>`. A Task started by a Duty works in `/wor
 - A copy into a Scratch Space requires read authority on the source for every person who may use that space. Files can be read into model context under the Run's own authority. Thread Attachments and Drive files remain available through those authorized reads.
 - Publish work that needs File versions to the Node Drive. Attach files to a message to convey results directly. Reference sets remain pinned to the Agent version and available to the file tools.
 - Command and approval journals keep an execution scope for current authority and receipts.
+
+## Amendment (2026-12-02, #1233)
+
+[ADR 0180](0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md): each Task writes to its own Task Layer and Folds on completion; Tasks no longer coordinate a shared filesystem. [ADR 0181](0181-each-running-task-gets-its-own-execution-pod.md): each running Task gets its own Execution Pod, the image is no longer copied, and the Space Base is a content-addressed snapshot.
