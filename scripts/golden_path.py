@@ -78,7 +78,8 @@ def host_issuer_env(manage, env):
     return {"AIDASH_E2E_MANAGE": str(manage), "AIDASH_E2E_HOST_ENV": json.dumps({key: value for key, value in env.items() if os.environ.get(key) != value})}
 
 
-def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", extra_subjects=None):
+def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", extra_subjects=None,
+                   *, preserve_seeded_subjects=False):
     """Create a Tenant whose policy lets its subjects do anything, and issue `subject` a credential.
 
     Only Tenant subjects register definitions and run work (#371). The
@@ -90,12 +91,22 @@ def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", 
     default Node, even when its subject name identifies a remote Agent. The
     default Node is read with the credential, so Agent subjects join the policy
     in a second replacement.
+    Fixtures using the Conductor preserve the subjects and their groups and
+    roles installed when the Tenant was created.
     """
     tenant = api_request(base, "/api/tenants", {"label": label})["name"]
+    policy_path = f"/api/authorization/{tenant}"
+    initial = api_request(base, policy_path)["bundle"] if preserve_seeded_subjects else {}
 
     def replace(subjects, revision):
-        bundle = {"tenant": tenant, "subjects": subjects, "policies": [{"id": "fixture-work", "effect": "allow", "subjects": {"any": True}, "actions": ["*"], "resources": {"kinds": ["*"]}}]}
-        api_request(base, f"/api/authorization/{tenant}", {"expected_revision": revision, "bundle": bundle})
+        bundle = {
+            **initial,
+            "tenant": tenant,
+            "subjects": subjects,
+            "policies": [{"id": "fixture-work", "effect": "allow", "subjects": {"any": True},
+                          "actions": ["*"], "resources": {"kinds": ["*"]}}],
+        }
+        api_request(base, policy_path, {"expected_revision": revision, "bundle": bundle})
 
     # A non-user subject names its owning Node. Before any credential exists the
     # Deployment Administrator reads it from the deleted-Node view purge uses.
@@ -103,13 +114,17 @@ def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", 
     if subject_kind != "user":
         owner = next(row for row in api_request(base, f"/api/tenants/{tenant}/nodes?include_deleted=true")
                      if row["default"])["name"]
-    subjects = {subject: {"kind": subject_kind, "node": owner}, **(extra_subjects or {})}
+    subjects = {
+        **initial.get("subjects", {}),
+        subject: {"kind": subject_kind, "node": owner},
+        **(extra_subjects or {}),
+    }
     replace(subjects, 1)
     credential = issue(tenant, subject)
     if agents:
         node, address = default_node(base, tenant, token=credential["token"])
         subjects.update({(agent if "/agents/" in agent else f"{address}/agents/{agent}"): {"kind": "agent", "node": node} for agent in agents})
-        replace(subjects, api_request(base, f"/api/authorization/{tenant}")["revision"])
+        replace(subjects, api_request(base, policy_path)["revision"])
     return tenant, credential
 
 
@@ -852,7 +867,8 @@ def main():
             # (ADR 0102): a Tenant Administrator acts through its browser Mapping.
             lifecycle_tenant, lifecycle_subject = tenant_subject(
                 base_a, f"Node lifecycle {run_id}", "lifecycle-member", issue_a,
-                extra_subjects={"lifecycle-administrator": {"kind": "user", "node": None}})
+                extra_subjects={"lifecycle-administrator": {"kind": "user", "node": None}},
+                preserve_seeded_subjects=True)
             lifecycle_administrator = administrator(base_a, lifecycle_tenant, "lifecycle-administrator")
             sibling, _ = default_node(base_a, lifecycle_tenant, lifecycle_subject["token"])
             target = lifecycle_administrator.api(f"/api/tenants/{lifecycle_tenant}/nodes", {"label": "Lifecycle target"})["name"]
