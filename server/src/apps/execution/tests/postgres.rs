@@ -556,13 +556,7 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 		.unwrap();
 	assert_eq!(
 		store
-			.invocation_not_delivered(
-				&ACME,
-				&leased,
-				token,
-				"not-delivered",
-				&json!({"error":{"kind":"not_delivered","message":"refused"}})
-			)
+			.invocation_not_delivered(&ACME, &leased, token, "not-delivered",)
 			.await
 			.unwrap(),
 		1
@@ -583,7 +577,6 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 		.invocation_answer_lost(&ACME, &leased, token, "answer-lost")
 		.await
 		.unwrap();
-	let failed = json!({"error":{"kind":"not_delivered","message":"refused"}});
 	store
 		.invocation_start(
 			&ACME,
@@ -599,7 +592,7 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 	for attempt in 1..=6 {
 		assert_eq!(
 			store
-				.invocation_not_delivered(&ACME, &leased, token, "exhausted", &failed)
+				.invocation_not_delivered(&ACME, &leased, token, "exhausted")
 				.await
 				.unwrap(),
 			attempt
@@ -654,8 +647,8 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 		)
 		.await
 		.unwrap();
-	assert_eq!(exhausted.status, "COMPLETED");
-	assert_eq!(exhausted.result, Some(failed));
+	assert_eq!(exhausted.status, "STARTED");
+	assert!(exhausted.result.is_none());
 	let retry = store
 		.invocation_start(
 			&ACME,

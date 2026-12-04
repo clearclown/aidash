@@ -105,20 +105,22 @@ impl Executor<'_> {
 			journal: ports.journal.as_ref(),
 			provider: ports.provider.as_ref(),
 		};
-		let ruling = gate
-			.judge_approval(&Judgement {
-				boundary: &boundary,
-				decider: &ports.decider,
-				definition: &ports.definition,
-				now: ports.journal.now(),
-				approval,
-				context: &run.context,
-				people: &request.people,
-				instructions: pending.instructions,
-				pending: pending.call,
-				tool: &tool,
-			})
-			.await?;
+		let judgement = Judgement {
+			boundary: &boundary,
+			decider: &ports.decider,
+			definition: &ports.definition,
+			now: ports.journal.now(),
+			approval,
+			context: &run.context,
+			people: &request.people,
+			instructions: pending.instructions,
+			pending: pending.call,
+			tool: &tool,
+		};
+		let ruling = match &ports.recovery {
+			Some(recovery) => recovery.judge(&gate, &judgement).await?,
+			None => gate.judge_approval(&judgement).await?,
+		};
 		let Ruling::Decided(evidence) = ruling else {
 			return Ok(Judged::Undecided);
 		};

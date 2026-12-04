@@ -188,15 +188,22 @@ pub async fn invoke(
 		};
 		let p: SkillList =
 			serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+		let requested = p.limit.unwrap_or(16);
 		let start = p.cursor.unwrap_or(0);
-		let limit = p.limit.unwrap_or(16);
-		if start > pinned.len() || !(1..=16).contains(&limit) {
-			return Err(Error::Invalid("INVALID_SKILL_PAGE".into()));
+		let limit = requested.min(16);
+		if start > pinned.len() || limit == 0 {
+			return Err(Error::Invalid(format!(
+				"INVALID_SKILL_PAGE: cursor must be between 0 and {} and limit must be positive. Try {{\"cursor\":0,\"limit\":16}}.",
+				pinned.len()
+			)));
 		}
 		let end = (start + limit).min(pinned.len());
-		return Ok(
-			json!({"skills":pinned[start..end].iter().map(|p|&p.metadata).collect::<Vec<_>>(),"next_cursor":(end<pinned.len()).then_some(end),"truncated":end<pinned.len()}),
-		);
+		let mut result = json!({"skills":pinned[start..end].iter().map(|p|&p.metadata).collect::<Vec<_>>(),"next_cursor":(end<pinned.len()).then_some(end),"truncated":end<pinned.len()});
+		if limit != requested {
+			result["input_correction"] =
+				json!({"field":"limit","requested":requested,"used":limit});
+		}
+		return Ok(result);
 	}
 	let mut record = record?;
 	let mut pinned: Vec<Pinned> = serde_json::from_value(record.data.clone())?;
@@ -245,8 +252,14 @@ pub async fn invoke(
 	} else {
 		scope.limits()?.read_bytes
 	};
+	// A clear-intent offset past the end is clamped like a file read, not refused.
+	let requested = offset;
+	let offset = offset.min(text.chars().count());
 	let (content, next) = text_chunk(text, offset, limit, maximum)?;
-	let result = json!({"skill":skill.metadata,"path":path,"content":content,"digest":file.digest,"next_offset":next,"truncated":next.is_some(),"files":if name=="skill_load"{json!(skill.files.iter().map(|f|json!({"path":f.path,"digest":f.digest,"size":f.size})).collect::<Vec<_>>())}else{Value::Null}});
+	let mut result = json!({"skill":skill.metadata,"path":path,"content":content,"digest":file.digest,"next_offset":next,"truncated":next.is_some(),"files":if name=="skill_load"{json!(skill.files.iter().map(|f|json!({"path":f.path,"digest":f.digest,"size":f.size})).collect::<Vec<_>>())}else{Value::Null}});
+	if offset != requested {
+		result["input_correction"] = json!({"field":"offset","requested":requested,"used":offset});
+	}
 	// Under `deferred@1` all load state lives in the Run's Exposure set.
 	if name == "skill_load" && !deferred(scope)? {
 		skill.loaded = true;

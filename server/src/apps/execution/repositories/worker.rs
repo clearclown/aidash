@@ -7,6 +7,7 @@ use crate::{
 	federation::{Federation, Home},
 	store::Store,
 };
+use aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode as PodCode;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Error, Result,
@@ -17,7 +18,7 @@ use aidash_application::{
 			worker::{WorkerLeases, WorkerStep},
 		},
 	},
-	recovery::{AuthorityFailure, ExecutionFailure},
+	recovery::{AuthorityFailure, DependencyWait, ExecutionFailure},
 };
 use aidash_domain::{Run, RunControl, RunMetadata, Task, TaskStatus};
 use async_trait::async_trait;
@@ -200,7 +201,38 @@ impl WorkerStep for Step {
 			.await?;
 			self.tenant = Some(tenant.as_str().to_owned());
 		}
-		self.guard = Some(Guard::begin(&self.federation, &self.run).await?);
+		let store = &self.federation.store;
+		let remote = !self.run.is_local(store.deployment.as_str());
+		let guard = if let Some(tenant) = self.tenant.as_deref().filter(|_| remote) {
+			let gate = super::outages::Gate::new(
+				&store.pool,
+				tenant,
+				"Node",
+				&[&self.run.home_node],
+				self.run.id,
+			);
+			let ticket = gate.admit(chrono::Duration::minutes(2)).await?;
+			let result = Guard::begin(&self.federation, &self.run).await;
+			match &result {
+				Err(NativeError::NodeUnreachable {
+					node,
+					after_effect: false,
+				}) if node == &self.run.home_node => {
+					if let Some(wait) = gate
+						.failed(ticket, "unavailable", chrono::Duration::zero())
+						.await?
+					{
+						return Err(Error::Port(Box::new(wait)));
+					}
+				}
+				Ok(_) => gate.answered(ticket).await,
+				_ => gate.yield_retry(ticket).await,
+			}
+			result?
+		} else {
+			Guard::begin(&self.federation, &self.run).await?
+		};
+		self.guard = Some(guard);
 		Ok(())
 	}
 	async fn invoke(&mut self, token: Uuid) -> Result<()> {
@@ -410,6 +442,61 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			ExecutionFailure::ProjectionRetired(reason.clone())
 		}
 		NativeError::DeciderOutage => ExecutionFailure::DeciderOutage,
+		NativeError::DependencyWait(wait) => ExecutionFailure::DependencyWait(wait.clone()),
+		NativeError::PodOutage(outage) => {
+			let now = chrono::Utc::now();
+			match outage.code {
+				// Waiting for command room is a Command Admission wait, not an
+				// Outage: no worker is held and the retry is at most ten seconds.
+				PodCode::QueueFull => ExecutionFailure::DependencyWait(DependencyWait {
+					service: "Scratch Space".into(),
+					reason: outage.message.clone(),
+					asked: None,
+					started_at: now,
+					next_try: now + chrono::Duration::seconds(10),
+				}),
+				// A busy Browser or MCP endpoint frees on its own and is not an
+				// Outage worth the service cadence.
+				PodCode::BrowserBusy | PodCode::McpBusy => {
+					ExecutionFailure::DependencyWait(DependencyWait {
+						service: if outage.code == PodCode::McpBusy {
+							"MCP endpoint"
+						} else {
+							"Agent Browser"
+						}
+						.into(),
+						reason: outage.message.clone(),
+						asked: None,
+						started_at: now,
+						next_try: now + chrono::Duration::seconds(10),
+					})
+				}
+				// The MCP endpoint itself is the dependency.
+				PodCode::McpStartFailed | PodCode::McpCallFailed => {
+					ExecutionFailure::ServiceOutage("MCP endpoint".into())
+				}
+				_ => ExecutionFailure::ServiceOutage("Execution Pod".into()),
+			}
+		}
+		NativeError::RunnerTimeout(_) => ExecutionFailure::ServiceOutage("Runner".into()),
+		NativeError::MediaDecoderBusy | NativeError::MediaDecodeTimeout => {
+			ExecutionFailure::ServiceOutage("Media decoder".into())
+		}
+		NativeError::McpSessionMemoryShort(_) => {
+			ExecutionFailure::ServiceOutage("MCP endpoint".into())
+		}
+		NativeError::McpListing(failure) => match failure {
+			aidash_application::ports::tools::ListFailure::ListingTimeout
+			| aidash_application::ports::tools::ListFailure::Unreachable
+			| aidash_application::ports::tools::ListFailure::InitializeFailed => {
+				ExecutionFailure::ServiceOutage("MCP endpoint".into())
+			}
+			// A listing that is too large or malformed will not heal by waiting.
+			aidash_application::ports::tools::ListFailure::ListingTooLarge
+			| aidash_application::ports::tools::ListFailure::InvalidResponse => {
+				ExecutionFailure::Other(error.to_string())
+			}
+		},
 		NativeError::MemoryClosed => ExecutionFailure::ServiceOutage(MEMORY.into()),
 		NativeError::BudgetExhausted { stop, message } => ExecutionFailure::Budget {
 			stop: *stop,
@@ -475,10 +562,44 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			status: None,
 			message: error.to_string(),
 		},
+		// Every remaining variant is a caller, authority or configuration error
+		// that retrying the step would not fix. They are listed so a new variant
+		// cannot silently become an environment Outage.
+		NativeError::TaskModel(_)
+		| NativeError::Connection(_)
+		| NativeError::Invalid(_)
+		| NativeError::ScratchSettings(_)
+		| NativeError::Conflict(_)
+		| NativeError::ApprovalDecided { .. }
+		| NativeError::NotFound(_)
+		| NativeError::FederationDisabled
+		| NativeError::Unprocessable(_)
+		| NativeError::CredentialUnauthorized(_)
+		| NativeError::ResumeBlocked(_)
+		| NativeError::RunHidden(_)
+		| NativeError::RemoteExecutionRefused(_)
+		| NativeError::Refused(_)
+		| NativeError::RateLimited
+		| NativeError::TenantCreation(_)
+		| NativeError::TenantDeleted
+		| NativeError::NodeLimitReached
+		| NativeError::OAuthClientSecretsUnavailable
+		| NativeError::SemanticUnavailable
+		| NativeError::OrchestrationUnavailable
+		| NativeError::ConnectionStoreUnavailable
+		| NativeError::ToolNotDelivered { .. } => ExecutionFailure::Other(error.to_string()),
 		// The database, not the Run, could not continue. The Run waits and resumes
 		// from its last persisted phase, however long the outage lasts (#728).
-		_ if error.is_transient_database() => ExecutionFailure::DatabaseUnavailable,
-		_ => ExecutionFailure::Other(error.to_string()),
+		NativeError::Framework(_)
+		| NativeError::Database(_)
+		| NativeError::Json(_)
+		| NativeError::Io(_) => {
+			if error.is_transient_database() {
+				ExecutionFailure::DatabaseUnavailable
+			} else {
+				ExecutionFailure::Other(error.to_string())
+			}
+		}
 	}
 }
 

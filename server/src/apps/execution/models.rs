@@ -4,6 +4,7 @@ mod catalog;
 mod completion;
 pub(crate) mod context_journal;
 pub(crate) mod decisions;
+pub(crate) mod dependency_outages;
 pub(crate) mod inference;
 mod inspection;
 mod invocation_records;
