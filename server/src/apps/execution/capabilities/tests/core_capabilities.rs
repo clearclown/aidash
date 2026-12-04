@@ -376,6 +376,7 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 	// The Registry also retains old bundle versions. Bind the declarations
 	// offered by the current runtime so a batch never mixes both versions.
 	let validation = aidash_server::bootstrap::registry_validation_for(&f.store);
+	let has_runner = f.store.capabilities.0.runner.is_some();
 	let offered: Vec<_> = aidash_application::registry::system::packages::offered(
 		&validation,
 		&validation,
@@ -384,6 +385,11 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 	.unwrap()
 	.into_iter()
 	.filter(|group| group.bundle.tags.iter().any(|tag| tag == "sandboxed"))
+	// Provider discovery reads the process profile. Keep the bindings within
+	// the capabilities of this fixture's own Store.
+	.filter(|group| has_runner || !group.operations.iter().any(|entry| {
+		entry.capabilities.iter().any(|operation| aidash_domain::tool::providers::requires_runner(operation))
+	}))
 	.collect();
 	let approvals: Vec<Value> = offered
 		.iter()
@@ -514,10 +520,10 @@ async fn runtime_fixture(
 		.unwrap();
 	let id: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
 	let mut settings = space["settings"].clone();
-	let profile = &c.f.store.capabilities.0;
-	settings["cpu_millis"] = json!(profile.cpu * 1000);
-	settings["memory_bytes"] = json!(profile.memory_bytes);
-	settings["capacity_bytes"] = json!(5_u64 << 30);
+	let capacity = aidash_domain::scratch::execution_pod::PodCapacity::default();
+	settings["cpu_millis"] = json!(capacity.cpu_millis);
+	settings["memory_bytes"] = json!(capacity.memory_bytes);
+	settings["capacity_bytes"] = json!(capacity.storage_bytes);
 	let (status, result) = request(
 		&c.app,
 		&c.token,
