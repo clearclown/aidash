@@ -224,11 +224,15 @@ export function ThreadForm({ submit }: { submit: Submit }) {
       className={formClass}
       onSubmit={(e) => {
         e.preventDefault();
+        const node = where.node;
+        if (!node) return;
         const d = new FormData(e.currentTarget);
         void submit(() =>
           threadCreate({
             title: String(d.get("title")),
-            node: where.node,
+            request: String(d.get("request")).trim(),
+            target_kind: "node",
+            target: { id: node, version: "1" },
           }),
         ).then((created) => {
           if (created) where.follow();
@@ -238,8 +242,13 @@ export function ThreadForm({ submit }: { submit: Submit }) {
       <Field label={t("title")}>
         <Input name="title" required />
       </Field>
+      <Field label={t("request")}>
+        <Textarea name="request" required rows={3} />
+      </Field>
       {where.field}
-      <Button className="justify-self-end">{t("create")}</Button>
+      <Button className="justify-self-end" disabled={!where.node}>
+        {t("create")}
+      </Button>
     </form>
   );
 }
@@ -268,6 +277,7 @@ export function TaskForm({
       className={formClass}
       onSubmit={(e) => {
         e.preventDefault();
+        if (!parent) return;
         const d = new FormData(e.currentTarget);
         let requirements;
         try {
@@ -285,7 +295,7 @@ export function TaskForm({
             goal: String(d.get("goal") ?? "").trim() || undefined,
             requirements,
             dependencies: d.getAll("dependencies").map(String),
-            parent_id: parent || null,
+            parent_id: parent,
           }),
         );
       }}
@@ -317,10 +327,11 @@ export function TaskForm({
       <Field label={t("parentTask")}>
         <NativeSelect
           name="parent_id"
+          required
           value={parent}
           onChange={(event) => setParent(event.target.value)}
         >
-          <option value="">{t("noParent")}</option>
+          <option value="">{t("choose")}</option>
           {tasks.map((task) => (
             <option key={task.id} value={task.id}>
               {task.title}
