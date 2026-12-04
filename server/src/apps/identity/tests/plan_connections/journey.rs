@@ -563,65 +563,7 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 	// Advance the persisted wait to its next check. In the second case,
 	// advance to the last scheduled check, 24 hours after the first refusal.
 	exhausted.store(!recovers, std::sync::atomic::Ordering::SeqCst);
-	let now = chrono::Utc::now();
-	let RunState::Waiting(wait) = &mut run.state else {
-		unreachable!("the Run is waiting");
-	};
-	let WaitingState::Outage {
-		started_at,
-		wake_at,
-		..
-	} = wait.as_mut()
-	else {
-		unreachable!("the Run is in an Outage Wait");
-	};
-	*wake_at = now;
-	if !recovers {
-		*started_at = now - aidash_domain::run_state::OUTAGE_BOUND;
-	}
-	// The scheduler and the shared dependency both persist the retry time.
-	let (outage_id, mut outage): (String, Value) = sqlx::query_as(
-		"SELECT id, state FROM dependency_outages WHERE tenant = 'alpha' AND kind = 'Provider'",
-	)
-	.fetch_one(fixture.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(outage["open"]["reason"], "plan_allowance");
-	outage["open"]["due"] = json!(now);
-	if !recovers {
-		outage["open"]["started"] = json!(started_at);
-		outage["open"]["joined"][run.id.to_string()] = json!(started_at);
-	}
-	let updated = sqlx::query("UPDATE dependency_outages SET state = $1 WHERE id = $2")
-		.bind(outage)
-		.bind(outage_id)
-		.execute(fixture.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	assert_eq!(updated.rows_affected(), 1);
-	let pending = run
-		.worker_snapshot("execution.outage_waiting")
-		.unwrap()
-		.pending;
-	execute(
-		&fixture.f,
-		Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(
-				Alias::new("pending"),
-				reinhardt::query::SimpleExpr::CustomWithExpr(
-					"CAST(? AS jsonb)".to_owned(),
-					vec![Expr::value(pending.to_string()).into()],
-				),
-			)
-			.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
-				"(id = ? AND set_config('aidash.input_ledger_worker','true',true)='true')"
-					.to_owned(),
-				vec![Expr::value(run.id).into()],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.await;
+	common::advance_provider_retry(&fixture.f.store, &mut run, !recovers).await;
 	for _ in 0..10 {
 		run = run_of().await;
 		if run.phase() == RunPhase::Completed || run.control == RunControl::Paused {
