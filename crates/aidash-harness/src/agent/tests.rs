@@ -7754,6 +7754,8 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 			generation: 1,
 			task_id: Uuid::new_v4(),
 			status: "COMPLETED".into(),
+			outcome: None,
+			outcome_reason: None,
 			duty_event: None,
 		});
 	if let RunState::Waiting(wait) = &mut fixture.run.state
@@ -7774,6 +7776,8 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 			generation: 2,
 			task_id: child,
 			status: "COMPLETED".into(),
+			outcome: None,
+			outcome_reason: None,
 			duty_event: None,
 		});
 	advance_sources(&mut fixture).await.unwrap();
