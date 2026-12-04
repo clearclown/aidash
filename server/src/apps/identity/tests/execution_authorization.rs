@@ -1060,7 +1060,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		&token,
 		"POST",
 		&format!("/api/threads/{}/tasks", run.thread_id),
-		json!({"title":"observe","description":"inspect the permitted thread"}),
+		json!({"title":"observe","description":"inspect the permitted thread","parent_id":run.task_id}),
 	)
 	.await;
 	let second_id: Uuid = second["id"].as_str().unwrap().parse().unwrap();
@@ -2346,7 +2346,7 @@ async fn a_delegation_naming_a_task_the_run_cannot_read_is_rejected_and_its_deni
 		&token,
 		"POST",
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Hidden","description":"Policy hides this task from Runs"}),
+		json!({"title":"Hidden","description":"Policy hides this task from Runs","parent_id":task}),
 	)
 	.await;
 	assert_eq!(status, 200, "{hidden}");
@@ -5003,7 +5003,7 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 		&token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Sibling", "node":sibling}),
+		json!({"title":"Sibling","request":"Sibling work","target_kind":"node","target":{"id":sibling,"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");
@@ -8043,20 +8043,20 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 	)
 	.unwrap();
 	let thread = Uuid::parse_str(created["thread_id"].as_str().unwrap()).unwrap();
-	let (status, unrelated) = request(
-		app,
-		token,
-		"POST",
-		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Unrelated","description":"No creating Run origin"}),
+	let unrelated = common::seed_thread_root(
+		&f.store,
+		"acme",
+		thread,
+		"alice",
+		"Unrelated",
+		"No creating Run origin",
 	)
 	.await;
-	assert_eq!(status, 200, "create unrelated task: {unrelated}");
 	let (status, remote) = request(
 		app,
 		token,
 		"POST",
-		&format!("/api/tasks/{}/remote-grants", unrelated["id"].as_str().unwrap()),
+		&format!("/api/tasks/{}/remote-grants", unrelated.id),
 		json!({"id":Uuid::new_v4(),"node_id":node.to_string(),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300}),
 	).await;
 	assert_eq!(status, 403, "Subnode work must stay local: {remote}");
@@ -8064,7 +8064,7 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 		app,
 		token,
 		"POST",
-		&format!("/api/tasks/{}/claim", unrelated["id"].as_str().unwrap()),
+		&format!("/api/tasks/{}/claim", unrelated.id),
 		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
 	)
 	.await;
@@ -8317,7 +8317,7 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 		token,
 		"POST",
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Too late","description":"Must not be written"}),
+		json!({"title":"Too late","description":"Must not be written","parent_id":unrelated.id}),
 	)
 	.await;
 	assert_eq!(status, 403, "dissolved Thread must be read-only: {body}");

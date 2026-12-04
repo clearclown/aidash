@@ -1229,9 +1229,9 @@ test("preparing a channel does not invoke agent execution", async ({
   await dialog
     .getByRole("textbox", { name: "Title", exact: true })
     .fill("Draft research");
-  // A Thread has no goal and the form sends no request (#1008), so no Root
-  // Task or Run starts.
-  await expect(dialog.getByRole("textbox")).toHaveCount(1);
+  await dialog
+    .getByRole("textbox", { name: "Request", exact: true })
+    .fill("Prepare research for manual assignment");
   await dialog.getByRole("button", { name: "Create", exact: true }).click();
   await expect(page).toHaveURL(/channel=prepared/);
   await expect(
@@ -1240,7 +1240,12 @@ test("preparing a channel does not invoke agent execution", async ({
   expect(submissions).toEqual([
     {
       path: "/api/threads",
-      body: { title: "Draft research", node: defaultNode.name },
+      body: {
+        title: "Draft research",
+        request: "Prepare research for manual assignment",
+        target_kind: "node",
+        target: { id: defaultNode.name, version: "1" },
+      },
     },
   ]);
   expect(errors).toEqual([]);

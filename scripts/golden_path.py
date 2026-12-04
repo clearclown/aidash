@@ -1000,6 +1000,21 @@ def main():
             entity("agent", "researcher", {"model": {"id": "fixture-model", "version": "1.0.0"}, "instructions": "Research one framework and publish your findings.", "bindings": [tool_binding(node_a, "research-http")], "remove_default": []}),
         ])
         register(base_b, [model])
+        def start_agent(base, title, request, agent):
+            node, _ = default_node(base, tenants[base], tokens[base])
+            opened = api_request(
+                base, "/api/threads",
+                {"title": title, "request": request, "target_kind": "node", "target": {"id": node, "version": "1"}},
+                token=tokens[base],
+            )
+            task = opened["task"]
+            api_request(
+                base, f"/api/tasks/{task['id']}/claim",
+                {"revision": task["revision"], "agent": {"id": agent, "version": "1.0.0"}},
+                token=tokens[base],
+            )
+            return opened
+
         discovered = api_request(base_a, "/api/discover", {"capability": "web.search", "language": "ja"}, token=tokens[base_a])
         assert {a["node_id"] for a in discovered["agents"]} == {address_a}
         threading.Thread(target=sse, daemon=True).start()
@@ -1020,7 +1035,7 @@ def main():
         if args.dashboard:
             created = json.loads(subprocess.check_output(["node", "web/scripts/start-goal.mjs"], cwd=ROOT, text=True, env={**os.environ, "AIDASH_E2E_URL": base_a, "AIDASH_E2E_TOKEN": tokens[base_a], "AIDASH_E2E_TENANT": tenant_a, "AIDASH_E2E_SUBJECT": "alice"}))
         else:
-            created = api_request(base_a, "/api/threads", {"title": "Rustフレームワークの競合調査", "request": "Rust製Webフレームワークについて競合調査して", "target": {"id": "coordinator", "version": "1.0.0"}, "target_kind": "agent"}, token=tokens[base_a])
+            created = start_agent(base_a, "Rustフレームワークの競合調査", "Rust製Webフレームワークについて競合調査して", "coordinator")
         thread = created["id"]
         # Reaching Actix takes the coordinator's delegation and the Axum
         # researcher's whole Run first, each step authorized for a Tenant
@@ -1086,7 +1101,7 @@ def main():
                 entity("tool", tool_id, tool_descriptor(node, tool_config)),
                 entity("agent", agent_id, {"model": {"id": "fixture-model", "version": "1.0.0"}, "instructions": "Verify the registered plugin, then return its result.", "bindings": [tool_binding(node, tool_id)], "remove_default": []}),
             ])
-            plugin_conversation = api_request(base, "/api/threads", {"title": agent_id, "request": "Execute the configured plugin", "target": {"id": agent_id, "version": "1.0.0"}, "target_kind": "agent"}, token=tokens[base])
+            plugin_conversation = start_agent(base, agent_id, "Execute the configured plugin", agent_id)
             plugin_thread = plugin_conversation["id"]
             result = wait_for(lambda base=base, plugin_thread=plugin_thread, task_id=plugin_conversation["task"]["id"]: next((t for t in api_request(base, f"/api/threads/{plugin_thread}", token=tokens[base])["tasks"] if t["id"] == task_id and t["status"] == "COMPLETED"), None), label=agent_id)
             assert result["status"] == "COMPLETED"

@@ -25,7 +25,8 @@ async fn working_files_require_explicit_agent_settings(
 ) {
 	let (f, url, schema) = application.runtime.parts();
 	let app = application.application;
-	let (mut policy, token, task) = bootstrap(&f, &app, "http://localhost:19999").await;
+	let (mut policy, token, task) =
+		common::bootstrap_unassigned(&f, &app, "http://localhost:19999", false, false).await;
 	let mut stripped = f
 		.registry
 		.get(
@@ -330,7 +331,7 @@ fn capability_fixture(
 	#[from(reinhardt::test::fixtures::http_client)] http_client: reqwest::Client,
 ) -> CoreFuture {
 	async move {let application=application.await;let (f,url,schema)=application.runtime.parts();let app=application.application;let root=storage.path().to_owned();let endpoint=endpoint.await;
-let (mut policy, token, task) = bootstrap(&f, &app, &endpoint).await;
+let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint, false, false).await;
 	policy["subjects"]
 		[aidash_server::domain::qualified_agent(&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"), "research", "1.1.0")] =
 		json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});

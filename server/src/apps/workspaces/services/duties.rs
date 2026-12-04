@@ -1174,7 +1174,12 @@ fn classify(error: &Error) -> Option<Miss> {
 		| Error::AuthorityRefused(_)
 		| Error::RemoteExecutionRefused(_)
 		| Error::ResumeBlocked(_)
-		| Error::RunHidden(_) => Some(Miss::Fail(error.to_string())),
+		| Error::RunHidden(_)
+		| Error::TaskModel(
+			aidash_domain::TaskModelRefusal::TaskModelRequired
+			| aidash_domain::TaskModelRefusal::TaskModelNotRegistered
+			| aidash_domain::TaskModelRefusal::TaskModelNotApproved { .. },
+		) => Some(Miss::Fail(error.to_string())),
 		Error::Conflict(message) if refusal_code(message) => Some(Miss::Fail(message.clone())),
 		_ => None,
 	}

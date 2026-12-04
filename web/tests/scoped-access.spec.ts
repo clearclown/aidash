@@ -88,6 +88,7 @@ test("subject dashboard completes a conversation and clears expired access", asy
       "acceptance-access-token",
       `tenant-${id}`,
     );
+    const initial = await api(`/api/authorization/${tenant}`);
     const policy = (
       subjects: Record<string, { kind: string; node?: string }>,
       revision: number,
@@ -95,7 +96,7 @@ test("subject dashboard completes a conversation and clears expired access", asy
       expected_revision: revision,
       bundle: {
         tenant,
-        subjects,
+        subjects: { ...initial.bundle.subjects, ...subjects },
         policies: [
           {
             id: "approved-work",
@@ -219,7 +220,14 @@ test("subject dashboard completes a conversation and clears expired access", asy
     await dialog
       .getByRole("option", { name: new RegExp(id + "-model") })
       .click();
+    const opening = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === "/api/threads" &&
+        response.request().method() === "POST",
+    );
     await dialog.getByRole("button", { name: "依頼する", exact: true }).click();
+    const opened = await opening;
+    expect(opened.status(), await opened.text()).toBe(200);
     await expect(dialog).toHaveCount(0);
     await page
       .locator(".request-card")

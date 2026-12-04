@@ -366,23 +366,17 @@ impl BindingSnapshot {
 				.ok_or_else(|| {
 					Error::Invalid("Tool snapshot differs from its Provider contract".into())
 				})?;
-				let mut excluded_reason = match memory_exclusion(
-					expected.origin,
-					&descriptor.operation,
-					memory_provider,
-				)? {
-					Some(reason) => Some(reason),
-					// The receiving Conductor keeps the Goal it was handed, so its
-					// goal_propose is excluded rather than refused as a Never tool.
-					None if self.remote
-						&& self.agent.id == crate::tool::conductor::ID
-						&& descriptor.operation == "goal_propose" =>
-					{
-						Some("The receiving Conductor keeps the agreed Goal.".into())
-					}
-					None if self.remote => remote_exclusion(expected.origin, &pinned)?,
-					None => None,
-				};
+				let mut excluded_reason =
+					memory_exclusion(expected.origin, &descriptor.operation, memory_provider)?;
+				if self.remote && excluded_reason.is_none() {
+					let conductor = (self.agent.id == crate::tool::conductor::ID)
+						.then(|| crate::tool::conductor::remote_exclusion(&descriptor.operation))
+						.flatten();
+					excluded_reason = match conductor {
+						Some(reason) => Some(reason.into()),
+						None => remote_exclusion(expected.origin, &pinned)?,
+					};
+				}
 				// A Workbench test may also exclude a Schedule tool
 				// (`for_workbench_test`); excluding only takes a tool away.
 				if excluded_reason.is_none()

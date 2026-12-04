@@ -185,6 +185,19 @@ async fn a_tick_starts_one_run_as_its_requester_across_two_schedulers(
 	.await;
 	assert_eq!(status, 200, "{detail}");
 	assert_eq!(detail["ticks"].as_array().unwrap().len(), 2);
+	// Settle the handoff and clear the Goal before publishing directly through
+	// the Store. This test exercises the dashboard projection without a model.
+	finish_task(&c, entry_run(&c, task.id).await.task_id).await;
+	let (status, goal) = request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&format!("/api/tasks/{}/goal", task.id),
+		json!({"goal":null,"expected_revision":task.revision,"resume":false}),
+	)
+	.await;
+	assert_eq!(status, 200, "{goal}");
+	let task = c.f.store.task(&TEST_FIXTURE, task.id).await.unwrap();
 	// The dashboard can learn about completion from State before polling notices.
 	let owner = task.owner.as_deref().unwrap();
 	c.f.store
@@ -662,7 +675,7 @@ async fn an_agent_registers_for_its_person_and_so_may_a_run_a_duty_started(
 		&c.token,
 		"POST",
 		"/api/threads",
-		json!({"title": "Elsewhere"}),
+		json!({"title":"Elsewhere","request":"A separate Duty","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{other}");
@@ -755,10 +768,12 @@ async fn a_refused_start_is_a_failed_tick_with_its_reason_and_is_not_retried(
 	assert_eq!(recorded.len(), 1, "{recorded:?}");
 	assert_eq!(recorded[0].0, "failed");
 	assert!(
-		recorded[0]
-			.1
-			.as_deref()
-			.is_some_and(|reason| reason == aidash_server::Error::Forbidden.to_string()),
+		recorded[0].1.as_deref().is_some_and(|reason| reason
+			== aidash_domain::TaskModelRefusal::TaskModelNotApproved {
+				model: serde_json::from_value(model.clone()).unwrap(),
+				can_approve: true,
+			}
+			.to_string()),
 		"{recorded:?}"
 	);
 	let (next, failures): (chrono::DateTime<Utc>, i32) =

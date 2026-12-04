@@ -186,7 +186,11 @@ pub(crate) async fn conducted(
 			.await?
 			.ok_or(aidash_domain::TaskModelRefusal::TaskModelRequired)?,
 		};
-		selection.validate()?;
+		selection.validate().map_err(|error| {
+			aidash_domain::TaskModelRefusal::TaskModelUnusable {
+				reasons: vec![error.to_string()],
+			}
+		})?;
 		let mut mutations = crate::bootstrap::thread_mutations(&mut access, &f.store);
 		mutations.scratch_policy = Some(&f.config.scratch_policy);
 		let (thread, task) = aidash_application::threads::mutations::open_conducted(

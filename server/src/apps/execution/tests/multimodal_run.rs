@@ -1596,7 +1596,7 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 		&app,
 		&token,
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Peer", "description":"Inspect Agent A's image"}),
+		json!({"title":"Peer", "description":"Inspect Agent A's image","parent_id":run.task_id}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");
@@ -1683,7 +1683,7 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 		&app,
 		&token,
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Text-only", "description":"Try the image"}),
+		json!({"title":"Text-only", "description":"Try the image","parent_id":run.task_id}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");

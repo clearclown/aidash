@@ -75,8 +75,12 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
   const store = async (node: string, content: Buffer) => {
     const created = await request.post("/api/threads", {
       headers: subject,
-      // A Thread opened without a target takes no goal or request (#1008).
-      data: { title: `Lifecycle ${node}`, node },
+      data: {
+        title: `Lifecycle ${node}`,
+        request: "Keep the attachment in this Node",
+        target_kind: "node",
+        target: { id: node, version: "1" },
+      },
     });
     expect(created.status()).toBe(200);
     const thread: { id: string; node: string } = await created.json();
@@ -421,6 +425,9 @@ test.fixme(
       second.name,
     );
     await dialog.getByLabel("Title", { exact: true }).fill(title);
+    await dialog
+      .getByLabel("Request", { exact: true })
+      .fill("Work in the second Node");
     const previousChannel = new URL(page.url()).searchParams.get("channel");
     await dialog.getByRole("button", { name: "Create", exact: true }).click();
     await expect(page.getByRole("dialog")).not.toBeVisible({ timeout: 30000 });

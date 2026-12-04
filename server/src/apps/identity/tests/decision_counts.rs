@@ -30,7 +30,8 @@ async fn thread_live_runs_continue_to_an_older_paused_run(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token, task) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let thread: Uuid = sqlx::query_scalar("SELECT thread_id FROM tasks WHERE id = $1")
 		.bind(task)
 		.fetch_one(f.store.pool.fixture_driver())
@@ -63,7 +64,7 @@ async fn thread_live_runs_continue_to_an_older_paused_run(
 			&token,
 			"POST",
 			&format!("/api/threads/{thread}/tasks"),
-			json!({"title":"New task", "description":"New run"}),
+			json!({"title":"New task", "description":"New run","parent_id":task}),
 		)
 		.await;
 		assert_eq!(status, 200, "{task}");
@@ -116,7 +117,8 @@ async fn a_walk_over_two_runs_with_one_binding_decides_each_definition_once(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, first) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token, first) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	// A second Task of the same Thread, claimed by the same Agent, so both Runs name one Binding.
 	let run = |task: Uuid| {
 		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}).to_string()
@@ -133,7 +135,7 @@ async fn a_walk_over_two_runs_with_one_binding_decides_each_definition_once(
 		&token,
 		"POST",
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Second","description":"Same Binding"}),
+		json!({"title":"Second","description":"Same Binding","parent_id":first}),
 	)
 	.await;
 	assert_eq!(status, 200, "{second}");
@@ -208,7 +210,8 @@ async fn one_worker_boundary_writes_the_registry_read_rows_it_wrote_before(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token, task) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let (status, body) = common::request(
 		&app,
 		&token,
@@ -261,7 +264,8 @@ async fn state_decisions_stay_bounded_when_threads_and_runs_double(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, first_task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token, first_task) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 
 	let (status, first_run) = common::request(
 		&app,
@@ -310,10 +314,11 @@ async fn state_decisions_stay_bounded_when_threads_and_runs_double(
 				&token,
 				"POST",
 				"/api/threads",
-				json!({"title":"Window"}),
+				json!({"title":"Window","request":"Create a run","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 			)
 			.await;
 			assert_eq!(status, 200, "{thread}");
+			let task = &thread["task"];
 			let thread = thread["id"].as_str().unwrap();
 			if !measurements.is_empty() {
 				// Add older history while keeping the current windows identical.
@@ -325,15 +330,6 @@ async fn state_decisions_stay_bounded_when_threads_and_runs_double(
 				.await
 				.unwrap();
 			}
-			let (status, task) = common::request(
-				&app,
-				&token,
-				"POST",
-				&format!("/api/threads/{thread}/tasks"),
-				json!({"title":"Window task", "description":"Create a run"}),
-			)
-			.await;
-			assert_eq!(status, 200, "{task}");
 			let (status, run) = common::request(
 				&app,
 				&token,

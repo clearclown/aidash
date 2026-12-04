@@ -453,14 +453,10 @@ pub async fn resolve_with_model(
 			excluded_reason = memory_exclusion(origin, &descriptor.operation, memory_provider)?;
 			if remote
 				&& agent.id == aidash_domain::tool::conductor::ID
-				&& matches!(
-					descriptor.operation.as_str(),
-					"goal_propose" | "topology_search"
-				) {
-				excluded_reason = Some(
-					"The receiving Conductor keeps the agreed Goal and designs its own team."
-						.into(),
-				);
+				&& let Some(reason) =
+					aidash_domain::tool::conductor::remote_exclusion(&descriptor.operation)
+			{
+				excluded_reason = Some(reason.into());
 			}
 			if remote && excluded_reason.is_none() {
 				excluded_reason = remote_exclusion(origin, &contract).map_err(|error| {

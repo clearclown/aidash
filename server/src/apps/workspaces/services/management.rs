@@ -36,8 +36,8 @@ impl CollaborationManagement {
 		};
 		scope.task_page(page.offset).await
 	}
-	/// Open a Thread (#1008, ADR 0140): a person's request to an Agent or
-	/// Node opens it with its Root Task; without a target it opens empty.
+	/// Open a Thread and its Root Task from a request to a Node or a
+	/// Conductor, with a saved Topology when supplied.
 	pub(crate) async fn thread_create(
 		&self,
 		actor: Actor,
@@ -94,7 +94,7 @@ impl CollaborationManagement {
 		match (&input.target, &input.target_kind) {
 			(Some(target), Some(target_kind)) => {
 				let request = input.request.as_deref().ok_or_else(|| {
-					Error::Invalid("a request to an Agent needs its request text".into())
+					Error::Invalid("a request to a Node needs its request text".into())
 				})?;
 				let Actor::Subject(identity) = actor else {
 					return Err(Error::Forbidden);
