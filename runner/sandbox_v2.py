@@ -12,7 +12,7 @@ from helper_protocol import HELPER_PROTOCOL
 from pod_base import (
     _PR_SET_DUMPABLE, OPERATION_DIRECTORY, OUTPUT_DIRECTORY, SCRATCH_ROOT,
     bootstrap, bootstrap_ready, chroot_command, drop_user_capabilities,
-    enter_user_root, save_image_environment,
+    enter_user_root, guest_process_limit,
 )
 
 def run_admission_probe(root, docker_enabled, kind, targets):
@@ -23,13 +23,14 @@ def run_admission_probe(root, docker_enabled, kind, targets):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import user_probe
     import network_probe
-    enter_user_root(root, '.', docker_enabled)
+    ceiling = user_probe.FORK_PROBE_LIMIT if kind == 'user-fork' else None
+    enter_user_root(root, '.', docker_enabled, probe_ceiling=ceiling)
     # Re-admission can meet live user processes with the same credentials, so
     # they must not be able to ptrace this process and rewrite its evidence.
     if ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), 'prctl')
-    if kind == 'user':
-        return user_probe.probe()
+    if kind in ('user', 'user-fork'):
+        return user_probe.probe(check_forks=not docker_enabled)
     if kind == 'network':
         return network_probe.probe(json.loads(targets), docker_enabled)
     raise ValueError('invalid probe kind')
@@ -106,6 +107,7 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
     """
     import base64
     import errno
+    import hashlib
     import signal
     import subprocess
     import time
@@ -121,13 +123,17 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
     from pathlib import Path
     streams = {}
     readers = []
+    digests = {name: hashlib.sha256() for name in ('stdout', 'stderr')}
+    lengths = dict.fromkeys(digests, 0)
+
+    def saved_prefixes():
+        return {name: {'bytes': lengths[name], 'sha256': digest.hexdigest()}
+                for name, digest in digests.items()}
     output_state = {'used': 0, 'incomplete': False, 'truncated': False, 'forward_incomplete': False}
     tail = bytearray()
     stderr_tail = bytearray()
     # Detached operations without a command deadline are Live previews or stdio MCP sessions.
-    configured_limit = os.environ.get('AIDASH_PROCESS_LIMIT', '')
-    startup_limit = (int(configured_limit) if on_started is not None and timeout is None
-                     and configured_limit.isascii() and configured_limit.isdecimal() else 0)
+    startup_limit = guest_process_limit() if on_started is not None and timeout is None else 0
     cgroup_evidence = None
     output_lock = threading.Lock()
     forward_lock = threading.Lock()
@@ -149,7 +155,9 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
     except OSError as error:
         for stream in streams.values():
             stream.close()
-        if on_started is not None and error.errno == errno.EAGAIN:
+        if error.errno == errno.EAGAIN:
+            # A foreground command at the guest process ceiling is Agent-fixable,
+            # exactly like a Background one.
             return process_limit_refusal()
         raise
     def drain(name, source, target):
@@ -181,6 +189,8 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
                                 count = save.write(view)
                                 if not count:
                                     raise OSError('output save made no progress')
+                                digests[name].update(view[:count])
+                                lengths[name] += count
                                 view = view[count:]
                         except OSError:
                             output_state['incomplete'] = True
@@ -201,7 +211,11 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
                             with forward_lock:
                                 if forward_stop.is_set():
                                     break
-                                _, writable, _ = select.select([], [target], [], .1)
+                                _, writable, _ = select.select([], [target], [], 0)
+                                if not writable:
+                                    forwarding = False
+                                    output_state['forward_incomplete'] = True
+                                    break
                                 if writable:
                                     count = os.write(target, view[:4096])
                                     if not count:
@@ -258,6 +272,8 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
                     reader_stop.set()
                     for reader in readers:
                         reader.join(.5)
+            if not unfinished:
+                result['saved_output'] = saved_prefixes()
             result['output_incomplete'] = output_state['incomplete'] or unfinished
             result['output_truncated'] = output_state['truncated']
             result['forward_incomplete'] = output_state['forward_incomplete'] or unfinished
@@ -267,7 +283,7 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
         if cgroup_evidence is not None and result['status'] == 'completed':
             comparable, reached = cgroup_evidence
             if reached is not None:
-                resource = 'v2_processes' if reached == startup_limit else 'pids.max'
+                resource = 'guest' if reached == startup_limit else 'pids.max'
                 result.update(_process_limit_error(reached, resource))
             elif not comparable:
                 with output_lock:
@@ -307,7 +323,7 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
                 return finish({'status': 'completed', 'exit_code': exit_code})
             if on_left is not None and time.monotonic() - exited_at >= 2:
                 with output_lock:
-                    state = dict(output_state)
+                    state = dict(output_state, saved_output=saved_prefixes())
                 on_left(exit_code, stop_forwarding, state)
                 on_left = None
         time.sleep(0.02)
@@ -355,29 +371,6 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
     return finish({'status': 'termination_unconfirmed'})
 
 
-def disk_tolerant_track(action, reserve, on_full=None):
-    import errno
-    try:
-        action()
-        return True
-    except OSError as error:
-        if error.errno not in (errno.ENOSPC, errno.EDQUOT):
-            raise
-    if on_full is not None:
-        on_full.set()
-    try:
-        os.unlink(reserve)
-    except FileNotFoundError:
-        pass
-    try:
-        action()
-        return True
-    except OSError as error:
-        if error.errno not in (errno.ENOSPC, errno.EDQUOT):
-            raise
-        return False
-
-
 def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, *, expected_pod_uid,
                       record_changes=True, output_limit=8388608, notify_left=None, left_auth=None, capture_tail=False,
                       notify_started=None):
@@ -402,7 +395,8 @@ def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, 
     if not pod_uid or pod_uid != expected_pod_uid:
         raise ValueError('Execution Pod identity changed')
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from execution_pod import change_interval, chroot_helper_command
+    from execution_pod import chroot_helper_command
+    from system_changes import register
 
     state = Path(OPERATION_DIRECTORY)
     state.mkdir(mode=0o700, exist_ok=True)
@@ -454,56 +448,34 @@ def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, 
         result = {'operation_id': operation_id, 'run_id': run_id, 'status': 'completed',
                   'exit_code': exit_code, 'left_running': left_id,
                   'output_incomplete': output_state['incomplete'], 'output_truncated': output_state['truncated']}
+        result.update(protocol_version=HELPER_PROTOCOL, saved_output=output_state.get('saved_output'))
+        if left_auth:
+            result['auth'] = sign_result(result, left_auth)
         persist_result(operation_id, result)
         adopted = True
         stop_forwarding()
         notify_left(result)
-    interval_stop = threading.Event()
-    interval_errors = []
-    disk_full = threading.Event()
-    tracking_started = False
-    if record_changes:
-        tracking_started = disk_tolerant_track(
-            lambda: change_interval(root, '/scratch-system', operation_id, run_id),
-            '/scratch-system/.space-reserve', disk_full)
-        if not tracking_started:
-            disk_full.set()
-        def track():
-            while not interval_stop.wait(2):
-                try:
-                    if not disk_tolerant_track(lambda: change_interval(root, '/scratch-system'),
-                                               '/scratch-system/.space-reserve', disk_full):
-                        disk_full.set()
-                except Exception as error:
-                    interval_errors.append(error)
-                    stopping.set()
-                    return
-        if tracking_started:
-            tracker = threading.Thread(target=track, daemon=True)
-            tracker.start()
+    observer = register(Path('/scratch-system'), operation_id, run_id) if record_changes else None
     argv = chroot_helper_command('docker' if docker_enabled else 'normal', root, cwd, '/bin/sh', '-c', code)
     try:
-        if capture_tail and left_auth:
+        if left_auth:
             marker.update(operation_id=operation_id, running_at=time.time(), protocol_version=HELPER_PROTOCOL)
             marker['auth'] = sign_result(marker, left_auth)
             publish_running(marker)
-        result = run_supervised(argv, timeout, stop_requested=stopping,
+        if (state / (operation_id + '.stop')).exists():
+            result = {'status': 'stopped', 'exit_code': None}
+        else:
+            result = run_supervised(argv, timeout, stop_requested=stopping,
                                 output_directory=OUTPUT_DIRECTORY,
                                 operation_id=operation_id, output_limit=output_limit,
                                 on_left=adopt if notify_left else None, capture_tail=capture_tail,
                                 on_started=notify_started)
     finally:
-        if tracking_started:
-            interval_stop.set()
-            tracker.join()
-            if not disk_tolerant_track(
-                    lambda: change_interval(root, '/scratch-system', operation_id, run_id, finished=True),
-                    '/scratch-system/.space-reserve', disk_full):
-                disk_full.set()
-    if interval_errors:
-        raise RuntimeError('change tracking failed: ' + str(interval_errors[0]))
-    if disk_full.is_set():
-        result.update(error_code='disk_full', message='System change tracking was incomplete because the Scratch Space is full')
+        if observer is not None:
+            try:
+                observer.close()
+            except OSError:
+                pass
     result.update(operation_id=left_id if adopted else operation_id, run_id=run_id,
                   protocol_version=HELPER_PROTOCOL)
     if left_auth:
@@ -519,16 +491,18 @@ def supervise_foreground(*args, **kwargs):
     return supervise_detached(*args, adopt_left=True, **kwargs)
 
 
-def _process_limit_error(limit, resource='v2_processes'):
+def _process_limit_error(limit, resource='guest'):
+    label = ('Sentry host thread limit (pids.max)' if resource == 'pids.max'
+             else 'Execution Pod process limit')
     return {'error_code': 'pod_process_limit',
-            'message': f'The Execution Pod process limit ({resource} = {limit}) was reached. '
-                       'Stop a Background process and retry.',
+            'message': f'{label} ({limit} threads) was reached; all {limit} threads are in use. '
+                       'Use fewer simultaneous processes, for example make -j4, or stop a Background process and retry.',
             'process_limit': limit}
 
 
 def process_limit_refusal():
     return dict(status='completed', exit_code=1, output_incomplete=True,
-                **_process_limit_error(int(os.environ['AIDASH_PROCESS_LIMIT'])))
+                **_process_limit_error(guest_process_limit()))
 
 
 def supervise_background(*args, **kwargs):
@@ -672,20 +646,28 @@ def log_chunk(path, offset, limit):
     return {'data': base64.b64encode(data).decode('ascii'), 'next_offset': offset + len(data), 'eof': eof, 'size': size}
 
 
-def claim_operation(operation_id, directory='/scratch-system/operations'):
+def claim_operation(operation_id, directory='/scratch-system/operations', *, owner=None):
     from pathlib import Path
     validate_operation_id(operation_id)
     directory = Path(directory)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        fd = os.open(directory / (operation_id + '.started'),
-                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    except FileExistsError:
-        return False
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    import tempfile
+    target = directory / (operation_id + '.started')
+    # link() publishes a fully initialized owner atomically without replacing
+    # an earlier claim. A retried request can immediately read its token.
+    with tempfile.NamedTemporaryFile(dir=directory) as pending:
+        if owner is not None:
+            pending.write(owner.encode())
+        pending.flush()
+        os.fsync(pending.fileno())
+        try:
+            os.link(pending.name, target)
+        except FileExistsError:
+            if owner is None:
+                return False
+            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, 'rb') as existing:
+                return existing.read(512) == owner.encode()
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
@@ -763,7 +745,7 @@ def read_background_results(operations, expected_pod_uid, budget=BACKGROUND_POLL
     results = {}
     for operation, request in operations.items():
         try:
-            if request['claim'] and claim_operation(operation, OPERATION_DIRECTORY):
+            if request['claim'] and claim_operation(operation, OPERATION_DIRECTORY, owner=expected_pod_uid):
                 results[operation] = {'claimed': True}
                 continue
             try:
@@ -793,15 +775,6 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['protocol']:
         import json
         print(json.dumps({'version': HELPER_PROTOCOL}))
-        raise SystemExit(0)
-    if sys.argv[1:] == ['init']:
-        from pathlib import Path
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from pod_base import initialize_system_root
-        copied = initialize_system_root('/', '/scratch-image', reset=os.environ.get('AIDASH_RESET_SYSTEM') == 'true',
-                                        image_identity=os.environ['AIDASH_IMAGE_ID'])
-        if copied or not (Path('/scratch-image') / 'environment.json').exists():
-            save_image_environment('/scratch-image', os.environ)
         raise SystemExit(0)
     if len(sys.argv) == 3 and sys.argv[1] == 'image-status':
         import json
@@ -859,7 +832,7 @@ if __name__ == '__main__':
         if os.environ.get('AIDASH_POD_UID') != sys.argv[3]:
             raise ValueError('Execution Pod identity changed')
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from files_v2 import FileService, InvalidPath, PatchReceiptUnavailable, run_bounded
+        from files_v2 import FileService, file_error, run_bounded
         try:
             request = json.loads(sys.stdin.buffer.read(2 * 1048576 + 1))
             service = FileService(SCRATCH_ROOT, '/scratch-system/file-writes')
@@ -867,12 +840,8 @@ if __name__ == '__main__':
             if operation not in ('read', 'search', 'write', 'manifest', 'patch', 'clear_thread', 'usage'):
                 raise ValueError('invalid file operation')
             result = {'result': run_bounded(service, operation, request)}
-        except PatchReceiptUnavailable as error:
-            result = {'error': {'code': 'patch_receipt_unavailable', 'message': str(error)}}
-        except InvalidPath as error:
-            result = {'error': {'code': 'invalid_path', 'message': str(error)}}
         except (ValueError, KeyError, TypeError, OSError) as error:
-            result = {'error': {'code': 'file_error', 'message': str(error)}}
+            result = {'error': file_error(error)}
         print(json.dumps(result, separators=(',', ':')))
         raise SystemExit(0)
     if len(sys.argv) == 4 and sys.argv[1] == 'python-check' and sys.argv[2] in ('docker', 'normal'):
@@ -945,9 +914,18 @@ if __name__ == '__main__':
         operations = json.load(sys.stdin)
         print(json.dumps(read_background_results(operations, sys.argv[2], int(sys.argv[3])), separators=(',', ':')))
         raise SystemExit(0)
-    if len(sys.argv) == 3 and sys.argv[1] == 'claim':
+    if len(sys.argv) in (3, 4, 5) and sys.argv[1] == 'claim':
         import json
-        print(json.dumps({'created': claim_operation(sys.argv[2])}))
+        owner = os.environ['AIDASH_POD_UID']
+        if len(sys.argv) >= 4 and sys.argv[3] != owner:
+            raise ValueError('Execution Pod identity changed')
+        validate_operation_id(sys.argv[2])
+        if len(sys.argv) == 5 and sys.argv[4] != 'recover':
+            raise ValueError('invalid operation claim')
+        created = claim_operation(sys.argv[2], owner=owner)
+        if created or len(sys.argv) == 4:
+            Path(OPERATION_DIRECTORY, sys.argv[2] + '.stop').touch(mode=0o600, exist_ok=True)
+        print(json.dumps({'created': created}))
         raise SystemExit(0)
     if len(sys.argv) == 6 and sys.argv[1] == 'output':
         import json
@@ -957,13 +935,26 @@ if __name__ == '__main__':
     if len(sys.argv) in (3, 4) and sys.argv[1] == 'stop':
         if len(sys.argv) == 4 and os.environ.get('AIDASH_POD_UID') != sys.argv[3]:
             raise ValueError('Execution Pod identity changed')
+        validate_operation_id(sys.argv[2])
+        Path(OPERATION_DIRECTORY, sys.argv[2] + '.stop').touch(mode=0o600, exist_ok=True)
         stop_operation(sys.argv[2])
+        raise SystemExit(0)
+    if len(sys.argv) == 3 and sys.argv[1] == 'room':
+        import json
+        import time
+        sample = json.loads(Path('/scratch-system/pod-usage.json').read_bytes())
+        if sample['pod_uid'] != sys.argv[2] or not 0 <= time.time() - sample['sampled_at'] <= 3:
+            raise ValueError('no current sample for this allocation')
+        print(json.dumps(sample))
         raise SystemExit(0)
     if len(sys.argv) == 4 and sys.argv[1] == 'changes':
         import json
-        print(json.dumps(log_chunk('/scratch-system/changes.jsonl', int(sys.argv[2]), int(sys.argv[3]))))
+        from system_changes import read_chunk
+        print(json.dumps(read_chunk(Path('/scratch-system'), int(sys.argv[2]), int(sys.argv[3]))))
         raise SystemExit(0)
-    if len(sys.argv) == 3 and sys.argv[1] == 'forget':
+    if len(sys.argv) in (3, 4) and sys.argv[1] == 'forget':
+        if len(sys.argv) == 4 and sys.argv[3] != os.environ.get('AIDASH_POD_UID'):
+            raise ValueError('Execution Pod identity changed')
         forget_operation(sys.argv[2])
         raise SystemExit(0)
     if len(sys.argv) == 3 and sys.argv[1] == 'running':

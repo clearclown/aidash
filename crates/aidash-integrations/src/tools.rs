@@ -485,19 +485,25 @@ fn bounded_tool_body(bytes: &[u8]) -> String {
 	decoded[..bounded_utf8_end(&decoded, 0, 4096)].to_owned()
 }
 
-fn tool_retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+pub(crate) fn tool_retry_after(
+	headers: &reqwest::header::HeaderMap,
+) -> Option<std::time::Duration> {
 	let value = headers
 		.get(reqwest::header::RETRY_AFTER)?
 		.to_str()
 		.ok()?
 		.trim();
-	if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-		return None;
+	if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+		return Some(std::time::Duration::from_secs(
+			value.parse().unwrap_or(u64::MAX),
+		));
 	}
-	let seconds = value.bytes().fold(0_u64, |seconds, byte| {
-		(seconds * 10 + u64::from(byte - b'0')).min(32)
-	});
-	Some(std::time::Duration::from_secs(seconds))
+	let reset = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+	Some(
+		(reset.to_utc() - chrono::Utc::now())
+			.to_std()
+			.unwrap_or_default(),
+	)
 }
 
 pub(crate) fn tool_service_failure(error: Error, replay_safe: bool) -> Result<Value> {

@@ -2,6 +2,51 @@ use super::*;
 use std::collections::BTreeSet;
 
 #[test]
+fn shared_pod_selection_requires_qualified_isolation_and_excludes_docker() {
+	let mut settings = ScratchSettings::default();
+	let mut legacy = serde_json::to_value(&settings).unwrap();
+	legacy.as_object_mut().unwrap().remove("shared_pod");
+	assert!(
+		!serde_json::from_value::<ScratchSettings>(legacy)
+			.unwrap()
+			.shared_pod
+	);
+	let mut ceilings = ScratchCeilings::default();
+	assert!(settings.shared_pod_refusal(&ceilings).is_none());
+	settings.shared_pod = true;
+	for (operator, docker, expected) in [
+		(
+			SharedPodRefusal::DeploymentDisabled,
+			false,
+			SharedPodRefusal::DeploymentDisabled,
+		),
+		(
+			SharedPodRefusal::IsolationUnverified,
+			false,
+			SharedPodRefusal::IsolationUnverified,
+		),
+		(
+			SharedPodRefusal::IsolationUnverified,
+			true,
+			SharedPodRefusal::DockerMode,
+		),
+	] {
+		ceilings.shared_pod_refusal = operator;
+		ceilings.docker_allowed = true;
+		settings.docker_enabled = docker;
+		let Err(Error::ScratchSettings(refusal)) =
+			settings.validate(&ceilings, &HostAllowlist::All)
+		else {
+			panic!("shared Task Pod selection must be refused");
+		};
+		assert_eq!(
+			refusal.violations,
+			vec![ScratchSettingsViolation::SharedPodUnavailable { reason: expected }]
+		);
+	}
+}
+
+#[test]
 fn daily_budgets_have_bounded_positive_values() {
 	let limits = ScratchCeilings::default();
 	let hosts = HostAllowlist::All;

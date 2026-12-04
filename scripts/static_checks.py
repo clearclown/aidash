@@ -9,6 +9,7 @@ Usage: python3 scripts/static_checks.py [all|migrations|boundaries|mod-rs|route-
 """
 
 import argparse
+import ast
 import pathlib
 import re
 import subprocess
@@ -277,7 +278,24 @@ def check_markers(root):
     ]
 
 
+def check_runner_codes(root):
+    """Every literal Runner refusal must hit an exhaustively classified Rust variant."""
+    contract = root / "crates/aidash-application/src/ports/capabilities/execution_pod.rs"
+    known = set(re.findall(r'"([a-z_0-9]+)"\s*=> Self::', contract.read_text()))
+    errors = []
+    for path in sorted((root / "runner").glob("*.py")):
+        if path.name.startswith("test"):
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id in {"ExecutionPodError", "PodStartupWait"} and node.args
+                    and isinstance(node.args[0], ast.Constant) and node.args[0].value not in known):
+                errors.append(f"{path.relative_to(root)}:{node.lineno}: classify the Runner code {node.args[0].value!r}")
+    return errors
+
+
 CHECKS = {
+    "runner-codes": check_runner_codes,
     "migrations": check_migrations,
     "boundaries": check_boundaries,
     "mod-rs": check_mod_rs,

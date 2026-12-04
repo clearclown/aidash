@@ -9,7 +9,12 @@ import {
   TableRow,
 } from "./components/ui/table";
 import { useQuery } from "@tanstack/react-query";
-import { deploymentStatus } from "./generated/aidash";
+import { dashboardContext, transportGeneration } from "./transport";
+import {
+  deploymentAllocations,
+  deploymentOutages,
+  deploymentStatus,
+} from "./generated/aidash";
 import { Alert, Notice } from "./components/patterns";
 import { Empty, Panel, useI18n, type StatusTone } from "./ui";
 
@@ -45,6 +50,130 @@ function Conditions({
   );
 }
 
+function Allocations() {
+  const { t } = useI18n();
+  const query = useQuery({
+    queryKey: [
+      "deployment-allocations",
+      dashboardContext(),
+      transportGeneration(),
+    ],
+    queryFn: ({ signal }) => deploymentAllocations({ signal }),
+    refetchInterval: 15000,
+  });
+  return (
+    <Panel title={t("deploymentAllocations")}>
+      {query.isError ? (
+        <Alert retry={() => void query.refetch()}>
+          {t("deploymentUnavailable")}
+        </Alert>
+      ) : !query.data ? (
+        <Skeleton className="h-8 w-full" />
+      ) : !query.data.length ? (
+        <Empty />
+      ) : (
+        <Table>
+          <TableHeader>
+            <TableRow>
+              {[
+                "scratchSpace",
+                "deploymentPod",
+                "scratchMemory",
+                "deploymentThreads",
+                "deploymentCommands",
+                "status",
+              ].map((key) => (
+                <TableHead key={key}>{t(key)}</TableHead>
+              ))}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {query.data.map((row) => (
+              <TableRow key={`${row.scratch_space_id}/${row.pod_uid}`}>
+                <TableCell>{row.scratch_space_id}</TableCell>
+                <TableCell>{row.pod_uid ?? "—"}</TableCell>
+                <TableCell>
+                  {row.memory_bytes != null && row.memory_limit != null
+                    ? `${Math.round(row.memory_bytes / 1048576)} / ${Math.round(row.memory_limit / 1048576)} MiB`
+                    : "—"}
+                </TableCell>
+                <TableCell>
+                  {row.threads != null
+                    ? `${row.threads} / ${row.process_limit}`
+                    : "—"}
+                </TableCell>
+                <TableCell>{row.commands ?? "—"}</TableCell>
+                <TableCell>
+                  {[row.cause, row.detail, row.asked]
+                    .filter(Boolean)
+                    .join(" · ") || "—"}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </Panel>
+  );
+}
+
+function Outages() {
+  const { t } = useI18n();
+  const query = useQuery({
+    queryKey: ["deployment-outages", dashboardContext(), transportGeneration()],
+    queryFn: ({ signal }) => deploymentOutages({ signal }),
+    refetchInterval: 15000,
+  });
+  return (
+    <Panel title={t("deploymentOutages")}>
+      {query.isError ? (
+        <Alert retry={() => void query.refetch()}>
+          {t("deploymentUnavailable")}
+        </Alert>
+      ) : !query.data ? (
+        <Skeleton className="h-8 w-full" />
+      ) : !query.data.length ? (
+        <Empty />
+      ) : (
+        <Table>
+          <TableHeader>
+            <TableRow>
+              {[
+                "tenant",
+                "deploymentDependency",
+                "deploymentCause",
+                "deploymentAsked",
+                "deploymentWaitingRuns",
+                "deploymentRepresentative",
+                "runOutageWaitSince",
+                "runOutageWaitNextTry",
+              ].map((key) => (
+                <TableHead key={key}>{t(key)}</TableHead>
+              ))}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {query.data.map((row) => (
+              <TableRow key={row.id}>
+                <TableCell>{row.tenant}</TableCell>
+                <TableCell>{row.kind}</TableCell>
+                <TableCell>{row.reason}</TableCell>
+                <TableCell>{row.asked ?? "—"}</TableCell>
+                <TableCell>{row.waiting}</TableCell>
+                <TableCell className="font-mono">
+                  {row.representative}
+                </TableCell>
+                <TableCell>{new Date(row.since).toLocaleString()}</TableCell>
+                <TableCell>{new Date(row.next_try).toLocaleString()}</TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </Panel>
+  );
+}
+
 export function DeploymentPage() {
   const { t } = useI18n();
   const status = useQuery({
@@ -68,7 +197,14 @@ export function DeploymentPage() {
       </div>
     );
   const data = status.data;
-  if (!data.enabled) return <Notice>{t("deploymentDisabled")}</Notice>;
+  if (!data.enabled)
+    return (
+      <>
+        <Notice>{t("deploymentDisabled")}</Notice>
+        <Outages />
+        <Allocations />
+      </>
+    );
   return (
     <div className="grid min-w-0 gap-6">
       <Notice>
@@ -78,6 +214,8 @@ export function DeploymentPage() {
         </span>
         . {t("deploymentReadOnly")}
       </Notice>
+      <Outages />
+      <Allocations />
       <Panel title={t("deploymentReplicas")}>
         {!data.deployments.length ? (
           <Empty />

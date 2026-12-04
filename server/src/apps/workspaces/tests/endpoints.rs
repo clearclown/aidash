@@ -8,6 +8,152 @@ use uuid::Uuid;
 
 #[rstest]
 #[tokio::test]
+async fn scratch_membership_controls_discovery_and_thread_selection(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let owner = crate::endpoint::tenant_subject(&app, "owner").await;
+	let policy_path = "/api/authorization/endpoint";
+	let policy = assert_json(
+		app.deployment_administrator.get(policy_path).await.unwrap(),
+		200,
+	);
+	let mut bundle = policy["bundle"].clone();
+	bundle["subjects"]["guest"] = json!({"kind":"user"});
+	assert_json(
+		app.deployment_administrator
+			.post(
+				policy_path,
+				&json!({"expected_revision":policy["revision"],"bundle":bundle}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	let guest = reinhardt::test::fixtures::api_client_from_url(&app.server.url);
+	let token = crate::endpoint::subject_credential(&app.runtime.store, "endpoint", "guest").await;
+	guest
+		.set_header("Authorization", &format!("Bearer {token}"))
+		.await
+		.unwrap();
+	let node = aidash_domain::nodes::NodeName::derived("endpoint");
+	let space = assert_json(
+		owner
+			.post(
+				"/api/scratch-spaces",
+				&json!({"node":node,"name":"Shared research"}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	let id = &space["id"];
+	let path = format!("/api/scratch-spaces/{}", id.as_str().unwrap());
+	let list = format!("/api/scratch-spaces?node={node}");
+	let members = format!("{path}/members");
+	let selection = json!({"title":"Shared research thread","scratch_space_id":id});
+
+	for (membership_change, expected_status) in [
+		(None, 403),
+		(Some(members.clone()), 200),
+		(Some(format!("{members}/remove")), 403),
+	] {
+		if let Some(change) = membership_change {
+			assert_json(
+				owner
+					.post(&change, &json!({"subject":"guest"}), "json")
+					.await
+					.unwrap(),
+				200,
+			);
+		}
+		let listed = assert_json(guest.get(&list).await.unwrap(), 200);
+		assert!(
+			listed
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|space| space["is_default"] == true)
+		);
+		assert_eq!(
+			listed
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|space| &space["id"] == id),
+			expected_status == 200,
+			"{listed}"
+		);
+		assert_json(guest.get(&path).await.unwrap(), expected_status);
+		let created = assert_json(
+			guest
+				.post("/api/threads", &selection, "json")
+				.await
+				.unwrap(),
+			expected_status,
+		);
+		if expected_status == 200 {
+			assert_eq!(&created["scratch_space_id"], id);
+			assert_json(
+				guest.request(Method::DELETE, &path).send().await.unwrap(),
+				403,
+			);
+		}
+	}
+	let current = assert_json(owner.get(&path).await.unwrap(), 200);
+	assert_eq!(current["state"], "active");
+	let settings_path = format!("{path}/settings");
+	let mut invalid = current["settings"].clone();
+	invalid["execution_image"] = json!("example.invalid/runner:latest");
+	let refused = assert_json(
+		owner
+			.put(
+				&settings_path,
+				&json!({"revision":current["revision"],"settings":invalid}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		400,
+	);
+	assert_eq!(refused["code"], "scratch_settings_invalid");
+	assert!(
+		refused["details"]["violations"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|v| v["kind"] == "invalid_execution_image"),
+		"{refused}"
+	);
+	let mut settings = current["settings"].clone();
+	settings["capacity_bytes"] = json!(1_048_576);
+	let update = json!({"revision":current["revision"],"settings":settings});
+	assert_json(
+		owner.put(&settings_path, &update, "json").await.unwrap(),
+		200,
+	);
+	let stale = assert_json(
+		owner.put(&settings_path, &update, "json").await.unwrap(),
+		409,
+	);
+	assert_eq!(
+		stale["error"],
+		"Scratch Space settings changed; reload and retry"
+	);
+	let saved = assert_json(owner.get(&path).await.unwrap(), 200);
+	assert_eq!(saved["revision"], current["revision"].as_i64().unwrap() + 1);
+	assert_eq!(saved["settings"], settings);
+	assert_json(
+		owner.request(Method::DELETE, &path).send().await.unwrap(),
+		200,
+	);
+	assert_json(owner.get(&path).await.unwrap(), 403);
+}
+
+#[rstest]
+#[tokio::test]
 async fn thread_round_trip_and_revision_conflict_preserve_saved_state(
 	#[future] endpoint: EndpointFixture,
 ) {

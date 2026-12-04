@@ -348,6 +348,7 @@ async fn committed_but_undispatched_absence_needs_no_runner_acknowledgement(
 	reference(&repository);
 	{
 		let mut state = repository.0.lock().unwrap();
+		state.record.data.as_object_mut().unwrap().remove("chunks");
 		state.record.data["dispatch_pending"] = json!(true);
 		state.observed = json!({"status":"absent","termination_confirmed":false});
 	}

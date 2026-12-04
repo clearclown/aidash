@@ -2,7 +2,6 @@
 import os
 from pathlib import Path
 import platform
-import resource
 import shutil
 import sys
 import time
@@ -39,10 +38,6 @@ def prepare_space_reserve(path, size=16 << 20):
 
 
 def main():
-    process_limit = int(os.environ['AIDASH_PROCESS_LIMIT'])
-    if process_limit < 32:
-        raise ValueError('invalid guest process ceiling')
-    resource.setrlimit(resource.RLIMIT_NPROC, (process_limit, process_limit))
     destination = Path('/helpers')
     arch = platform.machine()
     if arch not in ('aarch64', 'x86_64'):
@@ -62,7 +57,7 @@ def main():
     version = f'python{sys.version_info.major}.{sys.version_info.minor}'
     shutil.copytree(source_lib / version, destination / 'python/lib' / version,
                     symlinks=True, dirs_exist_ok=True)
-    for name in ('pod_base.py', 'helper_launcher.py'):
+    for name in ('pod_base.py', 'system_changes.py', 'task_layer.py', 'layer_checkpoint.py', 'helper_launcher.py'):
         shutil.copy2(Path('/opt/aidash') / name, destination / name)
     Path('/scratch-system/scratch').mkdir(parents=True, exist_ok=True)
     prepare_space_reserve('/scratch-system/.space-reserve')

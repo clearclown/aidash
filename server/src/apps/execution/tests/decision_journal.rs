@@ -895,7 +895,7 @@ async fn an_approval_decision_is_recorded_once_and_judging_again_reuses_its_char
 
 #[rstest::rstest]
 #[tokio::test]
-async fn an_unavailable_decider_is_recorded_as_a_decision_without_a_verdict(
+async fn an_unavailable_decider_leaves_the_call_to_an_outage_wait_without_a_verdict(
 	#[future(awt)]
 	#[from(native_application)]
 	fixture: ApplicationFixture,
@@ -909,17 +909,17 @@ async fn an_unavailable_decider_is_recorded_as_a_decision_without_a_verdict(
 	provider.outage.store(true, Ordering::SeqCst);
 
 	// Act
-	let evidence = decided(&f.store, &run, worker, Mode::Enforce, &provider).await;
+	let ruling = judge_call(&f.store, &run, worker, Mode::Enforce, &provider, 10).await;
 
-	// Assert
-	assert_eq!(evidence.route, None);
-	let rows = approval_rows(&f.store, run.id).await;
-	assert_eq!(rows.len(), 1, "{rows:?}");
-	assert_eq!(
-		(rows[0].0.as_str(), rows[0].1.as_str()),
-		("blocked", "unavailable")
+	// Assert: every Route being down is an environment outage the Run waits out
+	// (#1189, #1232), not a blocked call, so no decision is recorded.
+	assert!(
+		matches!(ruling, Err(aidash_application::Error::DeciderOutage)),
+		"{:?}",
+		ruling.err()
 	);
-	assert_eq!(rows[0].2.attempts.len(), 1, "the charged attempt is named");
+	let rows = approval_rows(&f.store, run.id).await;
+	assert!(rows.is_empty(), "{rows:?}");
 	f.store
 		.release_lease(&TEST_FIXTURE, run.id, worker)
 		.await

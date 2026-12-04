@@ -1430,7 +1430,7 @@ impl Runtime {
 		)
 		.await
 	}
-	async fn adjust_quota_tx(
+	pub(crate) async fn adjust_quota_tx(
 		&self,
 		tx: &mut crate::database::native::Transaction,
 		tenant: &str,

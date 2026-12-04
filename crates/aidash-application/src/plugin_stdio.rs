@@ -395,6 +395,51 @@ impl RunStdio {
 		}
 	}
 
+	async fn refresh_pod(
+		&self,
+		entry: &RunEntry,
+		admitted: bool,
+	) -> std::result::Result<(), Setup> {
+		let observed = entry
+			.state
+			.lock()
+			.await
+			.pod
+			.as_ref()
+			.and_then(|pod| pod.runtime.execution_fence());
+		let Some(old) = observed else { return Ok(()) };
+		let current = self
+			.host
+			.pod()
+			.await?
+			.ok_or_else(|| Setup::new(STDIO_UNAVAILABLE))?;
+		let Some(next) = current.runtime.execution_fence() else {
+			return Err(Setup::new(STDIO_UNAVAILABLE));
+		};
+		if old == next {
+			return Ok(());
+		}
+		if old.pod_id != next.pod_id
+			|| old.task_id != next.task_id
+			|| next.pod_generation <= old.pod_generation
+		{
+			return Err(Setup::new(STDIO_UNAVAILABLE));
+		}
+		self.admit_start(admitted).await?;
+		let _exclusive = entry.activity.write().await;
+		let mut state = entry.state.lock().await;
+		if state.closed || state.pod.as_ref().and_then(|p| p.runtime.execution_fence()) != Some(old)
+		{
+			return Ok(());
+		}
+		// A successful ensure on the higher generation confirms the previous writer stopped.
+		current.runtime.ensure(&current.settings).await?;
+		state.sessions.clear();
+		state.processes.clear();
+		state.pod = Some(current);
+		Ok(())
+	}
+
 	async fn open(
 		&self,
 		run: Uuid,
@@ -405,6 +450,7 @@ impl RunStdio {
 		let key = key(server);
 		loop {
 			let entry = self.sessions.run(run, &self.host);
+			self.refresh_pod(&entry, admitted).await?;
 			let activity = entry.activity.clone().read_owned().await;
 			let slot = {
 				let mut state = entry.state.lock().await;
@@ -602,7 +648,10 @@ fn not_delivered(cause: &str) -> Error {
 
 /// Runner codes that prove a call never reached the server.
 fn unsent(code: &ExecutionPodErrorCode) -> bool {
-	matches!(code, ExecutionPodErrorCode::Unknown(code) if code == "mcp_unavailable" || code == "mcp_busy")
+	matches!(
+		code,
+		ExecutionPodErrorCode::McpUnavailable | ExecutionPodErrorCode::McpBusy
+	)
 }
 
 /// A JSON-RPC answer to `tools/call` as [`PluginSessions`](crate::ports::tools::PluginSessions)
@@ -655,13 +704,13 @@ async fn prepare_start(
 			pod
 		}
 	};
-	pod.runtime.ensure(&pod.settings).await?;
+	pod.ensure().await?;
 	let restore = !state.restored.contains(&server.plugin);
 	let tree = state.host.plugin_files(&server.digest).await?;
 	// Without a saved version the live area stays as it is: a Run's area starts empty, and one
 	// that paused keeps what its servers wrote.
 	let data = if restore {
-		state.host.load_data(&server.plugin).await?
+		state.host.load_data(&pod, &server.plugin).await?
 	} else {
 		None
 	};
@@ -994,7 +1043,7 @@ async fn save_data(
 			bytes,
 		});
 	}
-	host.save_data(plugin, files)
+	host.save_data(pod, plugin, files)
 		.await
 		.map_err(|error| format!("plugin_data_save_failed: {error}"))
 }
@@ -1034,3 +1083,55 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// Read a stable, packed plugin version from the Task Layer.
+pub async fn read_layer_data(pod: &StdioPod, path: &str) -> Result<Option<Vec<PluginFile>>> {
+	let manifest = pod
+		.runtime
+		.file_manifest(&FileManifestRequest {
+			scratch_space_id: pod.settings.scratch_space_id.clone(),
+			root: path.to_owned(),
+			ignore_files: Vec::new(),
+			exclude: Vec::new(),
+			include: vec!["**".into()],
+			max_files: Some(2),
+			after: None,
+			missing_ok: true,
+		})
+		.await
+		.map_err(|e| Error::External(e.to_string()))?;
+	if manifest.files.is_empty() && manifest.skipped_symlinks.is_empty() && !manifest.truncated {
+		return Ok(None);
+	}
+	let [file] = manifest.files.as_slice() else {
+		return Err(Error::Conflict("invalid saved plugin snapshot".into()));
+	};
+	if file.path != path || file.size > stdio_session::MAX_PACKED_DATA_BYTES || manifest.truncated {
+		return Err(Error::Conflict("invalid saved plugin snapshot".into()));
+	}
+	let bytes = read(pod, path, file.size).await.map_err(Error::Conflict)?;
+	if hex(&Sha256::digest(&bytes)) != file.sha256.trim_start_matches("sha256:") {
+		return Err(Error::Conflict("plugin data changed during read".into()));
+	}
+	stdio_session::unpack_data(&bytes)
+		.map(Some)
+		.ok_or_else(|| Error::Conflict("invalid saved plugin snapshot".into()))
+}
+
+pub async fn save_layer_data(
+	pod: &StdioPod,
+	run: Uuid,
+	path: &str,
+	files: &[PluginFile],
+) -> Result<()> {
+	stdio_session::check_data(
+		files
+			.iter()
+			.map(|f| (f.path.as_str(), f.bytes.len() as u64)),
+		false,
+	)
+	.map_err(|e| Error::Invalid(e.into()))?;
+	write(pod, run, path, &stdio_session::pack_data(files), 0o600)
+		.await
+		.map_err(|e| Error::External(e.0))
+}

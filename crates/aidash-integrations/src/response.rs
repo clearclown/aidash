@@ -28,6 +28,17 @@ pub(crate) fn capability_failure(status: u16, body: Option<&serde_json::Value>) 
 }
 pub(crate) async fn provider_rejection(response: reqwest::Response, byok: bool) -> Error {
 	let status = response.status().as_u16();
+	if matches!(status, 429 | 502..=504)
+		&& let Some(delay) = crate::tools::tool_retry_after(response.headers())
+	{
+		let minimum = chrono::Duration::from_std(delay)
+			.unwrap_or(chrono::Duration::days(2))
+			.min(chrono::Duration::days(2));
+		return Error::Port(Box::new(aidash_application::recovery::ProviderBackoff {
+			status,
+			minimum,
+		}));
+	}
 	let body = json::<serde_json::Value>(response, 16_384).await.ok();
 	rejection(status, body.as_ref(), byok)
 }

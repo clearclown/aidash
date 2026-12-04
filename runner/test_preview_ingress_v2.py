@@ -1,3 +1,4 @@
+from task_pod_fixtures import runner_for_controller, task_body, task_route
 import json
 import threading
 from types import SimpleNamespace
@@ -67,14 +68,14 @@ def test_preview_rejects_other_port_over_http_as_invalid_request(tmp_path):
     from control import Handler
     controller = ExecutionPodController(SimpleNamespace(root=tmp_path), {'preview_port': 3000}, admitted=True)
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    server.runner = SimpleNamespace(token='x' * 32, execution_pods=controller)
+    server.runner = runner_for_controller(controller)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         connection = http.client.HTTPConnection('127.0.0.1', server.server_port)
         request = {'operation_id': '00000000-0000-4000-8000-000000000001', 'scratch_space_id': 's',
                    'run_id': 'r', 'code': 'true', 'port': 3001}
-        connection.request('POST', '/v2/previews/start', json.dumps(request), {'Authorization': 'Bearer ' + 'x' * 32})
+        connection.request('POST', task_route('previews/start'), json.dumps(task_body(request)), {'Authorization': 'Bearer ' + 'x' * 32})
         response = connection.getresponse()
         assert response.status == 400
         assert json.loads(response.read())['code'] == 'invalid_request'

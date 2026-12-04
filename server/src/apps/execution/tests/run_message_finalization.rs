@@ -691,7 +691,13 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	);
 	assert!(worker.worker_once().await.unwrap());
 	let lease_token = Uuid::new_v4();
-	let leased = f.store.lease_run(lease_token, 30).await.unwrap().unwrap();
+	let mut leased = f.store.lease_run(lease_token, 30).await.unwrap().unwrap();
+	leased.context.final_completion = Some(Box::new(aidash_domain::deliverable::Completion::new(
+		run.task_id,
+		&leased.completion_key(),
+		leased.state.tool().unwrap().response.text.clone(),
+		None,
+	)));
 	assert_eq!(leased.id, run.id);
 	assert!(
 		f.store
@@ -1151,13 +1157,10 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		.unwrap();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
 	leased.state.tool_mut().unwrap().abandoning = abandoning.clone();
-	// A final completion saves its Completion Message first (#1176), which
-	// settling the cancelled Run delivers. The harness names the abandoned
-	// Tasks in its text.
 	leased.context.final_completion = Some(Box::new(aidash_domain::deliverable::Completion::new(
 		run.task_id,
 		&leased.completion_key(),
-		aidash_domain::unassigned::completion_answer("Done.", &[], &abandoning),
+		aidash_domain::unassigned::answer_with_abandoned("Done.", &abandoning),
 		None,
 	)));
 	assert!(

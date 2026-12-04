@@ -9,7 +9,8 @@ use crate::{
 	ports::capabilities::{
 		AcceptedOperation, OperationAdmissionScope,
 		execution_pod::{
-			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode, RunStopReason,
+			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode, PodOutage,
+			RecoveryOwner, RunStopReason,
 		},
 		pod_operations::{PodContext, PodOperation, PodOperationRepository},
 	},
@@ -313,7 +314,7 @@ pub fn observe(operation: &PodOperation, reply: &CommandResult, now: f64) -> (St
 		"interrupted" => {
 			error = error_value(
 				"EXECUTION_UNVERIFIED",
-				"The Runner lost track of this command; its effects are unknown. Inspect the Scratch Space before running it again.",
+				"The command stopped before its result was saved; its effects are unknown. Inspect the Scratch Space before running it again.",
 			);
 			"uncertain"
 		}
@@ -374,19 +375,23 @@ fn now() -> f64 {
 pub fn tool_error(error: ExecutionPodError) -> Error {
 	match error {
 		ExecutionPodError::Remote { code, message } => {
-			let text = format!("{}: {message}", agent_code(&code.to_string()));
+			let RecoveryOwner::Agent(guidance) = code.recovery_owner() else {
+				return Error::Port(Box::new(PodOutage {
+					code,
+					message,
+					may_have_run: true,
+				}));
+			};
+			let text = format!("{}: {message}. {guidance}", agent_code(&code.to_string()));
 			match code {
-				ExecutionPodErrorCode::InvalidPath
-				| ExecutionPodErrorCode::InvalidRequest
-				| ExecutionPodErrorCode::RequestRejected => Error::Invalid(text),
-				ExecutionPodErrorCode::CommandNotFound | ExecutionPodErrorCode::NotBackground => {
-					Error::NotFound(text)
-				}
-				// A file the Agent named is missing, or is not a regular file.
-				ExecutionPodErrorCode::Unknown(ref code) if code == "file_error" => {
-					Error::Invalid(text)
-				}
-				_ => Error::Conflict(text),
+				ExecutionPodErrorCode::CommandNotFound
+				| ExecutionPodErrorCode::FileNotFound
+				| ExecutionPodErrorCode::NotBackground => Error::NotFound(text),
+				// The helper may have changed files, but its receipt lets the same
+				// idempotency key recover the result. That is a conflict the caller
+				// resolves, not an environment outage.
+				ExecutionPodErrorCode::FileHelperFailed => Error::Conflict(text),
+				_ => Error::Invalid(text),
 			}
 		}
 		ExecutionPodError::Transport(error) => error,
@@ -396,7 +401,22 @@ pub fn tool_error(error: ExecutionPodError) -> Error {
 /// Start the Pod if needed. Never call this inside an authority transaction:
 /// a first start waits for the Pod to become ready.
 pub async fn ensure(context: &PodContext) -> std::result::Result<(), ExecutionPodError> {
-	context.runtime.ensure(&context.settings).await.map(|_| ())
+	context.ensure().await.map(|_| ())
+}
+
+async fn waiting_for_capacity(
+	repository: &dyn PodOperationRepository,
+	operation: &PodOperation,
+	reason: &str,
+) -> Result<()> {
+	let mut result = operation.result.as_object().cloned().unwrap_or_default();
+	if result.get("waiting_reason").and_then(Value::as_str) != Some(reason) {
+		result.insert("waiting_reason".into(), json!(reason));
+		repository
+			.save(operation.id, "prepared", "prepared", &Value::Object(result))
+			.await?;
+	}
+	Ok(())
 }
 
 async fn submit(
@@ -446,8 +466,65 @@ async fn submit(
 				.await?;
 			Ok(())
 		}
+		Err(ExecutionPodError::Remote { code, message })
+			if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_))
+				&& code != ExecutionPodErrorCode::SessionReset =>
+		{
+			// Pre-dispatch refusals can retry the existing operation id. For
+			// any other failure, poll the receipt before another dispatch.
+			let unsent = matches!(
+				code,
+				ExecutionPodErrorCode::QueueFull
+					| ExecutionPodErrorCode::PodUnavailable
+					| ExecutionPodErrorCode::RunnerDiskFull
+					| ExecutionPodErrorCode::AdmissionUnverified
+					| ExecutionPodErrorCode::PodUpdating
+			);
+			if code == ExecutionPodErrorCode::QueueFull
+				&& current.result["admission_wait_since"].is_null()
+			{
+				let mut result = current.result.clone();
+				result["admission_wait_since"] = json!(now());
+				repository
+					.save(operation.id, &current.state, &current.state, &result)
+					.await?;
+			} else if !unsent {
+				let mut result = current.result.clone();
+				result
+					.as_object_mut()
+					.expect("submitted operation")
+					.remove("dispatch_pending");
+				repository
+					.save(operation.id, &operation.state, "submitted", &result)
+					.await?;
+			}
+			if code == ExecutionPodErrorCode::QueueFull {
+				// Waiting for room in the Scratch Space is a Command Admission wait,
+				// not a dependency Outage: wake at most every ten seconds.
+				let now = chrono::Utc::now();
+				return Err(Error::Port(Box::new(crate::recovery::DependencyWait {
+					service: "Scratch Space".into(),
+					reason: message,
+					asked: None,
+					started_at: now,
+					next_try: now + chrono::Duration::seconds(10),
+				})));
+			}
+			if let Some(wait) = context.refused(&code, &message).await {
+				return Err(Error::Port(Box::new(wait)));
+			}
+			Err(Error::Port(Box::new(PodOutage {
+				code,
+				message,
+				may_have_run: !unsent,
+			})))
+		}
 		Err(ExecutionPodError::Remote { code, message }) => {
 			// The Runner answered, so it holds nothing for this operation.
+			let message = match code.recovery_owner() {
+				RecoveryOwner::Agent(guidance) => format!("{message}. {guidance}"),
+				_ => message,
+			};
 			let mut result = refused(operation, &code.to_string(), &message);
 			if code == ExecutionPodErrorCode::SessionReset {
 				result["session_reset"] = json!(true);
@@ -503,6 +580,9 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 	}
 	let context = match repository.context(&operation).await {
 		Ok(context) => context,
+		Err(Error::TaskPodCapacityPending) if operation.state == "prepared" => {
+			return waiting_for_capacity(repository, &operation, "Task Pod capacity").await;
+		}
 		Err(Error::Forbidden | Error::NotFound(_) | Error::Unauthorized)
 			if operation.state == "prepared" =>
 		{
@@ -552,11 +632,46 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 		}
 		Err(error) => return Err(error),
 	};
+	if operation.state != "prepared"
+		&& let Some(fence) = context.runtime.execution_fence()
+		&& operation.result.get("execution_fence") != Some(&json!(fence))
+	{
+		let mut result = operation.result.clone();
+		if !result.is_object() {
+			result = json!({});
+		}
+		result["outcome"] = json!("unknown");
+		result["error"] = error_value(
+			"POD_INTERRUPTED",
+			"The Task Pod generation changed while the command was in flight. Its effects are unknown.",
+		);
+		repository
+			.save(operation.id, &operation.state, "uncertain", &result)
+			.await?;
+		return Ok(());
+	}
 	let dispatch_pending = operation.result["dispatch_pending"] == true;
 	match operation.state.as_str() {
 		"prepared" => {
-			if let Err(error) = ensure(&context).await {
+			if let Err(error) = context.runtime.try_ensure(&context.settings).await {
 				return match error {
+					ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::StaleGeneration,
+						..
+					} => Ok(()),
+					ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::NodeCacheFull,
+						..
+					} => waiting_for_capacity(repository, &operation, "node cache full").await,
+					ExecutionPodError::Remote { code, message }
+						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
+					{
+						Err(Error::Port(Box::new(PodOutage {
+							code,
+							message,
+							may_have_run: false,
+						})))
+					}
 					ExecutionPodError::Remote { code, message } => repository
 						.save(
 							operation.id,
@@ -575,6 +690,13 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			if !pending.is_object() {
 				pending = json!({});
 			}
+			if let Some(fence) = context.runtime.execution_fence() {
+				pending["execution_fence"] = json!(fence);
+			}
+			pending
+				.as_object_mut()
+				.expect("object")
+				.remove("waiting_reason");
 			pending["dispatch_pending"] = json!(true);
 			pending["runner_acknowledged"] = json!(true);
 			if !repository

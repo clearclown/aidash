@@ -277,7 +277,7 @@
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/network.rs"
         },
         {
-          "name": "runtime_fault_tests::disabled_admission_stops_live_work_and_keeps_files_for_explicit_restart",
+          "name": "runtime_fault_tests::disabled_admission_refuses_new_work_and_draining_preserves_saved_files",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/runtime_faults.rs"
         }
       ]

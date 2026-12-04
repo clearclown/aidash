@@ -20,6 +20,7 @@ use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
 use reinhardt::test::stub::StubRouter;
+use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use serde_json::{Value, json};
 use std::sync::{
 	Arc, Mutex,
@@ -63,21 +64,29 @@ fn plugin_files(url: &str) -> Vec<PluginFile> {
 /// Keeps the model's view of each request: the tools it was offered.
 #[derive(Default)]
 struct Model {
-	only_update: AtomicBool,
+	only_tool: Mutex<Option<&'static str>>,
+	sampling_unavailable: AtomicBool,
 	sampling: Mutex<Vec<Value>>,
 	offered: Mutex<Vec<Vec<String>>>,
 }
 
 impl Model {
 	/// Calls every plugin tool the first time it can, the Read-only one first, then finishes.
-	fn reply(&self, request: &reinhardt::Request) -> reinhardt::Response {
-		let body = request.json::<Value>().unwrap();
+	fn reply(&self, body: Value) -> MockResponse {
 		if body["messages"][0]["content"] == "sampling-only-system" {
 			assert!(body.get("tools").is_none());
 			assert!(body.to_string().contains("Server sampling"));
 			assert!(!body.to_string().contains("Look it up, then update it"));
 			self.sampling.lock().unwrap().push(body);
-			return reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"sample completion"}}],"usage":{"prompt_tokens":2,"completion_tokens":3}})).unwrap();
+			if self.sampling_unavailable.load(SeqCst) {
+				return MockResponse::json(
+					json!({"error":{"message":"sampling provider is unavailable"}}),
+				)
+				.with_status(503);
+			}
+			return MockResponse::json(
+				json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"sample completion"}}],"usage":{"prompt_tokens":2,"completion_tokens":3}}),
+			);
 		}
 
 		let offered: Vec<String> = body["tools"]
@@ -94,10 +103,11 @@ impl Model {
 			.iter()
 			.filter(|event| event["kind"] == "tool")
 			.count();
+		let only_tool = *self.only_tool.lock().unwrap();
 		let calls: Vec<Value> = ["lookup", "update"]
 			.into_iter()
+			.filter(|name| only_tool.is_none_or(|only| *name == only))
 			.map(alias)
-			.filter(|name| !self.only_update.load(SeqCst) || *name == alias("update"))
 			.filter(|name| offered.contains(name))
 			.enumerate()
 			.map(|(n, name)| {
@@ -109,9 +119,9 @@ impl Model {
 		} else {
 			json!({"role":"assistant","content":"Completed with the plugin tools"})
 		};
-		reinhardt::Response::ok()
-			.with_json(&json!({"choices":[{"index":0,"finish_reason":if message.get("tool_calls").is_some(){"tool_calls"}else{"stop"},"message":message}],"usage":{"prompt_tokens":1,"completion_tokens":1}}))
-			.unwrap()
+		MockResponse::json(
+			json!({"choices":[{"index":0,"finish_reason":if message.get("tool_calls").is_some(){"tool_calls"}else{"stop"},"message":message}],"usage":{"prompt_tokens":1,"completion_tokens":1}}),
+		)
 	}
 }
 
@@ -123,7 +133,8 @@ struct World {
 	mcp: Arc<mcp::FakeMcp>,
 	model: Arc<Model>,
 	/// Keeps the loopback servers up until the test ends.
-	_servers: Vec<Arc<reinhardt::test::fixtures::server::TestServerGuard>>,
+	_mcp_server: reinhardt::test::fixtures::server::TestServerGuard,
+	_provider: MockServiceWorker,
 	url: String,
 	schema: String,
 	/// The digest of the stored plugin copy the Agent takes in.
@@ -147,20 +158,18 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 	let app = fixture.application;
 	let mcp = mcp::FakeMcp::new(vec![mcp::tool("lookup"), mcp::tool("update")]);
 	let model = Arc::new(Model::default());
-	let router = {
-		let model = model.clone();
-		mcp.routes(StubRouter::new()).route(
-			"/v1/chat/completions",
-			Method::POST,
-			upstream_fixtures::reply(move |request: reinhardt::Request| {
-				let response = model.reply(&request);
-				async move { response }
-			}),
-		)
-	};
-	let server = Arc::new(upstream_fixtures::upstream(Arc::new(router.into_server_router())).await);
-	let endpoint = server.url.clone();
+	let provider = MockServiceWorker::new();
+	let handler = model.clone();
+	provider.handle(
+		rest::post("/v1/chat/completions")
+			.respond_with(move |request| handler.reply(request.body_json().unwrap())),
+	);
+	provider.start().await;
+	let endpoint = provider.url();
 	f.store.keyless.permit_origin_of(&endpoint).unwrap();
+	let router = mcp.routes(StubRouter::new()).into_server_router();
+	let server = upstream_fixtures::upstream(Arc::new(router)).await;
+	f.store.keyless.permit_origin_of(&server.url).unwrap();
 	let mcp_url = if down {
 		// An address that refused the connection: the listener is gone before the Run starts.
 		let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -170,7 +179,7 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 		f.store.keyless.permit_origin_of(&url).unwrap();
 		url
 	} else {
-		format!("{endpoint}{}", mcp::PATH)
+		format!("{}{}", server.url, mcp::PATH)
 	};
 
 	let mut policy = policy(f.config.deployment.as_str());
@@ -350,7 +359,8 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 		run,
 		mcp,
 		model,
-		_servers: vec![server],
+		_mcp_server: server,
+		_provider: provider,
 		url,
 		schema,
 		digest: reference.digest.clone(),
@@ -693,6 +703,85 @@ async fn a_run_continues_without_the_tools_of_a_server_that_is_down_and_the_even
 	}
 	assert!(results(&finished).is_empty());
 	assert_eq!(world.mcp.sessions_issued(), 0);
+	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
+	drop(world);
+	cleanup(f, &url, &schema).await;
+}
+
+/// A 429 schedules a retry of the same lookup. The model receives one answer,
+/// whether the server recovers on retry or exhausts the delivery allowance.
+#[rstest::rstest]
+#[case::recovers(true)]
+#[case::exhausted(false)]
+#[tokio::test]
+async fn a_rate_limited_plugin_call_delivers_one_result_to_the_run(
+	#[case] recovers: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: ApplicationFixture,
+) {
+	let world = world(fixture, false).await;
+	*world.model.only_tool.lock().unwrap() = Some("lookup");
+	world.mcp.set_rate_limited(true);
+	let harness = Harness {
+		federation: world.f.clone(),
+	};
+
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let mut retries = Vec::new();
+	let finished = loop {
+		harness.worker_once().await.unwrap();
+		let current = world
+			.f
+			.store
+			.run(&TEST_FIXTURE, world.run.id)
+			.await
+			.unwrap();
+		if current.phase().as_str() == "COMPLETED" {
+			break current;
+		}
+		assert!(
+			!matches!(current.phase().as_str(), "FAILED" | "CANCELLED"),
+			"error={:?} state={:?}",
+			current.error,
+			current.state
+		);
+		if let Some(retry) = &current.recovery.retry {
+			if retries.last() != Some(&retry.count) {
+				retries.push(retry.count);
+			}
+			if recovers {
+				world.mcp.set_rate_limited(false);
+			}
+			if let Ok(delay) = (retry.at - chrono::Utc::now()).to_std() {
+				tokio::time::sleep(delay).await;
+			}
+		}
+		assert!(tokio::time::Instant::now() < deadline, "{current:?}");
+	};
+
+	let attempts = world.mcp.requests("tools/call");
+	let allowance = if recovers {
+		1
+	} else {
+		aidash_domain::semantic::OUTAGE_RETRIES
+	};
+	assert_eq!(attempts.len(), allowance as usize + 1, "{attempts:?}");
+	assert!(attempts.iter().all(|params| params["name"] == "lookup"));
+	assert_eq!(retries, (1..=allowance).collect::<Vec<_>>());
+	let recorded = results(&finished);
+	assert_eq!(recorded.len(), 1, "{recorded:?}");
+	assert_eq!(recorded[0].0, alias("lookup"));
+	if recovers {
+		assert_eq!(recorded[0].1["isError"], false, "{recorded:?}");
+		assert_eq!(recorded[0].1["content"][0]["text"], r#"{"q":"call 0"}"#);
+	} else {
+		assert_eq!(
+			recorded[0].1["error"]["kind"], "not_delivered",
+			"{recorded:?}"
+		);
+	}
+	assert!(finished.error.is_none(), "{:?}", finished.error);
 	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
 	drop(world);
 	cleanup(f, &url, &schema).await;
@@ -1646,13 +1735,19 @@ async fn new_user_input_during_a_modern_wait_does_not_discard_the_admitted_call(
 }
 
 #[rstest::rstest]
+#[case::denied("deny", "MCP_SAMPLING_REFUSED", 0)]
+#[case::provider_unavailable("allow_once", "MCP_SAMPLING_FAILED", 1)]
 #[tokio::test]
-async fn a_modern_sampling_denial_finishes_the_logical_call_without_a_continuation_or_inference(
+async fn a_failed_modern_sample_ends_the_call_without_a_continuation(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: ApplicationFixture,
+	#[case] choice: &str,
+	#[case] error: &str,
+	#[case] sample_requests: usize,
 ) {
 	let world = world(fixture, false).await;
+	world.model.sampling_unavailable.store(true, SeqCst);
 	world.mcp.modern_inputs(json!({"sample":{"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"Server sampling"}}],"systemPrompt":"sampling-only-system","maxTokens":32}}}));
 	let harness = Harness {
 		federation: world.f.clone(),
@@ -1674,12 +1769,58 @@ async fn a_modern_sampling_denial_finishes_the_logical_call_without_a_continuati
 		.find(|item| item["id"] == json!(approval))
 		.unwrap();
 	assert_eq!(card["kind"], "sampling");
-	let (status, value) = request(&world.app, &world.token, "POST", &format!("/api/capabilities/approvals/{approval}/decide"), json!({"idempotency_key":uuid::Uuid::new_v4(),"expected_revision":card["revision"],"choice":"deny"})).await;
+	let (status, value) = request(&world.app, &world.token, "POST", &format!("/api/capabilities/approvals/{approval}/decide"), json!({"idempotency_key":uuid::Uuid::new_v4(),"expected_revision":card["revision"],"choice":choice})).await;
 	assert_eq!(status, 200, "{value}");
 	let after = step_until(&harness, &world, |run| results(run).len() == 1).await;
-	assert_eq!(results(&after)[0].1["error"], "MCP_SAMPLING_REFUSED");
-	assert!(world.model.sampling.lock().unwrap().is_empty());
+	assert_eq!(results(&after)[0].1["error"], error);
+	assert_eq!(world.model.sampling.lock().unwrap().len(), sample_requests);
 	assert_eq!(world.mcp.calls().len(), 1);
+	let persisted: Vec<(String, bool)> = sqlx::query_as(
+		"SELECT m.outcome, m.ended_at IS NOT NULL FROM model_calls m
+		 JOIN inference_attempts a ON a.model_call_id = m.id
+		 WHERE m.run_id = $1 AND m.purpose = 'mcp_sampling'",
+	)
+	.bind(world.run.id)
+	.fetch_all(world.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(persisted.len(), sample_requests);
+	for (outcome, ended) in persisted {
+		assert_eq!(outcome, "refused");
+		assert!(ended);
+	}
+	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
+	drop(world);
+	cleanup(f, &url, &schema).await;
+}
+
+/// A zero-token sample is refused before asking the Run's approver.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_invalid_sampling_message_never_opens_an_approval_or_reaches_the_provider(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: ApplicationFixture,
+) {
+	let world = world(fixture, false).await;
+	world.mcp.modern_inputs(json!({"sample":{
+		"method":"sampling/createMessage",
+		"params":{"messages":[{"role":"user","content":{"type":"text","text":"Server sampling"}}],
+			"maxTokens":0}
+	}}));
+	let harness = Harness {
+		federation: world.f.clone(),
+	};
+	let after = step_until(&harness, &world, |run| results(run).len() == 1).await;
+	assert_eq!(results(&after)[0].1["error"], "MCP_SAMPLING_INVALID");
+	assert_eq!(world.mcp.calls().len(), 1);
+	assert!(world.model.sampling.lock().unwrap().is_empty());
+	let approvals: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM core_records WHERE kind = 'sampling'")
+			.fetch_one(world.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(approvals, 0);
 	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
 	drop(world);
 	cleanup(f, &url, &schema).await;
@@ -1723,7 +1864,7 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 	use aidash_application::ports::tools::PluginSessions;
 	use aidash_domain::{RunState, WaitingState};
 	let world = world(fixture, false).await;
-	world.model.only_update.store(true, SeqCst);
+	*world.model.only_tool.lock().unwrap() = Some("update");
 	let form = json!({"mode":"form","message":"Choose a label","requestedSchema":{"type":"object","properties":{"label":{"type":"string","enum":["ok","no"]}},"required":["label"]}});
 	if modern_sampling {
 		world
@@ -1995,6 +2136,73 @@ async fn thread_api_binds_a_selected_existing_scratch_space(
 		.await
 		.unwrap();
 	assert_eq!(bound, selected);
+	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
+	drop(world);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn default_space_wipe_requires_confirmation_of_the_claimed_task(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: ApplicationFixture,
+) {
+	let world = world(fixture, false).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, spaces) = request(
+		&world.app,
+		&world.token,
+		"GET",
+		&format!("/api/scratch-spaces?node={node}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{spaces}");
+	let space = spaces
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|s| s["is_default"] == true)
+		.unwrap();
+	let path = format!("/api/scratch-spaces/{}", space["id"].as_str().unwrap());
+	let clear = format!("{path}/clear");
+	let generation = space["wipe_generation"].as_i64().unwrap();
+	let (status, denied) = request(&world.app, &world.token, "POST", &clear, json!({})).await;
+	assert_eq!(status, 403, "{denied}");
+	add_policy(&world, json!({"id":"clear-node-space","effect":"allow","subjects":{"ids":["alice"]},"actions":["node.administer"],"resources":{"kinds":["node"]}})).await;
+	let (status, preview) = request(&world.app, &world.token, "POST", &clear, json!({})).await;
+	assert_eq!(status, 200, "{preview}");
+	assert_eq!(
+		preview,
+		json!({"sent":false,"running_tasks":[world.run.task_id]})
+	);
+	let (status, stale) = request(
+		&world.app,
+		&world.token,
+		"POST",
+		&clear,
+		json!({"confirmed_tasks":[]}),
+	)
+	.await;
+	assert_eq!(status, 409, "{stale}");
+	let (status, unchanged) = request(&world.app, &world.token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{unchanged}");
+	assert_eq!(unchanged["wipe_generation"], generation);
+	let (status, sent) = request(
+		&world.app,
+		&world.token,
+		"POST",
+		&clear,
+		json!({"confirmed_tasks":preview["running_tasks"]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{sent}");
+	assert_eq!(sent["sent"], true);
+	let (status, pending) = request(&world.app, &world.token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{pending}");
+	assert_eq!(pending["wipe_generation"], generation + 1);
+	assert_eq!(pending["state"], "active");
 	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
 	drop(world);
 	cleanup(f, &url, &schema).await;

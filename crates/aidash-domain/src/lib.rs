@@ -20,6 +20,7 @@ pub mod identity;
 pub mod keyless;
 pub mod media;
 pub mod memory;
+pub mod merge;
 pub mod model;
 pub mod model_call;
 pub mod nodes;

@@ -25,6 +25,7 @@ fn entity(id: &str, version: &str) -> EntityRef {
 struct World {
 	f: Federation,
 	app: common::TestApplication,
+	thread: Uuid,
 	planner: Uuid,
 	reviewer: Uuid,
 	upgrader: Uuid,
@@ -117,12 +118,57 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 	World {
 		f,
 		app,
+		thread: thread.id,
 		planner: runs[0].id,
 		reviewer: runs[1].id,
 		upgrader: runs[2].id,
 		alice,
 		_runtime: fixture.runtime,
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn losing_thread_event_access_hides_only_runs_with_that_read_in_their_provenance(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	// This is the historical read the Journal adapter records for a workspace event page.
+	sqlx::query(
+		"INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) \
+		 VALUES ($1, 'acme', $2, 'workspace_events', $2)",
+	)
+	.bind(w.planner)
+	.bind(w.thread)
+	.execute(w.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	for run in [w.planner, w.reviewer, w.upgrader] {
+		let (status, before) = w.get(&w.alice, run).await;
+		assert_eq!(status, 200, "{before}");
+	}
+	w.add_policies(
+		None,
+		vec![json!({
+			"id":"hide-thread-event-history","effect":"deny","subjects":{"ids":["alice"]},
+			"actions":["thread.events"],"resources":{"kinds":["thread"],"ids":[w.thread]}
+		})],
+	)
+	.await;
+	let (status, hidden) = w.get(&w.alice, w.planner).await;
+	assert_eq!(status, 403, "{hidden}");
+	assert_eq!(
+		hidden["run_reads"],
+		json!({"kind":"source", "source":"workspace_events"})
+	);
+	assert!(!hidden.to_string().contains(&w.thread.to_string()));
+	let (status, indirect) = w.get(&w.alice, w.reviewer).await;
+	assert_eq!(status, 403, "{indirect}");
+	assert!(!indirect.to_string().contains(&w.thread.to_string()));
+	let (status, independent) = w.get(&w.alice, w.upgrader).await;
+	assert_eq!(status, 200, "{independent}");
 }
 
 impl World {
