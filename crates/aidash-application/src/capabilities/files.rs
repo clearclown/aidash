@@ -507,6 +507,13 @@ async fn dispatch(
 					"use page_image to open an attachment by location".into(),
 				));
 			}
+			admit(
+				scope,
+				run,
+				"thread_read",
+				json!({"kind":"attachment","id":input.file_id,"representation":"model_input"}),
+			)
+			.await?;
 			let target = requested_page(&input, &run_model(scope, run).await?)?;
 			return scope
 				.attachment_page(input.file_id, input.expected_digest.as_deref(), &target)
