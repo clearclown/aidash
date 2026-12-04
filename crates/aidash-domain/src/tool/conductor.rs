@@ -23,6 +23,7 @@ pub fn allows(operation: &str) -> bool {
 			operation,
 			"thread_read"
 				| "human_request"
+				| "task_outcome"
 				| "thread_observe"
 				| "thread_search"
 				| "thread_message"
