@@ -145,22 +145,40 @@ struct CoreFixture {
 	runtime_space: Option<Uuid>,
 }
 impl CoreFixture {
+	#[cfg(feature = "capability-runtime-tests")]
+	fn task_pod_runner(&self) -> aidash_integrations::runner::RunnerHttp {
+		struct EnvironmentCredentials;
+		impl aidash_application::ports::Credentials for EnvironmentCredentials {
+			fn resolve(&self, reference: &str) -> aidash_application::Result<String> {
+				std::env::var(reference)
+					.map_err(|error| aidash_application::Error::Invalid(error.to_string()))
+			}
+		}
+		let store = &self.f.store;
+		let profile = store
+			.capabilities
+			.0
+			.runner
+			.as_ref()
+			.expect("Runner profile");
+		aidash_integrations::runner::RunnerHttp {
+			directory: Some(Arc::new(store.clone())),
+			placement: None,
+			endpoint: profile.endpoint.clone(),
+			credential_env: profile.token_env.clone(),
+			credentials: Arc::new(EnvironmentCredentials),
+		}
+	}
+
 	async fn close(self) {
 		if let Some(runner) = &self.f.store.capabilities.0.runner {
 			use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 			#[cfg(feature = "capability-runtime-tests")]
 			if let Some(id) = self.runtime_space {
-				self.http_client
-					.post(format!(
-						"{}/v2/pods/delete",
-						runner.endpoint.trim_end_matches('/')
-					))
-					.bearer_auth(std::env::var(&runner.token_env).unwrap())
-					.json(&json!({"scratch_space_id":id}))
-					.send()
+				use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
+				self.task_pod_runner()
+					.delete(&id.to_string())
 					.await
-					.unwrap()
-					.error_for_status()
 					.unwrap();
 			}
 			// Tear down only this fixture's persisted interpreter identities. The
