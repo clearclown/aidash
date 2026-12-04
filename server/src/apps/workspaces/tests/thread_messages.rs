@@ -6,8 +6,8 @@ use reinhardt::test::fixtures::server::test_server_guard;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-async fn thread(app: &EndpointFixture, title: &str) -> String {
-	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+async fn thread(app: &EndpointFixture, tenant: &str, title: &str) -> String {
+	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant).unwrap();
 	app.runtime
 		.store
 		.create_thread(&scope, "alice", title)
@@ -52,7 +52,7 @@ async fn messages_are_flat_survive_a_new_router_and_do_not_become_tasks(
 ) {
 	let app = endpoint.await;
 	let token = crate::endpoint::tenant_token(&app.runtime.store, "acme").await;
-	let thread = thread(&app, "Threads").await;
+	let thread = thread(&app, "acme", "Threads").await;
 	let (status, first) = post(&app, &token, &thread, "A question", Uuid::new_v4()).await;
 	assert_eq!(status, 200, "{first}");
 	let (status, second) = post(
@@ -98,7 +98,7 @@ async fn duplicate_message_reuses_id_but_changed_content_conflicts(
 ) {
 	let app = endpoint.await;
 	let token = crate::endpoint::tenant_token(&app.runtime.store, "acme").await;
-	let thread = thread(&app, "Idempotency").await;
+	let thread = thread(&app, "acme", "Idempotency").await;
 	let key = Uuid::new_v4();
 	let (status, first) = post(&app, &token, &thread, "Original", key).await;
 	assert_eq!(status, 200, "{first}");
@@ -113,8 +113,8 @@ async fn duplicate_message_reuses_id_but_changed_content_conflicts(
 async fn cursors_cannot_cross_thread_boundaries(#[future] endpoint: EndpointFixture) {
 	let app = endpoint.await;
 	let token = crate::endpoint::tenant_token(&app.runtime.store, "acme").await;
-	let a = thread(&app, "A").await;
-	let b = thread(&app, "B").await;
+	let a = thread(&app, "acme", "A").await;
+	let b = thread(&app, "acme", "B").await;
 	let (status, message) = post(&app, &token, &a, "Private to A", Uuid::new_v4()).await;
 	assert_eq!(status, 200, "{message}");
 	let id = message["message"]["id"].as_str().unwrap();
@@ -132,7 +132,7 @@ async fn message_history_pages_without_duplicates_and_validates_inputs(
 ) {
 	let app = endpoint.await;
 	let token = crate::endpoint::tenant_token(&app.runtime.store, "acme").await;
-	let thread = thread(&app, "Paging").await;
+	let thread = thread(&app, "acme", "Paging").await;
 	for content in ["first", "second", "third"] {
 		let (status, value) = post(&app, &token, &thread, content, Uuid::new_v4()).await;
 		assert_eq!(status, 200, "{value}");
@@ -175,7 +175,7 @@ async fn message_history_pages_without_duplicates_and_validates_inputs(
 async fn concurrent_identical_submissions_create_one_message(#[future] endpoint: EndpointFixture) {
 	let app = endpoint.await;
 	let token = crate::endpoint::tenant_token(&app.runtime.store, "acme").await;
-	let thread = thread(&app, "Concurrent").await;
+	let thread = thread(&app, "acme", "Concurrent").await;
 	let key = Uuid::new_v4();
 	let (a, b) = tokio::join!(
 		post(&app, &token, &thread, "one", key),
@@ -200,8 +200,8 @@ async fn scoped_history_filters_records_and_rechecks_post_authority(
 		thread,
 	} = Box::pin(scoped_channel).await;
 	let deployment_administrator = app.runtime.config.api_token.clone();
-	let other = crate::endpoint::tenant_token(&app.runtime.store, "other").await;
-	let foreign = self::thread(&app, &other, "Another Tenant's").await;
+	crate::endpoint::tenant_root(&app.runtime, "other").await;
+	let foreign = self::thread(&app, "other", "Another Tenant's").await;
 	let mut ids = Vec::new();
 	for text in ["first", "hidden", "last"] {
 		let (status, value) = post(&app, &alice, &thread, text, Uuid::new_v4()).await;
