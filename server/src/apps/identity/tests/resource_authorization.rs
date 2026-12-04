@@ -567,7 +567,7 @@ async fn denied_new_task_read_rolls_back_creation_but_retains_the_decision(
 			&app,
 			&token,
 			&format!("/api/threads/{thread}/tasks"),
-			json!({"title":"Blocked new task","description":"Must roll back"})
+			json!({"title":"Blocked new task","description":"Must roll back","parent_id":task})
 		)
 		.await
 		.0,
@@ -620,7 +620,7 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 		&app,
 		&token,
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Second","description":"Second journal"}),
+		json!({"title":"Second","description":"Second journal","parent_id":first}),
 	)
 	.await;
 	for id in [first.to_string(), second["id"].as_str().unwrap().into()] {
@@ -961,7 +961,8 @@ async fn discovered_registry_entries_remain_live_journal_dependencies(
 	let server = fixture.server;
 	let endpoint = server.url.clone();
 	let _calls = fixture.calls;
-	let (mut bundle, token, mut task) = bootstrap(&f, &app, &endpoint).await;
+	let (mut bundle, token, mut task) =
+		common::bootstrap_unassigned(&f, &app, &endpoint, false, false).await;
 	let mut entry = f
 		.registry
 		.get(
@@ -992,19 +993,11 @@ async fn discovered_registry_entries_remain_live_journal_dependencies(
 			&app,
 			&token,
 			"/api/threads",
-			json!({"node":node.node,"title":"Named Node discovery"}),
+			json!({"title":"Named Node discovery","request":"Use approved tools","target_kind":"node","target":{"id":node.node,"version":"1"}}),
 		)
 		.await;
 		assert_eq!(status, 200, "{thread}");
-		let (status, created) = common::post(
-			&app,
-			&token,
-			&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-			json!({"title":"Discover on the Run's Node","description":"Use approved tools"}),
-		)
-		.await;
-		assert_eq!(status, 200, "{created}");
-		task = created["id"].as_str().unwrap().parse().unwrap();
+		task = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
 		node.node
 	} else {
 		default_node.clone()

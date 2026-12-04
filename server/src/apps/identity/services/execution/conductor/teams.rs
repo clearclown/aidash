@@ -1149,7 +1149,15 @@ async fn admit_notice(
 	key: &str,
 ) -> Result<()> {
 	let receiver = RunInput::locked_run(&mut **access.tx, run).await?;
-	let limit = f.run_message_limit(&receiver).await?;
+	let limit = match f.run_message_limit(&receiver).await {
+		// Applying a saved team and handing it work can admit the receiver
+		// in this transaction, before other connections can read its Run.
+		Err(Error::NotFound(_)) => {
+			let tenant = aidash_domain::tenancy::TenantName::new(access.identity.tenant.clone())?;
+			f.new_run_message_limit(&receiver, &tenant).await?
+		}
+		result => result?,
+	};
 	RunInput::team_message(
 		&mut **access.tx,
 		f.config.deployment.as_str(),

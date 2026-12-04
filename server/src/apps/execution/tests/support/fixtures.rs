@@ -793,6 +793,7 @@ pub fn policy(deployment: &str) -> Value {
             {"id":"call-unapproved","effect":"allow","subjects":{"any":true},"actions":["tool.call_unapproved"],"resources":{"kinds":["tool"]}}]})
 }
 
+/// Prepare fixture definitions and an unassigned Root Task for manual admission.
 #[allow(dead_code)]
 pub async fn bootstrap(
 	f: &Federation,
@@ -1064,18 +1065,21 @@ async fn bootstrap_with_policy(
 ) -> (Value, String, Uuid) {
 	let (policy, token) =
 		bootstrap_environment(f, app, endpoint, semantic, files, read_only_tool, policy).await;
-	let handoff = start_research_handoff(
-		f,
+	let node = tenant_roots::fixture_node_name("acme");
+	let (status, opened) = post(
+		app,
 		&token,
-		"Approved task",
-		"Use approved tools",
-		"Use approved tools",
+		"/api/threads",
+		json!({"title":"Research","request":"Use approved tools","target_kind":"node",
+			"target":{"id":node,"version":"1"}}),
 	)
 	.await;
-	(policy, token, handoff.agent_task)
+	assert_eq!(status, 200, "{opened}");
+	let task = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
+	(policy, token, task)
 }
 
-/// Set up an unassigned Root Task for tests that exercise manual admission.
+/// Set up an unassigned Root Task with the requested Agent resources.
 #[allow(dead_code)]
 pub async fn bootstrap_unassigned(
 	f: &Federation,
@@ -1084,28 +1088,38 @@ pub async fn bootstrap_unassigned(
 	semantic: bool,
 	files: bool,
 ) -> (Value, String, Uuid) {
-	let (policy, token) = bootstrap_environment(
-		f,
-		app,
-		endpoint,
-		semantic,
-		files,
-		false,
-		policy(f.config.deployment.as_str()),
-	)
-	.await;
-	let node = tenant_roots::fixture_node_name("acme");
-	let (status, opened) = post(
-		app,
-		&token,
-		"/api/threads",
-		json!({"title":"Approved task","request":"Use approved tools","target_kind":"node",
-			"target":{"id":node,"version":"1"}}),
-	)
-	.await;
-	assert_eq!(status, 200, "{opened}");
-	let task = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
-	(policy, token, task)
+	bootstrap_with_resources(f, app, endpoint, semantic, files).await
+}
+
+/// Insert a second Root Task in a stored Thread for tests of legacy data.
+#[allow(dead_code)]
+pub async fn seed_thread_root(
+	store: &Store,
+	tenant: &str,
+	thread: Uuid,
+	owner: &str,
+	title: &str,
+	description: &str,
+) -> aidash_domain::Task {
+	use aidash_application::tenancy::TenancyScope;
+	store
+		.create_task(
+			&TenancyScope::tenant(tenant).unwrap(),
+			thread,
+			&aidash_domain::NewTask {
+				task_model: None,
+				title: title.into(),
+				description: description.into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: None,
+			},
+			owner,
+			None,
+		)
+		.await
+		.unwrap()
 }
 
 /// The fixture policy and a subject token, without opening a Thread.

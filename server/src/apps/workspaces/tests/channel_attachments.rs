@@ -345,15 +345,15 @@ async fn media_only_channel_message_preserves_attachment_order_and_retry_identit
 	let f = app.runtime.clone();
 	let token = crate::endpoint::tenant_token(&f.store, "acme").await;
 
-	let (_, thread) = request(
-		&app,
-		&token,
-		"POST",
-		"/api/threads",
-		json!({"title":"Media"}),
-	)
-	.await;
-	let thread = thread["id"].as_str().unwrap();
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let thread = f
+		.store
+		.create_thread(&scope, "alice", "Media")
+		.await
+		.unwrap()
+		.id
+		.to_string();
+	let thread = thread.as_str();
 	let (_, first) = upload(&app, &token, thread, b"first").await;
 	let (_, second) = upload(&app, &token, thread, b"second").await;
 	let mut ids = [

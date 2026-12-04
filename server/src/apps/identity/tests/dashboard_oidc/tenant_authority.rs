@@ -2094,22 +2094,12 @@ async fn configurator_context(
 			"POST",
 			"/api/threads",
 			Some(person_context),
-			json!({"title":"Tenant configuration"}),
+			json!({"title":"Tenant configuration","request":"Change team settings","target_kind":"node","target":{"id":t.node,"version":"1"}}),
 		)
 		.await;
 	assert_eq!(status, 200, "{thread}");
+	let task: Uuid = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
 	let thread: Uuid = serde_json::from_value(thread["id"].clone()).unwrap();
-	let (status, task) =
-		t.d.as_person(
-			person,
-			"POST",
-			&format!("/api/threads/{thread}/tasks"),
-			Some(person_context),
-			json!({"title":"Configuration","description":"Change team settings"}),
-		)
-		.await;
-	assert_eq!(status, 200, "{task}");
-	let task: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
 	let id = Uuid::new_v4();
 	let home = format!("{}/{}", f.config.deployment, t.node);
 	let executor = aidash_domain::agent_subject(&home, ID, VERSION);
@@ -2791,14 +2781,14 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 		.unwrap();
 	assert_eq!(&duty_thread["thread"]["scratch_space_id"], id);
 
-	let (_, other_context) = t.d.tenant_of(&t.alice, "Other workspace").await;
+	let (other_tenant, other_context) = t.d.tenant_of(&t.alice, "Other workspace").await;
 	let (status, other) =
 		t.d.as_person(
 			&t.alice,
 			"POST",
 			"/api/threads",
 			Some(&other_context),
-			json!({"title":"Other"}),
+			json!({"title":"Other","request":"Prepare the other workspace","target_kind":"node","target":{"id":common::default_node(&t.d.federation.store, &other_tenant).await.node,"version":"1"}}),
 		)
 		.await;
 	assert_eq!(status, 200, "{other}");

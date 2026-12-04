@@ -70,10 +70,10 @@ async fn generation_policy_is_revisioned_and_requests_reserve_deduplicated_quota
 		&token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Missing agent"}),
+		json!({"title":"Missing agent","request":"Find an approved specialist","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
-	let (_,task)=request(&app,&token,"POST",&format!("/api/threads/{}/tasks",thread["id"].as_str().unwrap()),json!({"title":"Specialist","description":"Find an approved specialist","requirements":{"capability":"special.research"}})).await;
+	let (_,task)=request(&app,&token,"POST",&format!("/api/threads/{}/tasks",thread["id"].as_str().unwrap()),json!({"title":"Specialist","description":"Find an approved specialist","requirements":{"capability":"special.research"},"parent_id":thread["task"]["id"]})).await;
 	let path = format!(
 		"/api/generation/acme/tasks/{}/assign",
 		task["id"].as_str().unwrap()
@@ -158,11 +158,11 @@ async fn missing_task(app: &common::TestApplication, token: &str) -> String {
 		token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Generated work"}),
+		json!({"title":"Generated work","request":"Find an approved specialist","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{ws}");
-	let (status, task) = request(app, token, "POST", &format!("/api/threads/{}/tasks", ws["id"].as_str().unwrap()), json!({"title":"Specialist","description":"Find an approved specialist","requirements":{"capability":"special.research"}})).await;
+	let (status, task) = request(app, token, "POST", &format!("/api/threads/{}/tasks", ws["id"].as_str().unwrap()), json!({"title":"Specialist","description":"Find an approved specialist","requirements":{"capability":"special.research"},"parent_id":ws["task"]["id"]})).await;
 	assert_eq!(status, 200, "{task}");
 	task["id"].as_str().unwrap().to_owned()
 }

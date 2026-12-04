@@ -432,15 +432,13 @@ async fn subject_fixture(endpoint: EndpointFixture) -> (Arc<EndpointFixture>, St
 		200
 	);
 	let credential = crate::endpoint::issued_credential(&app.runtime.store, "acme", "alice").await;
-	let (status, thread) = scoped_request(
-		&app,
-		credential["token"].as_str().unwrap(),
-		"POST",
-		"/api/threads",
-		json!({"title":"stream"}),
-	)
-	.await;
-	assert_eq!(status, 200);
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let thread = json!(
+		store
+			.create_thread(&scope, "alice", "stream")
+			.await
+			.unwrap()
+	);
 	(app, store, credential, thread)
 }
 

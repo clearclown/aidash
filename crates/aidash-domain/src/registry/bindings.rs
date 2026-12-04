@@ -1384,12 +1384,17 @@ impl BindingSnapshot {
 					"context Bindings cannot declare Tool dispatch fields".into(),
 				));
 			}
-			// A receiving Conductor deliberately excludes goal_propose: it keeps
-			// the Goal the asking Node handed it and must not propose another.
+			let receiving_conductor_tool = self.remote
+				&& self.agent.id == crate::tool::conductor::ID
+				&& binding
+					.identity
+					.id
+					.strip_prefix("aidash.")
+					.and_then(crate::tool::conductor::remote_exclusion)
+					.is_some();
 			if binding.excluded_reason.is_some()
 				&& binding.origin != BindingOrigin::Default
-				&& !(self.agent.id == crate::tool::conductor::ID
-					&& binding.identity.id == "aidash.goal_propose")
+				&& !receiving_conductor_tool
 			{
 				return Err(Error::Invalid(
 					"only implicit defaults may be excluded".into(),

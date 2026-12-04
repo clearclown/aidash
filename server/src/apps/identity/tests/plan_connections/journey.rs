@@ -172,16 +172,10 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 		&fixture,
 		token,
 		"/api/threads",
-		json!({"title":"Plan journey"}),
+		json!({"title":"Plan journey","request":"Inspect both files","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("alpha"),"version":"1"}}),
 	)
 	.await;
-	let task = owner_request(
-		&fixture,
-		token,
-		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-		json!({"title":"Two files","description":"Inspect both files"}),
-	)
-	.await;
+	let task = &thread["task"];
 
 	// Act: the HTTP claim, rather than a fabricated grant or direct admit call,
 	// must atomically create the executable Run, ExecutionGrant and Plan pin.
