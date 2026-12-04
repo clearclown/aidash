@@ -2178,6 +2178,37 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		)
 		.await;
 	assert_eq!(status, 200, "{thread}");
+	let stage_calls = |run: Uuid, tool_calls: Value| {
+		let pool = f.store.pool.fixture_driver();
+		async move {
+			let pending = common::tool_pending(json!({"response":{"tool_calls":tool_calls}}));
+			let update = Query::update()
+				.table(Alias::new("task_executions"))
+				.value(Alias::new("phase"), "TOOL_CALL")
+				.value(Alias::new("pending"), pending)
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)))
+				.to_string(PostgresQueryBuilder);
+			sqlx::query(&update).execute(pool).await.unwrap();
+		}
+	};
+	let worker = Harness {
+		federation: f.clone(),
+	};
+	let root: Uuid = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
+	let conductor = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == root)
+		.expect("the Configure Tenant route admits a Conductor");
+	let goal = json!([{
+		"id":"goal","name":"goal_propose",
+		"arguments":{"goal":"Read the settings and update the instructions."}
+	}]);
+	stage_calls(conductor.id, goal).await;
+	assert!(worker.worker_once().await.unwrap());
 	let run = f
 		.store
 		.runs(&TEST_FIXTURE)
@@ -2185,7 +2216,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		.unwrap()
 		.into_iter()
 		.find(|run| run.agent_id == ID)
-		.unwrap();
+		.expect("the Conductor hands the Goal to the Configurator");
 	let (status, review) = t
 		.alice(
 			"GET",
@@ -2242,21 +2273,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		.iter()
 		.map(|(name, arguments, _, _)| json!({"id":name,"name":name,"arguments":arguments}))
 		.collect();
-	let pending = common::tool_pending(json!({"response":{"tool_calls":tool_calls}}));
-	let update = Query::update()
-		.table(Alias::new("task_executions"))
-		.value(Alias::new("phase"), "TOOL_CALL")
-		.value(Alias::new("pending"), pending)
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&update)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-
-	let worker = Harness {
-		federation: f.clone(),
-	};
+	stage_calls(run.id, json!(tool_calls)).await;
 	for (name, _, field, expected) in calls {
 		let worked = tokio::time::timeout(std::time::Duration::from_secs(30), worker.worker_once())
 			.await

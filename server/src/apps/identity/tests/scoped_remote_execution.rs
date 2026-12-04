@@ -7206,7 +7206,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		&p.a.config.api_token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Independent Deployment Administrator work"}),
+		json!({"title":"Independent Deployment Administrator work","request":"Must be refused","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 403, "{independent}");

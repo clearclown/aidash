@@ -239,7 +239,26 @@ impl Scenario {
 			);
 			tick(&worker).await;
 		}
-		panic!("Conductor did not reach the expected state");
+		let run = self
+			.runtime
+			.store
+			.run(&TEST_FIXTURE, self.run)
+			.await
+			.unwrap();
+		let last_tool = run.context.events().rev().find_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result } => {
+				Some((&call.name, result))
+			}
+			_ => None,
+		});
+		panic!(
+			"Run {} did not reach the expected state: phase {:?}, control {:?}, handoff {:?}, team wait {}, last Tool result {last_tool:?}",
+			run.id,
+			run.phase(),
+			run.control,
+			run.recovery.handoff_task,
+			run.recovery.team_wait,
+		);
 	}
 	async fn attempts(&self) -> i64 {
 		let mut tx = self

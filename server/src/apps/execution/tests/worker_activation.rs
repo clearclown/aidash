@@ -383,32 +383,7 @@ async fn separate_process_notifications_and_negative_control(
 		while samples.len() < 100 && window_start.elapsed() < Duration::from_secs(30) {
 			// Keep the activation workload constant: historical thread
 			// observation growth is a different performance dimension.
-			let thread: Value = f
-				.client
-				.clone()
-				.post(format!("{}/api/threads", f.config.endpoint))
-				.bearer_auth(&token)
-				.json(&json!({"title":"Activation sample"}))
-				.send()
-				.await
-				.unwrap()
-				.error_for_status()
-				.unwrap()
-				.json()
-				.await
-				.unwrap();
-			let thread = thread["id"].as_str().unwrap();
-			let response = f
-				.client
-				.clone()
-				.post(format!("{}/api/threads/{thread}/tasks", f.config.endpoint))
-				.bearer_auth(&token)
-				.json(&json!({"title":"Activation sample","description":"Complete"}))
-				.send()
-				.await
-				.unwrap();
-			let task: Value = response.error_for_status().unwrap().json().await.unwrap();
-			let task = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+			let task = fresh_task(&f, &token).await;
 			let start = Instant::now();
 			let (admission, (first_claim, observed_at, wake)) = tokio::join!(
 				async {
