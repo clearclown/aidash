@@ -1324,12 +1324,16 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			returned,
 			"the asking member receives the Node's final result"
 		);
-		let private_card = b
-			.store
-			.thread(&TEST_FIXTURE, thread.parse().unwrap())
-			.await
-			.unwrap();
-		assert!(private_card.closed_at.is_some());
+		let (status, board) =
+			common::get(&ba, &bt, &format!("/api/nodes/{}/kanban", bn.node)).await;
+		assert_eq!(status, 200, "{board}");
+		let private_card = board["ended"]["cards"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|card| card["thread_id"] == thread)
+			.expect("receiving Node's Card closed");
+		assert_eq!(private_card["ending"], "completed");
 	}
 }
 
