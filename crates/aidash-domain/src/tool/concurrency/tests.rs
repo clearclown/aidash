@@ -164,6 +164,7 @@ fn skill_loads_exclude_skill_record_users_and_file_reads() {
 	assert!(!list.conflicts(&search));
 	assert_eq!(list.output_bytes, 2 * SKILL_METADATA_BYTES);
 	assert_eq!(search.output_bytes, CEILINGS.search_bytes);
+	assert_eq!(search.output, OutputKind::Json);
 }
 
 #[test]

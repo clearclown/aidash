@@ -467,8 +467,6 @@ class Runner(AllocationJournal):
         self.execution_pods.admission_error = 'Execution Pods are disabled'
         if not config.get('enabled'):
             return
-        scratch_id = 'admission-' + str(uuid.uuid4())
-        error = None
         self.execution_pods.admitted = True  # startup is not serving requests yet
         try:
             self.execution_pods.sweep_canaries()
@@ -476,19 +474,44 @@ class Runner(AllocationJournal):
                 runtime = self.kube_json(['get', 'runtimeclass', config['docker_runtime_class'], '-o', 'json'])
                 if runtime.get('handler') != 'runsc-docker':
                     raise ValueError('Docker RuntimeClass does not use the verified raw-socket handler')
-            settings = {'scratch_space_id': scratch_id, 'image': self.config['image'],
-                        'cpu': min(self.config.get('cpu', 2), 2),
-                        'memory_bytes': min(self.config.get('memory_bytes', 2 << 30), 2 << 30),
-                        'capacity_bytes': config.get('admission_capacity_bytes', 5 << 30),
-                        'docker_enabled': False}
-            self.execution_pods.ensure(settings)
         except Exception as failure:
-            error = str(failure) or type(failure).__name__
-        try:
-            self.execution_pods.delete(scratch_id)
-        except Exception as failure:
-            detail = str(failure) or type(failure).__name__
-            error = (error + '; ' if error else '') + 'admission cleanup failed: ' + detail
+            self.execution_pods.admitted = False
+            self.execution_pods.admission_error = str(failure) or type(failure).__name__
+            print('Execution Pod admission failed: ' + self.execution_pods.admission_error,
+                  file=sys.stderr, flush=True)
+            return
+        error = None
+        # A fresh node can abort a container start while the first image copy
+        # still saturates the disk (``containerManager.WaitPID`` ends the
+        # sandbox with EOF before the container logs its own reason). Two
+        # retries with a fresh Pod and volume, spaced so the previous
+        # sandbox has left the node, separate that transient startup failure
+        # from a real admission refusal.
+        for attempt in range(3):
+            scratch_id = 'admission-' + str(uuid.uuid4())
+            error = None
+            try:
+                settings = {'scratch_space_id': scratch_id, 'image': self.config['image'],
+                            'cpu': min(self.config.get('cpu', 2), 2),
+                            'memory_bytes': min(self.config.get('memory_bytes', 2 << 30), 2 << 30),
+                            'capacity_bytes': config.get('admission_capacity_bytes', 5 << 30),
+                            'docker_enabled': False}
+                self.execution_pods.ensure(settings)
+            except Exception as failure:
+                error = str(failure) or type(failure).__name__
+                print(f'Execution Pod admission attempt {attempt + 1} failed: ' + error,
+                      file=sys.stderr, flush=True)
+            try:
+                self.execution_pods.delete(scratch_id)
+            except Exception as failure:
+                detail = str(failure) or type(failure).__name__
+                error = (error + '; ' if error else '') + 'admission cleanup failed: ' + detail
+                # A fresh canary cannot confirm retirement of the previous one.
+                break
+            if error is None:
+                break
+            if attempt < 2:
+                time.sleep(10)
         self.execution_pods.admitted = error is None
         self.execution_pods.admission_error = error
         if error:
