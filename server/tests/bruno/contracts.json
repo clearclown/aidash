@@ -7977,6 +7977,12 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "corrected_offset": {
+                "description": "Actual starting byte when an input offset was clamped or split a UTF-8 scalar.",
+                "format": "uint",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "deadline_expired": {
                 "description": "True when the command was still running at its time limit. Absent otherwise.",
                 "type": ["boolean", "null"]
@@ -8233,6 +8239,12 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "corrected_offset": {
+                "description": "Actual starting byte when an input offset was clamped or split a UTF-8 scalar.",
+                "format": "uint",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "deadline_expired": {
                 "description": "True when the command was still running at its time limit. Absent otherwise.",
                 "type": ["boolean", "null"]
@@ -8434,6 +8446,12 @@
               "area_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "corrected_offset": {
+                "description": "Actual starting byte when an input offset was clamped or split a UTF-8 scalar.",
+                "format": "uint",
+                "minimum": 0,
+                "type": ["integer", "null"]
               },
               "deadline_expired": {
                 "description": "True when the command was still running at its time limit. Absent otherwise.",
@@ -30465,6 +30483,16 @@
                 "description": "Fingerprint of remote terminal child Tasks observed before inference.",
                 "type": ["string", "null"]
               },
+              "repeated_refusal": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RepeatedRefusal"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "retry": {
                 "anyOf": [
                   {
@@ -30587,6 +30615,22 @@
                 "type": "string"
               }
             ]
+          },
+          "RepeatedRefusal": {
+            "additionalProperties": false,
+            "properties": {
+              "count": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "digest": {
+                "type": "string"
+              }
+            },
+            "required": ["digest", "count"],
+            "type": "object"
           },
           "RequiredInput": {
             "additionalProperties": false,
@@ -31684,8 +31728,16 @@
                 "additionalProperties": false,
                 "description": "A service is unavailable; the same step will be retried after waking.",
                 "properties": {
+                  "asked": {
+                    "description": "The manager or operator the representative asked for help.",
+                    "type": ["string", "null"]
+                  },
                   "cadence": {
                     "$ref": "#/components/schemas/OutageCadence"
+                  },
+                  "cause": {
+                    "description": "What the dependency reported, including the asked owner when one was.",
+                    "type": ["string", "null"]
                   },
                   "reason": {
                     "enum": ["outage"],
@@ -35091,6 +35143,16 @@
                 "description": "Fingerprint of remote terminal child Tasks observed before inference.",
                 "type": ["string", "null"]
               },
+              "repeated_refusal": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RepeatedRefusal"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "retry": {
                 "anyOf": [
                   {
@@ -35213,6 +35275,22 @@
                 "type": "string"
               }
             ]
+          },
+          "RepeatedRefusal": {
+            "additionalProperties": false,
+            "properties": {
+              "count": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "digest": {
+                "type": "string"
+              }
+            },
+            "required": ["digest", "count"],
+            "type": "object"
           },
           "ReportedUsage": {
             "description": "Usage exactly as the provider reported it. Scalar counts are `None` when\nomitted or invalid. An empty tool-use map means no counts were reported.",
@@ -36757,8 +36835,16 @@
                 "additionalProperties": false,
                 "description": "A service is unavailable; the same step will be retried after waking.",
                 "properties": {
+                  "asked": {
+                    "description": "The manager or operator the representative asked for help.",
+                    "type": ["string", "null"]
+                  },
                   "cadence": {
                     "$ref": "#/components/schemas/OutageCadence"
+                  },
+                  "cause": {
+                    "description": "What the dependency reported, including the asked owner when one was.",
+                    "type": ["string", "null"]
                   },
                   "reason": {
                     "enum": ["outage"],
@@ -49593,6 +49679,16 @@
                 "description": "Fingerprint of remote terminal child Tasks observed before inference.",
                 "type": ["string", "null"]
               },
+              "repeated_refusal": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RepeatedRefusal"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "retry": {
                 "anyOf": [
                   {
@@ -49715,6 +49811,22 @@
                 "type": "string"
               }
             ]
+          },
+          "RepeatedRefusal": {
+            "additionalProperties": false,
+            "properties": {
+              "count": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "digest": {
+                "type": "string"
+              }
+            },
+            "required": ["digest", "count"],
+            "type": "object"
           },
           "RequiredInput": {
             "additionalProperties": false,
@@ -50560,8 +50672,16 @@
                 "additionalProperties": false,
                 "description": "A service is unavailable; the same step will be retried after waking.",
                 "properties": {
+                  "asked": {
+                    "description": "The manager or operator the representative asked for help.",
+                    "type": ["string", "null"]
+                  },
                   "cadence": {
                     "$ref": "#/components/schemas/OutageCadence"
+                  },
+                  "cause": {
+                    "description": "What the dependency reported, including the asked owner when one was.",
+                    "type": ["string", "null"]
                   },
                   "reason": {
                     "enum": ["outage"],
@@ -54275,6 +54395,16 @@
                 "description": "Fingerprint of remote terminal child Tasks observed before inference.",
                 "type": ["string", "null"]
               },
+              "repeated_refusal": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RepeatedRefusal"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "retry": {
                 "anyOf": [
                   {
@@ -54397,6 +54527,22 @@
                 "type": "string"
               }
             ]
+          },
+          "RepeatedRefusal": {
+            "additionalProperties": false,
+            "properties": {
+              "count": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "digest": {
+                "type": "string"
+              }
+            },
+            "required": ["digest", "count"],
+            "type": "object"
           },
           "RequiredInput": {
             "additionalProperties": false,
@@ -55242,8 +55388,16 @@
                 "additionalProperties": false,
                 "description": "A service is unavailable; the same step will be retried after waking.",
                 "properties": {
+                  "asked": {
+                    "description": "The manager or operator the representative asked for help.",
+                    "type": ["string", "null"]
+                  },
                   "cadence": {
                     "$ref": "#/components/schemas/OutageCadence"
+                  },
+                  "cause": {
+                    "description": "What the dependency reported, including the asked owner when one was.",
+                    "type": ["string", "null"]
                   },
                   "reason": {
                     "enum": ["outage"],
@@ -66195,6 +66349,67 @@
     "name": "deployment-outages",
     "path": "/api/deployment/outages",
     "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "OutageRow": {
+            "description": "A Deployment Administrator's view of one open dependency outage.",
+            "properties": {
+              "asked": {
+                "description": "Who the representative asked for help, when it did.",
+                "type": ["string", "null"]
+              },
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "next_try": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "representative": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "since": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              },
+              "waiting": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "tenant",
+              "kind",
+              "reason",
+              "since",
+              "next_try",
+              "representative",
+              "waiting"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/OutageRow"
+          },
+          "type": "array"
+        }
+      }
+    },
     "source": "server/src/apps/execution/capabilities/views/capacity.rs",
     "uuid_parameters": []
   },
@@ -66204,6 +66419,75 @@
     "name": "deployment-allocations",
     "path": "/api/deployment/allocations",
     "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AllocationHealth": {
+            "properties": {
+              "asked": {
+                "type": ["string", "null"]
+              },
+              "cause": {
+                "type": ["string", "null"]
+              },
+              "commands": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "detail": {
+                "type": ["string", "null"]
+              },
+              "memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "memory_limit": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "pod_uid": {
+                "type": ["string", "null"]
+              },
+              "process_limit": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "scratch_space_id": {
+                "type": "string"
+              },
+              "threads": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              }
+            },
+            "required": [
+              "scratch_space_id",
+              "pod_uid",
+              "cause",
+              "asked",
+              "detail",
+              "memory_bytes",
+              "memory_limit",
+              "threads",
+              "process_limit",
+              "commands"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/AllocationHealth"
+          },
+          "type": "array"
+        }
+      }
+    },
     "source": "server/src/apps/execution/capabilities/views/capacity.rs",
     "uuid_parameters": []
   },
@@ -66212,7 +66496,108 @@
     "method": "GET",
     "name": "scratch-system-changes",
     "path": "/api/scratch-spaces/{id}/system-changes",
-    "query_parameters": ["generation", "offset"],
+    "query_parameters": ["generation", "limit", "offset", "run"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SystemChangeRow": {
+            "description": "One parsed System Change record, in log order.",
+            "properties": {
+              "added": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "ambiguous": {
+                "type": "boolean"
+              },
+              "gap": {
+                "type": "boolean"
+              },
+              "modified": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "operations": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "removed": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "runs": {
+                "items": {
+                  "$ref": "#/components/schemas/SystemChangeRun"
+                },
+                "type": "array"
+              },
+              "time": {
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "time",
+              "runs",
+              "operations",
+              "ambiguous",
+              "gap",
+              "added",
+              "modified",
+              "removed"
+            ],
+            "type": "object"
+          },
+          "SystemChangeRun": {
+            "description": "One Run named in a System Change record.",
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "name": {
+                "description": "The Task title, or the Agent and version when the Task has no title.",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["id", "name"],
+            "type": "object"
+          },
+          "SystemChangesPage": {
+            "description": "A stable page of System Change records. `next_offset` is a byte cursor into\nthe append-only log, so appended records never shift an earlier page.",
+            "properties": {
+              "eof": {
+                "type": "boolean"
+              },
+              "next_offset": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "rows": {
+                "items": {
+                  "$ref": "#/components/schemas/SystemChangeRow"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["rows", "next_offset", "eof"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/SystemChangesPage"
+        }
+      }
+    },
     "source": "server/src/apps/workspaces/views/scratch.rs",
     "uuid_parameters": ["id"]
   },
@@ -66222,6 +66607,72 @@
     "name": "scratch-allocation",
     "path": "/api/scratch-spaces/{id}/allocation",
     "query_parameters": ["generation"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AllocationHealth": {
+            "properties": {
+              "asked": {
+                "type": ["string", "null"]
+              },
+              "cause": {
+                "type": ["string", "null"]
+              },
+              "commands": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "detail": {
+                "type": ["string", "null"]
+              },
+              "memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "memory_limit": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "pod_uid": {
+                "type": ["string", "null"]
+              },
+              "process_limit": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "scratch_space_id": {
+                "type": "string"
+              },
+              "threads": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              }
+            },
+            "required": [
+              "scratch_space_id",
+              "pod_uid",
+              "cause",
+              "asked",
+              "detail",
+              "memory_bytes",
+              "memory_limit",
+              "threads",
+              "process_limit",
+              "commands"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/AllocationHealth"
+        }
+      }
+    },
     "source": "server/src/apps/workspaces/views/scratch.rs",
     "uuid_parameters": ["id"]
   },
@@ -66231,6 +66682,24 @@
     "name": "scratch-system-reset",
     "path": "/api/scratch-spaces/{id}/system-reset",
     "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SentResponse": {
+            "properties": {
+              "sent": {
+                "type": "boolean"
+              }
+            },
+            "required": ["sent"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/SentResponse"
+        }
+      }
+    },
     "source": "server/src/apps/workspaces/views/scratch.rs",
     "uuid_parameters": ["id"]
   }
