@@ -1502,6 +1502,10 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		ScriptReply::NeverRan => Some("the script did not run: base64: command not found"),
 	};
 	runner.handle(
+		rest::post("/v3/tasks/:task/layer/checkpoint")
+			.respond(MockResponse::json(json!({"local":false}))),
+	);
+	runner.handle(
 		rest::post("/v3/tasks/:task/pods/ensure").respond(MockResponse::json(
 			json!({"protocol":"aidash-runner/3","pod":"duty-pod","claim":"duty-claim"}),
 		)),
