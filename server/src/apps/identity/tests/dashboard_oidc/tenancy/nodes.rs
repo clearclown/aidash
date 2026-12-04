@@ -470,34 +470,42 @@ async fn tenant_office_preinstalls_are_subject_to_catalog_withdrawal(
 	let d = Deployment::new(runtime, open_rules()).await;
 	let alice = d.person("alice").await;
 	let (tenant, context) = d.node_tenant(&alice, "Office").await;
-	let (status, skills) = d
-		.as_person(
-			&alice,
-			"GET",
-			"/api/registry?kind=skill",
-			Some(&context),
-			Value::Null,
-		)
-		.await;
-	assert_eq!(status, 200, "{skills}");
+	let node = d.nodes_of(&alice, &context, &tenant).await[0]["name"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let mut versions = Vec::new();
+	let mut offset = 0;
+	loop {
+		let (status, page) = d
+			.as_person(
+				&alice,
+				"GET",
+				&format!("/api/registry/versions?node={node}&offset={offset}"),
+				Some(&context),
+				Value::Null,
+			)
+			.await;
+		assert_eq!(status, 200, "{page}");
+		versions.extend(page["versions"].as_array().unwrap().iter().cloned());
+		let Some(next) = page["next_offset"].as_u64() else {
+			break;
+		};
+		offset = next;
+	}
 	for id in [
 		"anthropic-office.docx",
 		"anthropic-office.pptx",
 		"anthropic-office.xlsx",
 	] {
-		assert!(
-			skills
-				.as_array()
-				.unwrap()
-				.iter()
-				.any(|skill| { skill["id"] == id && skill["config"]["license"] == "Apache-2.0" }),
-			"{id} missing from {skills}"
-		);
+		let version = versions
+			.iter()
+			.find(|version| version["entry"]["id"] == id)
+			.unwrap_or_else(|| panic!("{id} missing from the Tenant Registry"));
+		assert_eq!(version["entry"]["config"]["license"], "Apache-2.0");
+		assert_eq!(version["needs_approval"], true);
+		assert_eq!(version["approval"], Value::Null);
 	}
-	let node = d.nodes_of(&alice, &context, &tenant).await[0]["name"]
-		.as_str()
-		.unwrap()
-		.to_owned();
 	let approvals = format!("/api/authorization/{tenant}/catalog/approvals");
 	for (enabled, revision) in [(true, 0), (false, 1)] {
 		let (status, body) = d
