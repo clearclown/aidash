@@ -118,7 +118,7 @@ def lock_process_limit():
         lib.seccomp_release(context)
 
 
-def enter_user_root(root, cwd, docker_enabled):
+def enter_user_root(root, cwd, docker_enabled, *, probe_ceiling=None):
     if not isinstance(cwd, str):
         raise ValueError('cwd is required')
     if cwd.startswith('/') or '..' in cwd.split('/'):
@@ -126,6 +126,8 @@ def enter_user_root(root, cwd, docker_enabled):
     validate_system_root(root)
     import resource
     process_limit = guest_process_limit()
+    if probe_ceiling is not None:
+        process_limit = min(process_limit, probe_ceiling)
     resource.setrlimit(resource.RLIMIT_NPROC, (process_limit, process_limit))
     lock_process_limit()
     os.chroot(root)

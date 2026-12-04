@@ -205,6 +205,28 @@ pub(crate) async fn changes(
 		let bytes = base64::engine::general_purpose::STANDARD
 			.decode(chunk.data.as_bytes())
 			.map_err(|_| Error::Invalid("invalid System Change log".into()))?;
+		let start = chunk
+			.next_offset
+			.checked_sub(bytes.len() as u64)
+			.filter(|start| *start >= offset)
+			.ok_or_else(|| Error::Invalid("invalid System Change offset".into()))?;
+		let skipped = start > offset;
+		if skipped && page.run.is_none() {
+			rows.push(SystemChangeRow {
+				time: chrono::Utc::now().timestamp_millis() as f64 / 1000.0,
+				runs: Vec::new(),
+				operations: Vec::new(),
+				ambiguous: false,
+				gap: true,
+				added: Vec::new(),
+				modified: Vec::new(),
+				removed: Vec::new(),
+			});
+			if rows.len() >= limit {
+				offset = start;
+				break;
+			}
+		}
 		let mut consumed = 0usize;
 		for line in bytes.split_inclusive(|byte| *byte == b'\n') {
 			if !line.ends_with(b"\n") {
@@ -279,10 +301,13 @@ pub(crate) async fn changes(
 				break;
 			}
 		}
-		offset += consumed as u64;
+		offset = start + consumed as u64;
 		eof = chunk.eof && consumed == bytes.len();
 		if rows.len() >= limit || eof {
 			break;
+		}
+		if skipped && bytes.is_empty() {
+			continue;
 		}
 		if consumed == 0 {
 			if chunk_limit < 262144 {

@@ -123,7 +123,9 @@ async fn shared_retry_survives_restart_and_releases_provider_runs_in_waves(
 	// Even after the old time window elapses, four successes cannot release the next five.
 	for (gate, ticket) in parked[..4].iter().zip(tickets.iter()) {
 		gate.answered(*ticket).await;
+		assert!(gate.admit(timeout).await.unwrap().lease.is_none());
 	}
+	assert!(next.admit(timeout).await.unwrap().lease.is_none());
 	tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 	assert!(parked[5].admit(timeout).await.is_err());
 	// A prevented retry made no provider call, so it gives up its slot and the

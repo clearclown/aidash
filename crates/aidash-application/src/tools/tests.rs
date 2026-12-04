@@ -655,6 +655,15 @@ async fn strict_task_wait_with_no_trigger_waits_for_own_tasks(
 	);
 }
 
+#[test]
+fn scratch_configuration_preserves_the_explicit_default_image() {
+	let mut input = json!({"execution_image":null,"scratch_space_id":null,"expected_revision":3});
+	let tool = &builtins()["scratch_space_configure"];
+	arguments::omit_optional_placeholders(&tool.schema, &mut input);
+	validate_arguments(&tool.schema, &input).unwrap();
+	assert_eq!(input, json!({"execution_image":null,"expected_revision":3}));
+}
+
 /// A schema mismatch names the field and what the schema expects, never the value.
 #[rstest]
 #[case::null(json!({"kind":"thread","id":null}), "invalid arguments: /id: expected string, got null")]

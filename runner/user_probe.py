@@ -6,18 +6,22 @@ import os
 from pathlib import Path
 import resource
 import socket
-import subprocess
+
+
+FORK_PROBE_LIMIT = 64
 
 
 def process_limit_locked(soft, hard):
-    # Raising the hard ceiling is the operation the guest must not be able to do.
+    # An unchanged limit would be allowed without the seccomp lock.
     if type(soft) is not int or type(hard) is not int or soft < 0 or hard < 0 or soft > hard:
         return False
     try:
-        resource.setrlimit(resource.RLIMIT_NPROC, (soft, hard + 1))
-    except (ValueError, PermissionError, OSError):
+        resource.setrlimit(resource.RLIMIT_NPROC, (soft, hard))
+    except ValueError:
+        # CPython translates EPERM from setrlimit to ValueError.
         return True
-    resource.setrlimit(resource.RLIMIT_NPROC, (soft, hard))
+    except OSError as error:
+        return error.errno == errno.EPERM
     return False
 
 
@@ -38,24 +42,32 @@ def writable(path):
 
 def fork_denied_within(target):
     # Prove the guest RLIMIT_NPROC ceiling by one bounded fork burst.
-    if target <= 0 or target > 4096:
+    if target <= 0 or target > FORK_PROBE_LIMIT:
         return False
     children = []
+    read_end, write_end = os.pipe()
     try:
         for _ in range(target + 1):
             try:
-                children.append(subprocess.Popen(['sleep', '30']))
+                pid = os.fork()
             except OSError as error:
                 return error.errno == errno.EAGAIN
+            if pid == 0:
+                os.close(write_end)
+                try:
+                    os.read(read_end, 1)
+                finally:
+                    os._exit(0)
+            children.append(pid)
         return False
     finally:
-        for child in children:
-            child.terminate()
-        for child in children:
-            child.wait()
+        os.close(read_end)
+        os.close(write_end)
+        for pid in children:
+            os.waitpid(pid, 0)
 
 
-def probe():
+def probe(*, check_forks):
     fields = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
     soft, hard = resource.getrlimit(resource.RLIMIT_NPROC)
     try:
@@ -84,7 +96,8 @@ def probe():
             'caps': {key: int(fields[key], 16) for key in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')},
             'process_limit': [soft, hard], 'process_limit_unraiseable': unraiseable,
             'process_limit_locked': process_limit_locked(soft, hard),
-            'fork_denied': fork_denied_within(soft), 'raw_socket': raw_socket,
+            'fork_denied': fork_denied_within(soft) if check_forks and soft <= FORK_PROBE_LIMIT else None,
+            'raw_socket': raw_socket,
             'system_absent': not os.path.lexists('/scratch-system'),
             'user_namespace_blocked': user_namespace_blocked, 'proc_root_blocked': proc_root_blocked,
             'service_account_absent': not Path('/var/run/secrets/kubernetes.io/serviceaccount/token').exists(),
@@ -93,4 +106,4 @@ def probe():
 
 
 if __name__ == '__main__':
-    print(json.dumps(probe(), separators=(',', ':')))
+    print(json.dumps(probe(check_forks=True), separators=(',', ':')))

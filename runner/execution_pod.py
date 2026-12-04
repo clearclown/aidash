@@ -407,7 +407,10 @@ def execution_manifests(settings, config):
                'resources': {'limits': {key: limits[key] for key in ('cpu', 'memory')}},
                'initContainers': [
                    {'name': 'helpers', 'image': config['helper_image'],
-                    'command': ['python3', '-I', '/opt/aidash/prepare_helpers.py'],
+                    'command': ['python3', '-I', '-c',
+                                "import runpy, sys; from pathlib import Path; "
+                                "Path('/opt/aidash/system_changes.py').is_file() or sys.exit(78); "
+                                "runpy.run_path('/opt/aidash/prepare_helpers.py', run_name='__main__')"],
                     'securityContext': init_security, 'resources': {'limits': limits},
                     'volumeMounts': [{'name': 'helpers', 'mountPath': '/helpers'},
                                      {'name': 'scratch', 'mountPath': '/scratch-system'}]},
@@ -1011,6 +1014,11 @@ class ExecutionPodController:
                 if not pod:
                     raise ExecutionPodError('startup_failed', 'Execution Pod disappeared during startup')
                 status = pod.get('status', {})
+                if any(container.get('name') == 'helpers'
+                       and container.get('state', {}).get('terminated', {}).get('exitCode') == 78
+                       for container in status.get('initContainerStatuses', [])):
+                    raise ExecutionPodError(
+                        'admission_failed', 'The Execution Pod helper image must be built with this Runner release')
                 if status.get('phase') == 'Failed':
                     raise ExecutionPodError('startup_failed', 'Execution Pod failed during initialization: ' +
                                             str(status.get('message') or status.get('reason') or 'unknown cause'))
@@ -1077,12 +1085,24 @@ class ExecutionPodController:
         limit = verified_guest_limit(evidence)
         self._record_guard(pod, 'execution', container_id, epoch, host_evidence=evidence)
         mode = 'docker' if settings['docker_enabled'] else 'normal'
-        result = self.backend.kube(['exec', name, '-c', 'execution', '--'] +
-            helper_command('probe', mode, '/scratch-system/image-root/rootfs', 'user'))
+        from user_probe import FORK_PROBE_LIMIT
+        root = '/scratch-system/image-root/rootfs'
+        def probe(kind):
+            result = self.backend.kube(['exec', name, '-c', 'execution', '--'] +
+                                       helper_command('probe', mode, root, kind))
+            return json.loads(result.stdout)
+
         try:
-            report = json.loads(result.stdout)
+            report = probe('user')
+            bounded = not settings['docker_enabled'] and limit > FORK_PROBE_LIMIT
             verify_user_probe(report, docker=settings['docker_enabled'],
-                              processes=limit)
+                              processes=limit, check_forks=not bounded)
+            if bounded:
+                # Exercise fork denial with the same sealed launch path and a
+                # lower ceiling. The main report attests the actual guest limit.
+                fork_report = probe('user-fork')
+                verify_user_probe(fork_report, docker=False, processes=FORK_PROBE_LIMIT)
+                report['bounded_fork_probe'] = fork_report
         except (ValueError, KeyError, TypeError) as error:
             raise ExecutionPodError('admission_failed', 'User isolation probe failed: ' + str(error)) from error
         self._record_guard(pod, 'execution', container_id, epoch, host_evidence=evidence, user_evidence=report)
@@ -1441,13 +1461,31 @@ print(json.dumps(r))'''
                 prior_spec['initContainers'][1]['command'] = helper_command('init')
                 prior_spec['containers'][0]['command'] = helper_command('bootstrap')
                 prior_spec['containers'][0]['readinessProbe']['exec']['command'] = helper_command('ready')
-            prior_digest = hashlib.sha256(json.dumps(prior_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-            if 'terminationMessagePolicy' not in existing_pod.get('spec', {}).get('containers', [{}])[0] or (
-                    existing_pod.get('spec', {}).get('containers', [{}])[0].get('terminationMessagePolicy') == 'File'):
+            old_digest = existing_pod.get('metadata', {}).get('annotations', {}).get('aidash.run/spec-digest')
+            old_spec = existing_pod.get('spec', {})
+            old_execution = next((item for item in old_spec.get('containers', [])
+                                  if item.get('name') == 'execution'), {})
+            if old_execution.get('terminationMessagePolicy', 'File') == 'File':
                 for container in (prior_spec['initContainers'][1], prior_spec['containers'][0]):
                     container.pop('terminationMessagePolicy', None)
-                prior_digest = hashlib.sha256(json.dumps(prior_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-            if existing_pod.get('metadata', {}).get('annotations', {}).get('aidash.run/spec-digest') != prior_digest:
+            old_helpers = next((item for item in old_spec.get('initContainers', [])
+                                if item.get('name') == 'helpers'), {})
+            legacy_command = ['python3', '-I', '/opt/aidash/prepare_helpers.py']
+            if old_helpers.get('command') == legacy_command:
+                prior_spec['initContainers'][0]['command'] = legacy_command
+            legacy_limits = [
+                next((item.get('value') for item in container.get('env', [])
+                      if item.get('name') == 'AIDASH_PROCESS_LIMIT'), None)
+                for container in (old_helpers, old_execution)
+            ]
+            legacy = legacy_limits[0]
+            if (legacy == legacy_limits[1] and isinstance(legacy, str)
+                    and legacy.isascii() and legacy.isdecimal() and int(legacy) >= 32):
+                entry = {'name': 'AIDASH_PROCESS_LIMIT', 'value': legacy}
+                prior_spec['initContainers'][0]['env'] = [entry]
+                prior_spec['containers'][0]['env'].insert(1, entry)
+            prior_digest = hashlib.sha256(json.dumps(prior_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            if old_digest != prior_digest:
                 raise ExecutionPodError('settings_mismatch', 'Existing Execution Pod has different settings')
         uid = existing_pod.get('metadata', {}).get('uid') if existing_pod else None
         if uid and uid == self._admitted_uid(settings['scratch_space_id']):
@@ -2613,11 +2651,12 @@ print(json.dumps(r))'''
         self.backend.kube(['exec', latest['pod'], '-c', 'execution', '--'] +
                           helper_command('stop', operation, latest['pod_uid']), timeout=BACKGROUND_POLL_SECONDS)
 
-    def _await_normal_result(self, record, deadline, *, publish_saved=False):
+    def _await_normal_result(self, record, deadline, *, publish_saved=False, reconcile_until=None):
         import json
         import time
         name, operation_id = record['pod'], record['operation_id']
         missing_since = None
+        unsigned_running = False
         preview_at = 0
         preview = None
         if publish_saved:
@@ -2673,11 +2712,12 @@ print(json.dumps(r))'''
                         # command. Once it is running, only the command's own Time
                         # Limit plus the 60 s publication grace may end the wait.
                         deadline = time.monotonic() + started + timeout + 60 - time.time()
-                    elif deadline is not None and type(timeout) in (float, int):
+                    elif deadline is not None and not unsigned_running and type(timeout) in (float, int):
                         # The supervisor reports the command running but its signed
                         # marker is not available yet; do not call it lost at launch
                         # + START_LIMIT.
                         deadline = max(deadline, time.monotonic() + timeout + 60)
+                        unsigned_running = True
                 elif running.returncode == 0:
                     if missing_since is None:
                         missing_since = time.monotonic()
@@ -2687,7 +2727,7 @@ print(json.dumps(r))'''
                     missing_since = None
             except Exception:
                 missing_since = None
-            if deadline is not None and time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= max(deadline, reconcile_until or deadline):
                 return None
             time.sleep(interval)
 
@@ -2744,7 +2784,9 @@ print(json.dumps(r))'''
                     transport['output']['truncated'] = True
                     recover_output = bool(outcome.get('saved_output'))
             else:
-                outcome = self._await_normal_result(record, result_deadline)
+                # The launch deadline can expire while exec is still streaming.
+                reconcile_until = time.monotonic() + 60 if result_deadline is not None else None
+                outcome = self._await_normal_result(record, result_deadline, reconcile_until=reconcile_until)
                 if self._read_command(operation_id)['status'] == 'interrupted':
                     return
                 recover_output = transport['transport_timed_out'] or transport['exit_code'] != 0 or (
@@ -4510,7 +4552,7 @@ def verified_guest_limit(evidence):
     raise ExecutionPodError('admission_unverified', 'Node guard did not verify the Sentry task limits')
 
 
-def verify_user_probe(report, *, docker, processes):
+def verify_user_probe(report, *, docker, processes, check_forks=True):
     """Fail closed unless a real user child has the expected isolation profile."""
     if report.get('uid') != 0 or 'gvisor' not in str(report.get('kernel', '')).lower():
         raise ValueError('gVisor root user required')
@@ -4519,7 +4561,7 @@ def verify_user_probe(report, *, docker, processes):
     if not docker and (report.get('process_limit') != [processes, processes]
                        or report.get('process_limit_locked') is not True
                        or report.get('process_limit_unraiseable') is not True
-                       or report.get('fork_denied') is not True):
+                       or (check_forks and report.get('fork_denied') is not True)):
         raise ValueError('user process ceiling is not enforced')
     if any(report.get(key) is not True for key in ('system_absent', 'user_namespace_blocked', 'proc_root_blocked')):
         raise ValueError('chroot isolation evidence is incomplete')

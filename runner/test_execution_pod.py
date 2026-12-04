@@ -330,18 +330,16 @@ class FullDiskRegressionTest(unittest.TestCase):
             self.assertEqual(json.loads((state / 'changes.jsonl').read_text())['gap'], 'overflow')
             self.assertFalse(reserve.exists())
 
-    def test_change_log_rotates_and_gap_lines_are_rate_limited(self):
+    def test_gap_lines_are_rate_limited(self):
         import json
         import tempfile
         from pathlib import Path
         import system_changes
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
-            (state / 'changes.jsonl').write_bytes(b'x' * (system_changes.CHANGE_LOG_BYTES + 1))
             system_changes._last_gap.clear()
             system_changes.log(state, gap='repeated')
             system_changes.log(state, gap='repeated')
-            self.assertTrue((state / 'changes.jsonl.1').exists())
             lines = (state / 'changes.jsonl').read_text().splitlines()
             self.assertEqual([json.loads(line)['gap'] for line in lines], ['repeated'])
 
@@ -1380,7 +1378,7 @@ class ReconnectedCommandRegressionTest(unittest.TestCase):
                       'pod_uid':'uid', 'docker_enabled':False, 'background':False, 'timeout_seconds':5,
                       'cwd':'.', 'code':'true', 'status':'queued'}
             controller._command_path(operation).write_text(json.dumps(record))
-            def result_arrived(*_):
+            def result_arrived(*_, **_options):
                 controller._update_command(operation, status='interrupted', outcome='unknown')
                 controller._update_command(operation, allow_late=True, status='completed', outcome='known', exit_code=0)
                 return None
@@ -1746,12 +1744,14 @@ class ReconnectedCommandRegressionTest(unittest.TestCase):
     def test_lost_stream_waits_for_supervisor_result_without_stopping_pod(self):
         import json
         import tempfile
+        from subprocess import TimeoutExpired
         from pathlib import Path
         from types import SimpleNamespace
         from unittest.mock import patch
         from execution_pod import ExecutionPodController
         operation = 'e6ded09d-f783-4ce8-98e9-dbfca68884f1'
         with tempfile.TemporaryDirectory() as directory:
+            clock = [0.0]
             class Backend:
                 root, command, environment = Path(directory), ['kubectl'], {}
                 attempts = 0
@@ -1761,7 +1761,8 @@ class ReconnectedCommandRegressionTest(unittest.TestCase):
                     if 'result' in args:
                         self.attempts += 1
                         if self.attempts == 1:
-                            return SimpleNamespace(stdout=b'', returncode=1)
+                            clock[0] += 45
+                            raise TimeoutExpired('kubectl', 45)
                         return SimpleNamespace(stdout=json.dumps({'operation_id': operation, 'run_id': 'r',
                             'status': 'completed', 'exit_code': 127}).encode(), returncode=0)
                     return SimpleNamespace(stdout=b'{"running":true}', returncode=0)
@@ -1769,9 +1770,13 @@ class ReconnectedCommandRegressionTest(unittest.TestCase):
             controller._command_path(operation).write_text(json.dumps({'operation_id': operation, 'scratch_space_id': 's',
                 'run_id': 'r', 'pod': 'pod', 'pod_uid': 'uid', 'docker_enabled': False, 'background': False,
                 'timeout_seconds': 5, 'cwd': '.', 'code': 'true', 'status': 'queued'}))
-            transport = {'exit_code': 1, 'transport_timed_out': False,
-                         'output': {'stdout': '', 'stderr': '', 'truncated': False}}
-            with patch('execution_pod.drain_process', return_value=transport), patch('time.sleep'), \
+            def transport_timeout(*args, **kwargs):
+                clock[0] = 185
+                return {'exit_code': 1, 'transport_timed_out': True,
+                        'output': {'stdout': '', 'stderr': '', 'truncated': False}}
+
+            with patch('execution_pod.drain_process', side_effect=transport_timeout), patch('time.sleep'), \
+                 patch('time.monotonic', side_effect=lambda: clock[0]), \
                  patch('execution_pod.OUTPUT_RETRY_SECONDS', 0):
                 controller._execute_command(operation)
             self.assertEqual(controller.command_result(operation)['exit_code'], 127)
@@ -4286,6 +4291,44 @@ class RootAdmissionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'process'):
             verify_user_probe(dict(report, fork_denied=False), docker=False, processes=128)
 
+    def test_admission_verifies_the_derived_ceiling_and_a_bounded_fork_probe(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController, ExecutionPodError
+        from user_probe import FORK_PROBE_LIMIT
+
+        pod = {'metadata': {'uid': 'uid', 'annotations': {'aidash.run/epoch': '1'}},
+               'status': {'containerStatuses': [
+                   {'name': 'execution', 'state': {'running': {}}, 'containerID': 'a' * 64}]}}
+        user = {'uid': 0, 'kernel': 'gvisor', 'no_new_privs': 1,
+                'caps': {name: 0 for name in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')},
+                'process_limit_locked': True, 'process_limit_unraiseable': True,
+                'system_absent': True, 'user_namespace_blocked': True, 'proc_root_blocked': True,
+                'service_account_absent': True, 'raw_socket': False,
+                'root_writable': True, 'helpers_read_only': True}
+        for ceiling in (FORK_PROBE_LIMIT, 4096, 4903):
+            with self.subTest(ceiling=ceiling):
+                actual = dict(user, process_limit=[ceiling, ceiling],
+                              fork_denied=True if ceiling == FORK_PROBE_LIMIT else None)
+                fork = dict(user, process_limit=[FORK_PROBE_LIMIT, FORK_PROBE_LIMIT], fork_denied=True)
+                backend = Mock()
+                backend.guard_execution_pod.return_value = {'host_tasks': 64 + ceiling * 3, 'guest_processes': ceiling, 'swap_bytes': 0}
+                backend.kube.side_effect = [
+                    SimpleNamespace(stdout=json.dumps(report)) for report in (actual, fork)]
+                controller = ExecutionPodController(backend, {})
+                controller._get = Mock(return_value=pod)
+                controller._record_guard = Mock()
+                controller._verify_network_pod = Mock()
+                self.assertEqual(controller._verify_running_pod('pod', {'docker_enabled': False}), 'uid')
+                self.assertEqual([call.args[0][-1] for call in backend.kube.call_args_list],
+                                 ['user'] if ceiling == FORK_PROBE_LIMIT else ['user', 'user-fork'])
+                backend.kube.side_effect = [
+                    SimpleNamespace(stdout=json.dumps(report))
+                    for report in (dict(actual, fork_denied=False), dict(fork, fork_denied=False))]
+                with self.assertRaisesRegex(ExecutionPodError, 'process ceiling is not enforced'):
+                    controller._verify_running_pod('pod', {'docker_enabled': False})
+
     def test_guard_allows_only_same_sentry_to_transition_from_init_to_execution(self):
         import json
         import tempfile
@@ -4351,10 +4394,11 @@ class TrustedProbeRegressionTest(unittest.TestCase):
              patch('user_probe.probe', return_value={'evidence': True}), \
              patch('os.execvp', side_effect=AssertionError('untrusted exec')):
             self.assertEqual(run_admission_probe('/rootfs', False, 'user', None), {'evidence': True})
-            enter.assert_called_once_with('/rootfs', '.', False)
+            enter.assert_called_once_with('/rootfs', '.', False, probe_ceiling=None)
 
 
 class ExecProcessLimitTest(unittest.TestCase):
+    @unittest.skipUnless(__import__('sys').platform == 'linux', 'requires Linux seccomp')
     def test_chroot_exec_applies_limit_to_new_process(self):
         import os
         import subprocess
@@ -4747,6 +4791,65 @@ class ReviewRegressionTest(unittest.TestCase):
                 self.assertEqual(found['attribution'], 'ambiguous')
             finally:
                 os.close(tree.fd)
+
+    def test_system_change_offset_survives_rotation_and_retention(self):
+        import base64
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from system_changes import log, read_chunk
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            with patch('system_changes.CHANGE_LOG_BYTES', 1):
+                log(state, changes={'added': ['first']})
+                first = read_chunk(state, 0, 1024)
+                log(state, changes={'added': ['second']})
+                second = read_chunk(state, first['next_offset'], 1024)
+                log(state, changes={'added': ['third']})
+                log(state, changes={'added': ['fourth']})
+                log(state, changes={'added': ['fifth']})
+                earliest = read_chunk(state, 0, 1024)
+            self.assertEqual(json.loads(base64.b64decode(second['data']))['changes']['added'], ['second'])
+            self.assertEqual(json.loads(base64.b64decode(earliest['data']))['changes']['added'], ['second'])
+            self.assertEqual(earliest['next_offset'], second['next_offset'])
+            self.assertFalse(earliest['eof'])
+
+    def test_large_system_change_leaves_a_readable_gap(self):
+        import base64
+        import json
+        import tempfile
+        from pathlib import Path
+        from system_changes import CHANGE_RECORD_BYTES, log, read_chunk
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            log(state, changes={'added': ['a' * 300] * 1000})
+            log(state, changes={'added': ['later']})
+            result = read_chunk(state, 0, CHANGE_RECORD_BYTES)
+            rows = [json.loads(line) for line in base64.b64decode(result['data']).splitlines()]
+            self.assertIn('gap', rows[0])
+            self.assertEqual(rows[1]['changes']['added'], ['later'])
+
+    def test_an_oversized_legacy_change_does_not_hide_the_rest_of_the_log(self):
+        import base64
+        import json
+        import tempfile
+        from pathlib import Path
+        from system_changes import CHANGE_RECORD_BYTES, log, read_chunk
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            old_record = json.dumps({'changes': {'added': ['old'] * CHANGE_RECORD_BYTES}}) + '\n'
+            (state / 'changes.jsonl').write_text(old_record)
+            log(state, changes={'added': ['later']})
+            gap = read_chunk(state, 0, CHANGE_RECORD_BYTES)
+            self.assertEqual(gap['data'], '')
+            self.assertEqual(gap['next_offset'], len(old_record))
+            self.assertFalse(gap['eof'])
+            later = read_chunk(state, gap['next_offset'], CHANGE_RECORD_BYTES)
+            self.assertEqual(json.loads(base64.b64decode(later['data']))['changes']['added'], ['later'])
 
     def test_nul_is_rejected_before_kubernetes_and_journal(self):
         import tempfile

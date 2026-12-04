@@ -39,6 +39,8 @@ struct ProviderRelease {
 	members: BTreeSet<Uuid>,
 	// A fixed cohort. A lost worker lease allows only the same member to retry.
 	cohort: BTreeMap<Uuid, Option<(Uuid, Time)>>,
+	#[serde(default)]
+	confirmed: BTreeSet<Uuid>,
 	/// When a cohort slot was granted but its member has not called yet.
 	#[serde(default)]
 	idle: BTreeMap<Uuid, Time>,
@@ -50,6 +52,7 @@ impl ProviderRelease {
 			since,
 			members,
 			cohort: BTreeMap::new(),
+			confirmed: BTreeSet::new(),
 			idle: BTreeMap::new(),
 		};
 		release.select_cohort(since);
@@ -280,6 +283,12 @@ impl Gate {
 							lease: None,
 						});
 					}
+					if release.confirmed.contains(&self.run) {
+						return Ok(Ticket {
+							generation: state.generation,
+							lease: None,
+						});
+					}
 					release.members.insert(self.run);
 					release.select_cohort(now);
 					if let Some(slot) = release.cohort.get_mut(&self.run)
@@ -440,6 +449,7 @@ impl Gate {
 					if release.holds(self.run, lease) {
 						// The first resumed call answered: this member leaves the
 						// confirmation group whether or not it succeeded.
+						release.confirmed.insert(self.run);
 						release.remove(self.run, Utc::now());
 						if release.members.is_empty() {
 							state.release = None;
@@ -454,7 +464,9 @@ impl Gate {
 				state.generation += 1;
 				open.members.remove(&self.run);
 				if self.kind == "Provider" && !open.members.is_empty() {
-					state.release = Some(ProviderRelease::new(Utc::now(), open.members));
+					let mut release = ProviderRelease::new(Utc::now(), open.members);
+					release.confirmed.insert(self.run);
+					state.release = Some(release);
 				}
 			})
 			.await;
