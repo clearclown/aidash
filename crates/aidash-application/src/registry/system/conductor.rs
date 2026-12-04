@@ -80,7 +80,7 @@ mod tests {
 			.split_once("\n```")
 			.unwrap()
 			.0;
-		let doc = aidash_domain::topology::parse(example, &aidash_domain::topology::STAGE_ONE)
+		let doc = aidash_domain::topology::parse(example, &aidash_domain::topology::STAGE_TWO)
 			.expect("the documented chain must match its expanded threads");
 		assert_eq!(doc.threads[0].id, "draft-review");
 	}

@@ -195,7 +195,10 @@ impl Executor<'_> {
 		agent: &ExecutionAgent,
 		goal: &str,
 	) -> Result<(EntityRef, ModelConfig)> {
-		let remote = self.environment.authority().is_some_and(|authority| authority.is_remote());
+		let remote = self
+			.environment
+			.authority()
+			.is_some_and(|authority| authority.is_remote());
 		let judge = if remote {
 			None
 		} else {
