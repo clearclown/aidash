@@ -34,3 +34,42 @@ export function dependencyEdges(
     }
   return [...groups.values()];
 }
+
+type Port = { x: number; y: number };
+
+export const DEPENDENCY_LABEL_WIDTH = 128;
+const LANE_WIDTH = DEPENDENCY_LABEL_WIDTH + 12;
+const LABEL_HALF_HEIGHT = 12;
+const GUTTER_MARGIN = 12;
+
+export function routeDependencies(
+  edges: readonly Edge[],
+  ports: ReadonlyMap<string, Port>,
+) {
+  const lanes: { start: number; end: number }[][] = [];
+  const routes = edges.flatMap((edge) => {
+    const from = ports.get(edge.from);
+    const to = ports.get(edge.to);
+    if (!from || !to) return [];
+    const y = (from.y + to.y) / 2;
+    const label = { start: y - LABEL_HALF_HEIGHT, end: y + LABEL_HALF_HEIGHT };
+    const start = Math.min(from.y, to.y, label.start);
+    const end = Math.max(from.y, to.y, label.end);
+    let lane = lanes.findIndex((used) =>
+      used.every((interval) => interval.end < start || end < interval.start),
+    );
+    if (lane < 0) {
+      lane = lanes.length;
+      lanes.push([]);
+    }
+    lanes[lane].push({ start, end });
+    const x = GUTTER_MARGIN + LANE_WIDTH * lane + DEPENDENCY_LABEL_WIDTH / 2;
+    return [
+      { edge, line: `M${from.x},${from.y} H${x} V${to.y} H${to.x}`, x, y },
+    ];
+  });
+  return {
+    routes,
+    gutter: lanes.length ? lanes.length * LANE_WIDTH + GUTTER_MARGIN : 0,
+  };
+}

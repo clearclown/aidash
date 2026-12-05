@@ -4,50 +4,13 @@ import { useI18n } from "../ui";
 import { sendRequest, type PlannedTask, type TaskPlanSnapshot } from "./api";
 import { TopologyPicture } from "./picture";
 
-import { dependencyEdges, type Dependency, type Edge } from "./task-plan-edges";
-
-type Route = {
-  edge: Edge;
-  line: string;
-  x: number;
-  y: number;
-};
-
-function routeDependencies(
-  root: HTMLElement,
-  edges: Edge[],
-  headers: ReadonlyMap<string, HTMLElement>,
-): Route[] {
-  const base = root.getBoundingClientRect();
-  return edges.flatMap((edge, index) => {
-    const from = headers.get(edge.from)?.getBoundingClientRect();
-    const to = headers.get(edge.to)?.getBoundingClientRect();
-    if (!from || !to) return [];
-    const x = 18 + index * 22;
-    const startX = from.left - base.left;
-    const startY = from.top - base.top + from.height / 2;
-    const finishX = to.left - base.left;
-    const finishY = to.top - base.top + to.height / 2;
-    return [
-      {
-        edge,
-        line:
-          "M" +
-          startX +
-          "," +
-          startY +
-          " H" +
-          x +
-          " V" +
-          finishY +
-          " H" +
-          finishX,
-        x,
-        y: (startY + finishY) / 2,
-      },
-    ];
-  });
-}
+import {
+  DEPENDENCY_LABEL_WIDTH,
+  dependencyEdges,
+  routeDependencies,
+  type Dependency,
+  type Edge,
+} from "./task-plan-edges";
 
 export function TaskPlanGraph({
   id,
@@ -65,7 +28,9 @@ export function TaskPlanGraph({
   const [linkEnd, setLinkEnd] = useState<string>();
   const editor = useRef<HTMLDetailsElement>(null);
   const resultInput = useRef<HTMLInputElement>(null);
-  const [routes, setRoutes] = useState<Route[]>([]);
+  const [{ routes, gutter }, setLayout] = useState<
+    ReturnType<typeof routeDependencies>
+  >({ routes: [], gutter: 0 });
   const [proposal, setProposal] = useState("");
   const [reason, setReason] = useState("");
   const [response, setResponse] = useState("");
@@ -86,14 +51,29 @@ export function TaskPlanGraph({
   useLayoutEffect(() => {
     const graph = root.current;
     if (!graph) return;
-    const reflow = () =>
-      setRoutes(routeDependencies(graph, edges, headers.current));
+    const reflow = () => {
+      const base = graph.getBoundingClientRect();
+      const ports = new Map();
+      for (const [task, header] of headers.current) {
+        const region = header.parentElement;
+        if (!region) continue;
+        const box = header.getBoundingClientRect();
+        ports.set(task, {
+          x: region.getBoundingClientRect().left - base.left,
+          y: box.top - base.top + box.height / 2,
+        });
+      }
+      setLayout(routeDependencies(edges, ports));
+    };
     const observer = new ResizeObserver(reflow);
     observer.observe(graph);
-    for (const header of headers.current.values()) observer.observe(header);
+    for (const header of headers.current.values()) {
+      if (header.parentElement) observer.observe(header.parentElement);
+      observer.observe(header);
+    }
     reflow();
     return () => observer.disconnect();
-  }, [edges]);
+  }, [edges, gutter]);
   const focused =
     selected &&
     edges.find(
@@ -328,7 +308,7 @@ export function TaskPlanGraph({
           <div
             ref={root}
             className="relative min-w-fit"
-            style={{ paddingLeft: edges.length ? 42 + edges.length * 22 : 0 }}
+            style={{ paddingLeft: gutter }}
           >
             <svg
               className="pointer-events-none absolute inset-0 h-full w-full"
@@ -362,8 +342,8 @@ export function TaskPlanGraph({
             </svg>
             {routes.map(({ edge, x, y }) => (
               <button
-                className="absolute z-10 max-w-40 -translate-x-1/2 -translate-y-1/2 truncate rounded border bg-background px-1 text-xs"
-                style={{ left: x, top: y }}
+                className="absolute z-10 -translate-x-1/2 -translate-y-1/2 truncate rounded border bg-background px-1 text-xs"
+                style={{ left: x, top: y, maxWidth: DEPENDENCY_LABEL_WIDTH }}
                 key={JSON.stringify([edge.from, edge.to])}
                 type="button"
                 aria-pressed={edge === focused}

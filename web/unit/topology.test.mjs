@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { layout, roundLabels } from "../src/topology/layout.ts";
-import { dependencyEdges } from "../src/topology/task-plan-edges.ts";
+import {
+  DEPENDENCY_LABEL_WIDTH,
+  dependencyEdges,
+  routeDependencies,
+} from "../src/topology/task-plan-edges.ts";
 test("nested regions contain each Participant once, including shared overlay members", () => {
   const ring = {
     ring: { order: ["a", "b", "c"], rounds: 3 },
@@ -157,4 +161,30 @@ test("collapsed tasks group external dependencies and expand to exact endpoints"
       ["counters", "analysis"],
     ],
   );
+});
+
+test("Task Plan dependencies reserve label space and reuse a clear gutter lane", () => {
+  const endpoints = [
+    ["parent", { x: 300, y: 40 }],
+    ["nested", { x: 330, y: 100 }],
+    ["consumer", { x: 300, y: 170 }],
+    ["later", { x: 300, y: 250 }],
+    ["exit", { x: 300, y: 360 }],
+  ];
+  const edges = [
+    ["nested", "consumer"],
+    ["parent", "consumer"],
+    ["later", "exit"],
+    ["parent", "hidden"],
+  ].map(([from, to]) => ({ from, to, requirements: [] }));
+  const { gutter, routes } = routeDependencies(edges, new Map(endpoints));
+  assert.equal(routes.length, 3);
+  const [nested, root, independent] = routes;
+  assert.equal(nested.x, independent.x);
+  assert.ok(root.x - nested.x > DEPENDENCY_LABEL_WIDTH);
+  for (const route of routes) {
+    assert.ok(route.x - DEPENDENCY_LABEL_WIDTH / 2 > 0);
+    assert.ok(route.x + DEPENDENCY_LABEL_WIDTH / 2 < gutter);
+  }
+  assert.equal(nested.line, `M330,100 H${nested.x} V170 H300`);
 });
