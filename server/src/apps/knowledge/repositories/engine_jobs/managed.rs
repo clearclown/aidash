@@ -128,6 +128,7 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 		match super::closing::schedule_run(store, run).await {
 			Ok(()) | Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
 			}
+			Err(error) if error.is_transient_database() => return Err(error),
 			Err(error) => {
 				tracing::warn!(run_id = %run, %error, "closing extraction discovery failed")
 			}
@@ -142,6 +143,9 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 				| Error::Conflict(_)
 				| Error::BudgetExhausted { .. },
 			) => {}
+			// Revisit the same page after a transient failure to persist a job.
+			// Jobs already committed on this page have stable identities.
+			Err(error) if error.is_transient_database() => return Err(error),
 			Err(error) => tracing::warn!(%error, "memory Duty could not queue a source"),
 		}
 	}

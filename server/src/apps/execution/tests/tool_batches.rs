@@ -1504,6 +1504,36 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 		.expect("the Duty also learned the message posted after the Run's final inference");
 	assert_eq!(from_message["content"]["evidence"][0]["kind"], "message");
 	assert_eq!(from_message["content"]["evidence"][0]["id"], posted["id"]);
+
+	let reader = b
+		.delegate(
+			task_in_new_thread(
+				&b,
+				"Kestrel calibration and inspection",
+				"Retrieve the calibration threshold and inspection interval from memory.",
+			)
+			.await,
+		)
+		.await;
+	b.script(&[(
+		"recall-kestrel",
+		"memory_recall",
+		json!({"text":"Kestrel","time":null,"kinds":[],"max_tokens":8192}),
+	)]);
+	complete(&b.f, reader.id).await;
+	let reader = b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap();
+	assert_ne!(reader.thread_id, task.thread_id);
+	let (_, _, recalled) = tool_events(&reader)
+		.into_iter()
+		.find(|(id, _, _)| id == "recall-kestrel")
+		.expect("the later Run read Built-in Memory");
+	let recalled = recalled.to_string();
+	for unit in [learned, from_message] {
+		assert!(
+			recalled.contains(unit["id"].as_str().unwrap()),
+			"{recalled}"
+		);
+	}
 	b.close().await;
 }
 
