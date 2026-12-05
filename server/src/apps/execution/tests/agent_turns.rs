@@ -269,6 +269,137 @@ async fn a_met_goal_completes_the_task_and_an_absent_goal_needs_no_judge(
 	s.cleanup().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_later_shell_call_that_quotes_the_required_command_cannot_clear_its_failure(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
+	let provider = provider(|_| answer("Done."), |_| verdict("met", "Done"));
+	let s = Scenario::new(fixture, provider, Some("Run `cargo test` successfully")).await;
+	let run = s.run().await;
+	let base = chrono::Utc::now();
+	for (command, exit_code, created_at) in [
+		("cargo test", 1, base),
+		("echo 'cargo test'", 0, base + chrono::TimeDelta::seconds(1)),
+	] {
+		let id = Uuid::new_v4();
+		let insert = Query::insert()
+			.into_table(Alias::new("core_operations"))
+			.columns(
+				[
+					"id",
+					"area_id",
+					"run_id",
+					"credential_id",
+					"tenant",
+					"principal",
+					"request_key",
+					"digest",
+					"kind",
+					"state",
+					"epoch",
+					"generation",
+					"revision",
+					"policy_revision",
+					"subjects",
+					"input",
+					"result",
+					"created_at",
+				]
+				.map(Alias::new),
+			)
+			.values_expr(vec![
+				Expr::value(id).into(),
+				Expr::value(Uuid::new_v4()).into(),
+				Expr::value(run.id).into(),
+				Expr::value(Uuid::new_v4()).into(),
+				Expr::value("acme").into(),
+				Expr::value("agent").into(),
+				Expr::value(id.to_string()).into(),
+				Expr::value("fixture").into(),
+				Expr::value("shell").into(),
+				Expr::value("completed").into(),
+				Expr::value(1_i64).into(),
+				Expr::value(1_i64).into(),
+				Expr::value(1_i64).into(),
+				Expr::value(1_i64).into(),
+				Expr::value(json!([])).into(),
+				Expr::value(json!({"command":command})).into(),
+				Expr::value(json!({"exit_code":exit_code})).into(),
+				Expr::value(created_at).into(),
+			])
+			.unwrap()
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&insert)
+			.execute(s.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	let waiting = s.drive().await;
+	let record = waiting
+		.context
+		.goal_judging
+		.last
+		.as_ref()
+		.expect("system Goal verdict");
+	assert_eq!(record.judgment.verdict, Verdict::NotYet);
+	assert!(
+		record
+			.judgment
+			.reason
+			.contains("`cargo test` exited with code 1")
+	);
+	assert_eq!(s.judge_calls(), 0);
+	assert!(matches!(&waiting.state, RunState::Waiting(wait)
+		if matches!(wait.as_ref(), WaitingState::Human { .. })));
+	s.cleanup().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn replaying_a_failed_completion_preserves_its_failure(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::{TaskStatus, deliverable::Completion};
+	use aidash_server::federation::Home;
+
+	let provider = provider(|_| answer("Done."), |_| verdict("met", "Done"));
+	let s = Scenario::new(fixture, provider, None).await;
+	let run = s.run().await;
+	let task = s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap();
+	s.f.store
+		.transition(
+			&TEST_FIXTURE,
+			task.id,
+			task.revision,
+			task.owner.as_deref().unwrap(),
+			TaskStatus::Running,
+		)
+		.await
+		.unwrap();
+
+	let key = run.completion_key();
+	let mut completion = Completion::new(task.id, &key, "Publish failed".into(), None);
+	completion.harness_failure = Some("Drive publication failed".into());
+	let home = Home::new(s.f.clone(), run);
+	let committed = home.complete(&key, &completion, &[]).await.unwrap();
+	let replay = home.complete(&key, &completion, &[]).await.unwrap();
+
+	assert_eq!(replay, committed);
+	assert!(replay.failed());
+	assert_eq!(
+		s.f.store.task(&TEST_FIXTURE, task.id).await.unwrap().status,
+		TaskStatus::Failed
+	);
+	s.cleanup().await;
+}
+
 /// Three `not_yet` verdicts without a tool call between them stop the Run and
 /// ask a person: the Goal feedback was shown to the model each time. After the
 /// person answers, a `met` verdict completes the Task.
