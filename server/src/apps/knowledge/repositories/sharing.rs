@@ -1,6 +1,6 @@
 //! Tenant-controlled reach of built-in cross-Run memory.
 use crate::{Error, Result, database::native};
-use aidash_domain::memory::SharingScope;
+use aidash_domain::memory::{Bank, SharingScope};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, LockType, OnConflict, PostgresQueryBuilder, Query,
@@ -101,6 +101,11 @@ pub(crate) async fn set(
 	.execute(tx)
 	.await?;
 	Ok(revision)
+}
+
+/// A published bank can be discovered within the Node where its Thread lives.
+pub(crate) fn node_published(bank: &Bank, home: &str, tenant: &str) -> bool {
+	bank.home == home && bank.tenant == tenant && bank.participant.is_none()
 }
 
 /// A cross-Thread Unit belongs to an Agent only if every provenance leaf

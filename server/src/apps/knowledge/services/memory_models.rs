@@ -75,14 +75,13 @@ fn model_operation_capacity() -> Error {
 	Error::Conflict("memory model operation record capacity reached".into())
 }
 
-/// A Run reads another Thread's bank only through Built-in Memory, inside
-/// its own Tenant, while the Tenant shares memory per Agent (#852 decision 6).
-/// Which Units it may see is filtered afterwards by `sharing::agent_unit`.
-async fn tenant_agent_reader(
+/// Foreign Thread reads use the same Node's published banks and the Tenant's
+/// optional per-Agent sharing. Unit and source authority are checked separately.
+async fn shared_bank_reader(
 	lease: &mut Lease<'_>,
 	provider: &EntityRef,
 	bank: &Bank,
-	run_thread: Uuid,
+	run: &aidash_domain::Run,
 ) -> Result<bool> {
 	use aidash_domain::registry::bindings::memory_defaults;
 	if provider.id != memory_defaults::MEMORY_ID || provider.version != memory_defaults::VERSION {
@@ -92,13 +91,20 @@ async fn tenant_agent_reader(
 		&Query::select()
 			.column(Alias::new("tenant"))
 			.from(Alias::new("authorization_threads"))
-			.and_where(Expr::col("thread_id").eq(Expr::value(run_thread)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut **lease.tx())
 	.await?;
 	if tenant.as_deref() != Some(bank.tenant.as_str()) {
 		return Ok(false);
+	}
+	if crate::apps::knowledge::repositories::sharing::node_published(
+		bank,
+		&run.home_node,
+		&bank.tenant,
+	) {
+		return Ok(true);
 	}
 	Ok(
 		crate::apps::knowledge::repositories::sharing::get(&mut **lease.tx(), &bank.tenant)
@@ -257,7 +263,7 @@ impl Models {
 			.await?;
 			if record.home_node != bank.home
 				|| (record.thread_id != bank.thread
-					&& !tenant_agent_reader(lease, &provider, &bank, record.thread_id).await?)
+					&& !shared_bank_reader(lease, &provider, &bank, &record).await?)
 			{
 				return Err(Error::Forbidden);
 			}

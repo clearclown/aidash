@@ -256,7 +256,7 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 		if builtin && (!unit.visible() || unit.revision != revision) {
 			// A changed Unit is not revalidated, but authority over another
 			// Thread's Unit still is.
-			if unit.bank.thread != metadata.thread_id {
+			if unit.bank != binding.bank {
 				if !foreign_read_allowed(
 					lease,
 					&unit,
@@ -324,6 +324,7 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 async fn check_retained_bank(lease: &mut Lease<'_>, bound: &Bank, source: &Bank) -> Result<()> {
 	if bound.tenant != source.tenant
 		|| (source.thread != bound.thread
+			&& !super::sharing::node_published(source, &bound.home, &bound.tenant)
 			&& super::sharing::get(&mut **lease.tx(), &source.tenant)
 				.await?
 				.0 != aidash_domain::memory::SharingScope::TenantAgent)
@@ -333,9 +334,8 @@ async fn check_retained_bank(lease: &mut Lease<'_>, bound: &Bank, source: &Bank)
 	units::authorize(lease, source, "memory.read").await
 }
 
-/// Whether a built-in Run may still read a Unit from another Thread: the
-/// Tenant shares memory per Agent and the Unit came from this Run's Agent
-/// (#852 decision 6). The caller also checks `memory.read` on its bank.
+/// Recheck the original bank relationship. The caller also rechecks the
+/// current source and `memory.read` authority.
 async fn foreign_read_allowed(
 	lease: &mut Lease<'_>,
 	unit: &Unit,
@@ -343,6 +343,9 @@ async fn foreign_read_allowed(
 	tenant: &str,
 	max_visits: usize,
 ) -> Result<bool> {
+	if super::sharing::node_published(&unit.bank, &run.home_node, tenant) {
+		return Ok(true);
+	}
 	Ok(unit.bank.tenant == tenant
 		&& super::sharing::get(&mut **lease.tx(), &unit.bank.tenant)
 			.await?
@@ -521,7 +524,7 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 			};
 			// Authority over another Thread's Unit is checked before any change
 			// to it is forgiven: losing it fails the Run even then.
-			if unit.bank.thread != run.thread_id {
+			if unit.bank.thread != run.thread_id || (builtin && unit.bank != binding.bank) {
 				if !builtin
 					|| !foreign_read_allowed(
 						lease,

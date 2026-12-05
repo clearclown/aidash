@@ -134,7 +134,12 @@ impl Scope<'_, '_> {
 			)
 			.fetch_one(&mut **self.lease.tx())
 			.await?;
-			if reader.thread_id != bank.thread {
+			if reader.thread_id != bank.thread
+				&& !super::sharing::node_published(
+					bank,
+					&reader.home_node,
+					&self.models.bank.tenant,
+				) {
 				if super::sharing::get(&mut **self.lease.tx(), &bank.tenant)
 					.await?
 					.0 != SharingScope::TenantAgent
