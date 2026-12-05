@@ -5,7 +5,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, BinOper, Condition, Expr, ExprTrait, IntoIden, IntoValue, JoinType, LockType,
+	Alias, BinOper, ColumnRef, Condition, Expr, ExprTrait, IntoIden, IntoValue, JoinType, LockType,
 	OnConflict, Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, TableRef,
 	types::PgBinOper,
 };
@@ -72,29 +72,89 @@ pub(crate) async fn page(
 ) -> Result<Page> {
 	let history = Alias::new("history");
 	let operation = Alias::new("operation");
+	let entry = Alias::new("entry");
+	let cursor = Alias::new("cursor_entry");
 	let column = |name: &str| Expr::col((history.clone(), Alias::new(name)));
 	let op = |name: &str| Expr::col((operation.clone(), Alias::new(name)));
-	let op_field = |column: &str, path: &[&str]| {
-		let args = std::iter::once(op(column).into())
+	let e = |name: &str| Expr::col((entry.clone(), Alias::new(name)));
+	let c = |name: &str| Expr::col((cursor.clone(), Alias::new(name)));
+	let field = |source: Expr, path: &[&str]| {
+		let args = std::iter::once(source.into())
 			.chain(path.iter().map(|key| Expr::value((*key).to_owned()).into()))
 			.collect();
 		SimpleExpr::FunctionCall("jsonb_extract_path_text".into_iden(), args)
 	};
-	let is_replay =
-		op_field("result", &["recovered_exchange_id"]).eq(column("exchange_id").cast_as_text());
-	let mut select = Query::select();
-	select
-		.expr(column("id"))
-		.expr(column("exchange_id"))
-		.expr(column("captured_at"))
-		.expr(column("record_count"))
+	let coalesce = |left: SimpleExpr, right: SimpleExpr| {
+		SimpleExpr::FunctionCall("coalesce".into_iden(), vec![left, right])
+	};
+	let op_field = |name: &str, path: &[&str]| field(op(name), path);
+
+	let transcript = Query::select()
+		.columns(["id", "exchange_id", "captured_at", "record_count"])
+		.from(ExternalAgentExchange::table_name())
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.to_owned();
+	let operations = || {
+		Query::select()
+			.columns(["id", "created_at", "state", "input", "result"])
+			.from("core_operations")
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("kind").eq(aidash_domain::external_agent::TOOL))
+			.to_owned()
+	};
+	let replay_link = field(Expr::col("result"), &["recovered_exchange_id"]);
+	let replay = operations()
+		.expr_as(replay_link.clone(), "exchange_link")
+		.expr_as(Expr::value(true), "recovered")
+		.and_where(replay_link.is_not_null())
+		.to_owned();
+	let linked = operations()
+		.expr_as(Expr::col("id").cast_as_text(), "exchange_link")
+		.expr_as(Expr::value(false), "recovered")
+		.union_all(replay)
+		.to_owned();
+
+	// An operation keeps the same cursor position when its report arrives.
+	// Standalone reports and replay exchanges retain their archive position.
+	let managed = || op("id").is_not_null().and(op("recovered").eq(false));
+	let joined = Query::select()
+		.expr_as(
+			Expr::case()
+				.when(managed(), op("id"))
+				.else_result(column("id")),
+			"id",
+		)
+		.expr_as(column("id"), "archive_cursor")
+		.expr_as(
+			Expr::case()
+				.when(managed(), op("created_at"))
+				.else_result(column("captured_at")),
+			"ordered_at",
+		)
+		.expr_as(
+			coalesce(column("exchange_id").into(), op("id").into()),
+			"exchange_id",
+		)
+		.expr_as(
+			coalesce(column("captured_at").into(), op("created_at").into()),
+			"captured_at",
+		)
+		.expr_as(
+			coalesce(column("record_count").into(), Expr::value(0).into()),
+			"record_count",
+		)
 		.expr_as(op_field("input", &["delegation_id"]), "delegation_id")
 		.expr_as(
 			op_field("input", &["continuation_of"]),
 			"previous_exchange_id",
 		)
 		.expr_as(op_field("input", &["job", "harness"]), "harness")
-		.expr_as(op_field("result", &["status"]), "status")
+		.expr_as(
+			coalesce(op_field("result", &["status"]), op("state").into()),
+			"status",
+		)
 		.expr_as(op_field("result", &["model"]), "model")
 		.expr_as(op_field("result", &["agent_version"]), "adapter_version")
 		.expr_as(op_field("result", &["stop_reason"]), "stop_reason")
@@ -111,27 +171,42 @@ pub(crate) async fn page(
 			"history_recovery",
 		)
 		.expr_as(op("id"), "operation_id")
-		.expr_as(is_replay.clone(), "recovered")
-		.from_as(
-			Alias::new(ExternalAgentExchange::table_name()),
-			history.clone(),
-		)
+		.expr_as(op("recovered"), "recovered")
+		.from_subquery(transcript, history.clone())
 		.join(
-			JoinType::LeftJoin,
-			TableRef::table_alias(Alias::new("core_operations"), operation.clone()),
-			op("id")
-				.eq(column("exchange_id"))
-				.or(is_replay)
-				.and(op("run_id").eq(column("run_id")))
-				.and(op("tenant").eq(column("tenant")))
-				.and(op("kind").eq(aidash_domain::external_agent::TOOL)),
+			JoinType::FullOuterJoin,
+			TableRef::SubQuery(Box::new(linked), operation.clone().into_iden()),
+			column("exchange_id").cast_as_text().eq(op("exchange_link")),
 		)
-		.and_where(column("tenant").eq(Expr::value(tenant)))
-		.and_where(column("run_id").eq(Expr::value(run)))
-		.order_by_expr(column("id"), Order::Desc)
+		.and_where(column("id").is_not_null().or(op("recovered").eq(false)))
+		.to_owned();
+
+	let mut select = Query::select();
+	select
+		.with_cte(entry.clone(), joined)
+		.from(entry.clone())
+		.column(ColumnRef::table_asterisk(entry.clone()))
+		.order_by_expr(e("ordered_at"), Order::Desc)
+		.order_by_expr(e("id"), Order::Desc)
 		.limit(PAGE_SIZE + 1);
 	if let Some(before) = before {
-		select.and_where(column("id").lt(Expr::value(before)));
+		let prior = Query::select()
+			.columns(["id", "ordered_at"])
+			.from(entry.clone())
+			.and_where(
+				Expr::col("id")
+					.eq(Expr::value(before))
+					.or(Expr::col("archive_cursor").eq(Expr::value(before))),
+			)
+			.limit(1)
+			.to_owned();
+		select.with_cte(cursor.clone(), prior).join(
+			JoinType::InnerJoin,
+			cursor.clone(),
+			e("ordered_at")
+				.lt(c("ordered_at"))
+				.or(e("ordered_at").eq(c("ordered_at")).and(e("id").lt(c("id")))),
+		);
 	}
 	let mut rows = native::query(&select.to_string(PostgresQueryBuilder))
 		.fetch_all(&mut **tx)
@@ -162,6 +237,11 @@ pub(crate) async fn page(
 			Ok(Exchange {
 				exchange_id: row.try_get("exchange_id")?,
 				captured_at: row.try_get("captured_at")?,
+				started_at: if operation_id.is_some() && !recovered {
+					Some(row.try_get("ordered_at")?)
+				} else {
+					None
+				},
 				record_count: row.try_get("record_count")?,
 				delegation_id: delegation
 					.and_then(|value| Uuid::parse_str(&value).ok())
@@ -198,6 +278,27 @@ pub(crate) async fn page(
 enum StoredReport {
 	Detailed(ExchangeDetail),
 	Original(Vec<Record>),
+}
+
+/// A managed exchange can be visible before it produces its first ACP record.
+pub(crate) async fn has_managed_exchange(
+	tx: &mut native::Transaction,
+	tenant: &str,
+	run: Uuid,
+	exchange: Uuid,
+) -> Result<bool> {
+	let query = Query::select()
+		.column("id")
+		.from("core_operations")
+		.and_where(Expr::col("id").eq(Expr::value(exchange)))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+		.and_where(Expr::col("kind").eq(aidash_domain::external_agent::TOOL))
+		.to_string(PostgresQueryBuilder);
+	Ok(native::query_scalar::<Uuid>(&query)
+		.scalar_optional(&mut **tx)
+		.await?
+		.is_some())
 }
 
 pub(crate) async fn get(

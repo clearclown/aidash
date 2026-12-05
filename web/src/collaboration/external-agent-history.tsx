@@ -10,6 +10,7 @@ type Source = "client" | "live" | "replayed";
 type Exchange = {
   exchange_id: string;
   captured_at: string;
+  started_at?: string;
   record_count: number;
   delegation_id?: string;
   previous_exchange_id?: string;
@@ -54,6 +55,7 @@ const copy = {
     title: "External Agent history",
     failure: "Could not load External Agent history.",
     loading: "Loading records…",
+    noRecords: "No ACP events captured.",
     more: "Load earlier exchanges",
     count: (n: number) => (n === 1 ? "1 record" : `${n} records`),
     exchanges: (n: number) => `${n} exchanges`,
@@ -70,6 +72,12 @@ const copy = {
       turn: "Turn duration",
     },
     status: {
+      prepared: "Queued",
+      submitted: "Submitted",
+      running: "Running",
+      cancelling: "Cancelling",
+      authenticated: "Signed in",
+      withdrawn: "Withdrawn",
       completed: "Completed",
       failed: "Failed",
       cancelled: "Cancelled",
@@ -90,6 +98,7 @@ const copy = {
     title: "External Agent の履歴",
     failure: "External Agent の履歴を読み込めませんでした。",
     loading: "記録を読み込み中…",
+    noRecords: "ACP イベントの記録はありません。",
     more: "以前の記録を読み込む",
     count: (n: number) => `${n} 件の記録`,
     exchanges: (n: number) => `${n} 件のやり取り`,
@@ -106,6 +115,12 @@ const copy = {
       turn: "ターンの実行時間",
     },
     status: {
+      prepared: "待機中",
+      submitted: "送信済み",
+      running: "実行中",
+      cancelling: "キャンセル中",
+      authenticated: "サインイン済み",
+      withdrawn: "取り消し",
       completed: "完了",
       failed: "失敗",
       cancelled: "キャンセル",
@@ -129,9 +144,11 @@ const harnessLabels: Readonly<Record<string, string>> = {
 export function ExternalAgentHistory({
   run,
   node,
+  follow,
 }: {
   run: string;
   node: string;
+  follow: boolean;
 }) {
   const { locale } = useI18n();
   const labels = copy[locale];
@@ -145,6 +162,7 @@ export function ExternalAgentHistory({
         { signal },
       ),
     getNextPageParam: (page) => page.next_before ?? undefined,
+    refetchInterval: follow ? 5_000 : false,
     retry: false,
   });
   if (history.isError) {
@@ -259,9 +277,10 @@ function ExchangeHistory({
   const report = useQuery({
     queryKey: ["external-agent-exchange", node, url],
     queryFn: ({ signal }) => apiFetch<ExchangeDetail>(url, { signal }),
-    enabled: open,
+    enabled: open && exchange.record_count > 0,
     retry: false,
   });
+  const date = exchange.started_at ?? exchange.captured_at;
   return (
     <details
       className="rounded-md border border-border"
@@ -271,9 +290,7 @@ function ExchangeHistory({
         {!grouped && exchange.harness && (
           <span className="mr-2">{harnessLabels[exchange.harness]}</span>
         )}
-        <time dateTime={exchange.captured_at}>
-          {new Date(exchange.captured_at).toLocaleString(locale)}
-        </time>
+        <time dateTime={date}>{new Date(date).toLocaleString(locale)}</time>
         <span className="ml-2 text-muted-foreground">
           {labels.count(exchange.record_count)}
         </span>
@@ -347,7 +364,9 @@ function ExchangeHistory({
               </ul>
             </section>
           )}
-          {report.isError ? (
+          {exchange.record_count === 0 ? (
+            <Hint>{labels.noRecords}</Hint>
+          ) : report.isError ? (
             <Hint>{labels.failure}</Hint>
           ) : report.isPending ? (
             <Hint>{labels.loading}</Hint>

@@ -656,6 +656,15 @@ function RunPanel({
   // administrator may monitor the Run across its Deployment.
   const canAttach = run.home_node === data.node.id && !!mediaAccept;
   const terminal = ["COMPLETED", "FAILED", "CANCELLED"].includes(run.phase);
+  const followExternalAgent =
+    !terminal &&
+    (run.context?.binding_snapshot?.bindings.some(
+      (binding) =>
+        binding.excluded_reason == null &&
+        binding.definition.kind === "tool" &&
+        binding.definition.config.operation === "external_agent_delegate",
+    ) ??
+      false);
   const control = (action: "pause" | "resume" | "cancel") => {
     if (action === "cancel" && !window.confirm(t("confirmCancel"))) return;
     void submit(() => executionControl(id, { action }));
@@ -1034,7 +1043,11 @@ function RunPanel({
         )}
       </Panel>
       {home && data.access.kind === "subject" && (
-        <ExternalAgentHistory run={id} node={node} />
+        <ExternalAgentHistory
+          run={id}
+          node={node}
+          follow={followExternalAgent}
+        />
       )}
       <ProviderToolActivity
         context={run.context}

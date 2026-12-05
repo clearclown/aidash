@@ -14,6 +14,14 @@ test("a Task execution shows its saved External Agent exchange on demand", async
         json: {
           exchanges: [
             {
+              exchange_id: "pending-sign-in",
+              harness: "codex",
+              status: "authentication_required",
+              captured_at: "2026-11-30T00:08:00Z",
+              started_at: "2026-11-30T00:08:00Z",
+              record_count: 0,
+            },
+            {
               exchange_id: "slide-replay",
               delegation_id: "slide-exchange",
               previous_exchange_id: "slide-revision",
@@ -94,6 +102,12 @@ test("a Task execution shows its saved External Agent exchange on demand", async
   await expect(
     dialog.getByText("External Agent history", { exact: true }),
   ).toBeVisible();
+  const signIn = dialog
+    .locator("summary")
+    .filter({ hasText: "Sign-in required" });
+  await expect(signIn).toBeVisible();
+  await signIn.click();
+  await expect(dialog.getByText("No ACP events captured.")).toBeVisible();
   const delegation = dialog
     .locator("summary")
     .filter({ hasText: "3 exchanges" });

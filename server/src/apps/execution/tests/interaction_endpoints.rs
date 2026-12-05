@@ -96,6 +96,87 @@ async fn external_agent_history_round_trips_under_run_visibility(
 		report
 	);
 
+	// A managed exchange enters Task history before the isolated agent emits
+	// ACP events. The requester's standalone reporter cannot attach those events.
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let managed = Uuid::new_v4();
+	let insert = Query::insert()
+		.into_table(Alias::new("core_operations"))
+		.columns(
+			[
+				"id",
+				"area_id",
+				"run_id",
+				"credential_id",
+				"tenant",
+				"principal",
+				"request_key",
+				"digest",
+				"kind",
+				"state",
+				"epoch",
+				"generation",
+				"revision",
+				"policy_revision",
+				"subjects",
+				"input",
+				"result",
+				"created_at",
+			]
+			.map(Alias::new),
+		)
+		.values_expr(vec![
+			Expr::value(managed).into(),
+			Expr::value(Uuid::new_v4()).into(),
+			Expr::value(run.id).into(),
+			Expr::value(Uuid::new_v4()).into(),
+			Expr::value("acme").into(),
+			Expr::value("alice").into(),
+			Expr::value(managed.to_string()).into(),
+			Expr::value("fixture").into(),
+			Expr::value(aidash_domain::external_agent::TOOL).into(),
+			Expr::value("running").into(),
+			Expr::value(1_i64).into(),
+			Expr::value(1_i64).into(),
+			Expr::value(1_i64).into(),
+			Expr::value(1_i64).into(),
+			Expr::value(json!([])).into(),
+			Expr::value(json!({"job": {"harness":"codex"}})).into(),
+			Expr::value(json!({"status":"authentication_required"})).into(),
+			Expr::value(chrono::Utc::now() + chrono::TimeDelta::seconds(1)).into(),
+		])
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&insert)
+		.execute(execution.app.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let page = assert_json(reader.get(&list).await.unwrap(), 200);
+	let managed_id = managed.to_string();
+	assert_eq!(page["exchanges"][0]["exchange_id"], managed_id);
+	assert_eq!(page["exchanges"][0]["record_count"], 0);
+	assert_eq!(page["exchanges"][0]["status"], "authentication_required");
+	let managed_details = format!("{list}/{managed}");
+	assert_eq!(
+		assert_json(reader.get(&managed_details).await.unwrap(), 200),
+		json!({"records":[]})
+	);
+	assert_json(
+		reader.put(&managed_details, &report, "json").await.unwrap(),
+		409,
+	);
+	let previous = assert_json(
+		reader
+			.get(&format!("{list}?before={managed}"))
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_eq!(
+		previous["exchanges"][0]["exchange_id"],
+		exchange.to_string()
+	);
+
 	let mut policy = execution.policy;
 	policy["subjects"]["bob"] = json!({"kind": "user"});
 	crate::endpoint::replace_policy(&execution.app.runtime.store, "acme", policy.clone()).await;

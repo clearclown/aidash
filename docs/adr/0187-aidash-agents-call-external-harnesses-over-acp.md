@@ -64,6 +64,11 @@ from a saved Run wait to its resumption, by the external agent's reported
 model family and the wake reason. A wait without a recorded start has no
 duration sample.
 
+A managed exchange appears in Execution Details when Aidash records the
+operation. Its entry keeps the same position when records arrive. An empty
+entry can show a queued call, a sign-in wait or a failure before dispatch.
+Only its Runner can attach a managed exchange's ACP records.
+
 Before delivery, revisions within the scope of the same delegated work continue in its ACP session when the external harness can restore it. After delivery, a Correction Request starts a new Task. If the tool is enabled and an explicit direction covers the correction, the Agent opens a fresh session with the specified Deliverable version and the requested change. The Task's recorded history remains readable if the ACP session is lost. An operation whose outcome is unknown requires reconciliation before retry.
 
 The requester starts a Correction Request from a Completion Message in the

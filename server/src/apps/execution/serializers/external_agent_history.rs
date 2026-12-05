@@ -95,6 +95,8 @@ pub struct HistoryQuery {
 pub struct Exchange {
 	pub exchange_id: Uuid,
 	pub captured_at: DateTime<Utc>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub started_at: Option<DateTime<Utc>>,
 	pub record_count: i32,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub delegation_id: Option<Uuid>,

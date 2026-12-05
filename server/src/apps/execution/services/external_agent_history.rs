@@ -48,7 +48,24 @@ pub(crate) async fn get(
 	exchange: Uuid,
 ) -> Result<ExchangeDetail> {
 	let mut access = visible(runtime, actor, run).await?;
-	let result = repository::get(&mut access.tx, &access.identity.tenant, run, exchange).await;
+	let result = async {
+		let tenant = &access.identity.tenant;
+		let result = repository::get(&mut access.tx, tenant, run, exchange).await;
+		if matches!(result, Err(Error::NotFound(_)))
+			&& repository::has_managed_exchange(&mut access.tx, tenant, run, exchange).await?
+		{
+			// A report may have arrived since the initial lookup.
+			return match repository::get(&mut access.tx, tenant, run, exchange).await {
+				Err(Error::NotFound(_)) => Ok(ExchangeDetail {
+					records: Vec::new(),
+					findings: None,
+				}),
+				result => result,
+			};
+		}
+		result
+	}
+	.await;
 	access.finish(result).await
 }
 
@@ -74,6 +91,11 @@ pub(crate) async fn write(
 			.map_err(reinhardt::core::exception::Error::from)?;
 		if requested.is_empty() {
 			return Err(Error::Forbidden);
+		}
+		if repository::has_managed_exchange(&mut access.tx, &tenant, run, exchange).await? {
+			return Err(Error::Conflict(
+				"The Runner supplies the history for this exchange".into(),
+			));
 		}
 		report.validate()?;
 		repository::insert(&mut access.tx, &tenant, run, exchange, &report).await
