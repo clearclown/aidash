@@ -107,16 +107,18 @@ pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> R
 	access.finish(result).await
 }
 
-async fn require_mapped_record(
-	f: &Federation,
-	admitted: &Admitted,
+fn require_mapped_record<'a>(
+	f: &'a Federation,
+	admitted: &'a Admitted,
 	thread: Uuid,
-	kind: &str,
+	kind: &'a str,
 	id: Uuid,
-) -> Result<()> {
-	let mut mapped = crate::authorization::peer::access(f, admitted).await?;
-	let result = mapped.thread_record(thread, kind, id).await.map(|_| ());
-	mapped.finish(result).await
+) -> futures_util::future::BoxFuture<'a, Result<()>> {
+	Box::pin(async move {
+		let mut mapped = crate::authorization::peer::access(f, admitted).await?;
+		let result = mapped.thread_record(thread, kind, id).await.map(|_| ());
+		mapped.finish(result).await
+	})
 }
 
 /// The Home's side of handing an onward delegation on (#654, ADR 0109), as

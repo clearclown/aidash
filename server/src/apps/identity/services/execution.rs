@@ -2935,19 +2935,21 @@ impl Guard {
 		Ok(())
 	}
 
-	async fn require_node_inputs(
-		f: &Federation,
-		access: &mut Access,
-		run: &RunMetadata,
-	) -> Result<()> {
-		let Some(admission) = conductor::teams::node_input_admission(access, run).await? else {
-			return Ok(());
-		};
-		let parent = f.store.run(&access.tenancy()?, admission).await?;
-		let (lease, _) = super::peer::admission::worker_lease(f, &parent.metadata())
-			.await?
-			.ok_or(Error::Forbidden)?;
-		lease.finish(Ok(())).await
+	fn require_node_inputs<'a>(
+		f: &'a Federation,
+		access: &'a mut Access,
+		run: &'a RunMetadata,
+	) -> futures_util::future::BoxFuture<'a, Result<()>> {
+		Box::pin(async move {
+			let Some(admission) = conductor::teams::node_input_admission(access, run).await? else {
+				return Ok(());
+			};
+			let parent = f.store.run(&access.tenancy()?, admission).await?;
+			let (lease, _) = super::peer::admission::worker_lease(f, &parent.metadata())
+				.await?
+				.ok_or(Error::Forbidden)?;
+			lease.finish(Ok(())).await
+		})
 	}
 
 	pub fn local_authority(&self) -> Option<WorkerAuthority> {
