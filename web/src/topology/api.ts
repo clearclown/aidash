@@ -99,6 +99,7 @@ export const startThread = (
     node?: string;
     saved_topology?: { id: string; version: string };
     task_model?: import("../task-model").TaskModel;
+    scratch_space_id?: string;
   },
 ) =>
   apiFetch<{ id: string }>(

@@ -57,6 +57,7 @@ pub async fn start_conducted_handoff(
 		node,
 		task_model,
 		interaction::StartTopology::Saved(reference),
+		None,
 	)
 	.await
 	.map_err(|error| Error::Invalid(format!("conducted start: {error:?}")))?;
