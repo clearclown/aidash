@@ -237,7 +237,12 @@ pub async fn run_observed(
 	}
 	let (adapters, profile, work) = directories(mounts)?;
 	let history = Arc::new(CapturedHistory::default());
-	let progress = Arc::new(Mutex::new(Progress::default()));
+	let mut progress = Progress::default();
+	if let JobRequest::RecoverHistory { session } = &job.request {
+		progress.session = Some(session.clone());
+	}
+	let recovering_history = progress.session.is_some();
+	let progress = Arc::new(Mutex::new(progress));
 	let timeout = Duration::from_secs(job.timeout_seconds);
 	let deadline = Instant::now() + timeout;
 	let requires_login = !cancel.is_cancelled()
@@ -309,6 +314,8 @@ pub async fn run_observed(
 	};
 	let mut progress = progress.lock().expect("ACP job progress");
 	let (records, history_truncated) = history.take();
+	let history_truncated =
+		history_truncated || recovering_history && result.is_err() && !records.is_empty();
 	Ok(Reply {
 		outcome: result.into(),
 		session: progress.session.take(),

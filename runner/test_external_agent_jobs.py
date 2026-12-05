@@ -50,6 +50,12 @@ class Kubernetes:
             name = manifest['metadata']['name']
             if manifest['kind'] == 'Pod':
                 assert name not in self.pods
+                claim = manifest['spec']['volumes'][0]['persistentVolumeClaim']['claimName']
+                assert all(
+                    not any(volume.get('persistentVolumeClaim', {}).get('claimName') == claim
+                            for volume in pod.get('spec', {}).get('volumes', []))
+                    for pod in self.pods.values()
+                )
                 self.pods[name] = {**manifest, 'status': {'podIP': '10.10.10.10'}}
             else:
                 self.claims.setdefault(name, manifest)
@@ -88,13 +94,15 @@ class Kubernetes:
     def kube_file(self, args, source=None, destination=None, timeout=45):
         assert args[2] in self.pods
         if args[-4] == '/usr/local/bin/aidash-acp':
-            request = json.load(source)
+            data = source.read()
+            if len(data) > 1024 * 1024:
+                raise subprocess.CalledProcessError(1, args)
             if self.pause:
                 for record in (queued_prompt(), first_reply()):
                     destination.write(json.dumps(record).encode() + b'\n')
                 destination.write(b'{"actor":"external_agent"')
                 destination.flush()
-            result = self.kube(args, json.dumps(request).encode(), timeout=timeout, check=False)
+            result = self.kube(args, data, timeout=timeout, check=False)
             if result.returncode:
                 raise subprocess.CalledProcessError(result.returncode, args)
             destination.write(result.stdout)
@@ -257,6 +265,38 @@ def test_restart_retires_dispatched_pod_without_delivering_again(tmp_path: Path)
     assert not journal.exists()
     assert not kube.executions and not kube.pods
     assert 'job' not in jobs.read(operation)
+
+
+def test_utf8_prompt_uses_the_worker_byte_budget(runner_endpoint):
+    kube, request = runner_endpoint
+    item = job()
+    item['job']['request']['text'] = '日本' * 100000
+    path = '/' + item['operation_id']
+    assert request('POST', '', item)[0] == 200
+    assert terminal(lambda: request('GET', path)[1])['status'] == 'completed'
+    assert kube.executions[0][1] == item['job']
+
+
+def test_same_profile_waits_for_retirement_and_queued_jobs_can_cancel(runner_endpoint):
+    kube, request = runner_endpoint
+    kube.pause = True
+    first, second, abandoned = job(), job(), job()
+    paths = ['/' + item['operation_id'] for item in (first, second, abandoned)]
+    assert request('POST', '', first)[0] == 200
+    assert kube.running.wait(2)
+    assert request('POST', '', second)[1]['status'] == 'accepted'
+    assert request('POST', '', abandoned)[1]['status'] == 'accepted'
+    assert request('POST', paths[2] + '/cancel')[1]['status'] == 'cancelled'
+    assert list(kube.pods) == ['acp-job-' + first['operation_id']]
+
+    kube.pause = False
+    assert request('POST', paths[0] + '/cancel')[0] == 200
+    assert terminal(lambda: request('GET', paths[0])[1])['status'] == 'uncertain'
+    assert terminal(lambda: request('GET', paths[1])[1])['status'] == 'completed'
+    assert [args[2] for args, _ in kube.executions] == [
+        'acp-job-' + first['operation_id'], 'acp-job-' + second['operation_id'],
+    ]
+    assert not kube.pods
 
 
 def test_stop_before_delivery_fences_a_delayed_dispatch(runner_endpoint):

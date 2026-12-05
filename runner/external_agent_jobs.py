@@ -34,6 +34,10 @@ def canonical(value):
     return json.dumps(value, separators=(',', ':'), sort_keys=True).encode()
 
 
+def worker_input(value):
+    return json.dumps(value, separators=(',', ':'), ensure_ascii=False).encode()
+
+
 def append_history(records, record, size):
     fields = {'actor', 'source', 'sequence', 'observed_at_unix_ms', 'session_id', 'method', 'payload'}
     if (not isinstance(record, dict) or record.keys() != fields
@@ -110,7 +114,7 @@ def validate_request(request):
             or call['operation'] == 'recover_history' and not isinstance(call.get('session'), str)
             or any(call.get(field) is not None and not isinstance(call[field], str) for field in ('model', 'session'))):
         raise Rejected(400, 'invalid ACP operation parameters')
-    if len(json.dumps(job, separators=(',', ':'), ensure_ascii=False).encode()) > MAX_REQUEST:
+    if len(worker_input(job)) > MAX_REQUEST:
         raise Rejected(413, 'ACP job size limit')
     selected = request.get('files', [])
     if selected and call['operation'] != 'prompt':
@@ -142,6 +146,8 @@ class ExternalAgentJobs:
         self.proxy = f'http://{address if address.version == 4 else f"[{address}]"}:{port}'
         self.lock = threading.RLock()
         self.active = set()
+        self.profile_owners = {}
+        self.profile_queue = {}
         self.pending = set()
         self.last_completed = 0
         policy = {
@@ -155,15 +161,19 @@ class ExternalAgentJobs:
             },
         }
         runner.kube(['apply', '-f', '-'], canonical(policy))
-        for path in self.root.glob('*.json'):
-            record = self.read(path.stem)
-            if record['status'] not in TERMINAL:
-                self.pending.add(path.stem)
-                if record['status'] != 'awaiting_files':
-                    self.start(path.stem)
-            elif record.get('finished_at'):
-                self.clear_history(record['operation_id'])
-                self.last_completed = max(self.last_completed, record['finished_at'])
+        records = [self.read(path.stem) for path in self.root.glob('*.json')]
+        # Retire surviving Pod writers before allowing accepted work to take their profile.
+        records.sort(key=lambda record: (record['status'] == 'accepted',
+                                         record.get('accepted_at', 0), record['operation_id']))
+        with self.lock:
+            for record in records:
+                if record['status'] not in TERMINAL:
+                    self.pending.add(record['operation_id'])
+                    if record['status'] != 'awaiting_files':
+                        self.start(record)
+                elif record.get('finished_at'):
+                    self.clear_history(record['operation_id'])
+                    self.last_completed = max(self.last_completed, record['finished_at'])
 
     def read(self, operation):
         try:
@@ -190,7 +200,7 @@ class ExternalAgentJobs:
                 if record['digest'] is not None and record['digest'] != digest:
                     raise Rejected(409, 'External Agent job already names a different request')
                 if record['status'] not in TERMINAL and record['status'] != 'awaiting_files':
-                    self.start(operation)
+                    self.start(record)
                 return self.public(record)
             if not self.runner.proven:
                 raise Rejected(503, 'Runner isolation is not proven')
@@ -199,7 +209,7 @@ class ExternalAgentJobs:
                 self.runner.require_disk(sum(entry['size'] for entry in selected))
             record = {'operation_id': operation, 'profile': profile, 'digest': digest,
                       'status': 'awaiting_files' if selected else 'accepted',
-                      'job': request['job'], 'image': self.image, 'cancel': False}
+                      'job': request['job'], 'image': self.image, 'cancel': False, 'accepted_at': time.time()}
             if selected:
                 record['files'] = selected
             if authenticate:
@@ -207,12 +217,18 @@ class ExternalAgentJobs:
             self.write(record)
             self.pending.add(operation)
             if not selected:
-                self.start(operation)
+                self.start(record)
             return self.public(record)
 
     def status(self, operation):
+        operation = identity(operation)
         with self.lock:
-            return self.public(self.read(identity(operation)))
+            record = self.read(operation)
+            if (record['status'] not in TERMINAL
+                    and self.profile_owners.get(record['profile']) == operation
+                    and operation not in self.active):
+                self.start(record)
+            return self.public(record)
 
     def history_path(self, operation):
         return self.root / (identity(operation) + '.acp-history')
@@ -283,9 +299,9 @@ class ExternalAgentJobs:
                 if not path.is_file():
                     raise Rejected(409, 'External Agent input is incomplete')
                 files.verify(path, entry)
-            record['status'] = 'accepted'
+            record.update(status='accepted', accepted_at=time.time())
             self.write(record)
-            self.start(operation)
+            self.start(record)
             return self.public(record)
 
     def output_chunk(self, operation, file_id, offset):
@@ -339,9 +355,12 @@ class ExternalAgentJobs:
                 self.write(record)
                 return self.public(record)
             record = self.read(operation)
-            if record['status'] == 'awaiting_files':
+            if (record['status'] == 'awaiting_files'
+                    or record['status'] == 'accepted' and self.profile_owners.get(record['profile']) != operation):
+                self.remove_queued(record['profile'], operation)
                 record.update(status='cancelled', cancel=True, finished_at=time.time())
                 record.pop('job', None)
+                record.pop('screen_token', None)
                 self.write(record)
                 self.pending.discard(operation)
                 self.last_completed = max(self.last_completed, record['finished_at'])
@@ -445,10 +464,33 @@ class ExternalAgentJobs:
                 or observed['spec'].get('storageClassName') != self.storage_class):
             raise RuntimeError('External Agent profile identity mismatch')
 
-    def start(self, operation):
-        if operation not in self.active:
-            self.active.add(operation)
-            threading.Thread(target=self.run, args=(operation,), daemon=True).start()
+    def start(self, record):
+        profile, operation = record['profile'], record['operation_id']
+        if self.profile_owners.get(profile) == operation:
+            if operation not in self.active:
+                self.launch(profile, operation)
+        else:
+            self.profile_queue.setdefault(profile, {}).setdefault(operation, None)
+            self.start_next(profile)
+
+    def remove_queued(self, profile, operation):
+        queue = self.profile_queue.get(profile)
+        if queue is not None:
+            queue.pop(operation, None)
+            if not queue:
+                del self.profile_queue[profile]
+
+    def start_next(self, profile):
+        if profile in self.profile_owners or profile not in self.profile_queue:
+            return
+        operation = next(iter(self.profile_queue[profile]))
+        self.remove_queued(profile, operation)
+        self.profile_owners[profile] = operation
+        self.launch(profile, operation)
+
+    def launch(self, profile, operation):
+        self.active.add(operation)
+        threading.Thread(target=self.run, args=(profile, operation), daemon=True).start()
 
     @staticmethod
     def file_helper(name, action, entry=None):
@@ -518,7 +560,7 @@ class ExternalAgentJobs:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, 'wb') as output, tempfile.TemporaryFile() as source:
                 sync_directory(self.root)
-                source.write(canonical(request))
+                source.write(worker_input(request))
                 source.seek(0)
                 try:
                     self.runner.kube_file(command, source=source, destination=output, timeout=timeout)
@@ -527,7 +569,7 @@ class ExternalAgentJobs:
             with path.open('rb') as stream:
                 _, reply = read_history_stream(stream)
         else:
-            result = self.runner.kube(command, canonical(request), timeout=timeout, check=False)
+            result = self.runner.kube(command, worker_input(request), timeout=timeout, check=False)
             reply = json.loads(result.stdout) if not result.returncode and len(result.stdout) <= MAX_REPLY else None
         if not isinstance(reply, dict) or not isinstance(reply.get('status'), str):
             return {'status': 'uncertain', 'error': 'ACP worker exit or reply could not be confirmed'}
@@ -555,7 +597,8 @@ class ExternalAgentJobs:
                                    timeout=25, check=False)
         return not deleted.returncode
 
-    def run(self, operation):
+    def run(self, profile, operation):
+        settled = False
         try:
             with self.lock:
                 record = self.read(operation)
@@ -608,6 +651,10 @@ class ExternalAgentJobs:
                 self.clear_history(operation)
                 self.pending.discard(operation)
                 self.last_completed = max(self.last_completed, record['finished_at'])
+                settled = True
         finally:
             with self.lock:
                 self.active.discard(operation)
+                if settled:
+                    del self.profile_owners[profile]
+                    self.start_next(profile)

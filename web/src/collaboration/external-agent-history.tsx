@@ -165,7 +165,7 @@ export function ExternalAgentHistory({
         { signal },
       ),
     getNextPageParam: (page) => page.next_before ?? undefined,
-    refetchInterval: follow ? 5_000 : false,
+    refetchInterval: follow ? 5_000 : 15_000,
     retry: false,
   });
   if (history.isError) {

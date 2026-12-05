@@ -158,6 +158,53 @@ sys.stdin.read()
 }
 
 #[test]
+fn a_disconnected_replay_keeps_the_requested_session_and_captured_records() {
+	let root = tempfile::tempdir().unwrap();
+	for dir in ["adapters", "profile", "work"] {
+		fs::create_dir(root.path().join(dir)).unwrap();
+	}
+	fixture(
+		&root.path().join("adapters/agy"),
+		r#"#!/usr/bin/env python3
+import json
+
+def send(message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+initialize = json.loads(input())
+assert initialize["method"] == "initialize"
+send({"id": initialize["id"], "result": {
+    "protocolVersion": 1, "agentCapabilities": {"loadSession": True}
+}})
+load = json.loads(input())
+assert load["method"] == "session/load"
+assert load["params"]["sessionId"] == "prior"
+send({"method": "session/update", "params": {
+    "sessionId": "prior", "update": {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "Saved reply."},
+    }
+}})
+"#,
+	);
+	let result = run_job(
+		root.path(),
+		"antigravity",
+		json!({"operation":"recover_history","session":"prior"}),
+	);
+	assert_eq!(result["status"], "failed");
+	assert_eq!(result["reason"], "disconnected");
+	assert_eq!(result["session"], "prior");
+	assert_eq!(result["prompt_queued"], false);
+	assert_eq!(result["history_truncated"], true);
+	assert_eq!(result["records"][0]["source"], "replayed");
+	assert_eq!(
+		result["records"][0]["payload"]["content"]["text"],
+		"Saved reply."
+	);
+}
+
+#[test]
 fn authentication_required_returns_before_queuing_a_prompt() {
 	let root = tempfile::tempdir().unwrap();
 	for dir in ["adapters", "profile", "work"] {

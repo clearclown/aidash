@@ -4,13 +4,18 @@ import { setup } from "./collaboration-fixture";
 test("a Task execution shows its saved External Agent exchange on demand", async ({
   page,
 }) => {
+  await page.clock.install();
   const { errors } = await setup(page, { subject: true, locale: "en-US" });
   const path = "/api/executions/run-0/external-agent-history";
   let reads = 0;
+  let reportPublished = false;
   await page.route(
     (url) => url.pathname === path,
-    (route) =>
-      route.fulfill({
+    (route) => {
+      if (!reportPublished) {
+        return route.fulfill({ json: { exchanges: [], next_before: null } });
+      }
+      return route.fulfill({
         json: {
           exchanges: [
             {
@@ -58,7 +63,8 @@ test("a Task execution shows its saved External Agent exchange on demand", async
           ],
           next_before: null,
         },
-      }),
+      });
+    },
   );
   await page.route(
     "**/api/executions/run-0/external-agent-history/slide-exchange",
@@ -99,7 +105,16 @@ test("a Task execution shows its saved External Agent exchange on demand", async
     .getByRole("button", { name: "Execution history", exact: true })
     .click();
   const dialog = page.getByRole("dialog");
+  const initialHistory = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === path,
+  );
   await dialog.getByRole("button").filter({ hasText: "Researcher" }).click();
+  await initialHistory;
+  await expect(
+    dialog.getByText("External Agent history", { exact: true }),
+  ).toBeHidden();
+  reportPublished = true;
+  await page.clock.fastForward(16_000);
   await expect(
     dialog.getByText("External Agent history", { exact: true }),
   ).toBeVisible();
