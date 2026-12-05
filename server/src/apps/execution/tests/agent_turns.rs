@@ -276,7 +276,7 @@ async fn a_later_shell_call_that_quotes_the_required_command_cannot_clear_its_fa
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	let provider = provider(|_| answer("Done."), |_| verdict("met", "Done"));
 	let s = Scenario::new(fixture, provider, Some("Run `cargo test` successfully")).await;
 	let run = s.run().await;
