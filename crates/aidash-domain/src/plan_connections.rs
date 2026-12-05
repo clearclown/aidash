@@ -445,17 +445,14 @@ pub struct PlanModel {
 	/// Sent as `model`.
 	pub slug: String,
 	pub display_name: String,
-	/// Context window and output limit for the Registry form. Values OpenAI's
-	/// list does not report come from [`DEFAULT_CONTEXT_WINDOW`] and
-	/// [`DEFAULT_MAX_OUTPUT_TOKENS`], flagged by `defaulted`.
+	/// Context window for the Registry form. `defaulted` indicates that the
+	/// provider omitted the window and [`DEFAULT_CONTEXT_WINDOW`] was used.
 	pub context_window: usize,
 	pub max_output_tokens: u32,
 	pub defaulted: bool,
 }
-/// Conservative limits for a model whose list entry reports none. An
-/// administrator reviews them in the Registry form before registering.
+/// Context window used when a listed model omits it.
 pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
-pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 16_384;
 
 #[cfg(test)]
 mod tests;

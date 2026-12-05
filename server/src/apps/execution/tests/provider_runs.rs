@@ -468,7 +468,7 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 	let model = json!({"id":"responses-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Responses model"},"description":{"en":"Responses route"},
 		"config":{"provider":"openrouter","model_id":"vendor/responses","endpoint":"https://openrouter.ai/api/v1",
-			"provider_credential":"openrouter","wire_api":"responses","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}});
+			"provider_credential":"openrouter","wire_api":"responses","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
 	start_agent(&f, &app, &token, model, "responses-agent").await;
 	let worker = Harness {
 		federation: f.for_workers().await.unwrap(),
@@ -589,7 +589,7 @@ async fn provider_credential_calls_follow_the_tenants_data_protection_level(
 	let model = json!({"id":"byok-model","version":"1.0.0","kind":"model",
 		"name":{"en":"BYOK model"},"description":{"en":"Provider Credential route"},
 		"config":{"provider":"openrouter","model_id":"vendor/byok","endpoint":"https://openrouter.ai/api/v1",
-			"provider_credential":"openrouter","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}});
+			"provider_credential":"openrouter","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
 	let worker = Harness {
 		federation: f.for_workers().await.unwrap(),
 	};
