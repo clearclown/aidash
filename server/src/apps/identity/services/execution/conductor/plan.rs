@@ -657,30 +657,42 @@ pub(super) async fn apply(
 	};
 	let mut checked = BTreeMap::new();
 	let mut violations = Vec::new();
-	for id in &transition.admit {
+	for id in transition.admit.iter().chain(&transition.reconfigure) {
 		let task = &transition.plan.entries[id].task;
 		let topology = task.topology.as_ref().ok_or(Error::Forbidden)?;
 		if topology
 			.participants
 			.iter()
-			.any(|p| !matches!(p, Participant::Agent { .. }))
+			.any(|p| !matches!(p, Participant::Agent { .. } | Participant::Person { .. }))
 		{
 			violations.push(Violation::new(
 				Rule::Authority,
 				"plan_participant_unavailable",
 				format!("/tasks/{id}/topology/participants"),
-				"Choose approved Agents on this Node for the executable group.",
+				"Choose approved local Agents and people who can read this Card.",
 			));
 			continue;
 		}
-		let (errors, team) = check(access, &f.store, topology, Some((f, run)), None).await?;
+		let previous = if let Some(card) = state.cards.get(id) {
+			Some(read_team(&mut **access.tx, *card).await?)
+		} else {
+			None
+		};
+		let (errors, team) = check(
+			access,
+			&f.store,
+			topology,
+			Some((f, run)),
+			previous.as_ref(),
+		)
+		.await?;
 		violations.extend(errors.into_iter().map(|mut error| {
 			error.path = format!("/tasks/{id}/topology{}", error.path);
 			error
 		}));
 		require_approvals(access, run.thread_id, task).await?;
 		let messages = evidence(access, &state, task).await?;
-		checked.insert(id, (topology.clone(), team, messages));
+		checked.insert(id, (topology.clone(), team, messages, previous));
 	}
 	if !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
@@ -702,11 +714,19 @@ pub(super) async fn apply(
 	let mut team_tasks = BTreeSet::new();
 	let root_context = access.context.clone();
 	let root_subjects = access.subjects.clone();
-	for (id, (document, team, messages)) in checked {
+	for (id, (document, team, messages, previous)) in checked {
 		access.context.clone_from(&root_context);
 		access.subjects.clone_from(&root_subjects);
 		let entry = state.plan.entries.get_mut(id).ok_or(Error::Forbidden)?;
-		let card = create_card(access, f, run, &entry.task).await?;
+		let card = if let Some(card) = state.cards.get(id) {
+			teams::lock_root(access, *card).await?;
+			crate::apps::workspaces::repositories::conducted::latest_root(access, *card)
+				.await?
+				.ok_or(Error::Forbidden)?
+		} else {
+			create_card(access, f, run, &entry.task).await?
+		};
+		let revision = previous.as_ref().map_or(0, |team| team.revision);
 		let operation = format!("{key}:{id}");
 		teams::conduct(
 			access,
@@ -716,10 +736,15 @@ pub(super) async fn apply(
 			document.clone(),
 			team,
 			"topology_apply",
-			&json!({"document":serde_json::to_string(&document)?}),
+			&json!({"revision":revision,"document":serde_json::to_string(&document)?}),
 			&format!("{operation}:apply"),
 		)
 		.await?;
+		if previous.is_some() {
+			let current = read_team(&mut **access.tx, card.thread_id).await?;
+			teams::require_entry_inputs(access, &current, &messages).await?;
+			continue;
+		}
 		let mut text = format!("Task {id}\n\n{}", card.description);
 		for message in &messages {
 			use std::fmt::Write as _;

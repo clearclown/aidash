@@ -114,6 +114,8 @@ pub struct Transition {
 	pub plan: ActivePlan,
 	/// Tasks that must pass current host admission before persistence.
 	pub admit: BTreeSet<String>,
+	/// Running Tasks whose current team can be changed without changing their work contract.
+	pub reconfigure: BTreeSet<String>,
 	/// Tasks that must have new work fenced and current work asked to stop.
 	pub stop: BTreeSet<String>,
 }
@@ -144,6 +146,7 @@ impl ActivePlan {
 		}
 		let mut plan = self.clone();
 		let mut admit = BTreeSet::new();
+		let mut reconfigure = BTreeSet::new();
 		let mut stop = BTreeSet::new();
 		let mut touched = BTreeSet::new();
 		for operation in change.operations {
@@ -173,12 +176,26 @@ impl ActivePlan {
 					} else {
 						let mut original = entry.task.clone();
 						original.parent.clone_from(&task.parent);
+						if entry.execution == Execution::Running
+							&& serde_json::to_value(&original.topology).ok()
+								!= serde_json::to_value(&task.topology).ok()
+						{
+							if task.topology.is_none() {
+								return Err(invalid(
+									"task_topology_required",
+									&task.id,
+									"Choose a Topology for the running Task.",
+								));
+							}
+							original.topology.clone_from(&task.topology);
+							reconfigure.insert(task.id.clone());
+						}
 						if serde_json::to_value(&original).ok() != serde_json::to_value(&task).ok()
 						{
 							return Err(invalid(
 								"task_already_started",
 								&task.id,
-								"An Edit after launch can only move the Task to another parent.",
+								"Keep the accepted deliverable and input versions of a started Task.",
 							));
 						}
 					}
@@ -319,8 +336,20 @@ impl ActivePlan {
 				}
 			}
 		}
+		if let Some(id) = reconfigure.intersection(&stop).next() {
+			return Err(invalid(
+				"task_reconfigure_and_stop",
+				id,
+				"Move the reconfigured Task outside the stopped subtree.",
+			));
+		}
 		plan.revision += 1;
-		Ok(Transition { plan, admit, stop })
+		Ok(Transition {
+			plan,
+			admit,
+			reconfigure,
+			stop,
+		})
 	}
 
 	fn append(

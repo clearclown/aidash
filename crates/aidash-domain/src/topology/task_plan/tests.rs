@@ -204,3 +204,36 @@ fn moving_a_descendant_out_of_a_stopped_subtree_preserves_its_work() {
 	assert_eq!(next.plan.entries["child"].execution, Execution::Running);
 	assert_eq!(next.plan.entries["parent"].execution, Execution::Stopping);
 }
+
+#[test]
+fn running_work_can_change_its_team_without_changing_its_input_contract() {
+	let task = ready_task("audit");
+	let mut base = ActivePlan::default()
+		.transition(Change {
+			revision: 0,
+			operations: vec![Operation::Append { task: task.clone() }],
+		})
+		.ok()
+		.unwrap()
+		.plan;
+	base.entries.get_mut("audit").unwrap().execution = Execution::Running;
+	let mut revised = task;
+	revised.topology.as_mut().unwrap().why_entry_exit =
+		"Keep the current reviewer while reviewing.".into();
+	let decision = |task| Change {
+		revision: 1,
+		operations: vec![Operation::Edit { task }],
+	};
+	let transition = base.transition(decision(revised.clone())).ok().unwrap();
+	assert_eq!(transition.reconfigure, BTreeSet::from(["audit".into()]));
+	assert!(transition.admit.is_empty());
+	assert_eq!(
+		transition.plan.entries["audit"].execution,
+		Execution::Running
+	);
+	revised.deliverable = "Publish the audit".into();
+	assert_eq!(
+		base.transition(decision(revised)).err().unwrap()[0].code,
+		"task_already_started"
+	);
+}

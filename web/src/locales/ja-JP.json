@@ -55,6 +55,7 @@
   "planDraftTask": "Task を下書きに追加",
   "planTaskFieldsRequired": "未使用の Task ID、成果物、完了条件を入力してください。",
   "planRemoveDependency": "依存関係の削除を下書きに追加",
+  "planRetiredTasks": "計画から外した Task",
   "planDraftDependency": "依存関係を下書きに追加",
   "planOperations": "変更内容（JSON）",
   "planReason": "理由",

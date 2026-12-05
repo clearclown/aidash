@@ -4,46 +4,14 @@ import { useI18n } from "../ui";
 import { sendRequest, type PlannedTask, type TaskPlanSnapshot } from "./api";
 import { TopologyPicture } from "./picture";
 
-type Dependency = PlannedTask["dependencies"][number];
-type Edge = {
-  from: string;
-  to: string;
-  requirements: { receiver: string; dependency: Dependency }[];
-};
+import { dependencyEdges, type Dependency, type Edge } from "./task-plan-edges";
+
 type Route = {
   edge: Edge;
   line: string;
   x: number;
   y: number;
 };
-
-function dependencyEdges(
-  entries: TaskPlanSnapshot["plan"]["entries"],
-  open: ReadonlySet<string>,
-) {
-  const tasks = Object.values(entries).filter((entry) => !entry.retired);
-  const representative = (id: string) => {
-    let visible = id;
-    let parent = entries[id]?.task.parent;
-    while (parent && entries[parent]) {
-      if (!open.has(parent)) visible = parent;
-      parent = entries[parent].task.parent;
-    }
-    return visible;
-  };
-  const groups = new Map<string, Edge>();
-  for (const { task } of tasks)
-    for (const dependency of task.dependencies) {
-      const from = representative(dependency.producer);
-      const to = representative(task.id);
-      if (from === to) continue;
-      const key = JSON.stringify([from, to]);
-      const edge = groups.get(key) ?? { from, to, requirements: [] };
-      edge.requirements.push({ receiver: task.id, dependency });
-      groups.set(key, edge);
-    }
-  return [...groups.values()];
-}
 
 function routeDependencies(
   root: HTMLElement,
@@ -108,6 +76,7 @@ export function TaskPlanGraph({
   const { entries, revision } = snapshot.plan;
   const edges = useMemo(() => dependencyEdges(entries, open), [entries, open]);
   const visible = Object.values(entries).filter((entry) => !entry.retired);
+  const retired = Object.values(entries).filter((entry) => entry.retired);
   const register =
     (task: string): RefCallback<HTMLElement> =>
     (element) => {
@@ -428,6 +397,22 @@ export function TaskPlanGraph({
             </div>
           ))}
         </section>
+      )}
+      {retired.length > 0 && (
+        <details className="rounded border p-3 text-sm">
+          <summary>{t("planRetiredTasks")}</summary>
+          <ul className="mt-2 space-y-2">
+            {retired.map(({ task, execution, retired: reason }) => (
+              <li key={task.id}>
+                <strong>{task.deliverable}</strong>
+                <p>
+                  {task.id} · {t("planState_" + execution)}
+                </p>
+                <p>{reason}</p>
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
       {snapshot.observations.map((wait) => (
         <div key={wait.id} className="rounded border p-2 text-sm">

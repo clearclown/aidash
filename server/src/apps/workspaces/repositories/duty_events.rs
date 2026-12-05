@@ -812,6 +812,18 @@ pub(crate) async fn drop_bookings(
 	)
 	.execute(&mut *tx)
 	.await?;
+	native::query(
+		&Query::update()
+			.table(Alias::new("duty_plan_waits"))
+			.value(Alias::new("released_at"), Utc::now())
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+			.and_where(Expr::col("event_id").is_null())
+			.and_where(Expr::col("released_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
 	Ok(())
 }
 
@@ -897,10 +909,10 @@ pub(crate) async fn finish_plan_observations(pool: &Pool) -> Result<()> {
 
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 	let mut tx = pool.begin(&scope).await?;
-	let ended = Query::select()
+	let active = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("tasks"))
-		.and_where(Expr::col("status").is_in(["COMPLETED", "FAILED", "CANCELLED", "ABANDONED"]))
+		.and_where(Expr::col("status").is_not_in(["COMPLETED", "FAILED", "CANCELLED", "ABANDONED"]))
 		.to_owned();
 	native::query(
 		&Query::update()
@@ -908,7 +920,7 @@ pub(crate) async fn finish_plan_observations(pool: &Pool) -> Result<()> {
 			.value(Alias::new("released_at"), Utc::now())
 			.and_where(Expr::col("released_at").is_null())
 			.and_where(Expr::col("event_id").is_null())
-			.and_where(Expr::col("root_task_id").in_subquery(ended))
+			.and_where(Expr::col("root_task_id").not_in_subquery(active))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut *tx)
@@ -944,9 +956,7 @@ pub(crate) async fn finish_plan_observations(pool: &Pool) -> Result<()> {
 		let duty_id: Uuid = row.try_get("duty_id")?;
 		let scope = TenancyScope::tenant(&tenant)?;
 		pool.atomic(&scope, async |tx| {
-			let Some(mut duty) = super::duties::load(tx, &tenant, duty_id, true).await? else {
-				return Ok(());
-			};
+			let duty = super::duties::load(tx, &tenant, duty_id, true).await?;
 			let waits = DutyPlanWait::objects()
 				.filter(DutyPlanWait::field_duty_id().eq(duty_id))
 				.all_with_executor(tx)
@@ -958,7 +968,8 @@ pub(crate) async fn finish_plan_observations(pool: &Pool) -> Result<()> {
 			{
 				return Ok(());
 			}
-			if duty.halt.is_none()
+			if let Some(mut duty) = duty
+				&& duty.halt.is_none()
 				&& waits
 					.iter()
 					.any(|wait| wait.observation_only && wait.requester == duty.requester)
