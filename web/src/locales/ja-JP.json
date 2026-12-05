@@ -1,4 +1,7 @@
 {
+  "completionAttachmentFileLimit": "完了メッセージの添付ファイル数上限",
+  "completionAttachmentByteLimit": "完了メッセージの添付合計バイト数上限",
+  "taskGoalCommands": "必須のシェルコマンドは引数まで含めてバッククォートで囲み、コマンドごとに実行してください。",
   "systemChanges": "システム変更",
   "systemChangesRunFilter": "Run ID で絞り込み",
   "systemChangesRunFilterPlaceholder": "Run ID",

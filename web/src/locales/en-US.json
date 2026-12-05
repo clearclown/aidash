@@ -1,4 +1,7 @@
 {
+  "completionAttachmentFileLimit": "Completion attachment file limit",
+  "completionAttachmentByteLimit": "Completion attachment byte limit",
+  "taskGoalCommands": "Put each full required shell command in backticks and run it in its own shell call.",
   "systemChanges": "System changes",
   "systemChangesRunFilter": "Filter by Run ID",
   "systemChangesRunFilterPlaceholder": "Run ID",

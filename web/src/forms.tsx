@@ -222,14 +222,16 @@ export function RequestForm({
       </form.Field>
       <form.Field name="goal">
         {(field) => (
-          <Field label={t("taskGoal")}>
-            <Textarea
-              value={field.state.value}
-              onChange={(event) => field.handleChange(event.target.value)}
-              maxLength={4000}
-              rows={3}
-            />
-          </Field>
+          <>
+            <Hint>{t("taskGoalCommands")}</Hint>
+            <Field label={t("taskGoal")}>
+              <Textarea
+                value={field.state.value}
+                onChange={(event) => field.handleChange(event.target.value)}
+                rows={3}
+              />
+            </Field>
+          </>
         )}
       </form.Field>
       <form.Field name="target">
@@ -448,8 +450,9 @@ export function TaskForm({
             : "Unable to load tasks."}
         </p>
       )}
+      <Hint>{t("taskGoalCommands")}</Hint>
       <Field label={t("taskGoal")}>
-        <Textarea name="goal" maxLength={4000} rows={3} />
+        <Textarea name="goal" rows={3} />
       </Field>
       <Field label={t("requirements")}>
         <Textarea
