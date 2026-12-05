@@ -260,6 +260,13 @@ impl OperationReconciliationScope for Scope {
 			.push((run, exchange, records));
 		Ok(())
 	}
+	async fn read_external_material(
+		&mut self,
+		_material: &crate::external_agent::ResolvedMaterial,
+		_offset: u64,
+	) -> Result<Vec<u8>> {
+		Ok(b"wrong version".to_vec())
+	}
 	async fn open_external_agent_handover(
 		&mut self,
 		operation: Uuid,
@@ -1073,4 +1080,36 @@ async fn external_agent_sign_in_uses_the_same_profile_without_repeating_a_queued
 	assert_eq!(saved.result["status"], "authenticated");
 	assert_eq!(saved.result["retry_after_sign_in"], false);
 	assert_eq!(trace.bodies.len(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn external_agent_cancels_staging_when_source_bytes_no_longer_match(repository: Repository) {
+	use aidash_domain::external_agent::{JOBS_PATH, TOOL};
+	let id = Uuid::from_u128(1);
+	let file = Uuid::from_u128(23);
+	let digest = "a".repeat(64);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.input = json!({"materials": [{
+			"source":{"kind":"file","file_id":file,"expected_digest":digest},
+			"file":{"id":file,"path":"materials/brief.txt","digest":digest,"size":13}
+		}]});
+		trace.observed = json!({"operation_id":id,"status":"awaiting_files"});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert!(
+		trace
+			.calls
+			.contains(&format!("request:POST:{JOBS_PATH}/{id}/cancel"))
+	);
+	assert!(
+		!trace
+			.calls
+			.contains(&format!("request:POST:{JOBS_PATH}/{id}/start"))
+	);
+	assert_eq!(trace.saved.last().unwrap().result["error"], "FILE_CHANGED");
 }

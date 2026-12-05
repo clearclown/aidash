@@ -1,14 +1,18 @@
 """Durable launches of the fixed ACP executable in private Runner Pods."""
+import base64
 import hashlib
 from ipaddress import ip_address, ip_network
 import json
+import os
 import re
 from secrets import token_urlsafe
+import shutil
 import subprocess
 import threading
 import time
 
-from runner_journal import Rejected, identity, save
+import external_agent_files as files
+from runner_journal import Rejected, identity, save, sync_directory
 
 HARNESS = {'claude_code', 'codex', 'antigravity'}
 TERMINAL = {'completed', 'failed', 'cancelled', 'uncertain'}
@@ -24,7 +28,7 @@ def canonical(value):
 
 
 def validate_request(request):
-    if not isinstance(request, dict) or request.keys() != {'operation_id', 'profile_id', 'job'}:
+    if not isinstance(request, dict) or request.keys() not in ({'operation_id', 'profile_id', 'job'}, {'operation_id', 'profile_id', 'job', 'files'}):
         raise Rejected(400, 'invalid External Agent job')
     if not isinstance(request['operation_id'], str):
         raise Rejected(400, 'invalid External Agent operation id')
@@ -54,6 +58,10 @@ def validate_request(request):
         raise Rejected(400, 'invalid ACP operation parameters')
     if len(json.dumps(job, separators=(',', ':'), ensure_ascii=False).encode()) > MAX_REQUEST:
         raise Rejected(413, 'ACP job size limit')
+    selected = request.get('files', [])
+    if selected and call['operation'] != 'prompt':
+        raise Rejected(400, 'materials require an External Agent prompt')
+    files.manifest(selected)
     # The trusted server supplies a person identifier. The caller has no say in
     # the claim name or which provider profile a job can mount.
     profile_key = hashlib.sha256(canonical([profile, harness])).hexdigest()
@@ -97,7 +105,8 @@ class ExternalAgentJobs:
             record = self.read(path.stem)
             if record['status'] not in TERMINAL:
                 self.pending.add(path.stem)
-                self.start(path.stem)
+                if record['status'] != 'awaiting_files':
+                    self.start(path.stem)
             elif record.get('finished_at'):
                 self.last_completed = max(self.last_completed, record['finished_at'])
 
@@ -112,7 +121,7 @@ class ExternalAgentJobs:
 
     @staticmethod
     def public(record):
-        return {key: record[key] for key in ('operation_id', 'status', 'reply', 'error') if key in record}
+        return {key: record[key] for key in ('operation_id', 'status', 'reply', 'error', 'artifacts', 'artifacts_error') if key in record}
 
     def accept(self, request):
         operation, profile = validate_request(request)
@@ -125,23 +134,85 @@ class ExternalAgentJobs:
                 record = self.read(operation)
                 if record['digest'] is not None and record['digest'] != digest:
                     raise Rejected(409, 'External Agent job already names a different request')
-                if record['status'] not in TERMINAL:
+                if record['status'] not in TERMINAL and record['status'] != 'awaiting_files':
                     self.start(operation)
                 return self.public(record)
             if not self.runner.proven:
                 raise Rejected(503, 'Runner isolation is not proven')
-            record = {'operation_id': operation, 'profile': profile, 'digest': digest, 'status': 'accepted',
+            selected = request.get('files', [])
+            if selected:
+                self.runner.require_disk(sum(entry['size'] for entry in selected))
+            record = {'operation_id': operation, 'profile': profile, 'digest': digest,
+                      'status': 'awaiting_files' if selected else 'accepted',
                       'job': request['job'], 'image': self.image, 'cancel': False}
+            if selected:
+                record['files'] = selected
             if authenticate:
                 record.update(screen_token=token_urlsafe(32), screen_port=self.screen_port)
             self.write(record)
             self.pending.add(operation)
-            self.start(operation)
+            if not selected:
+                self.start(operation)
             return self.public(record)
 
     def status(self, operation):
         with self.lock:
             return self.public(self.read(identity(operation)))
+
+    def file_dir(self, operation, direction):
+        return self.root / (operation + '.' + direction)
+
+    def input_chunk(self, operation, file_id, offset, data):
+        operation = identity(operation)
+        with self.lock:
+            record = self.read(operation)
+            if record['status'] != 'awaiting_files':
+                raise Rejected(409, 'External Agent input staging is closed')
+            entry = next((item for item in record['files'] if item['id'] == identity(file_id)), None)
+            if entry is None:
+                raise Rejected(404, 'External Agent input unavailable')
+            path = self.file_dir(operation, 'inputs') / file_id
+            existed = path.exists()
+            if data and (not existed or offset >= path.stat().st_size):
+                self.runner.require_disk(len(data))
+            received = files.write_chunk(path, offset, data, entry['size'])
+            if not existed:
+                sync_directory(path.parent)
+                sync_directory(self.root)
+            return {'received': received}
+
+    def commit_inputs(self, operation):
+        operation = identity(operation)
+        with self.lock:
+            record = self.read(operation)
+            if record['status'] != 'awaiting_files':
+                return self.public(record)
+            if not self.runner.proven:
+                raise Rejected(503, 'Runner isolation is not proven')
+            for entry in record['files']:
+                path = self.file_dir(operation, 'inputs') / entry['id']
+                if not path.is_file():
+                    raise Rejected(409, 'External Agent input is incomplete')
+                files.verify(path, entry)
+            record['status'] = 'accepted'
+            self.write(record)
+            self.start(operation)
+            return self.public(record)
+
+    def output_chunk(self, operation, file_id, offset):
+        operation, file_id = identity(operation), identity(file_id)
+        with self.lock:
+            record = self.read(operation)
+            entry = next((item for item in record.get('artifacts', []) if item['id'] == file_id), None)
+            if record['status'] != 'completed' or entry is None:
+                raise Rejected(404, 'External Agent artifact unavailable')
+            if not 0 <= offset <= entry['size']:
+                raise Rejected(400, 'invalid External Agent artifact offset')
+            with (self.file_dir(operation, 'artifacts') / file_id).open('rb') as stream:
+                stream.seek(offset)
+                data = stream.read(files.CHUNK_BYTES)
+            return {'data': base64.b64encode(data).decode(), 'offset': offset,
+                    'size': entry['size'], 'digest': entry['digest']}
 
     def screen(self, operation):
         operation = identity(operation)
@@ -179,6 +250,12 @@ class ExternalAgentJobs:
                 self.write(record)
                 return self.public(record)
             record = self.read(operation)
+            if record['status'] == 'awaiting_files':
+                record.update(status='cancelled', cancel=True, finished_at=time.time())
+                record.pop('job', None)
+                self.write(record)
+                self.pending.discard(operation)
+                self.last_completed = max(self.last_completed, record['finished_at'])
             if record['status'] not in TERMINAL:
                 already_cancelled = record['cancel']
                 record['cancel'] = True
@@ -199,8 +276,13 @@ class ExternalAgentJobs:
             record = self.read(identity(operation))
             if record['status'] not in TERMINAL:
                 raise Rejected(409, 'External Agent job is still active')
-            record.pop('reply', None)
+            for field in ('reply', 'files', 'artifacts'):
+                record.pop(field, None)
             self.write(record)
+            for direction in ('inputs', 'artifacts'):
+                directory = self.file_dir(record['operation_id'], direction)
+                if directory.exists():
+                    shutil.rmtree(directory)
             return {'acknowledged': True}
 
     def activity(self):
@@ -275,6 +357,44 @@ class ExternalAgentJobs:
             self.active.add(operation)
             threading.Thread(target=self.run, args=(operation,), daemon=True).start()
 
+    @staticmethod
+    def file_helper(name, action, entry=None):
+        command = ['exec', '-i', name, '-c', 'acp', '--', '/usr/bin/python3',
+                   '/opt/aidash/external_agent_files.py', action]
+        if entry is not None:
+            command.extend((entry['path'], str(entry['size']), entry['digest']))
+        return command
+
+    def stage(self, name, record):
+        for entry in record.get('files', []):
+            source = self.file_dir(record['operation_id'], 'inputs') / entry['id']
+            with source.open('rb') as stream:
+                self.runner.kube_file(self.file_helper(name, 'stage', entry), source=stream, timeout=90)
+
+    def collect(self, name, record):
+        result = self.runner.kube(self.file_helper(name, 'manifest'))
+        if len(result.stdout) > 2 * MAX_REQUEST:
+            raise Rejected(413, 'External Agent artifact manifest size limit')
+        observed = json.loads(result.stdout)
+        files.manifest(observed)
+        inputs = {entry['path']: entry['digest'] for entry in record.get('files', [])}
+        artifacts = [entry for entry in observed if inputs.get(entry['path']) != entry['digest']]
+        if not artifacts:
+            return []
+        self.runner.require_disk(sum(entry['size'] for entry in artifacts))
+        directory = self.file_dir(record['operation_id'], 'artifacts')
+        directory.mkdir(mode=0o700, exist_ok=True)
+        for entry in artifacts:
+            target = directory / entry['id']
+            with target.open('wb') as stream:
+                self.runner.kube_file(self.file_helper(name, 'fetch', entry), destination=stream, timeout=90)
+                stream.flush()
+                os.fsync(stream.fileno())
+            files.verify(target, entry)
+        sync_directory(directory)
+        sync_directory(self.root)
+        return artifacts
+
     def dispatch(self, record):
         operation = record['operation_id']
         name = self.pod_name(operation)
@@ -284,6 +404,7 @@ class ExternalAgentJobs:
         pod = self.runner.kube_json(['get', 'pod', name, '-o', 'json'])
         if pod['metadata'].get('annotations', {}).get('aidash/digest') != record['digest']:
             raise RuntimeError('External Agent Pod identity mismatch')
+        self.stage(name, record)
         with self.lock:
             record = self.read(operation)
             if record['cancel']:
@@ -304,7 +425,15 @@ class ExternalAgentJobs:
         reply = json.loads(result.stdout)
         if not isinstance(reply, dict) or not isinstance(reply.get('status'), str):
             raise ValueError('invalid ACP worker reply')
-        return {'status': 'completed', 'reply': reply}
+        outcome = {'status': 'completed', 'reply': reply}
+        if reply['status'] == 'stopped' and reply.get('reason') != 'cancelled':
+            try:
+                artifacts = self.collect(name, record)
+                if artifacts:
+                    outcome['artifacts'] = artifacts
+            except (KeyError, ValueError, OSError, RuntimeError, Rejected, subprocess.SubprocessError):
+                outcome['artifacts_error'] = 'External Agent artifact collection failed'
+        return outcome
 
     def retire(self, record):
         name = self.pod_name(record['operation_id'])

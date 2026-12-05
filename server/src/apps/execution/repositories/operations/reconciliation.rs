@@ -284,6 +284,48 @@ impl OperationReconciliationScope for Scope<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn read_external_material(
+		&mut self,
+		material: &aidash_application::external_agent::ResolvedMaterial,
+		offset: u64,
+	) -> Result<Vec<u8>> {
+		let run = self.run.as_ref().expect("reconciliation scope loaded");
+		aidash_application::external_agent::read_material_part(
+			&mut crate::bootstrap::file_scope(Some(self.store), &mut self.access, Some(run)),
+			&run.metadata(),
+			material,
+			offset,
+		)
+		.await
+	}
+	async fn retain_external_artifacts(
+		&mut self,
+		job: Uuid,
+		files: &[aidash_application::external_agent::TransferFile],
+	) -> Result<Value> {
+		let run = self.run.as_ref().expect("reconciliation scope loaded");
+		let area = self.area.as_ref().expect("reconciliation scope loaded");
+		sessions::authorize(&mut self.access, area, "file.write").await?;
+		let pod = crate::apps::execution::repositories::operations::pods::tool_context(
+			self.store,
+			&mut self.access,
+			&run.metadata(),
+		)
+		.await?
+		.ok_or_else(|| {
+			aidash_application::Error::Conflict("Scratch Space is unavailable".into())
+		})?;
+		let runner = crate::bootstrap::operation_runner(self.store)?;
+		super::external_agent_artifacts::retain(
+			&runner,
+			&pod,
+			run.id,
+			job,
+			self.store.capabilities.0.working_bytes,
+			files,
+		)
+		.await
+	}
 	async fn record_external_agent_history(
 		&mut self,
 		run: Uuid,

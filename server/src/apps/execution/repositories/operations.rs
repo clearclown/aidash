@@ -170,6 +170,7 @@ pub(crate) async fn persist(access: &mut Access, operation: &Operation) -> Resul
 	};
 	Ok(())
 }
+mod external_agent_artifacts;
 pub(crate) mod reconciliation;
 
 pub(crate) mod pod_sessions;

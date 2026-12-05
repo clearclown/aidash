@@ -39,5 +39,6 @@ pub(crate) async fn authorize_direction(
 }
 
 mod jobs;
-pub use jobs::{admit, cancel, login_job, view};
+pub use jobs::files::{read_part as read_material_part, resolve as resolve_material};
+pub use jobs::{ResolvedMaterial, TransferFile, admit, cancel, login_job, view};
 pub(crate) use jobs::{reconcile, runner_acknowledgement};

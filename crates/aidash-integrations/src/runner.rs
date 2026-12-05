@@ -83,6 +83,14 @@ impl RunnerTransport for RunnerHttp {
 		{
 			return Ok(json!({"status":"absent"}));
 		}
+		if status == reqwest::StatusCode::CONFLICT
+			&& method == "POST"
+			&& path.starts_with("/v3/external-agent-jobs/")
+			&& path.contains("/inputs/")
+			&& value["error"] == "FILE_CHANGED"
+		{
+			return Err(Error::Conflict("FILE_CHANGED".into()));
+		}
 		if !status.is_success() {
 			return Err(Error::External(format!(
 				"runner {}: {}",

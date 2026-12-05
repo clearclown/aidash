@@ -16,7 +16,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+pub(super) mod files;
 mod login;
+pub use files::{ResolvedMaterial, TransferFile};
 pub use login::job as login_job;
 
 pub async fn admit<O: Send>(
@@ -29,21 +31,9 @@ pub async fn admit<O: Send>(
 ) -> Result<Value> {
 	let delegation: Delegation = serde_json::from_value(input.clone())
 		.map_err(|_| Error::Invalid("invalid External Agent delegation arguments".into()))?;
-	if !delegation.materials.is_empty() {
-		return Err(Error::Invalid(
-			"External Agent material transfer is unavailable".into(),
-		));
-	}
 	if delegation.prompt.trim().is_empty() {
 		return Err(Error::Invalid(
 			"External Agent delegation requires a prompt".into(),
-		));
-	}
-	let job = json!({"harness": delegation.harness, "timeout_seconds": seconds.clamp(1, 3600),
-		"request": {"operation": "prompt", "text": delegation.prompt, "model": delegation.model}});
-	if serde_json::to_vec(&job)?.len() > 1024 * 1024 {
-		return Err(Error::Invalid(
-			"External Agent job exceeds the Runner limit".into(),
 		));
 	}
 	let fingerprint = digest(&json!([TOOL, run.id, profile, input]));
@@ -58,6 +48,45 @@ pub async fn admit<O: Send>(
 			"External Agent delegation requires an active Run".into(),
 		));
 	}
+	let mut materials = Vec::new();
+	for source in delegation.materials {
+		materials.push(scope.resolve_external_material(source).await?);
+	}
+	let mut paths = std::collections::BTreeSet::new();
+	let limits = scope.limits();
+	if materials.len() > 1024
+		|| materials
+			.iter()
+			.any(|material| !paths.insert(&material.file.path))
+		|| materials
+			.iter()
+			.try_fold(0u64, |total, material| {
+				total.checked_add(material.file.size)
+			})
+			.is_none_or(|size| size > limits.working_bytes.min(1 << 30))
+	{
+		return Err(Error::Invalid(
+			"External Agent material selection exceeds the workspace limits or repeats a file"
+				.into(),
+		));
+	}
+	let mut prompt = delegation.prompt;
+	if !materials.is_empty() {
+		prompt.push_str(
+			"\n\nThe selected materials are available at these paths relative to your working directory:",
+		);
+		for material in &materials {
+			prompt.push_str("\n- ");
+			prompt.push_str(&material.file.path);
+		}
+	}
+	let job = json!({"harness": delegation.harness, "timeout_seconds": seconds.clamp(1, 3600),
+		"request": {"operation": "prompt", "text": prompt, "model": delegation.model}});
+	if serde_json::to_vec(&job)?.len() > 1024 * 1024 {
+		return Err(Error::Invalid(
+			"External Agent job exceeds the Runner limit".into(),
+		));
+	}
 	scope.admit_sandboxed_tool().await?;
 	let id = scope.operation_id();
 	let epoch = scope.area().epoch;
@@ -68,7 +97,7 @@ pub async fn admit<O: Send>(
 			digest: fingerprint,
 			kind: TOOL.into(),
 			epoch,
-			input: json!({"profile_id":profile, "job":job, "delegation":input}),
+			input: json!({"profile_id":profile, "job":job, "delegation":input, "materials":materials}),
 		})
 		.await?;
 	scope.result(&operation, 0).await
@@ -96,11 +125,15 @@ struct Observation {
 	state: State,
 	#[serde(default)]
 	reply: Option<Reply>,
+	#[serde(default)]
+	artifacts: Vec<TransferFile>,
+	artifacts_error: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum State {
+	AwaitingFiles,
 	Accepted,
 	Starting,
 	Dispatching,
@@ -225,18 +258,65 @@ pub(crate) async fn reconcile(
 			.request("POST", &format!("{path}/cancel"), None)
 			.await?
 	} else if operation.result["dispatch_pending"] == true {
-		let body = json!({"operation_id":id,"profile_id":operation.input["profile_id"],"job":operation.input["job"]});
+		let materials: Vec<ResolvedMaterial> = if operation.input["materials"].is_null() {
+			vec![]
+		} else {
+			serde_json::from_value(operation.input["materials"].clone())?
+		};
+		let mut body = json!({"operation_id":id,"profile_id":operation.input["profile_id"],"job":operation.input["job"]});
+		if !materials.is_empty() {
+			body["files"] = json!(materials.iter().map(|item| &item.file).collect::<Vec<_>>());
+		}
 		scope.request("POST", JOBS_PATH, Some(body)).await?
 	} else {
 		scope.request("GET", &path, None).await?
 	};
 	let observation = verify_observation(id, observed)?;
 	match observation.state {
+		State::AwaitingFiles => {
+			let materials = serde_json::from_value::<Vec<ResolvedMaterial>>(
+				operation.input["materials"].clone(),
+			)?;
+			match files::upload(scope, &path, &materials).await {
+				Ok(()) => {
+					scope
+						.request("POST", &format!("{path}/start"), None)
+						.await?;
+					operation.state = "running".into();
+					operation.result = json!({});
+				}
+				Err(Error::Conflict(message)) if message == "FILE_CHANGED" => {
+					scope
+						.request("POST", &format!("{path}/cancel"), None)
+						.await?;
+					settled(&mut operation, "failed", true);
+					operation.result["error"] = json!("FILE_CHANGED");
+				}
+				Err(error) => return Err(error),
+			}
+		}
 		State::Completed => {
 			let reply = observation
 				.reply
 				.ok_or_else(|| Error::External("missing ACP reply".into()))?;
 			let mut result = reply.result(&operation);
+			if !observation.artifacts.is_empty() && !cancelling {
+				match scope
+					.retain_external_artifacts(id, &observation.artifacts)
+					.await
+				{
+					Ok(artifacts) => result["artifacts"] = artifacts,
+					Err(Error::Invalid(message)) => result["artifacts_error"] = json!(message),
+					Err(Error::Conflict(message)) if message == "OBJECT_INTEGRITY" => {
+						result["artifacts_error"] =
+							json!("External Agent artifact integrity check failed");
+					}
+					Err(error) => return Err(error),
+				}
+			}
+			if let Some(error) = observation.artifacts_error {
+				result["artifacts_error"] = json!(error);
+			}
 			if !reply.records.is_empty() {
 				scope
 					.record_external_agent_history(run.id, id, reply.records)

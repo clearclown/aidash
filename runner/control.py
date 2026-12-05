@@ -431,6 +431,11 @@ class Runner(AllocationJournal):
             raise RuntimeError(result.stderr.decode(errors="replace")[-2000:])
         return result
 
+    def kube_file(self, arguments, source=None, destination=None, timeout=45):
+        """Attach a bounded file stream to the fixed ACP helper."""
+        return subprocess.run(self.command + arguments, stdin=source or subprocess.DEVNULL, stdout=destination or subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, env=self.environment, timeout=timeout, check=True)
+
     def kube_json(self, arguments, data=None):
         return json.loads(self.kube(arguments, data).stdout)
 
@@ -1943,15 +1948,29 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == 'POST' and path == '/v3/external-agent-jobs':
             from external_agent_jobs import MAX_REQUEST
             size = int(self.headers.get('Content-Length', '0'))
-            if not 0 < size <= MAX_REQUEST + 1024:
+            if not 0 < size <= 2 * MAX_REQUEST + 1024:
                 raise Rejected(413, 'External Agent job request limit')
             return jobs.accept(json.loads(self.rfile.read(size)))
-        match = re.fullmatch(r'/v3/external-agent-jobs/([0-9a-f-]{36})(/cancel|/ack|/screen)?', path)
+        transfer = re.fullmatch(r'/v3/external-agent-jobs/([0-9a-f-]{36})/(inputs|artifacts)/([0-9a-f-]{36})', path)
+        if transfer:
+            offset = int(parse_qs(urlsplit(self.path).query).get('offset', ['0'])[0])
+            operation, transfer_kind, file_id = transfer.groups()
+            if self.command == 'POST' and transfer_kind == 'inputs':
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= 6 * 1048576:
+                    raise Rejected(413, 'External Agent chunk request limit')
+                data = base64.b64decode(json.loads(self.rfile.read(size))['data'], validate=True)
+                return jobs.input_chunk(operation, file_id, offset, data)
+            if self.command == 'GET' and transfer_kind == 'artifacts':
+                return jobs.output_chunk(operation, file_id, offset)
+        match = re.fullmatch(r'/v3/external-agent-jobs/([0-9a-f-]{36})(/cancel|/ack|/screen|/start)?', path)
         if match:
             if self.command == 'GET' and match[2] is None:
                 return jobs.status(match[1])
             if self.command == 'GET' and match[2] == '/screen':
                 return jobs.screen(match[1])
+            if self.command == 'POST' and match[2] == '/start':
+                return jobs.commit_inputs(match[1])
             if self.command == 'POST' and match[2] == '/cancel':
                 return jobs.cancel(match[1])
             if self.command == 'POST' and match[2] == '/ack':

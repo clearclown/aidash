@@ -68,6 +68,13 @@ links there and leaves the browser available to receive the vendor's loopback
 redirect. The worker passes this setting only to sign-in processes.
 Authentication payloads stay out of the Task history.
 
+The job receives only the selected file versions. Aidash stages their bytes in
+a private workspace and checks the digests before opening the ACP turn. After
+the turn, the Runner collects new or changed regular files. Aidash verifies the
+collected bytes and saves them under `external-agent/<operation-id>/` in the
+Run's Scratch Space before acknowledging the Runner. The result includes each
+saved path, SHA-256 digest, and size.
+
 With Preview enabled, a request that needs authentication opens a separate
 sign-in Pod with the same account profile and an empty work directory. The
 existing Browser Handover routes a screen to the Run's requester, using a

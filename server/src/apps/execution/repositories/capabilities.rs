@@ -191,6 +191,17 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			.map(|files| files.into_iter().map(Into::into).collect())
 			.map_err(Into::into)
 	}
+	async fn resolve_external_material(
+		&mut self,
+		source: aidash_domain::external_agent::Material,
+	) -> Result<aidash_application::external_agent::ResolvedMaterial> {
+		aidash_application::external_agent::resolve_material(
+			&mut crate::bootstrap::file_scope(Some(self.store), self.access, Some(self.run)),
+			&self.run.metadata(),
+			source,
+		)
+		.await
+	}
 	async fn verified_health(&mut self, python: bool) -> Result<()> {
 		operations::verified_health(self.store, python)
 			.await

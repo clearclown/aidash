@@ -5,12 +5,15 @@ from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 from uuid import uuid4
+import base64
+import hashlib
 import json
 import time
 
 import pytest
 
 from control import Handler
+import external_agent_files
 from external_agent_jobs import ExternalAgentJobs
 from runner_journal import save
 
@@ -33,6 +36,9 @@ class Kubernetes:
         self.stopped = Event()
         self.pause = False
         self.screen_ready = False
+        self.generated = {}
+        self.work = root / "pod-work"
+        self.work.mkdir()
 
     def kube(self, args, data=None, timeout=45, check=True):
         reply = b''
@@ -58,6 +64,13 @@ class Kubernetes:
                 assert args[1] in self.pods and args[-3:] == ['/usr/bin/test', '-f', '/tmp/acp-handover-ready']
                 return SimpleNamespace(returncode=0 if self.screen_ready else 1, stdout=b'', stderr=b'')
             assert args[2] in self.pods
+            if args[-2:] == ['/opt/aidash/external_agent_files.py', 'manifest']:
+                reply = json.dumps(external_agent_files.workspace_manifest(self.work)).encode()
+                return SimpleNamespace(returncode=0, stdout=reply, stderr=b'')
+            for path, contents in self.generated.items():
+                target = self.work / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(contents)
             self.executions.append((args, json.loads(data)))
             self.running.set()
             if self.pause:
@@ -67,6 +80,20 @@ class Kubernetes:
         else:
             assert args[0] == 'wait'
         return SimpleNamespace(returncode=0, stdout=reply, stderr=b'')
+
+    def require_disk(self, incoming):
+        assert incoming >= 0
+
+    def kube_file(self, args, source=None, destination=None, timeout=45):
+        assert args[2] in self.pods
+        action, path, size, digest = args[-4:]
+        if action == 'stage':
+            with external_agent_files.workspace_file(self.work, path, create=True) as target:
+                assert external_agent_files.copy_exact(source, target, int(size)) == digest
+        else:
+            assert action == 'fetch'
+            with external_agent_files.workspace_file(self.work, path) as stream:
+                assert external_agent_files.copy_exact(stream, destination, int(size)) == digest
 
     def kube_json(self, args):
         return json.loads(self.kube(args).stdout)
@@ -231,3 +258,36 @@ def test_authentication_screen_requires_a_live_sign_in_job_and_token(runner_endp
     terminal(lambda: request('GET', path)[1])
     assert request('GET', path + '/screen')[0] == 404
     assert 'screen_token' not in kube.external_agent_jobs.read(item['operation_id'])
+
+
+
+def test_files_are_verified_before_dispatch_and_artifacts_remain_until_ack(runner_endpoint):
+    kube, request = runner_endpoint
+    item = job()
+    path = '/' + item['operation_id']
+    source = b'versioned input'
+    result = b'an editable deck'
+    file_id = str(uuid4())
+    item['files'] = [{'id': file_id, 'path': 'materials/brief.txt', 'size': len(source),
+                      'digest': hashlib.sha256(source).hexdigest()}]
+    kube.generated = {'answer/deck.pptx': result}
+    (kube.work / 'excluded-link').symlink_to(kube.work / 'materials/brief.txt')
+    assert request('POST', '', item)[1]['status'] == 'awaiting_files'
+    assert request('POST', path + '/start')[0] == 409
+    assert not kube.executions
+    chunk = {'data': base64.b64encode(source).decode()}
+    assert request('POST', f'{path}/inputs/{file_id}', chunk) == (200, {'received': len(source)})
+    assert request('POST', f'{path}/inputs/{file_id}', chunk)[0] == 200
+    assert request('POST', f'{path}/inputs/{file_id}', {'data': base64.b64encode(b'wrong').decode()})[0] == 409
+    assert request('POST', path + '/start')[0] == 200
+    finished = terminal(lambda: request('GET', path)[1])
+    assert finished['status'] == 'completed'
+    assert (kube.work / 'materials/brief.txt').read_bytes() == source
+    assert len(kube.executions) == 1
+    [artifact] = finished['artifacts']
+    assert artifact['path'] == 'answer/deck.pptx'
+    assert artifact['digest'] == hashlib.sha256(result).hexdigest()
+    url = f"{path}/artifacts/{artifact['id']}?offset=3"
+    assert base64.b64decode(request('GET', url)[1]['data']) == result[3:]
+    assert request('POST', path + '/ack')[0] == 200
+    assert request('GET', url)[0] == 404
