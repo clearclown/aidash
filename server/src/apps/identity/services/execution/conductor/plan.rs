@@ -197,7 +197,7 @@ async fn terminal(tx: &mut dyn TransactionExecutor, members: &teams::Runtime) ->
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(tx)
+	.scalar_optional(&mut *tx)
 	.await?;
 	Ok(open.is_none() && !node_stops::pending(tx, members.node_tasks.keys().copied()).await?)
 }
@@ -1232,7 +1232,7 @@ impl DutySetup {
 			return Ok(());
 		}
 		let input = Observation {
-			duty: duty.id,
+			duty,
 			trigger,
 			condition: setup.condition.clone(),
 			observation_only: true,

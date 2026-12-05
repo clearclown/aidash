@@ -178,7 +178,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				)
 				.await?;
 				if let Some(setup) = setup {
-					setup.register(scope.access, &duty, trigger.id).await?;
+					setup.register(scope.access, duty.id, trigger.id).await?;
 				}
 				let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
 				Ok(serde_json::to_value(view(f, trigger, true, &node))?)

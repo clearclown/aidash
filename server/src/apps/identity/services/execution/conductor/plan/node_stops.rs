@@ -4,7 +4,7 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{Task, TaskStatus};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Asterisk, Expr, ExprTrait, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 use uuid::Uuid;
@@ -162,7 +162,7 @@ async fn settle(
 	crate::transactions::gate::read_in(&mut tx).await?;
 	let task: Option<Task> = crate::database::query_as(
 		&Query::select()
-			.column(Asterisk)
+			.column(ColumnRef::Asterisk)
 			.from(Alias::new("tasks"))
 			.and_where(Expr::col("id").eq(Expr::value(task_id)))
 			.lock(LockType::Update)

@@ -709,7 +709,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				if let Some(setup) = setup
 					&& duty.definition.watcher.is_some()
 				{
-					setup.register(scope.access, &duty, duty.id).await?;
+					setup.register(scope.access, duty.id, duty.id).await?;
 				}
 				one(&mut scope, duty, &mine, administers).await?
 			}
