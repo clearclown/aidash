@@ -99,7 +99,9 @@ async fn external_agent_history_round_trips_under_run_visibility(
 
 	// A managed exchange enters Task history before the isolated agent emits
 	// ACP events. The requester's standalone reporter cannot attach those events.
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
 	let managed = Uuid::new_v4();
 	let insert = Query::insert()
 		.into_table(Alias::new("core_operations"))
@@ -173,7 +175,7 @@ async fn external_agent_history_round_trips_under_run_visibility(
 			Alias::new("result"),
 			Expr::value(json!({"status":"uncertain","history_truncated":true})),
 		)
-		.and_where(Expr::col(Alias::new("id")).eq(managed))
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(managed)))
 		.to_string(PostgresQueryBuilder);
 	sqlx::query(&interrupted)
 		.execute(execution.app.runtime.store.pool.fixture_driver())
