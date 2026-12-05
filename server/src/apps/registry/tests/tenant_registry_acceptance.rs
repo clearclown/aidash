@@ -1823,7 +1823,7 @@ async fn builtin_agents_start_on_a_128k_task_model_without_agent_approval(
 		let cost = estimated_tokens(
 			&json!({"instructions": instructions, "tools": specifications}).to_string(),
 		);
-		let headroom = crate::bootstrap::registry_validation()
+		let headroom = aidash_server::bootstrap::registry_validation()
 			.bound_prompt_headroom(&snapshot, &Value::Null)
 			.unwrap();
 		println!(
