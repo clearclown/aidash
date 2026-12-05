@@ -6,7 +6,7 @@ use aidash_domain::{
 		policy::StateRetention,
 	},
 	registry::{
-		Entry,
+		EntityRef, Entry,
 		bindings::{
 			DEFAULT_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS, SKILL_ASSET_READ,
 			pre_scratch_tool_version,
@@ -891,6 +891,30 @@ pub fn is_preinstalled(entry: &Entry) -> bool {
 pub fn can_admit_without_catalog_approval(entry: &Entry) -> bool {
 	approval_exempt(entry)
 		|| (entry.id == aidash_domain::tool::preinstalled::WEB_REQUEST_ID && is_preinstalled(entry))
+}
+
+/// Only release-owned references may be checked for an implicit approval
+/// outside an inherited lease's approved set. The stored definition still
+/// determines whether the reference is exempt.
+pub(crate) fn may_have_implicit_approval(reference: &EntityRef) -> bool {
+	use aidash_domain::tool::{
+		preinstalled::WEB_REQUEST_ID,
+		provider_tools::TOOLS,
+		providers::{PAGE_READING_VERSION, page_reading_target},
+	};
+	let id = reference.id.as_str();
+	builtin_reference(reference)
+		|| (reference.version == PAGE_READING_VERSION
+			&& (id == "aidash.bundle.research_page" || *reference == page_reading_target()))
+		|| (reference.version == "1.0.0"
+			&& (matches!(
+				id,
+				WEB_REQUEST_ID | "aidash.outbound_get" | "aidash.bundle.outbound_get"
+			) || id.starts_with("aidash.preinstalled.")
+				|| TOOLS.iter().filter(|tool| tool.is_read_only()).any(|tool| {
+					id == tool.id.trim_end_matches("@1")
+						|| id.strip_prefix("aidash.bundle.") == Some(tool.alias)
+				})))
 }
 
 pub fn approval_exempt(entry: &Entry) -> bool {
