@@ -2,6 +2,7 @@
 use super::*;
 use aidash_application::external_agent::findings::Findings;
 use aidash_domain::{
+	deliverable::ExternalAgentFindingsRequest,
 	model_call::Purpose,
 	provider::{InputFormat, ModelContext, ModelRequest},
 };
@@ -15,14 +16,14 @@ impl Executor<'_> {
 		token: Uuid,
 		visibility: &mut dyn ExecutionVisibility,
 		agent: &ExecutionAgent,
-		exchange: Uuid,
+		target: ExternalAgentFindingsRequest,
 	) -> Result<Option<Findings>> {
 		let Some(ExternalAgentFindingsInput {
 			saved,
 			mut evidence,
 		}) = self
 			.environment
-			.external_agent_findings_input(run, exchange)
+			.external_agent_findings_input(run, target)
 			.await?
 		else {
 			return Ok(None);
@@ -69,7 +70,7 @@ impl Executor<'_> {
 					request,
 					purpose: Purpose::MemoryRole,
 					harness_contract: agent.harness_contract,
-					retry_key: Some(format!("external-agent-findings:{exchange}")),
+					retry_key: Some(format!("external-agent-findings:{}", target.exchange_id)),
 				},
 				|text| {
 					serde_json::from_str::<Findings>(text)
@@ -82,7 +83,7 @@ impl Executor<'_> {
 			.await?;
 		let saved = self
 			.environment
-			.save_external_agent_findings(run, exchange, findings)
+			.save_external_agent_findings(run, target, findings)
 			.await?;
 		Ok(Some(saved))
 	}

@@ -1271,6 +1271,10 @@ impl Store {
 	) -> Result<Task> {
 		if aidash_domain::deliverable::CorrectionRequest::from_requirements(&input.requirements)?
 			.is_some()
+			|| aidash_domain::deliverable::ExternalAgentFindingsRequest::from_requirements(
+				&input.requirements,
+			)?
+			.is_some()
 		{
 			return Err(Error::Forbidden);
 		}
@@ -1278,9 +1282,8 @@ impl Store {
 			.await
 	}
 
-	/// The Workspace admission path has checked the person's visible Completion
-	/// Message and the selected Drive versions in this transaction.
-	pub(crate) async fn create_correction_in(
+	/// Workspace admission has checked the person's cited records in this transaction.
+	pub(crate) async fn create_cited_task_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
 		thread: Uuid,

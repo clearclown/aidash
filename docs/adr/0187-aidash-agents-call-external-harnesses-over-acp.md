@@ -49,6 +49,13 @@ extracts findings from the original and recovered records separately, so
 each citation stays with its exchange. The records and the delegation
 result remain available if extraction fails.
 
+After a Run has ended, a person can select **Create findings task** on a
+recorded exchange and assign the Task to an Aidash Agent in the same Thread.
+The follow-up Run checks access to the original Run before reading its ACP
+records and again before saving findings. It reuses any saved findings and
+charges any extraction call to the follow-up Run. The findings appear in the
+original exchange with links to the cited records.
+
 Additional observations include explicitly streamed thought chunks, tool names, kinds, arguments, results, states, diffs and file locations, plans and their updates, permission requests and decisions, context usage and cumulative cost in the reported unit, compaction, subagent updates and session messages. A terminal record identifies the request and the reply that was observed. Commands run privately by the external harness are visible to Aidash only through the tool data it reports. Missing fields remain unknown. The ACP adapter omits authentication exchanges and terminal environment variables from these records.
 
 Operators can trace a delegation by identifier, product and adapter version, timestamps, state changes and error categories. Aggregate views by product and model distinguish time to first response, execution time and time spent waiting for approval or allowance. They count completed, failed, interrupted and unknown outcomes separately. Actual model and usage come from the product when reported, and missing values stay unknown. Request text, replies and files are available through the Thread under their original access rules. Operational logs carry only the metadata needed to diagnose the call.

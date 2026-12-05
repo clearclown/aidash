@@ -1549,7 +1549,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	async fn external_agent_findings_input(
 		&self,
 		run: &Run,
-		exchange: Uuid,
+		target: deliverable::ExternalAgentFindingsRequest,
 	) -> Result<Option<ExternalAgentFindingsInput>> {
 		let Some(authority) = self
 			.authority
@@ -1558,6 +1558,15 @@ impl ExecutionEnvironment for Environment<'_> {
 		else {
 			return Err(aidash_application::Error::Forbidden);
 		};
+		if target.run_id != run.id {
+			let local = authority
+				.guard
+				.local_authority()
+				.ok_or(aidash_application::Error::Forbidden)?;
+			return Ok(Some(
+				local.external_agent_findings(run, target, None).await?,
+			));
+		}
 		let tenant = authority.guard.tenant().await;
 		let mut tx = self
 			.federation
@@ -1566,7 +1575,9 @@ impl ExecutionEnvironment for Environment<'_> {
 			.begin(&self.run_store.scope)
 			.await?;
 		let report =
-			match super::external_agent_history::get(&mut tx, &tenant, run.id, exchange).await {
+			match super::external_agent_history::get(&mut tx, &tenant, run.id, target.exchange_id)
+				.await
+			{
 				Ok(report) => report,
 				Err(crate::Error::NotFound(_)) => return Ok(None),
 				Err(error) => return Err(error.into()),
@@ -1577,7 +1588,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	async fn save_external_agent_findings(
 		&self,
 		run: &Run,
-		exchange: Uuid,
+		target: deliverable::ExternalAgentFindingsRequest,
 		findings: aidash_application::external_agent::findings::Findings,
 	) -> Result<aidash_application::external_agent::findings::Findings> {
 		let Some(authority) = self
@@ -1587,6 +1598,21 @@ impl ExecutionEnvironment for Environment<'_> {
 		else {
 			return Err(aidash_application::Error::Forbidden);
 		};
+		if target.run_id != run.id {
+			let local = authority
+				.guard
+				.local_authority()
+				.ok_or(aidash_application::Error::Forbidden)?;
+			return local
+				.external_agent_findings(run, target, Some(findings))
+				.await?
+				.saved
+				.ok_or_else(|| {
+					aidash_application::Error::Conflict(
+						"External Agent findings were not saved".into(),
+					)
+				});
+		}
 		let tenant = authority.guard.tenant().await;
 		let mut tx = self
 			.federation
@@ -1597,7 +1623,11 @@ impl ExecutionEnvironment for Environment<'_> {
 		crate::apps::execution::models::HumanRequest::require_active_run(tx.as_mut(), run.id)
 			.await?;
 		let saved = super::external_agent_history::save_findings(
-			&mut tx, &tenant, run.id, exchange, findings,
+			&mut tx,
+			&tenant,
+			run.id,
+			target.exchange_id,
+			findings,
 		)
 		.await?;
 		tx.commit().await?;

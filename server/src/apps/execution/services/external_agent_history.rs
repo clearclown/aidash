@@ -1,5 +1,6 @@
 //! Authorize the ACP reporter and readers through the execution's normal authority.
 
+use aidash_domain::deliverable::ExternalAgentFindingsRequest;
 use reinhardt::db::orm::Model;
 use uuid::Uuid;
 
@@ -28,6 +29,37 @@ async fn visible(runtime: &Federation, actor: Actor, run: Uuid) -> Result<Access
 		return access.finish(Err(error.into())).await;
 	}
 	Ok(access)
+}
+
+/// Only a finished Run in this Thread may be the source of a follow-up extraction.
+pub(crate) async fn findings_source(
+	access: &mut Access,
+	thread: Uuid,
+	request: ExternalAgentFindingsRequest,
+) -> Result<ExchangeDetail> {
+	let context = access.context.clone();
+	let original = access.run_for_interaction(request.run_id).await;
+	access.context = context;
+	let original = original?;
+	if original.thread_id != thread || !original.metadata().is_local(&access.node_id) {
+		return Err(Error::Forbidden);
+	}
+	if !original.phase().is_terminal() {
+		return Err(Error::Conflict(
+			"External Agent source Run is still active".into(),
+		));
+	}
+	let report = repository::get(
+		&mut access.tx,
+		&access.identity.tenant,
+		request.run_id,
+		request.exchange_id,
+	)
+	.await?;
+	if report.records.is_empty() {
+		return Err(Error::Invalid("No ACP records to extract".into()));
+	}
+	Ok(report)
 }
 
 pub(crate) async fn page(

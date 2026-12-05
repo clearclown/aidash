@@ -1,11 +1,23 @@
-import { useState } from "react";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useRef, useState } from "react";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { Button } from "../components/ui/button";
 import { Hint } from "../components/patterns";
+import { taskCreate } from "../generated/aidash";
+import type { Task } from "../types";
 import { apiFetch } from "../transport";
 import { JsonView, Panel, useI18n } from "../ui";
 
 type Source = "client" | "live" | "replayed";
+type Extraction = {
+  run: string;
+  thread: string;
+  assignTask: (task: Task) => void;
+};
 
 type Exchange = {
   exchange_id: string;
@@ -89,6 +101,13 @@ const copy = {
     },
     source: { client: "Aidash request", live: "Live", replayed: "Replayed" },
     findings: "Findings",
+    extract: "Create findings task",
+    extractionTitle: "Extract External Agent findings",
+    extractionDescription:
+      "Extract decisions, sources, and open questions from the selected External Agent exchange.",
+    extractionCreated: "Findings task created.",
+    assign: "Assign an Agent",
+    noFindings: "No source-backed findings in this exchange.",
     finding: {
       decision: "Decision",
       source: "Source",
@@ -133,6 +152,13 @@ const copy = {
     },
     source: { client: "Aidash からの依頼", live: "ライブ", replayed: "再取得" },
     findings: "履歴から抽出した項目",
+    extract: "抽出 Task を作成",
+    extractionTitle: "External Agent の履歴を抽出",
+    extractionDescription:
+      "選択した External Agent のやり取りから、判断・出典・未解決事項を抽出してください。",
+    extractionCreated: "抽出 Task を作成しました。",
+    assign: "Agent を割り当て",
+    noFindings: "このやり取りには出典を確認できる抽出項目がありませんでした。",
     finding: { decision: "判断", source: "出典", open_question: "未解決事項" },
     record: (n: number) => `記録 ${n}`,
   },
@@ -148,10 +174,12 @@ export function ExternalAgentHistory({
   run,
   node,
   follow,
+  extraction,
 }: {
   run: string;
   node: string;
   follow: boolean;
+  extraction?: Extraction;
 }) {
   const { locale } = useI18n();
   const labels = copy[locale];
@@ -195,6 +223,7 @@ export function ExternalAgentHistory({
               exchange={latest}
               path={path}
               node={node}
+              extraction={extraction}
             />
           );
         }
@@ -219,6 +248,7 @@ export function ExternalAgentHistory({
                   exchange={exchange}
                   path={path}
                   node={node}
+                  extraction={extraction}
                   grouped
                 />
               ))}
@@ -252,11 +282,13 @@ function ExchangeHistory({
   exchange,
   path,
   node,
+  extraction,
   grouped = false,
 }: {
   exchange: Exchange;
   path: string;
   node: string;
+  extraction?: Extraction;
   grouped?: boolean;
 }) {
   const { locale } = useI18n();
@@ -281,6 +313,8 @@ function ExchangeHistory({
     queryKey: ["external-agent-exchange", node, url],
     queryFn: ({ signal }) => apiFetch<ExchangeDetail>(url, { signal }),
     enabled: open && exchange.record_count > 0,
+    refetchInterval: (query) =>
+      open && extraction && !query.state.data?.findings ? 15_000 : false,
     retry: false,
   });
   const date = exchange.started_at ?? exchange.captured_at;
@@ -338,6 +372,15 @@ function ExchangeHistory({
                 </div>
               ))}
             </dl>
+          )}
+          {extraction && report.data && !report.data.findings && (
+            <RequestFindings
+              extraction={extraction}
+              exchange={exchange.exchange_id}
+            />
+          )}
+          {report.data?.findings?.items.length === 0 && (
+            <Hint>{labels.noFindings}</Hint>
           )}
           {!!report.data?.findings?.items.length && (
             <section>
@@ -411,5 +454,64 @@ function ExchangeHistory({
         </div>
       )}
     </details>
+  );
+}
+
+function RequestFindings({
+  extraction,
+  exchange,
+}: {
+  extraction: Extraction;
+  exchange: string;
+}) {
+  const { locale } = useI18n();
+  const labels = copy[locale];
+  const client = useQueryClient();
+  const key = useRef<string | null>(null);
+  const { run, thread, assignTask } = extraction;
+  const request = useMutation({
+    mutationFn: () => {
+      key.current ??= crypto.randomUUID();
+      return taskCreate(
+        thread,
+        {
+          title: labels.extractionTitle,
+          description: labels.extractionDescription,
+          requirements: {
+            extract_external_agent_findings: {
+              run_id: run,
+              exchange_id: exchange,
+            },
+          },
+          parent_id: null,
+        },
+        { headers: { "Idempotency-Key": key.current } },
+      );
+    },
+    onSuccess: () => client.invalidateQueries({ queryKey: ["thread", thread] }),
+  });
+
+  const task = request.data;
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-sm">
+      {task ? (
+        <>
+          <span role="status">{labels.extractionCreated}</span>
+          <Button size="sm" variant="outline" onClick={() => assignTask(task)}>
+            {labels.assign}
+          </Button>
+        </>
+      ) : (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={request.isPending}
+          onClick={() => request.mutate()}
+        >
+          {labels.extract}
+        </Button>
+      )}
+      {request.error && <p role="alert">{request.error.message}</p>}
+    </div>
   );
 }

@@ -5,7 +5,10 @@ test("a Task execution shows its saved External Agent exchange on demand", async
   page,
 }) => {
   await page.clock.install();
-  const { errors } = await setup(page, { subject: true, locale: "en-US" });
+  const { errors, finishRuns } = await setup(page, {
+    subject: true,
+    locale: "en-US",
+  });
   const path = "/api/executions/run-0/external-agent-history";
   let reads = 0;
   let reportPublished = false;
@@ -100,6 +103,61 @@ test("a Task execution shows its saved External Agent exchange on demand", async
     },
   );
 
+  let extractionPublished = false;
+  let taskRequests = 0;
+  await page.route(`**${path}/slide-revision`, (route) =>
+    route.fulfill({
+      json: {
+        records: [
+          {
+            actor: "external_agent",
+            source: "live",
+            sequence: 8,
+            observed_at_unix_ms: null,
+            session_id: "slides",
+            method: "session/update",
+            payload: {
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: "Move the references to the final slide.",
+              },
+            },
+          },
+        ],
+        ...(extractionPublished
+          ? {
+              findings: {
+                items: [
+                  {
+                    kind: "decision",
+                    text: "Move the references.",
+                    records: [8],
+                  },
+                ],
+              },
+            }
+          : {}),
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/threads/thread-one/tasks",
+    (route) => {
+      const request = route.request();
+      if (request.method() !== "POST") return route.fallback();
+      taskRequests += 1;
+      return route.fulfill({
+        json: {
+          ...request.postDataJSON(),
+          id: "findings-task",
+          thread_id: "thread-one",
+          status: "OPEN",
+        },
+      });
+    },
+  );
+
   await page.goto("/collaboration?channel=thread-one");
   await page
     .getByRole("button", { name: "Execution history", exact: true })
@@ -152,5 +210,43 @@ test("a Task execution shows its saved External Agent exchange on demand", async
   ).toBeVisible();
   await expect(dialog.getByText(/Slides ready/)).toBeVisible();
   expect(reads).toBe(1);
+  const partial = dialog.locator("summary").filter({ hasText: "4 records" });
+  await partial.click();
+  const extract = dialog.getByRole("button", { name: "Create findings task" });
+  await expect(extract).toBeHidden();
+  expect(taskRequests).toBe(0);
+  finishRuns();
+  await page.clock.fastForward(3_000);
+  await expect(extract).toBeVisible();
+  expect(taskRequests).toBe(0);
+  const [request] = await Promise.all([
+    page.waitForRequest(
+      (request) =>
+        new URL(request.url()).pathname === "/api/threads/thread-one/tasks" &&
+        request.method() === "POST",
+    ),
+    extract.click(),
+  ]);
+  expect(request.headers()["idempotency-key"]).toBeTruthy();
+  expect(request.postDataJSON().requirements).toEqual({
+    extract_external_agent_findings: {
+      run_id: "run-0",
+      exchange_id: "slide-revision",
+    },
+  });
+  await expect(dialog.getByText("Findings task created.")).toBeVisible();
+  await expect(
+    dialog.getByRole("button", { name: "Assign an Agent" }),
+  ).toBeVisible();
+  extractionPublished = true;
+  await page.clock.fastForward(16_000);
+  await expect(
+    dialog.getByRole("listitem").filter({ hasText: "Move the references." }),
+  ).toBeVisible();
+  await dialog.getByRole("link", { name: "Record 8", exact: true }).click();
+  await expect(
+    dialog.getByText(/Move the references to the final slide/),
+  ).toBeVisible();
+
   expect(errors).toEqual([]);
 });

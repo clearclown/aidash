@@ -40,7 +40,7 @@ async fn claim(execution: &ExecutionFixture) -> Run {
 async fn external_agent_history_round_trips_under_run_visibility(
 	#[future] execution: ExecutionFixture,
 ) {
-	let execution = Box::pin(execution).await;
+	let mut execution = Box::pin(execution).await;
 	let run = claim(&execution).await;
 	let exchange = Uuid::new_v4();
 	let list = format!("/api/executions/{}/external-agent-history", run.id);
@@ -196,6 +196,127 @@ async fn external_agent_history_round_trips_under_run_visibility(
 		exchange.to_string()
 	);
 
+	let task_url = format!("/api/threads/{}/tasks", run.thread_id);
+	let extraction = json!({
+		"title":"Extract External Agent findings",
+		"description":"Extract decisions and sources from the selected exchange.",
+		"requirements":{"extract_external_agent_findings":{"run_id":run.id,"exchange_id":exchange}},
+	});
+	assert_json(
+		reader.post(&task_url, &extraction, "json").await.unwrap(),
+		409,
+	);
+	assert_json(
+		reader
+			.post(
+				&format!("/api/executions/{}/control", run.id),
+				&json!({"action":"cancel"}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	let harness = Harness {
+		federation: execution.app.runtime.clone(),
+	};
+	assert!(harness.worker_once().await.unwrap());
+	assert_eq!(
+		assert_json(reader.get(&details).await.unwrap(), 200),
+		report
+	);
+	assert!(execution.provider.received.try_recv().is_err());
+
+	let other_thread = assert_json(
+		reader
+			.post(
+				"/api/threads",
+				&json!({"title":"Outside the source Thread"}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_json(
+		reader
+			.post(
+				&format!(
+					"/api/threads/{}/tasks",
+					other_thread["id"].as_str().unwrap()
+				),
+				&extraction,
+				"json",
+			)
+			.await
+			.unwrap(),
+		403,
+	);
+	let mut unknown_exchange = extraction.clone();
+	unknown_exchange["requirements"]["extract_external_agent_findings"]["exchange_id"] =
+		json!(Uuid::new_v4());
+	assert_json(
+		reader
+			.post(&task_url, &unknown_exchange, "json")
+			.await
+			.unwrap(),
+		404,
+	);
+
+	let follow_up = assert_json(
+		reader.post(&task_url, &extraction, "json").await.unwrap(),
+		200,
+	);
+	assert!(execution.provider.received.try_recv().is_err());
+	assert_eq!(
+		assert_json(reader.get(&details).await.unwrap(), 200),
+		report
+	);
+	assert_json(
+		reader
+			.post(
+				&format!("/api/tasks/{}/claim", follow_up["id"].as_str().unwrap()),
+				&json!({"revision": follow_up["revision"], "agent":{"id":"research","version":"1.0.0"}}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	let mut archived = report.clone();
+	for _ in 0..8 {
+		harness.worker_once().await.unwrap();
+		archived = assert_json(reader.get(&details).await.unwrap(), 200);
+		if archived.get("findings").is_some() {
+			break;
+		}
+	}
+	assert_eq!(archived["records"], report["records"]);
+	assert_eq!(
+		archived["findings"]["items"],
+		json!([{"kind":"decision","text":"Use the completed slides.","records":[2]}]),
+	);
+	let provider_request = execution.provider.received.try_recv().unwrap();
+	assert_eq!(
+		provider_request["response_format"]["json_schema"]["name"],
+		"external_agent_findings"
+	);
+	assert!(
+		provider_request["messages"]
+			.to_string()
+			.contains("Slides ready")
+	);
+	assert_eq!(
+		assert_json(
+			reader
+				.get(&format!("/api/executions/{}", run.id))
+				.await
+				.unwrap(),
+			200
+		)["run"]["phase"],
+		"CANCELLED",
+	);
+
 	let mut policy = execution.policy;
 	policy["subjects"]["bob"] = json!({"kind": "user"});
 	crate::endpoint::replace_policy(&execution.app.runtime.store, "acme", policy.clone()).await;
@@ -242,6 +363,10 @@ async fn external_agent_history_round_trips_under_run_visibility(
 	);
 	assert_json(reader.get(&list).await.unwrap(), 403);
 	assert_json(reader.get(&details).await.unwrap(), 403);
+	assert_json(
+		reader.post(&task_url, &extraction, "json").await.unwrap(),
+		403,
+	);
 }
 
 #[rstest]

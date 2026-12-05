@@ -827,14 +827,14 @@ pub trait ExecutionEnvironment: Send + Sync {
 	async fn external_agent_findings_input(
 		&self,
 		_run: &Run,
-		_exchange: Uuid,
+		_target: deliverable::ExternalAgentFindingsRequest,
 	) -> Result<Option<ExternalAgentFindingsInput>> {
 		Ok(None)
 	}
 	async fn save_external_agent_findings(
 		&self,
 		_run: &Run,
-		_exchange: Uuid,
+		_target: deliverable::ExternalAgentFindingsRequest,
 		findings: crate::external_agent::findings::Findings,
 	) -> Result<crate::external_agent::findings::Findings> {
 		Ok(findings)

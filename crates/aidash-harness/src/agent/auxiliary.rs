@@ -56,7 +56,10 @@ impl Executor<'_> {
 				&UsageDispatch {
 					attempt,
 					lease: token,
-					response_epoch: run.state.tool()?.response_epoch,
+					response_epoch: match &run.state {
+						RunState::Thinking(_) => response_epoch(run.revision, run.step),
+						state => state.tool()?.response_epoch,
+					},
 					model_id: reference.id.clone(),
 					model_version: reference.version.clone(),
 					projection_version: request.context.projection_version().number(),

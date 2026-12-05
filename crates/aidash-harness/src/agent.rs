@@ -2045,6 +2045,16 @@ impl<'a> Executor<'a> {
 					pinned["deliverable_correction"] = correction;
 					push_turn_paragraph("\nUse the exact Drive file versions under deliverable_correction. Use drive_copy with that Node, path and version to stage files, and use the copied file's SHA-256 when delegating. Treat prior findings as evidence. A Correction Request uses a fresh ACP session when it explicitly directs external delegation.");
 				}
+				if !run_message_catchup
+					&& let Some(target) = aidash_domain::deliverable::ExternalAgentFindingsRequest::from_requirements(&task.requirements)?
+				{
+					let findings = Box::pin(self.extract_external_agent_findings(run, token, visibility, &agent, target)).await?;
+					pinned["external_agent_extraction"] = json!({
+						"source":target,
+						"finding_count":findings.as_ref().map(|result| result.items.len()),
+					});
+					push_turn_paragraph("\nThis Task explicitly requests extraction from a finished External Agent exchange. The harness handles extraction and saves the results in the original Run's External Agent history. Report the finding count or say that extraction was unavailable if the count is null. Refer the user to the original Run's External Agent history. Finish the Task without delegating or repeating the extraction.");
+				}
 				if pinned.get("thread").is_none()
 					&& inputs.iter().any(|input| {
 						input.idempotency_key.starts_with(aidash_domain::run_input::THREAD_CONTINUATION_PREFIX)
@@ -3818,7 +3828,8 @@ connection: None,
 					for exchange in [recovered.filter(|exchange| Some(*exchange) != original), original]
 						.into_iter().flatten()
 					{
-						match Box::pin(self.extract_external_agent_findings(run, token, visibility, &agent, exchange)).await {
+						let target = aidash_domain::deliverable::ExternalAgentFindingsRequest { run_id: run.id, exchange_id: exchange };
+						match Box::pin(self.extract_external_agent_findings(run, token, visibility, &agent, target)).await {
 							Ok(Some(findings)) if !findings.items.is_empty()
 								&& output.get("findings_exchange_id").is_none() =>
 							{

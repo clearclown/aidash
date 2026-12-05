@@ -1115,6 +1115,60 @@ impl WorkerAuthority {
 		}
 	}
 
+	pub(crate) async fn external_agent_findings(
+		&self,
+		run: &Run,
+		target: aidash_domain::deliverable::ExternalAgentFindingsRequest,
+		findings: Option<aidash_application::external_agent::findings::Findings>,
+	) -> Result<aidash_application::ports::execution::ExternalAgentFindingsInput> {
+		use crate::apps::{
+			execution::{
+				models::HumanRequest, repositories::external_agent_history,
+				services::external_agent_history::findings_source,
+			},
+			identity::models::AuthorizationRunRead,
+			workspaces::repositories::goals,
+		};
+		use aidash_domain::deliverable::ExternalAgentFindingsRequest;
+
+		let outer = self.access.read().await;
+		let mut access = Access::under_lease(&outer).await?;
+		let result = async {
+			let task = goals::task(access.tx.as_mut(), run.task_id, false).await?;
+			if task.thread_id != run.thread_id
+				|| ExternalAgentFindingsRequest::from_requirements(&task.requirements)?
+					!= Some(target)
+			{
+				return Err(Error::Forbidden);
+			}
+			let mut report = findings_source(&mut access, run.thread_id, target).await?;
+			if let Some(findings) = findings {
+				HumanRequest::require_active_run(access.tx.as_mut(), run.id).await?;
+				report.findings = Some(
+					external_agent_history::save_findings(
+						&mut access.tx,
+						&access.identity.tenant,
+						target.run_id,
+						target.exchange_id,
+						findings,
+					)
+					.await?,
+				);
+			} else {
+				AuthorizationRunRead::record_sources(
+					access.tx.as_mut(),
+					run.id,
+					run.thread_id,
+					&[("run".into(), target.run_id)],
+				)
+				.await?;
+			}
+			Ok(external_agent_history::findings_input(report))
+		}
+		.await;
+		access.finish(result).await
+	}
+
 	pub(crate) async fn deliverable_correction(
 		&self,
 		federation: &crate::federation::Federation,

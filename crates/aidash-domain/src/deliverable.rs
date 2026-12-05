@@ -66,6 +66,28 @@ pub struct CorrectionFile {
 	pub producer_run: Option<Uuid>,
 }
 
+/// A person's explicit request to extract findings from a finished Run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalAgentFindingsRequest {
+	pub run_id: Uuid,
+	pub exchange_id: Uuid,
+}
+
+impl ExternalAgentFindingsRequest {
+	pub const REQUIREMENT: &str = "extract_external_agent_findings";
+
+	pub fn from_requirements(requirements: &serde_json::Value) -> crate::Result<Option<Self>> {
+		requirements
+			.get(Self::REQUIREMENT)
+			.map(|value| {
+				serde_json::from_value(value.clone())
+					.map_err(|error| crate::Error::Invalid(error.to_string()))
+			})
+			.transpose()
+	}
+}
+
 const CORRECTION: &str = "corrects_deliverable";
 
 impl CorrectionRequest {
@@ -119,13 +141,19 @@ impl CorrectionRequest {
 	}
 }
 
-/// Registry search criteria from a Task's requirements, alongside its optional
-/// Correction Request.
+/// Registry search criteria from a Task's requirements, excluding Task directives.
 pub fn search_requirements(requirements: &serde_json::Value) -> Result<crate::registry::Search> {
-	CorrectionRequest::from_requirements(requirements)?;
+	let correction = CorrectionRequest::from_requirements(requirements)?;
+	let extraction = ExternalAgentFindingsRequest::from_requirements(requirements)?;
+	if correction.is_some() && extraction.is_some() {
+		return Err(Error::Invalid(
+			"A findings extraction and a Correction Request require separate Tasks".into(),
+		));
+	}
 	let mut search = requirements.clone();
 	if let Some(fields) = search.as_object_mut() {
 		fields.remove(CORRECTION);
+		fields.remove(ExternalAgentFindingsRequest::REQUIREMENT);
 	}
 	serde_json::from_value(search).map_err(|error| Error::Invalid(error.to_string()))
 }
