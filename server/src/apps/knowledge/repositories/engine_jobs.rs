@@ -29,6 +29,7 @@ const MAINTENANCE: TenancyScope =
 mod tests;
 pub(crate) use completion::completion_ready;
 const MAX_VERSIONED_SOURCE_BYTES: usize = 1024 * 1024;
+const DUTY_AUTHORITY_UNAVAILABLE: &str = "memory_duty_authority_unavailable";
 use offloads::OffloadVersion;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -149,6 +150,31 @@ async fn enqueue(
 		}
 		if matches!(input, Input::VersionedSource { .. }) && previous != input {
 			return Err(Error::Conflict("versioned source job changed".into()));
+		}
+		if matches!(
+			input,
+			Input::VersionedSource { .. } | Input::ClosingRun { .. }
+		) && previous == input
+			&& state == "pending"
+			&& existing.try_get::<String>("state")? == "blocked"
+		{
+			// Discovery has verified the same enrollment and source again.
+			// Keep the job and model-operation IDs so completed calls replay.
+			native::query(
+				&Query::update()
+					.table(Alias::new("memory_engine_jobs"))
+					.value(Alias::new("state"), state)
+					.value(Alias::new("claim"), None::<Uuid>)
+					.value(Alias::new("attempts"), 0_i32)
+					.value(Alias::new("next_attempt"), Utc::now())
+					.value(Alias::new("last_error"), None::<String>)
+					.value(Alias::new("last_error_detail"), None::<String>)
+					.value(Alias::new("updated_at"), Utc::now())
+					.and_where(Expr::col("id").eq(id))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **lease.tx())
+			.await?;
 		}
 		if matches!(input, Input::MentalModel { .. })
 			&& previous != input
@@ -677,7 +703,10 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 		// A Budget at its Hard Limit refused the model call before it was
 		// sent (#1012): the job waits for the Budget without using an attempt.
 		Err(Error::BudgetExhausted { .. }) => ("pending", Some("budget_exhausted"), false),
-		Err(Error::Forbidden | Error::Conflict(_)) => {
+		Err(Error::Conflict(message)) if message == DUTY_AUTHORITY_UNAVAILABLE => {
+			("blocked", Some(DUTY_AUTHORITY_UNAVAILABLE), false)
+		}
+		Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
 			("blocked", Some("authority_or_source_changed"), true)
 		}
 		// A model call whose retry ledger is spent cannot succeed on a later claim.
@@ -787,7 +816,12 @@ async fn execute(
 		let models = if let Some(duty) = duty {
 			let access = lease.access().ok_or(Error::Forbidden)?;
 			let node = access.thread_node(bank.thread).await?;
-			let duty = memory_learning::authorize_duty(store, access, &node, duty).await?;
+			let duty = match memory_learning::authorize_duty(store, access, &node, duty).await {
+				Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
+					return Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()));
+				}
+				result => result?,
+			};
 			crate::semantic::services::memory_models::Models::resolve_managed(
 				store,
 				&mut lease,

@@ -386,8 +386,7 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 		return Err(Error::Forbidden);
 	}
 	repository::lock_thread(lease, run.thread_id, true).await?;
-	let Some(binding) = super::super::bindings::load(&mut **lease.tx(), &run.metadata()).await?
-	else {
+	let Some(binding) = super::super::bindings::for_run(store, lease, &run).await? else {
 		return Ok(());
 	};
 	if binding.provider.id != memory_defaults::MEMORY_ID
@@ -422,7 +421,11 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 			)
 			.cond_where(
 				reinhardt::query::Condition::any()
-					.add(Expr::col("id").eq(job))
+					.add(
+						reinhardt::query::Condition::all()
+							.add(Expr::col("id").eq(job))
+							.add(Expr::col("state").ne("blocked")),
+					)
 					.add(Expr::col("state").is_in(["pending", "running"]))
 					.add(
 						reinhardt::query::Condition::all()
@@ -445,6 +448,10 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 	if !policy.learn_from_runs {
 		return Ok(());
 	}
+	crate::semantic::native_memory::scope(store, lease, &binding.bank, "memory.write").await?;
+	let access = lease.access().ok_or(Error::Forbidden)?;
+	let node = access.thread_node(binding.bank.thread).await?;
+	memory_learning::authorize_duty(store, access, &node, &duty).await?;
 	let ranges = eligible(lease, &binding.bank, &binding.provider, &run).await?;
 	enqueue(
 		lease,

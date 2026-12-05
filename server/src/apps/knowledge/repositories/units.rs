@@ -108,11 +108,43 @@ async fn authorize_inner(
 	action: &str,
 	initial_builtin: bool,
 ) -> Result<()> {
-	if !initial_builtin && !super::bank_settings::is_builtin(lease, bank).await? {
+	let builtin = initial_builtin || super::bank_settings::is_builtin(lease, bank).await?;
+	if !builtin {
 		lease.tx().pool().require_memory_serving()?;
 	}
 	bank.validate()?;
 	if let Some(access) = lease.access() {
+		if builtin && bank.participant.is_none() && action == "memory.read" {
+			// This Thread stores the Node's shared bank. The source checks
+			// still require Thread visibility for any fact learned from it.
+			let home = aidash_domain::nodes::NodeAddress::parse(&bank.home)?;
+			if home.deployment.as_str() != access.node_id
+				|| bank.tenant != access.identity.tenant
+				|| home.node != access.thread_node(bank.thread).await?
+			{
+				return Err(Error::Forbidden);
+			}
+			access.use_node(home.node).await?;
+			let owner = crate::apps::identity::models::AuthorizationThread::owner_in(
+				&mut *access.tx,
+				bank.thread,
+				&bank.tenant,
+				true,
+			)
+			.await?
+			.ok_or(Error::Forbidden)?;
+			let mut attributes =
+				aidash_application::authorization::threads::attributes(bank.thread, &owner);
+			attributes["participant_id"] = serde_json::Value::Null;
+			attributes["shared"] = json!(true);
+			let mut resource = access.resource("memory", bank.thread, attributes);
+			if owner.duty_id.is_none()
+				&& let Some(attributes) = resource.attributes.as_object_mut()
+			{
+				attributes.remove("duty_id");
+			}
+			return access.require(&resource, action).await;
+		}
 		let thread = access.thread(bank.thread).await?;
 		if aidash_domain::nodes::deployment_of(&bank.home) != access.node_id
 			|| bank.tenant != thread.tenant
