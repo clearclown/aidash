@@ -287,7 +287,7 @@ async fn a_provider_that_recovers_within_the_retries_completes_the_run(
 ) {
 	let s = Scenario::new(fixture, Answer::Status(502)).await;
 	for attempt in 1..=2 {
-		let run = s.step_to(attempt as usize).await;
+		let run = s.step_to(attempt).await;
 		assert_eq!(s.sent(), attempt);
 		assert_eq!(run.phase(), RunPhase::Waiting, "{run:?}");
 		common::advance_dependency_wait(&s.f, &run, false).await;
