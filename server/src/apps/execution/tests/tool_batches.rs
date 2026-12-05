@@ -199,10 +199,22 @@ fn scripted_model_router(
 				http::Method::POST,
 				reply(move |request: reinhardt::Request| {
 					let body = request.json::<Value>().unwrap();
+					let input = body.to_string();
 					captured_requests.lock().unwrap().push(body);
-					let message = scripted_responses.lock().unwrap().pop_front().unwrap_or_else(
-						|| json!({"role":"assistant","content":"Done"}),
-					);
+					let message = {
+						let mut responses = scripted_responses.lock().unwrap();
+						let next = responses.iter().position(|response| {
+							response["when_request_contains"].as_array().is_none_or(|terms| {
+								terms.iter().all(|term| input.contains(term.as_str().unwrap()))
+							})
+						});
+						next.and_then(|index| responses.remove(index))
+							.map(|mut response| {
+								response.as_object_mut().unwrap().remove("when_request_contains");
+								response
+							})
+							.unwrap_or_else(|| json!({"role":"assistant","content":"Done"}))
+					};
 					let finish = if message.get("tool_calls").is_some() {
 						"tool_calls"
 					} else {
@@ -1466,10 +1478,16 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 		}],
 		"causal":[]
 	});
-	for extraction in [closing_extraction, source_extraction] {
+	let deliverable = json!({"facts":[],"causal":[]});
+	for (extraction, conditions) in [
+		(closing_extraction, json!(["eligible_tool_results"])),
+		(source_extraction, json!([thread_fact])),
+		(deliverable, json!(["versioned_source mode", run.task_id])),
+	] {
 		b.responses.lock().unwrap().push_back(json!({
 			"role":"assistant",
-			"content":extraction.to_string()
+			"content":extraction.to_string(),
+			"when_request_contains":conditions
 		}));
 	}
 	aidash_server::semantic::worker::sweep(&b.f.store)
