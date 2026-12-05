@@ -55,6 +55,8 @@
   "planDraftTask": "Draft Task",
   "planTaskFieldsRequired": "Use a new Task ID and enter its deliverable and completion criteria.",
   "planRemoveDependency": "Draft dependency removal",
+  "planWithdrawProposal": "Withdraw proposal",
+  "planObservationReleased": "Observation ended",
   "planRetiredTasks": "Retired Tasks",
   "planDraftDependency": "Draft dependency",
   "planOperations": "Plan changes (JSON)",

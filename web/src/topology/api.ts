@@ -56,9 +56,15 @@ export type TaskPlanSnapshot = {
     id: string;
     reason: string;
     status: "reviewing" | "draft" | "adopted" | "rejected" | "withdrawn";
+    can_withdraw: boolean;
     change: { revision: number; operations: unknown[] };
   }[];
-  observations: { id: string; condition: string; event_id: string | null }[];
+  observations: {
+    id: string;
+    condition: string;
+    event_id: string | null;
+    released: boolean;
+  }[];
   results: { task: string; name: string; version: string; by: Confirmer }[];
 };
 export type Snapshot = {

@@ -258,7 +258,21 @@ pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<Value> {
 			.proposals
 			.retain(|proposal| proposal.author == access.identity.subject);
 	}
-	let mut projection = serde_json::to_value(state)?;
+	let mut projection = serde_json::to_value(&state)?;
+	for (value, proposal) in projection["proposals"]
+		.as_array_mut()
+		.into_iter()
+		.flatten()
+		.zip(&state.proposals)
+	{
+		value["can_withdraw"] = json!(
+			proposal.author == access.identity.subject
+				&& matches!(
+					proposal.status,
+					ProposalStatus::Reviewing | ProposalStatus::Draft
+				)
+		);
+	}
 	projection["observations"] = json!(observations(access, thread).await?);
 	Ok(projection)
 }
@@ -934,7 +948,17 @@ pub(super) async fn observe(
 async fn observations(access: &mut Access, thread: Uuid) -> Result<Vec<Value>> {
 	let rows = native::query(
 		&Query::select()
-			.columns(["id", "duty_id", "trigger_id", "condition", "event_id"].map(Alias::new))
+			.columns(
+				[
+					"id",
+					"duty_id",
+					"trigger_id",
+					"condition",
+					"event_id",
+					"released_at",
+				]
+				.map(Alias::new),
+			)
 			.from(Alias::new("duty_plan_waits"))
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.and_where(Expr::col("requester").eq(Expr::value(&access.identity.subject)))
@@ -950,6 +974,7 @@ async fn observations(access: &mut Access, thread: Uuid) -> Result<Vec<Value>> {
 				"trigger_id":row.try_get::<Uuid>("trigger_id")?,
 				"condition":row.try_get::<String>("condition")?,
 				"event_id":row.try_get::<Option<Uuid>>("event_id")?,
+				"released":row.try_get::<Option<chrono::DateTime<chrono::Utc>>>("released_at")?.is_some(),
 			}))
 		})
 		.collect()

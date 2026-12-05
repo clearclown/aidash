@@ -234,6 +234,30 @@ export function TaskPlanGraph({
       setBusy(false);
     }
   };
+  const withdraw = async (proposalId: string) => {
+    setBusy(true);
+    setResponse("");
+    try {
+      const label = t("planWithdrawProposal");
+      await sendRequest(
+        id,
+        {
+          task_plan: true,
+          expected_revision: revision,
+          document: { withdraw: proposalId },
+          changes: [],
+          summary: label,
+          reason: label,
+        },
+        crypto.randomUUID(),
+      );
+      setResponse(t("planProposal_withdrawn"));
+    } catch (error) {
+      setResponse(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
   function regions(parent?: string): ReactElement[] {
     return visible
       .filter(({ task }) => (task.parent ?? undefined) === parent)
@@ -417,7 +441,13 @@ export function TaskPlanGraph({
       {snapshot.observations.map((wait) => (
         <div key={wait.id} className="rounded border p-2 text-sm">
           <strong>
-            {t(wait.event_id ? "planObserved" : "planWaitingForDuty")}
+            {t(
+              wait.event_id
+                ? "planObserved"
+                : wait.released
+                  ? "planObservationReleased"
+                  : "planWaitingForDuty",
+            )}
           </strong>{" "}
           {wait.condition}
         </div>
@@ -430,6 +460,16 @@ export function TaskPlanGraph({
           <pre className="overflow-auto">
             {JSON.stringify(draft.change.operations, null, 2)}
           </pre>
+          {draft.can_withdraw && (
+            <button
+              type="button"
+              className="rounded border px-2"
+              disabled={busy}
+              onClick={() => void withdraw(draft.id)}
+            >
+              {t("planWithdrawProposal")}
+            </button>
+          )}
         </details>
       ))}
       {canWrite && (
