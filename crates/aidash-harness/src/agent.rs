@@ -2200,11 +2200,10 @@ impl<'a> Executor<'a> {
 						.request(&Context::default(), &fixed_context)
 						.estimated_total_tokens();
 					let tool_window = context_window;
-					// Large attachments or fixed prompts still need room for required input.
+					// The minimum already includes Reply Room. Required run messages
+					// can raise the compaction window up to the provider window.
 					let window = if let Some((limit, message_reservation)) = long_context_limit {
-						let required = minimum_request
-							.saturating_add(message_reservation)
-							.saturating_add(context::MIN_CONTEXT_RESERVE);
+						let required = minimum_request.saturating_add(message_reservation);
 						context_window.min(limit.max(required))
 					} else {
 						tool_window

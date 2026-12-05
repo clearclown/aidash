@@ -3229,7 +3229,8 @@ fn thinking_with_history(fixture: &mut Fixture, old: usize) {
 }
 
 #[rstest]
-#[case::smaller_model_keeps_tool_reserve(399_999, 47_500, true)]
+#[case::smaller_model_can_use_its_full_window(399_999, 47_500, false)]
+#[case::smaller_model_compacts_at_its_own_limit(399_999, 60_000, true)]
 #[case::boundary_model_can_use_its_full_window(400_000, 47_500, false)]
 #[case::larger_model_compacts(500_000, 60_000, true)]
 #[case::million_token_model_compacts(1_000_000, 60_000, true)]
@@ -3261,7 +3262,10 @@ async fn long_model_windows_compact_at_the_harness_limit(
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
 	let estimated = requests[0].estimated_total_tokens();
-	assert!(estimated <= 400_000, "sent {estimated} estimated tokens");
+	assert!(
+		estimated <= model_window.min(LONG_CONTEXT_COMPACTION_LIMIT),
+		"sent {estimated} estimated tokens"
+	);
 	if !should_offload {
 		assert!(estimated > 391_808, "sent {estimated} estimated tokens");
 	}
