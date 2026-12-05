@@ -930,3 +930,31 @@ async fn external_agent_credential_withdrawal_never_replays_a_pending_submission
 	assert_eq!(trace.saved[0].state, "cancelled");
 	assert_eq!(trace.saved[0].result["termination_confirmed"], true);
 }
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn external_agent_reports_authentication_required_whether_the_prompt_was_queued(
+	repository: Repository,
+	#[case] prompt_queued: bool,
+) {
+	use aidash_domain::external_agent::TOOL;
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "running".into();
+		trace.observed = json!({"operation_id":id,"status":"completed","reply": {
+			"status":"failed","reason":"authentication_required","prompt_queued":prompt_queued,
+			"history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	let saved = trace.saved.last().unwrap();
+	assert_eq!(saved.state, "failed");
+	assert_eq!(saved.result["status"], "authentication_required");
+	assert_eq!(saved.result["prompt_queued"], prompt_queued);
+	assert_eq!(saved.result["effects_may_have_occurred"], prompt_queued);
+}

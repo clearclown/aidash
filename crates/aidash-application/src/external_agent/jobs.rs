@@ -159,14 +159,15 @@ impl Reply {
 			("stopped", Some("cancelled"), _)
 			| ("failed", Some("cancelled_before_prompt"), false) => "cancelled",
 			("stopped", _, _) => "completed",
-			("failed", Some("authentication_required"), false) => "authentication_required",
+			("failed", Some("authentication_required"), _) => "authentication_required",
 			("failed", _, true) => "uncertain",
 			_ => "failed",
 		};
 		json!({"status": status, "harness": operation.input["job"]["harness"], "session": self.session,
 			"external_agent": self.agent_name, "agent_version": self.agent_version, "model": self.model,
 			"stop_reason": self.reason, "response": response, "response_truncated": response_truncated,
-			"history_truncated": self.history_truncated,
+			"history_truncated": self.history_truncated, "prompt_queued": self.prompt_queued,
+			"effects_may_have_occurred": status == "uncertain" || status == "authentication_required" && self.prompt_queued,
 			"exchange_id": (!self.records.is_empty()).then_some(operation.id),
 			"termination_confirmed": true, "runner_acknowledged": false})
 	}
