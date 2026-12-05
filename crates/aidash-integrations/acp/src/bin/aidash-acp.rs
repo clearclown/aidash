@@ -1,0 +1,73 @@
+//! One bounded ACP job over stdin/stdout. Run inside a provisioned job.
+
+use std::{
+	env,
+	error::Error,
+	io::{self, Read, Write},
+	path::PathBuf,
+};
+
+use aidash_acp::{
+	CancellationToken,
+	process::{self, Job, Mounts},
+};
+
+const MAX_INPUT_BYTES: u64 = 1024 * 1024;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn Error>> {
+	let mut args = env::args_os().skip(1).peekable();
+	let terminal_login = args
+		.peek()
+		.is_some_and(|arg| arg == "claude-terminal-login");
+	if terminal_login {
+		args.next();
+	}
+	let [adapters, profile, work]: [PathBuf; 3] = args
+		.map(PathBuf::from)
+		.collect::<Vec<_>>()
+		.try_into()
+		.map_err(|_| "expected adapter, profile and workspace directory arguments")?;
+	let mounts = Mounts {
+		adapters: &adapters,
+		profile: &profile,
+		work: &work,
+	};
+	if terminal_login {
+		process::claude_terminal_login(mounts).await?;
+		return Ok(());
+	}
+	let mut input = Vec::new();
+	io::stdin()
+		.take(MAX_INPUT_BYTES + 1)
+		.read_to_end(&mut input)?;
+	if input.len() as u64 > MAX_INPUT_BYTES {
+		return Err("ACP job request too large".into());
+	}
+	let job: Job = serde_json::from_slice(&input).map_err(|_| "invalid ACP job request")?;
+	let cancel = CancellationToken::new();
+	let run = process::run(mounts, job, cancel.clone());
+	#[cfg(unix)]
+	let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+	let stopped = async {
+		#[cfg(unix)]
+		tokio::select! {
+			_ = tokio::signal::ctrl_c() => {},
+			_ = terminate.recv() => {},
+		}
+		#[cfg(not(unix))]
+		let _ = tokio::signal::ctrl_c().await;
+	};
+	tokio::pin!(run);
+	let reply = tokio::select! {
+		result = &mut run => result?,
+		() = stopped => {
+			cancel.cancel();
+			run.await?
+		}
+	};
+	let mut output = io::stdout().lock();
+	serde_json::to_writer(&mut output, &reply)?;
+	output.write_all(b"\n")?;
+	Ok(())
+}

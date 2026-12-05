@@ -12,6 +12,12 @@ license = "Apache-2.0"
 
 [features]
 history = ["dep:reqwest", "dep:uuid"]
+process = ["tokio/process", "tokio/rt", "tokio/signal"]
+
+[[bin]]
+name = "aidash-acp"
+path = "src/bin/aidash-acp.rs"
+required-features = ["process"]
 
 [dependencies]
 agent-client-protocol = "=5.6.1"
@@ -28,4 +34,5 @@ tokio = { version = "1", features = ["io-util", "macros", "time"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1", features = ["net", "rt-multi-thread", "test-util"] }

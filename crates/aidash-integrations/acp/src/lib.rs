@@ -18,7 +18,8 @@ use agent_client_protocol::{
 	v1::{
 		ConnectionTo,
 		schema::{
-			AgentCapabilities, CancelNotification, ClientCapabilities, ClientSessionCapabilities,
+			AgentCapabilities, AuthCapabilities, AuthMethod, AuthMethodId, AuthenticateRequest,
+			CancelNotification, ClientCapabilities, ClientSessionCapabilities,
 			CompactionCapabilities, ContentBlock, CreateTerminalRequest, Implementation,
 			InitializeRequest, KillTerminalRequest, LoadSessionRequest, NewSessionRequest,
 			PermissionOptionKind, PlanCapabilities, PromptRequest, ReleaseTerminalRequest,
@@ -35,15 +36,17 @@ use agent_client_protocol::{
 use futures_util::{SinkExt, TryStreamExt};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::{
-	codec::{FramedRead, FramedWrite, LinesCodec},
-	sync::CancellationToken,
-};
+use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
+pub use tokio_util::sync::CancellationToken;
 
 const MAX_INCOMING_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+#[cfg(any(feature = "history", feature = "process"))]
+mod capture;
 #[cfg(feature = "history")]
 pub mod history;
+#[cfg(feature = "process")]
+pub mod process;
 mod records;
 pub use records::{ExternalAgentRecord, RecordSource};
 use records::{RecordSequence, payload_without_meta, update_payload};
@@ -51,6 +54,7 @@ use records::{RecordSequence, payload_without_meta, update_payload};
 /// Text carried by these events belongs in an access-controlled Task record.
 pub enum TurnEvent {
 	ExternalAgent(ExternalAgentRecord),
+	AuthenticationMethods(Vec<AuthenticationMethod>),
 	Initialized {
 		name: Option<String>,
 		version: Option<String>,
@@ -130,7 +134,26 @@ pub enum Observation {
 	},
 }
 
+/// Authentication identifiers and transport, with agent-provided commands and
+/// credentials omitted from diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AuthenticationMethod {
+	pub id: String,
+	pub flow: AuthenticationFlow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthenticationFlow {
+	Agent,
+	Terminal,
+}
+
 pub enum Request {
+	/// Report the methods advertised at initialization without opening a session.
+	InspectAuthentication,
+	/// Begin a user-selected, protocol-driven sign-in without sending a prompt.
+	Authenticate { method: AuthMethodId },
 	/// Continue a previous session only after reconciling any uncertain prompt.
 	Prompt {
 		session: Option<SessionId>,
@@ -145,6 +168,8 @@ pub enum Request {
 pub enum Outcome {
 	Prompt(StopReason),
 	HistoryReplayed,
+	AuthenticationInspected,
+	Authenticated,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -161,6 +186,10 @@ pub enum TurnError {
 	ModelUnconfirmed,
 	#[error("the person must sign in to the ACP agent")]
 	AuthenticationRequired,
+	#[error("the ACP agent does not advertise the requested sign-in method")]
+	AuthenticationUnavailable,
+	#[error("the requested sign-in requires an interactive terminal")]
+	InteractiveAuthenticationRequired,
 	#[error("the ACP operation was cancelled before sending a prompt")]
 	CancelledBeforePrompt,
 	#[error("the ACP agent disconnected before confirming the outcome")]
@@ -335,8 +364,8 @@ pub async fn exchange(
 			result = setup => result,
 		};
 		let (id, text) = match prepared {
-			Ok(Some(prompt)) => prompt,
-			Ok(None) => return Ok(Ok(Outcome::HistoryReplayed)),
+			Ok(Prepared::Prompt(id, text)) => (id, text),
+			Ok(Prepared::Complete(outcome)) => return Ok(Ok(outcome)),
 			Err(error) => return Ok(Err(error)),
 		};
 		if cancel.is_cancelled() {
@@ -381,6 +410,11 @@ pub async fn exchange(
 		.map_err(TurnError::from)?
 }
 
+enum Prepared {
+	Prompt(SessionId, String),
+	Complete(Outcome),
+}
+
 async fn setup(
 	connection: &ConnectionTo<Agent>,
 	cwd: PathBuf,
@@ -388,12 +422,16 @@ async fn setup(
 	session: &OnceLock<SessionId>,
 	replay: &AtomicBool,
 	observe: &(impl Fn(TurnEvent) + Sync),
-) -> Result<Option<(SessionId, String)>, TurnError> {
+) -> Result<Prepared, TurnError> {
 	let client_info = Implementation::new("aidash", env!("CARGO_PKG_VERSION")).title("Aidash");
 	let capabilities = ClientCapabilities::new()
 		.plan(PlanCapabilities::new())
 		.subagents(SubagentCapabilities::new())
-		.session(ClientSessionCapabilities::new().compaction(CompactionCapabilities::new()));
+		.session(ClientSessionCapabilities::new().compaction(CompactionCapabilities::new()))
+		.auth(AuthCapabilities::new().terminal(matches!(
+			request,
+			Request::InspectAuthentication | Request::Authenticate { .. }
+		)));
 	let initialized = connection
 		.send_request(
 			InitializeRequest::new(ProtocolVersion::V1)
@@ -412,7 +450,50 @@ async fn setup(
 			.map(|agent| agent.name.clone()),
 		version: initialized.agent_info.map(|agent| agent.version),
 	});
+	let methods: Vec<_> = initialized
+		.auth_methods
+		.iter()
+		.filter_map(|method| {
+			let flow = match method {
+				AuthMethod::Agent(_) => AuthenticationFlow::Agent,
+				AuthMethod::Terminal(_) => AuthenticationFlow::Terminal,
+				_ => return None,
+			};
+			let id = method.id().0.as_ref();
+			(!id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)).then(|| {
+				AuthenticationMethod {
+					id: id.to_owned(),
+					flow,
+				}
+			})
+		})
+		.take(32)
+		.collect();
+	if !methods.is_empty() {
+		observe(TurnEvent::AuthenticationMethods(methods));
+	}
 	let (existing, prompt) = match request {
+		Request::InspectAuthentication => {
+			return Ok(Prepared::Complete(Outcome::AuthenticationInspected));
+		}
+		Request::Authenticate { method } => {
+			match initialized
+				.auth_methods
+				.iter()
+				.find(|option| option.id() == &method)
+			{
+				Some(AuthMethod::Agent(_)) => {}
+				Some(AuthMethod::Terminal(_)) => {
+					return Err(TurnError::InteractiveAuthenticationRequired);
+				}
+				_ => return Err(TurnError::AuthenticationUnavailable),
+			}
+			connection
+				.send_request(AuthenticateRequest::new(method))
+				.block_task()
+				.await?;
+			return Ok(Prepared::Complete(Outcome::Authenticated));
+		}
 		Request::Prompt {
 			session,
 			text,
@@ -444,12 +525,12 @@ async fn setup(
 		(id, opened.config_options.unwrap_or_default())
 	};
 	let Some((text, model)) = prompt else {
-		return Ok(None);
+		return Ok(Prepared::Complete(Outcome::HistoryReplayed));
 	};
 	if let Some(model) = choose_model(connection, &id, &options, model).await? {
 		observe(TurnEvent::ModelReported(model));
 	}
-	Ok(Some((id, text)))
+	Ok(Prepared::Prompt(id, text))
 }
 
 async fn restore(

@@ -1,56 +1,13 @@
 //! Send one captured exchange to the Aidash execution history endpoint.
 
-use std::{sync::Mutex, time::Duration};
+use std::time::Duration;
 
 use reqwest::{Client, StatusCode, Url};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{ExternalAgentRecord, TurnEvent};
-
-const MAX_REPORT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_REPORT_RECORDS: usize = 4096;
-const REPORT_ENVELOPE_BYTES: usize = br#"{"records":[]}"#.len();
-
-#[derive(Default)]
-pub struct CapturedHistory {
-	state: Mutex<Capture>,
-}
-
-#[derive(Default)]
-struct Capture {
-	records: Vec<ExternalAgentRecord>,
-	bytes: usize,
-	too_large: bool,
-}
-
-impl CapturedHistory {
-	/// Use this as the exchange observer, forwarding the remaining lifecycle
-	/// events to the caller's normal progress handler.
-	pub fn observe(&self, event: TurnEvent, progress: impl FnOnce(TurnEvent)) {
-		let TurnEvent::ExternalAgent(record) = event else {
-			progress(event);
-			return;
-		};
-		let mut capture = self.state.lock().expect("ACP history capture");
-		if capture.too_large {
-			return;
-		}
-		let mut encoded = Vec::new();
-		let size = record.write_json_line(&mut encoded).map(|()| encoded.len());
-		match size {
-			Ok(size)
-				if capture.records.len() < MAX_REPORT_RECORDS
-					&& capture.bytes.saturating_add(size)
-						<= MAX_REPORT_BYTES - REPORT_ENVELOPE_BYTES =>
-			{
-				capture.bytes += size;
-				capture.records.push(record);
-			}
-			_ => capture.too_large = true,
-		}
-	}
-}
+use crate::ExternalAgentRecord;
+pub use crate::capture::CapturedHistory;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
@@ -104,7 +61,7 @@ impl Reporter {
 	) -> Result<(), HistoryError> {
 		#[derive(Serialize)]
 		struct Report<'a> {
-			records: Vec<&'a ExternalAgentRecord>,
+			records: &'a [&'a ExternalAgentRecord],
 		}
 		let url = self
 			.origin
@@ -112,21 +69,12 @@ impl Reporter {
 				"/api/executions/{run}/external-agent-history/{exchange}"
 			))
 			.map_err(|_| HistoryError::InvalidOrigin)?;
-		let request = {
-			let state = history.state.lock().expect("ACP history capture");
-			if state.too_large {
-				return Err(HistoryError::TooLarge);
-			}
-			if state.records.is_empty() {
-				return Err(HistoryError::Empty);
-			}
-			let mut records: Vec<_> = state.records.iter().collect();
-			records.sort_unstable_by_key(|record| record.sequence);
+		let request = history.report(|records| {
 			self.client
 				.put(url)
 				.bearer_auth(bearer)
 				.json(&Report { records })
-		};
+		})?;
 		let response = request
 			.send()
 			.await

@@ -37,6 +37,33 @@ Operators can trace a delegation by identifier, product and adapter version, tim
 
 Before delivery, revisions within the scope of the same delegated work continue in its ACP session when the external harness can restore it. After delivery, a Correction Request starts a new Task. If the tool is enabled and an explicit direction covers the correction, the Agent opens a fresh session with the specified Deliverable version and the requested change. The Task's recorded history remains readable if the ACP session is lost. An operation whose outcome is unknown requires reconciliation before retry.
 
+### ACP process inside the isolated job
+
+The standalone `aidash-acp` executable accepts an ACP job on standard input.
+The supervisor supplies three directories as process arguments: the deployed
+adapter binaries, the person's profile for the selected harness, and the
+workspace containing the Task's authorized materials. It owns the mounts,
+network policy, and complete process tree. The executable selects a fixed
+launch command, starts the adapter with the profile as its home, and returns a
+structured outcome and captured records on standard output. An
+`authentication_required` outcome before the prompt gives the supervisor a
+point to begin the person's sign-in. After a prompt is queued, a disconnect or
+timeout leaves its outcome unknown and requires reconciliation.
+
+The login check first inspects the adapter's advertised methods without
+creating a session. The account sign-in job chooses ChatGPT for Codex and
+the personal Google account method for Antigravity. The Claude Subscription
+method runs in the person's terminal through the executable's
+`claude-terminal-login` mode. The supervisor provides that terminal. The ACP job reports method identifiers and
+transport types. Authentication payloads stay out of the Task history.
+
+The supervisor provides `claude-agent-acp` or `codex-acp` with its companion
+files, or an Antigravity CLI release that supports `agy acp`. Use vendor
+artifacts for the deployment's architecture. See the
+[Claude adapter](https://github.com/agentclientprotocol/claude-agent-acp#standalone-executables),
+[Codex adapter](https://github.com/agentclientprotocol/codex-acp), and
+[Antigravity CLI ACP documentation](https://antigravity.google/docs/cli/acp).
+
 ## Initial selection guidance
 
 Use the table only after a Thread request or Agent Instruction explicitly directs you to use an external harness for the work. A request to make slides or a discussion about Claude Code on its own stays with the Aidash harness. An instruction to use ACP leaves the harness choice open. An instruction to use Claude Code for the slides fixes that choice. Keep responsibility for the Task, specify what should come back and how you will check it, and choose from the capabilities available under the requester's plan in this environment.
@@ -53,4 +80,8 @@ Use the narrowest delegation that produces the needed result. If the requester s
 
 Verify zero ACP calls with the tool disabled, even for an explicit Thread request or Agent Instruction. With it enabled and no applicable Agent Instruction, verify zero calls for generic slide creation and for a quoted product mention. Exercise both positive paths. An explicit Thread request to use ACP lets the Agent select a harness. A matching Agent Instruction to use Claude Code for slides sends a generic slide request to Claude Code. Check the harness selection against any named target and trace the call back to its instruction.
 
-For each of the three products, verify a real sign-in with the person's subscription, delivery of the chosen materials over ACP, and receipt of a file that opens in Aidash. For Claude Code, create slides and ask for a change to slide three after delivery. Both versions must remain accessible to an authorized reader. Reproducible tests cover disconnects, allowance exhaustion and reconnection. The compatibility record identifies what ran against each real product and what ran against a fixture.
+For each of the three products, verify a real sign-in with the person's subscription, delivery of the chosen materials over ACP, and receipt of a file that opens in Aidash.
+For ChatGPT and Claude Subscription, start from a fresh hosted profile, have
+the requester complete the vendor sign-in through the handover, and verify
+that a new ACP process can open a session and receive a reply using that
+profile. For Claude Code, create slides and ask for a change to slide three after delivery. Both versions must remain accessible to an authorized reader. Reproducible tests cover disconnects, allowance exhaustion and reconnection. The compatibility record identifies what ran against each real product and what ran against a fixture.

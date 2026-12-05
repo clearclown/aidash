@@ -1,0 +1,319 @@
+//! Drive a supervised ACP process inside a caller-provisioned, isolated job.
+//! The caller provisions the mounts, network rules, and process containment.
+
+use std::{
+	ffi::OsString,
+	io,
+	path::{Path, PathBuf},
+	process::Stdio,
+	sync::{Arc, Mutex},
+	time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+
+use crate::{
+	AuthenticationMethod, CancellationToken, ExternalAgentRecord, Outcome, Request, StopReason,
+	TurnError, TurnEvent, capture::CapturedHistory, exchange,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Harness {
+	ClaudeCode,
+	Codex,
+	Antigravity,
+}
+
+impl Harness {
+	fn account_method(self) -> &'static str {
+		match self {
+			Self::ClaudeCode => "claude-ai-login",
+			Self::Codex => "chat-gpt",
+			Self::Antigravity => "oauth-personal",
+		}
+	}
+
+	fn command(self) -> (&'static str, &'static [&'static str]) {
+		match self {
+			Self::ClaudeCode => ("claude-agent-acp", &[]),
+			Self::Codex => ("codex-acp", &[]),
+			Self::Antigravity => ("agy", &["acp"]),
+		}
+	}
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Job {
+	pub harness: Harness,
+	/// The supervisor enforces its own independent deadline for the job.
+	pub timeout_seconds: u64,
+	pub request: JobRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum JobRequest {
+	InspectAuthentication,
+	Authenticate,
+	Prompt {
+		session: Option<String>,
+		text: String,
+		model: Option<String>,
+	},
+	RecoverHistory {
+		session: String,
+	},
+}
+
+impl JobRequest {
+	fn into_request(self, harness: Harness) -> Request {
+		match self {
+			Self::InspectAuthentication => Request::InspectAuthentication,
+			Self::Authenticate => Request::Authenticate {
+				method: harness.account_method().into(),
+			},
+			JobRequest::Prompt {
+				session,
+				text,
+				model,
+			} => Request::Prompt {
+				session: session.map(Into::into),
+				text,
+				model: model.map(Into::into),
+			},
+			Self::RecoverHistory { session } => Request::RecoverHistory {
+				session: session.into(),
+			},
+		}
+	}
+}
+
+#[derive(Serialize)]
+pub struct Reply {
+	#[serde(flatten)]
+	pub outcome: JobOutcome,
+	pub session: Option<String>,
+	pub agent_name: Option<String>,
+	pub agent_version: Option<String>,
+	pub model: Option<String>,
+	pub prompt_queued: bool,
+	pub authentication_methods: Vec<AuthenticationMethod>,
+	pub records: Vec<ExternalAgentRecord>,
+	pub history_truncated: bool,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum JobOutcome {
+	Stopped { reason: StopReason },
+	HistoryReplayed,
+	AuthenticationInspected,
+	Authenticated,
+	Failed { reason: &'static str },
+}
+
+impl From<Result<Outcome, TurnError>> for JobOutcome {
+	fn from(result: Result<Outcome, TurnError>) -> Self {
+		match result {
+			Ok(Outcome::Prompt(reason)) => Self::Stopped { reason },
+			Ok(Outcome::HistoryReplayed) => Self::HistoryReplayed,
+			Ok(Outcome::AuthenticationInspected) => Self::AuthenticationInspected,
+			Ok(Outcome::Authenticated) => Self::Authenticated,
+			Err(error) => Self::Failed {
+				reason: match error {
+					TurnError::UnsupportedVersion(_) => "unsupported_protocol",
+					TurnError::RestorationUnsupported => "restoration_unsupported",
+					TurnError::HistoryUnsupported => "history_unsupported",
+					TurnError::ModelUnavailable => "model_unavailable",
+					TurnError::ModelUnconfirmed => "model_unconfirmed",
+					TurnError::AuthenticationRequired => "authentication_required",
+					TurnError::AuthenticationUnavailable => "authentication_unavailable",
+					TurnError::InteractiveAuthenticationRequired => {
+						"interactive_authentication_required"
+					}
+					TurnError::CancelledBeforePrompt => "cancelled_before_prompt",
+					TurnError::Disconnected => "disconnected",
+					TurnError::TimedOut => "timed_out",
+					TurnError::Protocol(_) => "protocol_error",
+				},
+			},
+		}
+	}
+}
+
+#[derive(Default)]
+struct Progress {
+	session: Option<String>,
+	agent_name: Option<String>,
+	agent_version: Option<String>,
+	model: Option<String>,
+	prompt_queued: bool,
+	authentication_methods: Vec<AuthenticationMethod>,
+}
+
+impl Progress {
+	fn observe(&mut self, event: TurnEvent) {
+		match event {
+			TurnEvent::AuthenticationMethods(methods) => self.authentication_methods = methods,
+			TurnEvent::Initialized { name, version } => {
+				self.agent_name = name;
+				self.agent_version = version;
+			}
+			TurnEvent::SessionStarted(session) | TurnEvent::SessionRestored(session) => {
+				self.session = Some(session.0.to_string());
+			}
+			TurnEvent::ModelReported(model) => self.model = Some(model.0.to_string()),
+			TurnEvent::PromptQueued => self.prompt_queued = true,
+			_ => {}
+		}
+	}
+}
+
+/// Paths come from the supervisor. The profile belongs to the requesting
+/// person and one harness. Work contains only this job's authorized materials.
+pub struct Mounts<'a> {
+	pub adapters: &'a Path,
+	pub profile: &'a Path,
+	pub work: &'a Path,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProcessError {
+	#[error("invalid ACP job deadline")]
+	InvalidDeadline,
+	#[error("ACP mounts must be three separate absolute directories")]
+	InvalidMounts,
+	#[error("could not launch the configured ACP adapter")]
+	Launch(#[source] io::Error),
+	#[error("interactive ACP login requires a terminal")]
+	TerminalRequired,
+	#[error("Claude Subscription sign-in did not complete")]
+	LoginFailed,
+}
+
+/// Launch the chosen adapter with the mounted profile and no inherited
+/// credentials. The supervisor owns the complete process tree.
+pub async fn run(
+	mounts: Mounts<'_>,
+	job: Job,
+	cancel: CancellationToken,
+) -> Result<Reply, ProcessError> {
+	if !matches!(job.timeout_seconds, 1..=3_600) {
+		return Err(ProcessError::InvalidDeadline);
+	}
+	let (adapters, profile, work) = directories(mounts)?;
+	let history = Arc::new(CapturedHistory::default());
+	let progress = Arc::new(Mutex::new(Progress::default()));
+	let result = if cancel.is_cancelled() {
+		Err(TurnError::CancelledBeforePrompt)
+	} else {
+		let (program, args) = job.harness.command();
+		let mut child = command(&adapters, &profile, &work, program)
+			.args(args)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::null())
+			.kill_on_drop(true)
+			.spawn()
+			.map_err(ProcessError::Launch)?;
+		let stdin = child.stdin.take().expect("piped adapter stdin");
+		let stdout = child.stdout.take().expect("piped adapter stdout");
+		let observed_history = Arc::clone(&history);
+		let observed_progress = Arc::clone(&progress);
+		let result = exchange(
+			stdin,
+			stdout,
+			work,
+			job.request.into_request(job.harness),
+			Duration::from_secs(job.timeout_seconds),
+			cancel,
+			move |event| {
+				observed_history.observe(event, |event| {
+					observed_progress
+						.lock()
+						.expect("ACP job progress")
+						.observe(event);
+				});
+			},
+		)
+		.await;
+		// Reap the adapter even if it keeps serving the connection after a turn.
+		// The provisioned job contains any descendants until its own teardown.
+		let _ = child.start_kill();
+		let _ = child.wait().await;
+		result
+	};
+	let mut progress = progress.lock().expect("ACP job progress");
+	let (records, history_truncated) = history.take();
+	Ok(Reply {
+		outcome: result.into(),
+		session: progress.session.take(),
+		agent_name: progress.agent_name.take(),
+		agent_version: progress.agent_version.take(),
+		model: progress.model.take(),
+		prompt_queued: progress.prompt_queued,
+		authentication_methods: std::mem::take(&mut progress.authentication_methods),
+		records,
+		history_truncated,
+	})
+}
+
+/// Run the vendor's documented account sign-in in the person's terminal.
+/// The terminal operator sees the vendor interaction directly.
+pub async fn claude_terminal_login(mounts: Mounts<'_>) -> Result<(), ProcessError> {
+	use std::io::IsTerminal;
+
+	if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+		return Err(ProcessError::TerminalRequired);
+	}
+	let (adapters, profile, work) = directories(mounts)?;
+	let (program, _) = Harness::ClaudeCode.command();
+	let mut login = command(&adapters, &profile, &work, program);
+	if let Some(term) = std::env::var_os("TERM") {
+		login.env("TERM", term);
+	}
+	let status = login
+		.args(["--cli", "auth", "login", "--claudeai"])
+		.kill_on_drop(true)
+		.status()
+		.await
+		.map_err(ProcessError::Launch)?;
+	if !status.success() {
+		return Err(ProcessError::LoginFailed);
+	}
+	Ok(())
+}
+
+fn command(adapters: &Path, profile: &Path, work: &Path, program: &str) -> Command {
+	let mut path = OsString::from(adapters.as_os_str());
+	path.push(":/usr/local/bin:/usr/bin:/bin");
+	let mut command = Command::new(adapters.join(program));
+	command
+		.env_clear()
+		.env("HOME", profile)
+		.env("PATH", path)
+		.current_dir(work);
+	command
+}
+
+fn directories(mounts: Mounts<'_>) -> Result<(PathBuf, PathBuf, PathBuf), ProcessError> {
+	let dir = |path: &Path| {
+		path.is_absolute()
+			.then(|| path.canonicalize().ok())
+			.flatten()
+			.filter(|path| path.is_dir())
+			.ok_or(ProcessError::InvalidMounts)
+	};
+	let adapters = dir(mounts.adapters)?;
+	let profile = dir(mounts.profile)?;
+	let work = dir(mounts.work)?;
+	for (left, right) in [(&adapters, &profile), (&adapters, &work), (&profile, &work)] {
+		if left.starts_with(right) || right.starts_with(left) {
+			return Err(ProcessError::InvalidMounts);
+		}
+	}
+	Ok((adapters, profile, work))
+}
