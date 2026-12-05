@@ -421,6 +421,63 @@ impl MemoryScope for Scope<'_, '_> {
 		self.snapshot_mode(bank, limit, repository::ListMode::Recall)
 			.await
 	}
+	async fn lookup_snapshot(
+		&mut self,
+		bank: &Bank,
+		id: Uuid,
+		_limit: usize,
+	) -> aidash_application::Result<Snapshot> {
+		let selected = async {
+			let unit = units::load(self.lease, id, false)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			if &unit.bank != bank || !unit.visible() {
+				return Err(Error::Forbidden);
+			}
+			units::unexpired(self.lease, &unit).await?;
+			super::deletion_marks::require_read(self.lease, &unit).await?;
+			units::current_for_run(
+				self.lease,
+				bank.thread,
+				&unit.content.evidence,
+				self.models.policy.bounds.max_graph_visits,
+				self.models.run,
+			)
+			.await?;
+			Ok(unit)
+		}
+		.await;
+		let units = match selected {
+			Ok(unit) => vec![unit],
+			Err(Error::Forbidden | Error::Conflict(_)) => vec![],
+			Err(error) => return Err(error.into()),
+		};
+		Ok(Snapshot {
+			units,
+			graph: vec![],
+			authority_revision: self.stamp(bank).await?,
+		})
+	}
+	async fn filter_sources(
+		&mut self,
+		units: &[Unit],
+		filter: &SourceFilter,
+	) -> aidash_application::Result<std::collections::BTreeSet<Uuid>> {
+		let mut selected = std::collections::BTreeSet::new();
+		for unit in units {
+			if super::memory_reads::matches_filter(
+				self.lease,
+				unit,
+				filter,
+				self.models.policy.bounds.max_graph_visits,
+			)
+			.await?
+			{
+				selected.insert(unit.id);
+			}
+		}
+		Ok(selected)
+	}
 	async fn dormant_snapshot(
 		&mut self,
 		bank: &Bank,

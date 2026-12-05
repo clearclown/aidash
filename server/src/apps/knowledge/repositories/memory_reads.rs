@@ -3,7 +3,7 @@ use super::{access::Lease, bindings, units};
 use crate::{Error, Result, database::native};
 use aidash_domain::{
 	RunMetadata,
-	memory::{Bank, Evidence, Unit},
+	memory::{Bank, Evidence, SourceFilter, Unit, UserRole},
 	semantic::Failure,
 };
 use reinhardt::query::{
@@ -48,6 +48,81 @@ async fn source_references(lease: &mut Lease<'_>, unit: &Unit, cap: usize) -> Re
 		bank: unit.bank.clone(),
 		evidence,
 	})
+}
+
+/// Association filters run on Units that passed the current provenance check.
+pub(super) async fn matches_filter(
+	lease: &mut Lease<'_>,
+	unit: &Unit,
+	filter: &SourceFilter,
+	limit: usize,
+) -> Result<bool> {
+	use aidash_application::ports::semantic::visibility::SemanticDisclosureScope;
+	if filter.thread.is_some_and(|id| id != unit.bank.thread) {
+		return Ok(false);
+	}
+	if filter.run.is_none() && filter.user.is_none() {
+		return Ok(true);
+	}
+	if let Some(user) = &filter.user {
+		let access = lease.access().ok_or(Error::Forbidden)?;
+		if !crate::apps::identity::repositories::approval_preferences::is_person(
+			&access.snapshot.bundle,
+			user,
+		) {
+			return Ok(false);
+		}
+	}
+	let sources = source_references(lease, unit, limit).await?;
+	let mut runs = std::collections::BTreeSet::new();
+	let mut user_matches = filter.user.is_none();
+	for source in sources.evidence {
+		match source {
+			Evidence::JournalRange { run_id, .. } => {
+				runs.insert(run_id);
+			}
+			Evidence::Run { id, .. } => {
+				runs.insert(id);
+			}
+			Evidence::Message { id, .. } => {
+				let mut disclosure = super::disclosure::Disclosure { lease };
+				if let Some(message) = disclosure.message(id, unit.bank.thread).await? {
+					runs.extend(message.run_id);
+					if filter.role.is_none_or(|role| role == UserRole::Author)
+						&& filter.user.as_deref() == Some(message.sender.as_str())
+					{
+						user_matches = true;
+					}
+				}
+			}
+			// An explicit publication can disclose its text without disclosing
+			// identities from the private bank that produced it.
+			_ => {}
+		}
+	}
+	if filter.run.is_some_and(|id| !runs.contains(&id)) {
+		return Ok(false);
+	}
+	if !user_matches
+		&& filter.role.is_none_or(|role| role == UserRole::Requester)
+		&& !runs.is_empty()
+		&& let Some(user) = &filter.user
+	{
+		user_matches = native::query(
+			&Query::select()
+				.column(Alias::new("run_id"))
+				.from(Alias::new("authorization_execution"))
+				.and_where(Expr::col("thread_id").eq(Expr::value(unit.bank.thread)))
+				.and_where(Expr::col("run_id").is_in(runs))
+				.and_where(Expr::col("root_subject").eq(user.as_str()))
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **lease.tx())
+		.await?
+		.is_some();
+	}
+	Ok(user_matches)
 }
 
 pub(crate) async fn record(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Result<()> {

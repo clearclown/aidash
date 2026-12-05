@@ -73,6 +73,12 @@ enum RecallMode<'a> {
 	TaskStart { keywords: &'a [&'a str] },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceQueryMode {
+	Lookup,
+	Semantic,
+}
+
 pub struct Engine<'a> {
 	pub provider: &'a EntityRef,
 	pub policy: &'a Policy,
@@ -588,6 +594,117 @@ impl Engine<'_> {
 		)
 		.await
 	}
+	/// Explicit queries share authorization, provenance filtering and delivery.
+	/// Meaning queries require an available index and never call the keyword arm.
+	pub async fn query_sources(
+		&self,
+		scope: &mut dyn MemoryScope,
+		bank: &Bank,
+		query: &SourceQuery,
+		mode: SourceQueryMode,
+	) -> Result<Recall> {
+		self.validate()?;
+		query.source.validate()?;
+		let bounds = &self.policy.bounds;
+		if query.max_tokens > bounds.max_context_tokens
+			|| query.id.is_some_and(|id| id.is_nil())
+			|| query
+				.text
+				.as_ref()
+				.is_some_and(|text| text.trim().is_empty() || text.len() > bounds.max_input_bytes)
+			|| (mode == SourceQueryMode::Semantic && query.text.is_none())
+		{
+			return Err(Error::Invalid("invalid bounded memory source query".into()));
+		}
+		scope.authorize(bank, self.provider, "memory.read").await?;
+		if query.max_tokens == 0 {
+			return Ok(Recall::NoSpace);
+		}
+		let snapshot = match query.id {
+			Some(id) => scope.lookup_snapshot(bank, id, bounds.max_units).await?,
+			None => scope.recall_snapshot(bank, bounds.max_units).await?,
+		};
+		if snapshot.units.len() > bounds.max_units
+			|| snapshot.units.iter().any(|unit| &unit.bank != bank)
+		{
+			return Err(Error::Invalid("invalid memory source snapshot".into()));
+		}
+		let candidates: Vec<_> = snapshot
+			.units
+			.into_iter()
+			.filter(|unit| unit.visible() && query.id.is_none_or(|id| unit.id == id))
+			.collect();
+		let matched_ids = scope.filter_sources(&candidates, &query.source).await?;
+		let units: Vec<_> = candidates
+			.into_iter()
+			.filter(|unit| matched_ids.contains(&unit.id))
+			.collect();
+		let ids: Vec<_> = units.iter().map(|unit| unit.id).collect();
+		let limit = bounds.max_results;
+		let ranked = if ids.is_empty() {
+			vec![]
+		} else {
+			match mode {
+				SourceQueryMode::Lookup => match &query.text {
+					Some(text) => {
+						scope
+							.keyword(bank, KeywordQuery::Text(text), &ids, limit)
+							.await?
+					}
+					None => ids.iter().copied().take(limit).collect(),
+				},
+				SourceQueryMode::Semantic => {
+					let text = query.text.as_deref().expect("validated semantic query");
+					let allowance = Budget::new(bounds).allowance()?;
+					if let Some(model) = &self.policy.embedding {
+						scope
+							.semantic(bank, model, text, &ids, limit, allowance)
+							.await?
+							.output
+					} else if self.policy.thread_index_embedding {
+						scope
+							.thread_semantic(bank, text, &ids, limit, allowance)
+							.await?
+							.ok_or(Error::SemanticUnavailable)?
+							.output
+					} else {
+						return Err(Error::SemanticUnavailable);
+					}
+				}
+			}
+		};
+		let mut by_id: BTreeMap<_, _> = units.into_iter().map(|unit| (unit.id, unit)).collect();
+		if ranked.len() > limit || by_id.len() != ids.len() {
+			return Err(Error::Invalid("invalid memory source query results".into()));
+		}
+		let matched = !ranked.is_empty();
+		let mut selected = Vec::new();
+		for id in ranked {
+			selected.push(by_id.remove(&id).ok_or_else(|| {
+				Error::Invalid("memory source query escaped its authorized candidates".into())
+			})?);
+			let envelope = serde_json::to_string(&Recall::Ready {
+				units: selected.clone(),
+			})?;
+			if self
+				.models
+				.tokens(&self.policy.tokenizer, &envelope)
+				.await? > query.max_tokens
+			{
+				selected.pop();
+			}
+		}
+		let evidence: Vec<_> = selected.iter().map(Unit::evidence).collect();
+		scope
+			.deliver(bank, &snapshot.authority_revision, &evidence)
+			.await?;
+		Ok(match (matched, selected.is_empty()) {
+			(false, _) => Recall::Empty,
+			(true, true) => Recall::NoSpace,
+			(true, false) => Recall::Ready { units: selected },
+		})
+	}
+
 	async fn recall_in(
 		&self,
 		scope: &mut dyn MemoryScope,

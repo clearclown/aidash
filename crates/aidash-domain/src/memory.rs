@@ -894,6 +894,51 @@ pub struct RecallQuery {
 	pub max_tokens: usize,
 }
 
+/// Exact source associations narrow an already authorized set of facts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SourceFilter {
+	pub thread: Option<Uuid>,
+	pub run: Option<Uuid>,
+	pub user: Option<String>,
+	pub role: Option<UserRole>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UserRole {
+	Author,
+	Requester,
+	Mentioned,
+}
+
+impl SourceFilter {
+	pub fn validate(&self) -> Result<()> {
+		if self.thread.is_some_and(|id| id.is_nil())
+			|| self.run.is_some_and(|id| id.is_nil())
+			|| self
+				.user
+				.as_ref()
+				.is_some_and(|user| user.trim().is_empty() || user.len() > 256)
+			|| (self.user.is_none() && self.role.is_some())
+		{
+			return Err(Error::Invalid("invalid memory source filter".into()));
+		}
+		Ok(())
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SourceQuery {
+	/// Omit for listing or inspecting an exact Unit.
+	pub text: Option<String>,
+	pub id: Option<Uuid>,
+	#[serde(default)]
+	pub source: SourceFilter,
+	pub max_tokens: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Reflection {

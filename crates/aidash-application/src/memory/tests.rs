@@ -610,6 +610,63 @@ async fn recall_without_embedding_uses_keyword_without_calling_semantic_search()
 }
 
 #[tokio::test]
+async fn explicit_semantic_search_needs_an_index_while_lookup_can_return_the_same_fact() {
+	let mut p = policy();
+	p.embedding = None;
+	let models = Models {
+		invented: false,
+		followup: None,
+	};
+	let engine = Engine {
+		provider: &p.reranker,
+		policy: &p,
+		models: &models,
+	};
+	let mut scope = Scope {
+		stale: false,
+		foreign: false,
+		delivered: false,
+		retention_test: true,
+		semantic_forbidden: true,
+		inclusive_reads: 0,
+	};
+	let initial = unit();
+	let mut query = SourceQuery {
+		text: Some("Tokyo".into()),
+		id: None,
+		source: SourceFilter {
+			thread: Some(initial.bank.thread),
+			..Default::default()
+		},
+		max_tokens: 4096,
+	};
+
+	assert!(matches!(
+		engine
+			.query_sources(&mut scope, &initial.bank, &query, SourceQueryMode::Semantic)
+			.await,
+		Err(Error::SemanticUnavailable),
+	));
+	assert!(!scope.delivered);
+	let lookup = engine
+		.query_sources(&mut scope, &initial.bank, &query, SourceQueryMode::Lookup)
+		.await
+		.unwrap();
+	assert!(
+		matches!(lookup, Recall::Ready { units } if units.iter().any(|unit| unit.id == initial.id))
+	);
+
+	query.source.thread = Some(Uuid::from_u128(999));
+	assert_eq!(
+		engine
+			.query_sources(&mut scope, &initial.bank, &query, SourceQueryMode::Lookup)
+			.await
+			.unwrap(),
+		Recall::Empty,
+	);
+}
+
+#[tokio::test]
 async fn reflection_rejects_invented_citations() {
 	let p = policy();
 	let models = Models {
