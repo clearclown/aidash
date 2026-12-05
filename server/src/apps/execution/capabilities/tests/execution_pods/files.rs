@@ -305,7 +305,6 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			aidash_server::capabilities::objects::digest(bytes)
 		);
 		let path = archive["changes"][0]["path"].as_str().unwrap();
-		let path: String = url::form_urlencoded::byte_serialize(path.as_bytes()).collect();
 		let download = format!("/api/nodes/{}/drive/file?path={path}", address.node);
 		loop {
 			let response = client
