@@ -438,18 +438,13 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 		entry.as_object_mut().unwrap().remove("skills");
 		Some(serde_json::from_value::<Entry>(entry).unwrap())
 	});
-	// The snapshot uses a test catalog for native file and Skill tools. Their
-	// native declarations did not change since develop; use the real catalog
-	// so the database contains every deployed operation.
+	// The snapshot uses a test catalog for native file and Skill tools.
+	// Use the historical declarations to populate the exact deployed versions.
 	let validation = aidash_server::bootstrap::registry_validation();
-	let mut native =
-		aidash_application::registry::system::entries(&validation, "aidash://node").unwrap();
-	// The file tools' 1.0.0 declarations are the bytes deployed before #745:
-	// a database seeded with them must still start.
-	native.extend(
-		aidash_application::registry::system::legacy_file_entries(&validation, "aidash://node")
-			.unwrap(),
-	);
+	let native =
+		aidash_application::registry::system::pinned_declarations(&validation, "aidash://node")
+			.unwrap()
+			.collect::<Vec<_>>();
 	let entries = entries
 		.into_iter()
 		.map(|entry| {
@@ -461,7 +456,9 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 				native
 					.iter()
 					.find(|current| current.id == entry.id && current.version == entry.version)
-					.unwrap()
+					.unwrap_or_else(|| {
+						panic!("missing deployed tool {}@{}", entry.id, entry.version)
+					})
 					.clone()
 			} else {
 				entry
@@ -560,6 +557,10 @@ async fn tenant_seed_lists_mail_reads_and_drafts_without_any_send_operation(
 	for entry in entries {
 		let descriptor: ToolDescriptor = serde_json::from_value(entry.config).unwrap();
 		assert!(descriptor.is_preinstalled());
+		if descriptor.provider == aidash_domain::tool::preinstalled::WEB_REQUEST_PROVIDER {
+			assert!(descriptor.transport.is_none());
+			continue;
+		}
 		let contract = descriptor
 			.declared_contract(QualifiedRef {
 				registry_deployment: descriptor.registry_deployment.clone(),
