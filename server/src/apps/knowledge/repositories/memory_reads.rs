@@ -61,26 +61,50 @@ fn mentions(text: &str, subject: &str) -> bool {
 		})
 }
 
-async fn associated_runs(
+enum RunAssociation<'a> {
+	Correction,
+	Exact(Uuid),
+	Requester(&'a str),
+}
+
+async fn has_associated_run(
 	lease: &mut Lease<'_>,
 	thread: Uuid,
 	message: Uuid,
 	cap: usize,
-	direct_input_only: bool,
-) -> Result<Vec<Uuid>> {
+	association: RunAssociation<'_>,
+) -> Result<bool> {
 	let mut inputs = Query::select();
 	inputs
 		.column(Alias::new("run_id"))
 		.from(Alias::new("run_inputs"))
 		.and_where(Expr::col("message_id").eq(Expr::value(message)));
-	if direct_input_only {
-		use aidash_domain::run_input::{CHANNEL_MESSAGE_PREFIX, THREAD_CONTINUATION_PREFIX};
-		inputs
-			.and_where(Expr::col("reference_only").eq(false))
-			.and_where(Expr::col("idempotency_key").not_like(format!("{CHANNEL_MESSAGE_PREFIX}%")))
-			.and_where(
-				Expr::col("idempotency_key").not_like(format!("{THREAD_CONTINUATION_PREFIX}%")),
+	match association {
+		RunAssociation::Correction => {
+			use aidash_domain::run_input::{CHANNEL_MESSAGE_PREFIX, THREAD_CONTINUATION_PREFIX};
+			inputs
+				.and_where(Expr::col("reference_only").eq(false))
+				.and_where(
+					Expr::col("idempotency_key").not_like(format!("{CHANNEL_MESSAGE_PREFIX}%")),
+				)
+				.and_where(
+					Expr::col("idempotency_key").not_like(format!("{THREAD_CONTINUATION_PREFIX}%")),
+				);
+		}
+		RunAssociation::Exact(run) => {
+			inputs.and_where(Expr::col("run_id").eq(Expr::value(run)));
+		}
+		RunAssociation::Requester(user) => {
+			inputs.and_where(
+				Expr::col("run_id").in_subquery(
+					Query::select()
+						.column(Alias::new("run_id"))
+						.from(Alias::new("authorization_execution"))
+						.and_where(Expr::col("root_subject").eq(user))
+						.to_owned(),
+				),
 			);
+		}
 	}
 	let runs: Vec<RunMetadata> = crate::database::query_as(
 		&Query::select()
@@ -95,18 +119,16 @@ async fn associated_runs(
 	.await?;
 	if runs.len() > cap {
 		return Err(Error::Conflict(
-			"memory correction associations exceed their bound".into(),
+			"memory Run associations exceed their bound".into(),
 		));
 	}
 	let access = lease.access().ok_or(Error::Forbidden)?;
-	let mut visible = Vec::new();
 	for metadata in runs {
-		let id = metadata.id;
 		if Box::pin(access.run_visible(metadata)).await? {
-			visible.push(id);
+			return Ok(true);
 		}
 	}
-	Ok(visible)
+	Ok(false)
 }
 
 pub(super) async fn is_correction(
@@ -115,9 +137,7 @@ pub(super) async fn is_correction(
 	message: Uuid,
 	cap: usize,
 ) -> Result<bool> {
-	Ok(!associated_runs(lease, thread, message, cap, true)
-		.await?
-		.is_empty())
+	has_associated_run(lease, thread, message, cap, RunAssociation::Correction).await
 }
 
 /// Rank corrections only after source and bank admission, including for a
@@ -212,6 +232,7 @@ pub(super) async fn matches_filter(
 	}
 	let sources = source_references(lease, unit, limit).await?;
 	let mut runs = std::collections::BTreeSet::new();
+	let mut messages = Vec::new();
 	let mut user_matches = filter.user.is_none();
 	for source in sources.evidence {
 		match source {
@@ -238,14 +259,7 @@ pub(super) async fn matches_filter(
 					{
 						user_matches = true;
 					}
-					if filter.run.is_some()
-						|| (!user_matches
-							&& filter.role.is_none_or(|role| role == UserRole::Requester))
-					{
-						runs.extend(
-							associated_runs(lease, unit.bank.thread, id, limit, false).await?,
-						);
-					}
+					messages.push(id);
 				}
 			}
 			Evidence::HumanResponse { id, run_id, .. } => {
@@ -296,8 +310,28 @@ pub(super) async fn matches_filter(
 			_ => {}
 		}
 	}
-	if filter.run.is_some_and(|id| !runs.contains(&id)) {
-		return Ok(false);
+	if let Some(run) = filter.run
+		&& !runs.contains(&run)
+	{
+		let mut matched = false;
+		for message in &messages {
+			if has_associated_run(
+				lease,
+				unit.bank.thread,
+				*message,
+				limit,
+				RunAssociation::Exact(run),
+			)
+			.await?
+			{
+				matched = true;
+				break;
+			}
+		}
+		if !matched {
+			return Ok(false);
+		}
+		runs.insert(run);
 	}
 	if let Some(thread) = source_thread
 		&& (runs.is_empty()
@@ -318,22 +352,39 @@ pub(super) async fn matches_filter(
 	}
 	if !user_matches
 		&& filter.role.is_none_or(|role| role == UserRole::Requester)
-		&& !runs.is_empty()
 		&& let Some(user) = &filter.user
 	{
-		user_matches = native::query(
-			&Query::select()
-				.column(Alias::new("run_id"))
-				.from(Alias::new("authorization_execution"))
-				.and_where(Expr::col("run_id").is_in(runs.into_iter().map(Expr::value)))
-				.and_where(Expr::col("root_subject").eq(user.as_str()))
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **lease.tx())
-		.await?
-		.is_some();
+		if !runs.is_empty()
+			&& native::query(
+				&Query::select()
+					.column(Alias::new("run_id"))
+					.from(Alias::new("authorization_execution"))
+					.and_where(Expr::col("run_id").is_in(runs.into_iter().map(Expr::value)))
+					.and_where(Expr::col("root_subject").eq(user.as_str()))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut **lease.tx())
+			.await?
+			.is_some()
+		{
+			return Ok(true);
+		}
+		for message in messages {
+			if has_associated_run(
+				lease,
+				unit.bank.thread,
+				message,
+				limit,
+				RunAssociation::Requester(user),
+			)
+			.await?
+			{
+				return Ok(true);
+			}
+		}
 	}
+
 	Ok(user_matches)
 }
 
