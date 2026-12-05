@@ -4029,8 +4029,12 @@ connection: None,
 							}
 							if events.iter().any(|event| event.task_id == child && event.duty_event.is_none()) {
 								returned = home.handoff_answer(child).await?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
+								run.recovery.handoff_task = None;
 							}
-							run.recovery.handoff_task = None;
+							// A person's message or a Duty event wakes the Conductor once; the
+							// hand-over is still out, so later waits keep watching only for its
+							// return and its answer still arrives as a work return (#1271
+							// decision 16).
 						}
 						let remote = if !home.local() { Some(home.child_summary(run.task_id).await?) } else { None };
 						let remote_changed = remote.as_ref().is_some_and(|summary| run.recovery.remote_task_fingerprint.as_ref().is_some_and(|previous| *previous != summary.fingerprint()));
