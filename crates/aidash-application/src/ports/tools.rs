@@ -288,6 +288,11 @@ pub trait ToolOperations: Send + Sync {
 		Ok(None)
 	}
 
+	/// Cloud shares an anonymous allowance across unrelated Tenants.
+	fn allows_anonymous_preinstalled_calls(&self) -> bool {
+		true
+	}
+
 	/// Only locally owned Runs whose chain root is a person can request a connection.
 	async fn connection_person(&self) -> Result<bool> {
 		Ok(false)
@@ -462,6 +467,21 @@ pub trait ToolOperations: Send + Sync {
 		Err(crate::Error::Invalid(
 			aidash_domain::oauth_connections::CONNECTION_REQUIRED.into(),
 		))
+	}
+
+	/// Resolve a Preinstalled service key, with absence distinct from a
+	/// registered key that cannot be used.
+	async fn preinstalled_secret(
+		&self,
+		name: &str,
+		endpoint: &str,
+		owner: aidash_domain::tool::SecretOwner,
+		call: SecretCall,
+		key: &str,
+	) -> Result<Option<CallSecret>> {
+		self.tenant_secret_for(name, endpoint, owner, call, key)
+			.await
+			.map(Some)
 	}
 
 	/// The Run's Tenant's Tenant Secret `name` for one call to `endpoint`.
