@@ -420,7 +420,7 @@ pub(super) fn judge_request(
 		if full.ensure_fits(window).is_ok() {
 			return fit_output(full);
 		}
-		for limit in limits {
+		for limit in limits.clone() {
 			let shortened;
 			let commands = if limit == usize::MAX {
 				&full_commands
