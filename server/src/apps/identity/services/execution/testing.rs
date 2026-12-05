@@ -154,3 +154,21 @@ pub async fn start_conducted_handoff(
 		agent_run,
 	})
 }
+
+impl super::StepAuthority {
+	/// Exercise the host's Task Plan operations under an admitted Conductor's lease.
+	/// A test can verify the runtime while the model-facing guide is being evaluated.
+	pub async fn task_plan_call(
+		&self,
+		f: &Federation,
+		run: &Run,
+		operation: &str,
+		input: serde_json::Value,
+		key: &str,
+	) -> Result<serde_json::Value> {
+		if !aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&operation) {
+			return Err(Error::Forbidden);
+		}
+		self.0.conduct(f, run, operation, input, key).await
+	}
+}

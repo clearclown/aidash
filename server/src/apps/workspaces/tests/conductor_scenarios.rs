@@ -2448,3 +2448,119 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 		scenario.run
 	);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn the_host_commits_and_replays_only_the_next_executable_task_group(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::authorization::services::execution::StepAuthority;
+
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call(
+				"goal_propose",
+				json!({"goal":"Verify the balances from authoritative sources."}),
+			),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which edition will be published?"}),
+			),
+		],
+	)
+	.await;
+	let root = scenario.until(RunPhase::Waiting).await;
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let task = |id: &str, dependencies: Value| {
+		json!({
+			"id":id,"deliverable":format!("Accepted {id}"),"completion_criteria":"Cites the authoritative source.",
+			"topology":document(&[]),"dependencies":dependencies
+		})
+	};
+	let append = |task| json!({"operation":"append","task":task});
+	let source = append(task("ledger", json!([])));
+	let verification = append(task(
+		"verification",
+		json!([{
+			"producer":"ledger","result":"signed ledger","confirmed_by":"conductor",
+			"version":Uuid::new_v4(),
+		}]),
+	));
+	let invalid = json!({"revision":0,"operations":[source.clone(),verification]});
+	let rejected = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":invalid.to_string()}),
+			"blocked-plan-group",
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		rejected["violations"][0]["code"], "task_result_unconfirmed",
+		"{rejected}"
+	);
+	assert_eq!(
+		scenario.card().await["task_plan"]["plan"]["entries"],
+		json!({})
+	);
+
+	let current = json!({"revision":0,"operations":[source,append(task("receipts",json!([])))]});
+	let arguments = json!({"document":current.to_string()});
+	let valid = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			arguments.clone(),
+			"ready-plan-group",
+		)
+		.await
+		.unwrap();
+	assert_eq!(valid["violations"], json!([]), "{valid}");
+	assert_eq!(valid["revision"], 1);
+	assert_eq!(valid["team_tasks"].as_array().unwrap().len(), 2);
+	assert_eq!(
+		authority
+			.task_plan_call(
+				&scenario.runtime,
+				&root,
+				"task_plan_apply",
+				arguments,
+				"ready-plan-group",
+			)
+			.await
+			.unwrap(),
+		valid
+	);
+	let card = scenario.card().await;
+	for id in ["ledger", "receipts"] {
+		assert_eq!(
+			card["task_plan"]["plan"]["entries"][id]["execution"], "running",
+			"{card}"
+		);
+	}
+	let (status, history) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/topology/history", scenario.thread),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	assert!(history["initial"]["task_plan"].is_null());
+	let mark = history["events"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|event| event["kind"] == "task_plan_revision")
+		.expect("committed plan revision in Replay");
+	assert_eq!(mark["snapshot"]["task_plan"]["plan"]["revision"], 1);
+	assert!(mark["snapshot"]["task_plan"]["plan"]["entries"]["verification"].is_null());
+}
