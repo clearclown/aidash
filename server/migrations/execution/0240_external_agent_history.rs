@@ -2,8 +2,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0239_external_agent_history", "execution")
-		.add_dependency("execution", "0238_completion_fold_leftovers_state")
+	Migration::new("0240_external_agent_history", "execution")
+		.add_dependency("execution", "0239_completion_attachment_limits")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::CreateTable {
@@ -36,7 +36,7 @@ pub(super) fn migration() -> Migration {
 		})
 		// PostgreSQL RLS policies have no Reinhardt migration operation.
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0239_external_agent_history.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0239_external_agent_history.sql").into()),
+			sql: include_str!("sql/forward/0240_external_agent_history.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0240_external_agent_history.sql").into()),
 		})
 }

@@ -1,11 +1,11 @@
 # Aidash native migration history
 
-`execution/0239_external_agent_history` adds `external_agent_exchanges` for
+`execution/0240_external_agent_history` (after `0239_completion_attachment_limits`) adds `external_agent_exchanges` for
 External Agent records captured via ACP. A composite foreign key keeps each
 exchange with its Run and cascades on Run deletion. The idempotency constraint
 allows one report per exchange ID within a Run. The forced Tenant policy uses
 a SQL asset because Reinhardt cannot express PostgreSQL row-level policies.
-`execution/0240_external_agent_history_state` records the ORM model.
+`execution/0241_external_agent_history_state` records the ORM model.
 
 `knowledge/0062_thread_index_fallback` (after `knowledge/0061_keyless_openai_compatible`)
 adds `thread_index_fallback` to `memory_model_attempts` (#1132). The first
@@ -1281,3 +1281,8 @@ Issue #1239 adds `execution/0225_task_execution_pods` and `0226_task_execution_p
 Issue #1240 adds `execution/0235_task_layer_fold` and `0236_task_layer_fold_state`. Each Task Layer pins its Space Base ancestor, inherited snapshot, pending child result and startup patch. These references and the cleanup receipts keep Fold, Stint reconciliation and offline pruning recoverable across server restarts.
 
 Issue #1240 adds `execution/0237_completion_fold_leftovers` and its model state in `0238_completion_fold_leftovers_state`. A parent Task Layer can retain an immutable manifest of child changes and conflict versions after completion. Child results record the completion event sequence and whether a failed or cancelled parent left them for manual cleanup.
+
+`workspaces/0074_task_outcome` records Agent-declared Task outcomes.
+`execution/0239_completion_attachment_limits` adds Deployment and Tenant attachment limits.
+`registry/0105_task_outcome_tool` adds the outcome operation to the descriptor validator.
+The PostgreSQL function update requires raw DDL.
