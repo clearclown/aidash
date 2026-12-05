@@ -95,6 +95,17 @@ pub(crate) async fn page(
 		)
 		.expr_as(op_field("input", &["job", "harness"]), "harness")
 		.expr_as(op_field("result", &["status"]), "status")
+		.expr_as(op_field("result", &["model"]), "model")
+		.expr_as(op_field("result", &["agent_version"]), "adapter_version")
+		.expr_as(op_field("result", &["stop_reason"]), "stop_reason")
+		.expr_as(
+			op_field("result", &["turn_observation", "first_response_ms"]),
+			"first_response_ms",
+		)
+		.expr_as(
+			op_field("result", &["turn_observation", "turn_ms"]),
+			"turn_ms",
+		)
 		.expr_as(
 			op_field("result", &["history_recovery"]),
 			"history_recovery",
@@ -140,6 +151,14 @@ pub(crate) async fn page(
 			let recovered = row
 				.try_get::<Option<bool>>("recovered")?
 				.unwrap_or_default();
+			let live_duration = |field: &str| -> Result<Option<u64>> {
+				if recovered {
+					return Ok(None);
+				}
+				Ok(row
+					.try_get::<Option<String>>(field)?
+					.and_then(|value| value.parse().ok()))
+			};
 			Ok(Exchange {
 				exchange_id: row.try_get("exchange_id")?,
 				captured_at: row.try_get("captured_at")?,
@@ -155,6 +174,15 @@ pub(crate) async fn page(
 				harness: row.try_get("harness")?,
 				status: row.try_get("status")?,
 				history_recovery: row.try_get("history_recovery")?,
+				model: row.try_get("model")?,
+				adapter_version: row.try_get("adapter_version")?,
+				stop_reason: if recovered {
+					None
+				} else {
+					row.try_get("stop_reason")?
+				},
+				first_response_ms: live_duration("first_response_ms")?,
+				turn_ms: live_duration("turn_ms")?,
 				recovered,
 			})
 		})

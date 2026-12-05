@@ -1,5 +1,5 @@
 //! Owned Access scopes retain authority locks, atomic publication and object guards.
-use super::Operation;
+use super::{Operation, external_agent_observations as observations};
 use crate::apps::execution::capabilities::{
 	serializers::contracts::Area as NativeArea,
 	services::{operations, service, sessions},
@@ -40,6 +40,8 @@ struct Scope<'a> {
 	access: Access,
 	run: Option<Run>,
 	area: Option<NativeArea>,
+	external_agent_phase: Option<&'static str>,
+	external_agent_transition: Option<observations::Transition>,
 }
 fn domain(operation: &Operation) -> Snapshot {
 	Snapshot {
@@ -128,6 +130,8 @@ impl OperationReconciliationRepository for Repository<'_> {
 			access,
 			run: None,
 			area: None,
+			external_agent_phase: None,
+			external_agent_transition: None,
 		}))
 	}
 	async fn withdraw(&self, snapshot: &Snapshot) -> Result<()> {
@@ -197,6 +201,9 @@ impl OperationReconciliationScope for Scope<'_> {
 			},
 			operation: domain(&operation),
 		};
+		if result.operation.kind == aidash_domain::external_agent::TOOL {
+			self.external_agent_phase = Some(observations::phase(&result.operation));
+		}
 		self.run = Some(run);
 		self.area = Some(area);
 		Ok(result)
@@ -242,9 +249,15 @@ impl OperationReconciliationScope for Scope<'_> {
 		.map_err(Into::into)
 	}
 	async fn persist(&mut self, operation: &Snapshot) -> Result<()> {
-		super::persist(&mut self.access, &native(operation))
-			.await
-			.map_err(Into::into)
+		super::persist(&mut self.access, &native(operation)).await?;
+		if let Some(previous) = self.external_agent_phase {
+			let current = observations::phase(operation);
+			if current != previous {
+				self.external_agent_transition =
+					Some(observations::Transition::new(operation, previous, current));
+			}
+		}
+		Ok(())
 	}
 	async fn health(&mut self, cancelling: bool, python: bool) -> Result<Value> {
 		if cancelling {
@@ -409,10 +422,15 @@ impl OperationReconciliationScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
-		let Scope { access, .. } = *self;
-		access
-			.finish(result.map_err(Into::into))
-			.await
-			.map_err(Into::into)
+		let Scope {
+			access,
+			external_agent_transition,
+			..
+		} = *self;
+		access.finish(result.map_err(Into::into)).await?;
+		if let Some(transition) = external_agent_transition {
+			transition.record();
+		}
+		Ok(())
 	}
 }

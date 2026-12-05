@@ -40,6 +40,11 @@ test("a Task execution shows its saved External Agent exchange on demand", async
               status: "completed",
               captured_at: "2026-11-30T00:00:00Z",
               record_count: 1,
+              model: "claude-sonnet-4-6",
+              adapter_version: "0.114.0",
+              stop_reason: "end_turn",
+              first_response_ms: 250,
+              turn_ms: 700,
             },
           ],
           next_before: null,
@@ -102,6 +107,11 @@ test("a Task execution shows its saved External Agent exchange on demand", async
   await expect(exchange).toBeVisible();
   expect(reads).toBe(0);
   await exchange.click();
+  await expect(dialog.getByText("claude-sonnet-4-6")).toBeVisible();
+  await expect(dialog.getByText("0.114.0")).toBeVisible();
+  await expect(dialog.getByText("end_turn")).toBeVisible();
+  await expect(dialog.getByText("250 ms")).toBeVisible();
+  await expect(dialog.getByText("700 ms")).toBeVisible();
   await expect(dialog.getByText("Use the completed slides.")).toBeVisible();
   await dialog.getByRole("link", { name: "Record 1", exact: true }).click();
   await expect(

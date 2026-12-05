@@ -889,10 +889,19 @@ async fn external_agent_dispatch_is_committed_once_and_finishes_with_run_history
 	let id = Uuid::from_u128(1);
 	let run_id = Uuid::from_u128(3);
 	let records = vec![
-		json!({"session_id":"delegated", "source":"live", "method":"session/update",
-			"payload":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Slide outline ready"}}}),
+		json!({"session_id":"delegated", "source":"client", "method":"session/prompt",
+			"observed_at_unix_ms":1000, "payload":{"phase":"queued"}}),
 		json!({"session_id":"delegated", "source":"replayed", "method":"session/update",
+			"observed_at_unix_ms":1010,
 			"payload":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Older answer"}}}),
+		json!({"session_id":"child", "source":"live", "method":"session/update",
+			"observed_at_unix_ms":1020,
+			"payload":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Child reply"}}}),
+		json!({"session_id":"delegated", "source":"live", "method":"session/update",
+			"observed_at_unix_ms":1250,
+			"payload":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Slide outline ready"}}}),
+		json!({"session_id":"delegated", "source":"live", "method":"session/prompt",
+			"observed_at_unix_ms":1700,"payload":{"phase":"response","stopReason":"end_turn"}}),
 	];
 	{
 		let mut trace = repository.0.lock().unwrap();
@@ -935,6 +944,11 @@ async fn external_agent_dispatch_is_committed_once_and_finishes_with_run_history
 	let saved = trace.saved.last().unwrap();
 	assert_eq!(saved.state, "completed");
 	assert_eq!(saved.result["response"], "Slide outline ready");
+	assert_eq!(
+		saved.result["turn_observation"],
+		json!({"queued_at_unix_ms":1000,"first_response_at_unix_ms":1250,
+			"stopped_at_unix_ms":1700,"first_response_ms":250,"turn_ms":700})
+	);
 	assert_eq!(saved.result["exchange_id"], json!(id));
 	assert_eq!(saved.result["runner_acknowledged"], false);
 	assert!(!trace.calls.iter().any(|call| call.starts_with("area:")));

@@ -16,6 +16,11 @@ type Exchange = {
   harness?: string;
   status?: string;
   history_recovery?: string;
+  model?: string;
+  adapter_version?: string;
+  stop_reason?: string;
+  first_response_ms?: number;
+  turn_ms?: number;
   recovered?: boolean;
 };
 
@@ -57,6 +62,13 @@ const copy = {
     partial: "Partial history",
     unavailable: "History recovery unavailable",
     unknownHarness: "External Agent",
+    metadata: {
+      model: "Model",
+      adapter: "Adapter version",
+      stop: "Stop reason",
+      first: "Time to first response",
+      turn: "Turn duration",
+    },
     status: {
       completed: "Completed",
       failed: "Failed",
@@ -86,6 +98,13 @@ const copy = {
     partial: "履歴の一部を再取得",
     unavailable: "履歴を再取得できませんでした",
     unknownHarness: "External Agent",
+    metadata: {
+      model: "モデル",
+      adapter: "アダプターバージョン",
+      stop: "終了理由",
+      first: "最初の応答まで",
+      turn: "ターンの実行時間",
+    },
     status: {
       completed: "完了",
       failed: "失敗",
@@ -222,6 +241,17 @@ function ExchangeHistory({
   const { locale } = useI18n();
   const labels = copy[locale];
   const status = historyStatus(labels, exchange.status);
+  const milliseconds = new Intl.NumberFormat(locale, {
+    style: "unit",
+    unit: "millisecond",
+  });
+  const metadata = [
+    [labels.metadata.model, exchange.model],
+    [labels.metadata.adapter, exchange.adapter_version],
+    [labels.metadata.stop, exchange.stop_reason],
+    [labels.metadata.first, exchange.first_response_ms],
+    [labels.metadata.turn, exchange.turn_ms],
+  ].filter(([, value]) => value !== undefined);
   const [open, setOpen] = useState(false);
   const url = `${path}/${encodeURIComponent(exchange.exchange_id)}`;
   const recordId = (sequence: number) =>
@@ -269,6 +299,23 @@ function ExchangeHistory({
       </summary>
       {open && (
         <div className="grid min-w-0 gap-2 border-t border-border p-3">
+          {metadata.length > 0 && (
+            <dl className="grid gap-x-3 gap-y-1 text-xs sm:grid-cols-2">
+              {metadata.map(([label, value]) => (
+                <div
+                  key={label}
+                  className="flex min-w-0 flex-wrap items-baseline gap-x-2"
+                >
+                  <dt className="text-muted-foreground">{label}</dt>
+                  <dd className="break-all font-mono">
+                    {typeof value === "number"
+                      ? milliseconds.format(value)
+                      : value}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          )}
           {!!report.data?.findings?.items.length && (
             <section>
               <h4 className="mb-2 text-sm font-medium">{labels.findings}</h4>

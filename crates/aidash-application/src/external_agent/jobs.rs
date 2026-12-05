@@ -12,7 +12,7 @@ use aidash_domain::{
 	external_agent::{Delegation, JOBS_PATH, TOOL},
 	registry::rules::digest,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -218,7 +218,75 @@ struct Reply {
 	records: Vec<Value>,
 }
 
+/// Observed points in the live root turn. These are the worker's timestamps;
+/// replay, child sessions, and inferred times do not contribute measurements.
+#[derive(Serialize)]
+struct TurnObservation {
+	queued_at_unix_ms: u64,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	first_response_at_unix_ms: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	stopped_at_unix_ms: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	first_response_ms: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	turn_ms: Option<u64>,
+}
+
 impl Reply {
+	fn turn_observation(&self, timeout_ms: u64) -> Option<TurnObservation> {
+		let session = self.session.as_deref().filter(|_| self.prompt_queued)?;
+		let mut records = self
+			.records
+			.iter()
+			.filter(|record| record["session_id"] == session);
+		let queued = records.find(|record| {
+			record["source"] == "client"
+				&& record["method"] == "session/prompt"
+				&& record["payload"]["phase"] == "queued"
+		})?;
+		let queued_at_unix_ms = queued["observed_at_unix_ms"].as_u64()?;
+		let mut first_response = None;
+		let mut stopped_at_unix_ms = None;
+		for record in records.filter(|record| record["source"] == "live") {
+			if record["method"] == "session/prompt" && record["payload"]["phase"] == "response" {
+				if self.status == "stopped"
+					&& self
+						.reason
+						.as_deref()
+						.is_some_and(|reason| record["payload"]["stopReason"] == reason)
+				{
+					stopped_at_unix_ms = record["observed_at_unix_ms"].as_u64();
+				}
+				break;
+			}
+			if first_response.is_none()
+				&& record["method"] == "session/update"
+				&& record["payload"]["sessionUpdate"] == "agent_message_chunk"
+				&& record["payload"]["content"].is_object()
+			{
+				first_response = Some(record);
+			}
+		}
+		let first_response_at_unix_ms =
+			first_response.and_then(|record| record["observed_at_unix_ms"].as_u64());
+		let elapsed = |observed: Option<u64>| {
+			observed?
+				.checked_sub(queued_at_unix_ms)
+				.filter(|ms| *ms <= timeout_ms)
+		};
+		Some(TurnObservation {
+			queued_at_unix_ms,
+			first_response_at_unix_ms,
+			stopped_at_unix_ms,
+			first_response_ms: elapsed(
+				first_response_at_unix_ms
+					.filter(|first| stopped_at_unix_ms.is_none_or(|stop| *first <= stop)),
+			),
+			turn_ms: elapsed(stopped_at_unix_ms),
+		})
+	}
+
 	fn result(&self, operation: &Snapshot) -> Value {
 		let mut response = String::new();
 		let mut response_truncated = false;
@@ -271,6 +339,14 @@ impl Reply {
 		};
 		if let Some(previous) = operation.input["continuation_of"].as_str() {
 			result["previous_exchange_id"] = json!(previous);
+		}
+		let timeout_ms = operation.input["job"]["timeout_seconds"]
+			.as_u64()
+			.unwrap_or(3600)
+			.min(3600)
+			* 1000;
+		if let Some(turn) = self.turn_observation(timeout_ms) {
+			result["turn_observation"] = json!(turn);
 		}
 		if status == "allowance_exhausted" {
 			result["allowance_resets_at"] = json!(

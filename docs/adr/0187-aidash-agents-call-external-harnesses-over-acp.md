@@ -51,6 +51,14 @@ Additional observations include explicitly streamed thought chunks, tool names, 
 
 Operators can trace a delegation by identifier, product and adapter version, timestamps, state changes and error categories. Aggregate views by product and model distinguish time to first response, execution time and time spent waiting for approval or allowance. They count completed, failed, interrupted and unknown outcomes separately. Actual model and usage come from the product when reported, and missing values stay unknown. Request text, replies and files are available through the Thread under their original access rules. Operational logs carry only the metadata needed to diagnose the call.
 
+The exchange details show the reported model, adapter version and end reason
+when available. The worker's live root-session timestamps measure from the
+queued prompt to the first visible response and to a confirmed turn stop.
+Replayed records and child sessions do not supply these measurements. Aidash
+publishes the observed operation transitions after committing them, and the
+deployment's Prometheus endpoint exposes exchange counts and latency
+histograms grouped by product, model family and outcome.
+
 Before delivery, revisions within the scope of the same delegated work continue in its ACP session when the external harness can restore it. After delivery, a Correction Request starts a new Task. If the tool is enabled and an explicit direction covers the correction, the Agent opens a fresh session with the specified Deliverable version and the requested change. The Task's recorded history remains readable if the ACP session is lost. An operation whose outcome is unknown requires reconciliation before retry.
 
 The requester starts a Correction Request from a Completion Message in the
