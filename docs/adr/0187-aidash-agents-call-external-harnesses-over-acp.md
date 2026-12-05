@@ -77,7 +77,8 @@ Task keeps the Completion Message, version and paths in its requirements.
 Aidash rechecks the selected files under the current Run's authority and
 supplies their exact version and digest. It includes findings with links to
 their original exchange and records when the publishing Run is readable and
-the files have the same digest as its ACP outputs. To delegate the correction,
+the files have the same digest as its ACP outputs. The original and replayed
+history retain their own citations when a recovery supplied the findings. To delegate the correction,
 the requester can give an explicit direction in the new Task description.
 
 A follow-up names the latest confirmed exchange in the active Run. Aidash verifies

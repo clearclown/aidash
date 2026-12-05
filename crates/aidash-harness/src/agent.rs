@@ -3812,19 +3812,22 @@ connection: None,
 						.stage(serde_json::from_value::<exposure::ExposureUpdate>(update.clone())?);
 				}
 				let mut output = output;
-				if external_job
-					&& let Some(exchange) = output["recovered_exchange_id"].as_str()
-						.or_else(|| output["exchange_id"].as_str())
-						.and_then(|value| value.parse().ok())
-				{
-					match Box::pin(self.extract_external_agent_findings(run, token, visibility, &agent, exchange)).await {
-						Ok(Some(findings)) => {
-							output["findings"] = serde_json::to_value(findings)?;
-							output["findings_exchange_id"] = json!(exchange);
+				if external_job {
+					let original = output["exchange_id"].as_str().and_then(|value| value.parse().ok());
+					let recovered = output["recovered_exchange_id"].as_str().and_then(|value| value.parse().ok());
+					for exchange in [recovered.filter(|exchange| Some(*exchange) != original), original]
+						.into_iter().flatten()
+					{
+						match Box::pin(self.extract_external_agent_findings(run, token, visibility, &agent, exchange)).await {
+							Ok(Some(findings)) if !findings.items.is_empty() => {
+								output["findings"] = serde_json::to_value(findings)?;
+								output["findings_exchange_id"] = json!(exchange);
+								break;
+							}
+							Ok(_) => {}
+							Err(error @ (Error::Forbidden | Error::Unauthorized | Error::TransactionPending)) => return Err(error),
+							Err(_) => tracing::info!(run_id=%run.id, %exchange, "External Agent findings unavailable"),
 						}
-						Ok(None) => {}
-						Err(error @ (Error::Forbidden | Error::Unauthorized | Error::TransactionPending)) => return Err(error),
-						Err(_) => tracing::info!(run_id=%run.id, %exchange, "External Agent findings unavailable"),
 					}
 				}
 				if external_job && resumed_operation && output["status"] == "allowance_exhausted"

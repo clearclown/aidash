@@ -27,6 +27,9 @@ pub(crate) async fn correction_findings(
 	run: Uuid,
 	digests: &[&str],
 ) -> Result<Vec<Value>> {
+	if digests.is_empty() {
+		return Ok(Vec::new());
+	}
 	let mut matches = Condition::any();
 	for digest in digests {
 		matches = matches.add(Expr::col("result").binary(
@@ -36,29 +39,51 @@ pub(crate) async fn correction_findings(
 	}
 	let query = Query::select()
 		.column("id")
+		.expr_as(
+			SimpleExpr::FunctionCall(
+				"jsonb_extract_path_text".into_iden(),
+				vec![
+					Expr::col("result").into(),
+					Expr::value("recovered_exchange_id").into(),
+				],
+			),
+			"recovered_exchange_id",
+		)
 		.from("core_operations")
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 		.and_where(Expr::col("run_id").eq(Expr::value(run)))
 		.and_where(Expr::col("kind").eq(aidash_domain::external_agent::TOOL))
 		.cond_where(matches)
 		.order_by(Alias::new("created_at"), Order::Desc)
+		.order_by(Alias::new("id"), Order::Desc)
 		.limit(4)
 		.to_string(PostgresQueryBuilder);
 	let mut notes = Vec::new();
-	for exchange in native::query_scalar::<Uuid>(&query)
-		.scalar_all(&mut **tx)
-		.await?
-	{
-		match get(tx, tenant, run, exchange).await {
-			Ok(report) => {
-				if let Some(findings) = report.findings {
-					for finding in findings.items.into_iter().take(4) {
-						notes.push(json!({"run_id":run,"exchange_id":exchange,"finding":finding}));
+	for row in native::query(&query).fetch_all(&mut **tx).await? {
+		let original: Uuid = row.try_get("id")?;
+		let recovered = row
+			.try_get::<Option<String>>("recovered_exchange_id")?
+			.and_then(|value| Uuid::parse_str(&value).ok())
+			.filter(|exchange| *exchange != original);
+		let mut remaining = 4;
+		for exchange in [Some(original), recovered].into_iter().flatten() {
+			if remaining == 0 {
+				break;
+			}
+			match get(tx, tenant, run, exchange).await {
+				Ok(report) => {
+					if let Some(findings) = report.findings {
+						for finding in findings.items.into_iter().take(remaining) {
+							notes.push(
+								json!({ "run_id":run, "exchange_id":exchange, "finding":finding }),
+							);
+							remaining -= 1;
+						}
 					}
 				}
+				Err(Error::NotFound(_)) => {}
+				Err(error) => return Err(error),
 			}
-			Err(Error::NotFound(_)) => {}
-			Err(error) => return Err(error),
 		}
 	}
 	Ok(notes)
