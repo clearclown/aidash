@@ -77,26 +77,74 @@ pub(crate) async fn run_source_query(
 		}
 	}
 
+	let mut ranked = Vec::new();
+	let mut no_space = false;
 	let mut unavailable = false;
 	let cycle = retry_cycle(lease, Some(run.id)).await?;
-	let mut searchable = Vec::new();
-	for bank in readable {
-		let operation = request_id(
-			run.id,
-			&format!("source-query:{key}:{}:{:?}", bank.thread, bank.participant),
-		)?;
-		let prepared = async {
-			let models = query_models(
-				store, lease, &binding, &bank, &policy, run.id, cycle, operation, &query, mode,
-			)
-			.await?;
+	let semantic = mode == SourceQueryMode::Semantic;
+	// Validate the shared model allowance before any embedding. REPL
+	// queries are processed one bank at a time to bound retained candidates.
+	let batch_size = if semantic { readable.len().max(1) } else { 1 };
+	for (batch, banks) in readable.chunks(batch_size).enumerate() {
+		let mut searchable = Vec::new();
+		for bank in banks {
+			let operation = request_id(
+				run.id,
+				&format!("source-query:{key}:{}:{:?}", bank.thread, bank.participant),
+			)?;
+			let prepared = async {
+				let models = query_models(
+					store, lease, &binding, bank, &policy, run.id, cycle, operation, &query, mode,
+				)
+				.await?;
+				let engine = Engine {
+					provider: &binding.provider,
+					policy: &policy,
+					models: &models,
+				};
+				let candidates = engine
+					.source_query_candidates(
+						&mut Scope {
+							store,
+							lease,
+							models: &models,
+							delivered: &mut Vec::new(),
+							start_keyword_scores: None,
+						},
+						bank,
+						&query,
+						mode,
+					)
+					.await?;
+				Ok::<_, Error>(candidates.map(|candidates| (models, candidates)))
+			}
+			.await;
+			match prepared {
+				Ok(Some((models, candidates))) => {
+					if semantic && searchable.len() == policy.bounds.max_model_calls {
+						return Err(Error::Invalid(
+							"Memory Semantic Search exceeds its Node query allowance. Supply a Thread or Unit selector.".into(),
+						));
+					}
+					searchable.push((bank, models, candidates));
+				}
+				Ok(None) => {}
+				Err(Error::SemanticUnavailable | Error::RemoteSemantic(_)) if semantic => {
+					unavailable = true;
+				}
+				Err(Error::Forbidden | Error::Conflict(_)) if bank != &binding.bank => {}
+				Err(error) => return Err(error),
+			}
+		}
+
+		for (order, (bank, models, candidates)) in searchable.into_iter().enumerate() {
 			let engine = Engine {
 				provider: &binding.provider,
 				policy: &policy,
 				models: &models,
 			};
-			let candidates = engine
-				.source_query_candidates(
+			let selected = engine
+				.query_sources(
 					&mut Scope {
 						store,
 						lease,
@@ -104,72 +152,28 @@ pub(crate) async fn run_source_query(
 						delivered: &mut Vec::new(),
 						start_keyword_scores: None,
 					},
-					&bank,
-					&query,
-					mode,
+					bank,
+					candidates,
 				)
-				.await?;
-			Ok::<_, Error>(candidates.map(|candidates| (models, candidates)))
-		}
-		.await;
-		match prepared {
-			Ok(Some((models, candidates))) => searchable.push((bank, models, candidates)),
-			Ok(None) => {}
-			Err(Error::SemanticUnavailable | Error::RemoteSemantic(_))
-				if mode == SourceQueryMode::Semantic =>
-			{
-				unavailable = true;
+				.await
+				.map_err(Error::from);
+			match selected {
+				Ok(Recall::Ready { units }) => {
+					ranked.extend(
+						units
+							.into_iter()
+							.enumerate()
+							.map(|(rank, unit)| (rank, batch * batch_size + order, unit)),
+					);
+				}
+				Ok(Recall::NoSpace) => no_space = true,
+				Ok(Recall::Empty | Recall::Disabled) => {}
+				Err(Error::SemanticUnavailable | Error::RemoteSemantic(_)) if semantic => {
+					unavailable = true;
+				}
+				Err(Error::Forbidden | Error::Conflict(_)) if bank != &binding.bank => {}
+				Err(error) => return Err(error),
 			}
-			Err(Error::Forbidden | Error::Conflict(_)) if bank != binding.bank => {}
-			Err(error) => return Err(error),
-		}
-	}
-	// Source filtering is complete before embeddings can consume the shared allowance.
-	if mode == SourceQueryMode::Semantic && searchable.len() > policy.bounds.max_model_calls {
-		return Err(Error::Invalid(
-			"Memory Semantic Search exceeds its Node query allowance. Supply a Thread or Unit selector.".into(),
-		));
-	}
-	let mut ranked = Vec::new();
-	let mut no_space = false;
-	for (order, (bank, models, candidates)) in searchable.into_iter().enumerate() {
-		let engine = Engine {
-			provider: &binding.provider,
-			policy: &policy,
-			models: &models,
-		};
-		let selected = engine
-			.query_sources(
-				&mut Scope {
-					store,
-					lease,
-					models: &models,
-					delivered: &mut Vec::new(),
-					start_keyword_scores: None,
-				},
-				&bank,
-				candidates,
-			)
-			.await
-			.map_err(Error::from);
-		match selected {
-			Ok(Recall::Ready { units }) => {
-				ranked.extend(
-					units
-						.into_iter()
-						.enumerate()
-						.map(|(rank, unit)| (rank, order, unit)),
-				);
-			}
-			Ok(Recall::NoSpace) => no_space = true,
-			Ok(Recall::Empty | Recall::Disabled) => {}
-			Err(Error::SemanticUnavailable | Error::RemoteSemantic(_))
-				if mode == SourceQueryMode::Semantic =>
-			{
-				unavailable = true;
-			}
-			Err(Error::Forbidden | Error::Conflict(_)) if bank != binding.bank => {}
-			Err(error) => return Err(error),
 		}
 	}
 
