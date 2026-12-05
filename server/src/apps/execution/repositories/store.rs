@@ -1671,7 +1671,17 @@ impl Store {
 			{
 				standing.duty = duty;
 			}
+			use aidash_domain::role_prompts::{Pinned, Position, Requester};
+			let requester = if claimed.started_by_duty.is_some() {
+				Requester::Duty
+			} else if agent.id == aidash_domain::tool::conductor::ID {
+				Requester::PersonThroughConductor
+			} else {
+				Requester::PersonDirect
+			};
 			let context = crate::context::Context {
+				role_prompt: role_prompts_enabled()
+					.then(|| Pinned::new(requester, Position::for_agent(&agent.id))),
 				binding_snapshot: Some(Box::new(snapshot)),
 				standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
 				..Default::default()
@@ -6109,3 +6119,8 @@ mod declined_calls;
 
 #[cfg(test)]
 mod gateway_pool_tests;
+
+/// Deployment opt-in for the role-prompt evaluation. Read only at Run admission.
+pub(crate) fn role_prompts_enabled() -> bool {
+	std::env::var("AIDASH_ROLE_PROMPTS").as_deref() == Ok("true")
+}
