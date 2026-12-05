@@ -11,7 +11,7 @@ use aidash_domain::{
 	},
 	tool::{
 		ToolContract,
-		providers::{ToolDescriptor, core_descriptor},
+		providers::{ToolDescriptor, core_descriptor, core_provider},
 	},
 };
 use async_trait::async_trait;
@@ -120,7 +120,9 @@ impl BindingCatalog for Catalog {
 		{
 			return Ok(entry);
 		}
-		if let Some(operation) = reference.id.strip_prefix("aidash.") {
+		if let Some(operation) = reference.id.strip_prefix("aidash.")
+			&& core_provider(operation).is_some()
+		{
 			let mut definition = entry(
 				&reference.id,
 				"tool",
