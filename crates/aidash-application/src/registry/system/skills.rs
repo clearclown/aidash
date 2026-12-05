@@ -3,86 +3,86 @@ use super::*;
 use aidash_domain::registry::bindings::builtin_skills;
 
 pub fn definitions() -> Result<Vec<Entry>> {
-	let mut entries = Vec::new();
-	entries.push(skill(
-		"aidash.word",
-		"Word",
-		"Read and create Word documents.",
-		include_str!("skills/word.md"),
-		json!([]),
-	)?);
-	entries.push(skill(
-		"aidash.excel",
-		"Excel",
-		"Read and create Excel workbooks.",
-		include_str!("skills/excel.md"),
-		json!([]),
-	)?);
-	entries.push(skill(
-		"aidash.powerpoint",
-		"PowerPoint",
-		"Read and create PowerPoint presentations.",
-		include_str!("skills/powerpoint.md"),
-		json!([]),
-	)?);
-	entries.push(skill(
-		"aidash.pdf",
-		"PDF",
-		"Read and create PDF documents.",
-		include_str!("skills/pdf.md"),
-		json!([]),
-	)?);
-	entries.push(skill(
-		"aidash.web-research",
-		"Web research",
-		"Search, read primary sources, and cite evidence.",
-		include_str!("skills/web-research.md"),
-		json!([]),
-	)?);
-	entries.push(skill(
-		"aidash.data-analysis",
-		"Data analysis",
-		"Analyze CSV and Excel using Python and make charts.",
-		include_str!("skills/data-analysis.md"),
-		json!([]),
-	)?);
-	entries.push(skill(
-		"aidash.request-and-thread",
-		"Request and Thread",
-		"Work with conducted requests, Cards, reopening and Thread references.",
-		include_str!("skills/request-and-thread.md"),
-		json!([]),
-	)?);
-	entries.push(skill(
-		"aidash.working-in-a-team",
-		"Working in a team",
-		"Use Ask, Pass, boards, and Topology Requests.",
-		include_str!("skills/working-in-a-team.md"),
-		json!([]),
-	)?);
-	entries.push(skill(
-		"aidash.approvals-and-sign-in",
-		"Approvals and sign-in",
-		"Handle tool approvals and connection requests.",
-		include_str!("skills/approvals-and-sign-in.md"),
-		json!([]),
-	)?);
-	entries.push(skill(
-		"aidash.scratch-space-and-drives",
-		"Scratch Space and Drives",
-		"Find, stage, and deliver files with their existing permissions.",
-		include_str!("skills/scratch-space-and-drives.md"),
-		json!([]),
-	)?);
-	entries.push(skill(
-		"aidash.memory-and-history",
-		"Memory and history",
-		"Use memory, Thread history, and the Context Journal.",
-		include_str!("skills/memory-and-history.md"),
-		json!([]),
-	)?);
-	entries.push(skill_creator()?);
-	Ok(entries)
+	Ok(vec![
+		skill(
+			"aidash.word",
+			"Word",
+			"Read and create Word documents.",
+			include_str!("skills/word.md"),
+			json!([]),
+		)?,
+		skill(
+			"aidash.excel",
+			"Excel",
+			"Read and create Excel workbooks.",
+			include_str!("skills/excel.md"),
+			json!([]),
+		)?,
+		skill(
+			"aidash.powerpoint",
+			"PowerPoint",
+			"Read and create PowerPoint presentations.",
+			include_str!("skills/powerpoint.md"),
+			json!([]),
+		)?,
+		skill(
+			"aidash.pdf",
+			"PDF",
+			"Read and create PDF documents.",
+			include_str!("skills/pdf.md"),
+			json!([]),
+		)?,
+		skill(
+			"aidash.web-research",
+			"Web research",
+			"Search, read primary sources, and cite evidence.",
+			include_str!("skills/web-research.md"),
+			json!([]),
+		)?,
+		skill(
+			"aidash.data-analysis",
+			"Data analysis",
+			"Analyze CSV and Excel using Python and make charts.",
+			include_str!("skills/data-analysis.md"),
+			json!([]),
+		)?,
+		skill(
+			"aidash.request-and-thread",
+			"Request and Thread",
+			"Work with conducted requests, Cards, reopening and Thread references.",
+			include_str!("skills/request-and-thread.md"),
+			json!([]),
+		)?,
+		skill(
+			"aidash.working-in-a-team",
+			"Working in a team",
+			"Use Ask, Pass, boards, and Topology Requests.",
+			include_str!("skills/working-in-a-team.md"),
+			json!([]),
+		)?,
+		skill(
+			"aidash.approvals-and-sign-in",
+			"Approvals and sign-in",
+			"Handle tool approvals and connection requests.",
+			include_str!("skills/approvals-and-sign-in.md"),
+			json!([]),
+		)?,
+		skill(
+			"aidash.scratch-space-and-drives",
+			"Scratch Space and Drives",
+			"Find, stage, and deliver files with their existing permissions.",
+			include_str!("skills/scratch-space-and-drives.md"),
+			json!([]),
+		)?,
+		skill(
+			"aidash.memory-and-history",
+			"Memory and history",
+			"Use memory, Thread history, and the Context Journal.",
+			include_str!("skills/memory-and-history.md"),
+			json!([]),
+		)?,
+		skill_creator()?,
+	])
 }
 
 fn skill(

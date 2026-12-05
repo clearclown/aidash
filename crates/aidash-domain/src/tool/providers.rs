@@ -398,12 +398,10 @@ impl ToolDescriptor {
 				));
 			}
 			let mut contract = ToolContract::registry(identity.local(), transport);
-			if self.tier == ToolTier::Preinstalled {
-				if !matches!(transport, ToolConfig::Mcp { .. }) {
-					contract.behavior.effect = ToolEffect::Unsafe;
-					contract.behavior.tool_call_approval = true;
-					contract.behavior.read_only_operation = false;
-				}
+			if self.tier == ToolTier::Preinstalled && !matches!(transport, ToolConfig::Mcp { .. }) {
+				contract.behavior.effect = ToolEffect::Unsafe;
+				contract.behavior.tool_call_approval = true;
+				contract.behavior.read_only_operation = false;
 			}
 			contract
 		};
