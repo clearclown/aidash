@@ -22,6 +22,7 @@ mod replay;
 pub use files::{ResolvedMaterial, TransferFile};
 pub use login::job as login_job;
 pub use replay::job as replay_job;
+pub use replay::replayed_records;
 
 /// A settled exchange from the current Run and external account.
 pub struct Continuation {
@@ -501,7 +502,40 @@ pub(crate) async fn reconcile(
 		State::Failed => settled(&mut operation, "failed", true),
 		State::Uncertain => {
 			settled(&mut operation, "uncertain", true);
-			let known = operation.input["job"]["request"]["session"].as_str();
+			let mut session = None;
+			if let Some(reply) = observation.reply.filter(|reply| !reply.records.is_empty()) {
+				let mut result = reply.result(&operation);
+				result["status"] = json!("uncertain");
+				result["effects_may_have_occurred"] = json!(true);
+				result["history_truncated"] = json!(true);
+				result["stop_reason"] = reply
+					.records
+					.iter()
+					.find(|record| {
+						record["source"] == "live"
+							&& record["method"] == "session/prompt"
+							&& record["payload"]["phase"] == "response"
+							&& reply
+								.session
+								.as_deref()
+								.is_some_and(|session| record["session_id"] == session)
+							&& record["payload"]["stopReason"].is_string()
+					})
+					.map_or(Value::Null, |record| {
+						record["payload"]["stopReason"].clone()
+					});
+				if !reply.prompt_queued {
+					result["prompt_queued"] = Value::Null;
+				}
+				session = reply.session;
+				scope
+					.record_external_agent_history(run.id, id, reply.records)
+					.await?;
+				operation.result = result;
+			}
+			let known = session
+				.as_deref()
+				.or_else(|| operation.input["job"]["request"]["session"].as_str());
 			if !cancelling && replay::start(&mut operation.result, known)? {
 				operation.state = "running".into();
 				operation.result["status"] = json!("uncertain");
@@ -580,7 +614,8 @@ pub async fn cancel(
 	Ok((
 		json!({"operation_id":id,"digest":digest,"status":status,
 			"termination_confirmed":observed.state.settled(),
-			"executed":!matches!(observed.state, State::Cancelled | State::Failed)}),
+			"executed":!matches!(observed.state, State::Cancelled | State::Failed),
+			"history_truncated":observed.reply.as_ref().is_some_and(|reply| reply.history_truncated)}),
 		observed.reply.map_or_else(Vec::new, |reply| reply.records),
 	))
 }

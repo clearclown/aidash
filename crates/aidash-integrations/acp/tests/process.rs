@@ -2,10 +2,10 @@
 
 use std::{
 	fs,
-	io::Write,
+	io::{BufRead, BufReader, Write},
 	os::unix::fs::PermissionsExt,
 	path::Path,
-	process::{Command, Stdio},
+	process::{Child, Command, Stdio},
 };
 
 use serde_json::{Value, json};
@@ -24,6 +24,14 @@ fn run(root: &Path, harness: &str) -> Value {
 }
 
 fn run_job(root: &Path, harness: &str, request: Value) -> Value {
+	let output = spawn_job(root, harness, request, false)
+		.wait_with_output()
+		.unwrap();
+	assert!(output.status.success());
+	serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn spawn_job(root: &Path, harness: &str, request: Value, stream: bool) -> Child {
 	let mut child = Command::new(env!("CARGO_BIN_EXE_aidash-acp"))
 		.args([
 			root.join("adapters"),
@@ -34,6 +42,7 @@ fn run_job(root: &Path, harness: &str, request: Value) -> Value {
 		.env("AIDASH_ACP_HTTPS_PROXY", "http://192.0.2.20:3128")
 		.env("AIDASH_FIXTURE_SECRET", "supervisor-only")
 		.env("AIDASH_ACP_AUTH_BROWSER_PORT", "41234")
+		.env("AIDASH_ACP_STREAM_HISTORY", if stream { "1" } else { "0" })
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
 		.spawn()
@@ -51,9 +60,7 @@ fn run_job(root: &Path, harness: &str, request: Value) -> Value {
 		.unwrap();
 		input.flush().unwrap();
 	}
-	let output = child.wait_with_output().unwrap();
-	assert!(output.status.success());
-	serde_json::from_slice(&output.stdout).unwrap()
+	child
 }
 
 #[test]
@@ -66,7 +73,7 @@ fn supervised_process_receives_only_its_profile_and_returns_scoped_history() {
 	fixture(
 		&root.path().join("adapters/agy"),
 		r#"#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 
 assert sys.argv[1:] == ["acp"]
@@ -78,6 +85,7 @@ assert "BROWSER" not in os.environ
 assert os.environ["HTTPS_PROXY"] == "http://192.0.2.20:3128"
 assert os.environ["NO_PROXY"] == "localhost,127.0.0.1,::1"
 assert "AIDASH_ACP_HTTPS_PROXY" not in os.environ
+assert "AIDASH_ACP_STREAM_HISTORY" not in os.environ
 
 def receive(method):
     request = json.loads(input())
@@ -105,11 +113,31 @@ send({"method": "session/update", "params": {
         "content": {"type": "text", "text": "Draft ready."},
     }
 }})
+while not Path("finish-turn").exists():
+    time.sleep(0.01)
 reply(prompt, {"stopReason": "end_turn"})
 sys.stdin.read()
 "#,
 	);
-	let result = run(root.path(), "antigravity");
+	let mut child = spawn_job(
+		root.path(),
+		"antigravity",
+		json!({"operation":"prompt", "text":"Draft slides"}),
+		true,
+	);
+	let mut frames = BufReader::new(child.stdout.take().unwrap())
+		.lines()
+		.map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+	let queued = frames.next().unwrap();
+	let message = frames.next().unwrap();
+	assert_eq!(queued["payload"]["prompt"][0]["text"], "Draft slides");
+	assert_eq!(message["payload"]["content"]["text"], "Draft ready.");
+	fs::write(root.path().join("work/finish-turn"), "").unwrap();
+	let stop = frames.next().unwrap();
+	let result = frames.next().unwrap();
+	assert!(frames.next().is_none());
+	assert!(child.wait().unwrap().success());
+	assert_eq!(result["records"], json!([queued, message, stop]));
 	assert_eq!(result["status"], "stopped");
 	assert_eq!(result["reason"], "end_turn");
 	assert_eq!(result["prompt_queued"], true);

@@ -17,6 +17,7 @@ type Exchange = {
   harness?: string;
   status?: string;
   history_recovery?: string;
+  history_truncated?: boolean;
   model?: string;
   adapter_version?: string;
   stop_reason?: string;
@@ -62,6 +63,7 @@ const copy = {
     continuation: "Follow-up",
     recovered: "Recovered history",
     partial: "Partial history",
+    truncated: "Captured history is incomplete",
     unavailable: "History recovery unavailable",
     unknownHarness: "External Agent",
     metadata: {
@@ -105,6 +107,7 @@ const copy = {
     continuation: "続きの依頼",
     recovered: "再取得した履歴",
     partial: "履歴の一部を再取得",
+    truncated: "取得できた履歴は一部です",
     unavailable: "履歴を再取得できませんでした",
     unknownHarness: "External Agent",
     metadata: {
@@ -308,6 +311,9 @@ function ExchangeHistory({
           )
         )}
         {status && <span className="ml-2 text-muted-foreground">{status}</span>}
+        {exchange.history_truncated && (
+          <span className="ml-2 text-muted-foreground">{labels.truncated}</span>
+        )}
         {exchange.history_recovery === "unavailable" && (
           <span className="ml-2 text-muted-foreground">
             {labels.unavailable}

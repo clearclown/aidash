@@ -8,6 +8,7 @@ import re
 from secrets import token_urlsafe
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -18,6 +19,12 @@ HARNESS = {'claude_code', 'codex', 'antigravity'}
 TERMINAL = {'completed', 'failed', 'cancelled', 'uncertain'}
 MAX_REQUEST = 1024 * 1024
 MAX_REPLY = 8 * 1024 * 1024
+MAX_HISTORY = 4 * 1024 * 1024
+MAX_RECORDS = 4096
+HISTORY_JOBS = {'prompt', 'recover_history'}
+HISTORY_METHODS = {'session/prompt', 'session/update', 'session/request_permission',
+                   'terminal/create', 'terminal/output', 'terminal/wait_for_exit',
+                   'terminal/kill', 'terminal/release'}
 LABEL = 'aidash-external-agent'
 SCREEN_LABEL = 'aidash-external-agent-screen'
 ADAPTERS = '/opt/aidash/adapters/node_modules/.bin'
@@ -25,6 +32,53 @@ ADAPTERS = '/opt/aidash/adapters/node_modules/.bin'
 
 def canonical(value):
     return json.dumps(value, separators=(',', ':'), sort_keys=True).encode()
+
+
+def append_history(records, record, size):
+    fields = {'actor', 'source', 'sequence', 'observed_at_unix_ms', 'session_id', 'method', 'payload'}
+    if (not isinstance(record, dict) or record.keys() != fields
+            or record['actor'] != 'external_agent'
+            or record['source'] not in ('client', 'live', 'replayed')
+            or type(record['sequence']) is not int or record['sequence'] != len(records) + 1
+            or not isinstance(record['session_id'], str)
+            or not 0 < len(record['session_id'].encode()) <= 1024
+            or not isinstance(record['payload'], dict)
+            or not isinstance(record['method'], str) or record['method'] not in HISTORY_METHODS
+            or len(records) == MAX_RECORDS):
+        return None
+    clock = record['observed_at_unix_ms']
+    if clock is not None and (type(clock) is not int or not 0 <= clock < 2 ** 64):
+        return None
+    size += len(json.dumps(record, separators=(',', ':'), ensure_ascii=False,
+                           allow_nan=False).encode()) + 1
+    if size > MAX_HISTORY:
+        return None
+    records.append(record)
+    return size
+
+
+def read_history_stream(stream):
+    """Read the complete record prefix and the final receipt, if one arrived."""
+    records, size = [], len(b'{"records":[]}')
+    for _ in range(MAX_RECORDS + 1):
+        line = stream.readline(MAX_REPLY + 1)
+        if not line or len(line) > MAX_REPLY:
+            break
+        try:
+            frame = json.loads(line)
+            if isinstance(frame, dict) and isinstance(frame.get('status'), str):
+                if not stream.read(1):
+                    return records, frame
+                break
+            if not line.endswith(b'\n'):
+                break
+            next_size = append_history(records, frame, size)
+            if next_size is None:
+                break
+            size = next_size
+        except (ValueError, RecursionError):
+            break
+    return records, None
 
 
 def validate_request(request):
@@ -108,6 +162,7 @@ class ExternalAgentJobs:
                 if record['status'] != 'awaiting_files':
                     self.start(path.stem)
             elif record.get('finished_at'):
+                self.clear_history(record['operation_id'])
                 self.last_completed = max(self.last_completed, record['finished_at'])
 
     def read(self, operation):
@@ -158,6 +213,40 @@ class ExternalAgentJobs:
     def status(self, operation):
         with self.lock:
             return self.public(self.read(identity(operation)))
+
+    def history_path(self, operation):
+        return self.root / (identity(operation) + '.acp-history')
+
+    def clear_history(self, operation):
+        try:
+            self.history_path(operation).unlink(missing_ok=True)
+        except OSError:
+            # The terminal job remains authoritative and startup can retry cleanup.
+            pass
+
+    def partial_history(self, record):
+        call = record['job']['request']
+        if call['operation'] not in HISTORY_JOBS:
+            return None
+        try:
+            with self.history_path(record['operation_id']).open('rb') as stream:
+                records, final = read_history_stream(stream)
+            if not records and final is not None and isinstance(final.get('records'), list):
+                size = len(b'{"records":[]}')
+                for event in final['records']:
+                    size = append_history(records, event, size)
+                    if size is None:
+                        break
+        except (OSError, ValueError, RecursionError):
+            return None
+        if not records:
+            return None
+        queued = next((event for event in records
+                       if event['source'] == 'client' and event['method'] == 'session/prompt'
+                       and event['payload'].get('phase') == 'queued'), None)
+        return {'status': 'failed', 'reason': 'disconnected',
+                'session': queued['session_id'] if queued else call.get('session'),
+                'prompt_queued': queued is not None, 'records': records, 'history_truncated': True}
 
     def file_dir(self, operation, direction):
         return self.root / (operation + '.' + direction)
@@ -279,6 +368,7 @@ class ExternalAgentJobs:
             for field in ('reply', 'files', 'artifacts'):
                 record.pop(field, None)
             self.write(record)
+            self.clear_history(operation)
             for direction in ('inputs', 'artifacts'):
                 directory = self.file_dir(record['operation_id'], direction)
                 if directory.exists():
@@ -305,6 +395,9 @@ class ExternalAgentJobs:
         labels = {'aidash-sandbox': 'true', LABEL: 'true'}
         if 'screen_token' in record:
             labels[SCREEN_LABEL] = 'true'
+        env = [{'name': 'AIDASH_ACP_HTTPS_PROXY', 'value': self.proxy}]
+        if record['job']['request']['operation'] in HISTORY_JOBS:
+            env.append({'name': 'AIDASH_ACP_STREAM_HISTORY', 'value': '1'})
         return {
             'apiVersion': 'v1', 'kind': 'Pod',
             'metadata': {'name': name, 'labels': labels,
@@ -322,7 +415,7 @@ class ExternalAgentJobs:
                     'name': 'acp', 'image': record['image'], 'imagePullPolicy': 'IfNotPresent',
                     # The controller execs the fixed binary only after journaling dispatch.
                     'command': ['/bin/sleep', str(deadline)],
-                    'env': [{'name': 'AIDASH_ACP_HTTPS_PROXY', 'value': self.proxy}],
+                    'env': env,
                     'securityContext': {'runAsNonRoot': True, 'runAsUser': 10000, 'runAsGroup': 10000,
                                         'allowPrivilegeEscalation': False, 'readOnlyRootFilesystem': True,
                                         'capabilities': {'drop': ['ALL']}, 'seccompProfile': {'type': 'RuntimeDefault'}},
@@ -419,12 +512,25 @@ class ExternalAgentJobs:
             request = {'job': job, 'screen_token': record['screen_token'], 'screen_port': record['screen_port']}
         else:
             command += ['/usr/local/bin/aidash-acp', ADAPTERS, '/profile', '/work']
-        result = self.runner.kube(command, canonical(request), timeout=job['timeout_seconds'] + 15, check=False)
-        if result.returncode or len(result.stdout) > MAX_REPLY:
-            return {'status': 'uncertain', 'error': 'ACP worker exit or reply could not be confirmed'}
-        reply = json.loads(result.stdout)
+        timeout = job['timeout_seconds'] + 15
+        if job['request']['operation'] in HISTORY_JOBS:
+            path = self.history_path(operation)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'wb') as output, tempfile.TemporaryFile() as source:
+                sync_directory(self.root)
+                source.write(canonical(request))
+                source.seek(0)
+                try:
+                    self.runner.kube_file(command, source=source, destination=output, timeout=timeout)
+                finally:
+                    os.fsync(output.fileno())
+            with path.open('rb') as stream:
+                _, reply = read_history_stream(stream)
+        else:
+            result = self.runner.kube(command, canonical(request), timeout=timeout, check=False)
+            reply = json.loads(result.stdout) if not result.returncode and len(result.stdout) <= MAX_REPLY else None
         if not isinstance(reply, dict) or not isinstance(reply.get('status'), str):
-            raise ValueError('invalid ACP worker reply')
+            return {'status': 'uncertain', 'error': 'ACP worker exit or reply could not be confirmed'}
         outcome = {'status': 'completed', 'reply': reply}
         if reply['status'] == 'stopped' and reply.get('reason') != 'cancelled':
             try:
@@ -488,11 +594,18 @@ class ExternalAgentJobs:
                 time.sleep(5)
             with self.lock:
                 record = self.read(operation)
+                if outcome['status'] == 'uncertain':
+                    # On restart or cancellation, adopt the surviving complete
+                    # records after retiring the original Pod without redispatch.
+                    partial = self.partial_history(record)
+                    if partial is not None:
+                        outcome['reply'] = partial
                 record.update(outcome, finished_at=time.time())
                 record.pop('job', None)
                 record.pop('screen_token', None)
                 record.pop('outcome', None)
                 self.write(record)
+                self.clear_history(operation)
                 self.pending.discard(operation)
                 self.last_completed = max(self.last_completed, record['finished_at'])
         finally:

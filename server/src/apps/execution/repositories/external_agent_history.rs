@@ -195,6 +195,10 @@ pub(crate) async fn page(
 			op_field("result", &["history_recovery"]),
 			"history_recovery",
 		)
+		.expr_as(
+			op_field("result", &["history_truncated"]),
+			"history_truncated",
+		)
 		.expr_as(op("id"), "operation_id")
 		.expr_as(op("recovered"), "recovered")
 		.from_subquery(transcript, history.clone())
@@ -279,6 +283,10 @@ pub(crate) async fn page(
 				harness: row.try_get("harness")?,
 				status: row.try_get("status")?,
 				history_recovery: row.try_get("history_recovery")?,
+				history_truncated: !recovered
+					&& row
+						.try_get::<Option<String>>("history_truncated")?
+						.as_deref() == Some("true"),
 				model: row.try_get("model")?,
 				adapter_version: row.try_get("adapter_version")?,
 				stop_reason: if recovered {

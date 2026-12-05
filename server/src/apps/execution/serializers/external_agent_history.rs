@@ -108,6 +108,8 @@ pub struct Exchange {
 	pub status: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub history_recovery: Option<String>,
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub history_truncated: bool,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub model: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]

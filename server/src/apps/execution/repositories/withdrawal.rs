@@ -130,10 +130,12 @@ impl OperationWithdrawalRepository for Repository<'_> {
 					aidash_application::Error::Conflict("External Agent job has no runner".into())
 				})?;
 				let runner = crate::bootstrap::operation_runner(self.store)?;
-				use aidash_application::external_agent::{login_job, replay_job};
-				if let Some(job) = login_job(&row.result).or_else(|| replay_job(&row.result)) {
+				use aidash_application::external_agent::{login_job, replay_job, replayed_records};
+				let replay = replay_job(&row.result);
+				let mut saved_replay = None;
+				if let Some(job) = login_job(&row.result).or(replay) {
 					use aidash_application::ports::capabilities::runner::RunnerTransport as _;
-					let (follow_up, _) = aidash_application::external_agent::cancel(
+					let (follow_up, records) = aidash_application::external_agent::cancel(
 						&runner,
 						job,
 						&row.digest,
@@ -145,6 +147,25 @@ impl OperationWithdrawalRepository for Repository<'_> {
 							serde_json::json!({"operation_id": operation, "digest": row.digest, "termination_confirmed": false}),
 						);
 					}
+					if replay == Some(job) {
+						let records = replayed_records(records);
+						let mut tx = self.store.pool.begin(&self.scope).await?;
+						use super::external_agent_history as history;
+						let saved = if records.is_empty() {
+							// The previous attempt may have archived and acknowledged the replay.
+							match history::get(&mut tx, &row.tenant, row.run_id, job).await {
+								Ok(_) => true,
+								Err(crate::Error::NotFound(_)) => false,
+								Err(error) => return Err(error.into()),
+							}
+						} else {
+							history::capture(&mut tx, &row.tenant, row.run_id, job, records)
+								.await?;
+							true
+						};
+						tx.commit().await?;
+						saved_replay = saved.then_some(job);
+					}
 					let path = format!("{}/{job}/ack", aidash_domain::external_agent::JOBS_PATH);
 					if runner.request("POST", &path, None).await?["acknowledged"] != true {
 						return Err(aidash_application::Error::External(
@@ -152,7 +173,7 @@ impl OperationWithdrawalRepository for Repository<'_> {
 						));
 					}
 				}
-				let (reply, records) = aidash_application::external_agent::cancel(
+				let (mut reply, records) = aidash_application::external_agent::cancel(
 					&runner,
 					operation,
 					&row.digest,
@@ -170,6 +191,9 @@ impl OperationWithdrawalRepository for Repository<'_> {
 					)
 					.await?;
 					tx.commit().await?;
+				}
+				if let Some(job) = saved_replay {
+					reply["recovered_exchange_id"] = serde_json::json!(job);
 				}
 				return Ok(reply);
 			}

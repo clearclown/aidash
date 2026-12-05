@@ -151,7 +151,11 @@ The Runner accepts an ACP job through its authenticated control service. It
 records a job before dispatch, uses a fresh gVisor Pod and work volume, and
 mounts a single-Pod CSI volume for the person's chosen harness. An operation
 ID binds one request. If the Runner stops after dispatch, recovery retires the
-Pod and records an unknown outcome when no reply was secured.
+Pod and records an unknown outcome when no reply was secured. The worker
+streams accepted ACP history records to a private Runner journal during the
+exchange. If the exchange is interrupted, the Runner preserves the complete
+records it received and marks the captured history incomplete. Recovery can
+load the original session's history without sending the prompt again.
 
 The Aidash Run commits a delegation as an Operation before sending it to the
 Runner. The Run waits for that operation and resumes with a bounded response

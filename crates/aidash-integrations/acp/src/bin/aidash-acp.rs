@@ -11,7 +11,7 @@ use std::{
 
 use aidash_acp::{
 	CancellationToken,
-	process::{self, Job, Mounts},
+	process::{self, Job, JobRequest, Mounts},
 };
 
 const MAX_INPUT_BYTES: u64 = 1024 * 1024;
@@ -66,8 +66,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
 		return Err("ACP job request too large".into());
 	}
 	let job: Job = serde_json::from_slice(&input).map_err(|_| "invalid ACP job request")?;
+	let stream_history = env::var_os("AIDASH_ACP_STREAM_HISTORY").is_some_and(|value| value == "1")
+		&& matches!(
+			job.request,
+			JobRequest::Prompt { .. } | JobRequest::RecoverHistory { .. }
+		);
 	let cancel = CancellationToken::new();
-	let run = process::run(mounts, job, cancel.clone());
+	let run = process::run_observed(mounts, job, cancel.clone(), move |record| {
+		if stream_history {
+			let mut output = io::stdout().lock();
+			// Keep the complete reply as the fallback when the stream fails.
+			let _ = record
+				.write_json_line(&mut output)
+				.and_then(|()| output.flush());
+		}
+	});
 	#[cfg(unix)]
 	let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 	let stopped = async {

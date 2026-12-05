@@ -222,6 +222,16 @@ pub async fn run(
 	job: Job,
 	cancel: CancellationToken,
 ) -> Result<Reply, ProcessError> {
+	run_observed(mounts, job, cancel, |_| {}).await
+}
+
+/// Emit each bounded Task record as it is captured. Authentication produces no records.
+pub async fn run_observed(
+	mounts: Mounts<'_>,
+	job: Job,
+	cancel: CancellationToken,
+	accepted: impl Fn(&ExternalAgentRecord) + Send + Sync + 'static,
+) -> Result<Reply, ProcessError> {
 	if !matches!(job.timeout_seconds, 1..=3_600) {
 		return Err(ProcessError::InvalidDeadline);
 	}
@@ -278,12 +288,16 @@ pub async fn run(
 			deadline.saturating_duration_since(Instant::now()),
 			cancel,
 			move |event| {
-				observed_history.observe(event, |event| {
-					observed_progress
-						.lock()
-						.expect("ACP job progress")
-						.observe(event);
-				});
+				observed_history.observe(
+					event,
+					|event| {
+						observed_progress
+							.lock()
+							.expect("ACP job progress")
+							.observe(event);
+					},
+					&accepted,
+				);
 			},
 		)
 		.await;

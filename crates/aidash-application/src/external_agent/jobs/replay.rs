@@ -103,21 +103,20 @@ impl Replay {
 		if observed.state.settled() {
 			let mut status = "unavailable";
 			if let Some(reply) = observed.reply
-				&& matches!(observed.state, State::Completed)
+				&& matches!(observed.state, State::Completed | State::Uncertain)
 				&& reply.session.as_deref() == Some(self.session.as_str())
 				&& !reply.prompt_queued
 			{
-				let mut records = reply.records;
-				records.retain(|record| record["source"] == "replayed");
+				let records = replayed_records(reply.records);
 				if !records.is_empty() {
-					for (index, record) in records.iter_mut().enumerate() {
-						record["sequence"] = json!(index + 1);
-					}
 					scope
 						.record_external_agent_history(run, self.job_id, records)
 						.await?;
 					operation.result["recovered_exchange_id"] = json!(self.job_id);
-					status = if reply.status == "history_replayed" && !reply.history_truncated {
+					status = if matches!(observed.state, State::Completed)
+						&& reply.status == "history_replayed"
+						&& !reply.history_truncated
+					{
 						"replayed"
 					} else {
 						"partial"
@@ -130,4 +129,13 @@ impl Replay {
 		operation.result[CHECKPOINT] = serde_json::to_value(self)?;
 		Ok(())
 	}
+}
+
+/// Keep only replay evidence and give it consecutive citations in its own exchange.
+pub fn replayed_records(mut records: Vec<Value>) -> Vec<Value> {
+	records.retain(|record| record["source"] == "replayed");
+	for (index, record) in records.iter_mut().enumerate() {
+		record["sequence"] = json!(index + 1);
+	}
+	records
 }

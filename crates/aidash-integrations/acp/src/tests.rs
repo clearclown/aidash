@@ -678,7 +678,7 @@ async fn reports_real_acp_records_to_the_task_execution_endpoint() {
 		new_prompt(),
 		Duration::from_secs(5),
 		CancellationToken::new(),
-		move |event| capture.observe(event, |_| {}),
+		move |event| capture.observe(event, |_| {}, |_| {}),
 	);
 	let agent = async {
 		let mut agent = Agent::new(agent);

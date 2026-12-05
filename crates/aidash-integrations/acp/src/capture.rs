@@ -23,7 +23,12 @@ struct Capture {
 impl CapturedHistory {
 	/// Use this as the exchange observer, forwarding the remaining lifecycle
 	/// events to the caller's normal progress handler.
-	pub fn observe(&self, event: TurnEvent, progress: impl FnOnce(TurnEvent)) {
+	pub fn observe(
+		&self,
+		event: TurnEvent,
+		progress: impl FnOnce(TurnEvent),
+		accepted: impl FnOnce(&ExternalAgentRecord),
+	) {
 		let TurnEvent::ExternalAgent(record) = event else {
 			progress(event);
 			return;
@@ -41,6 +46,7 @@ impl CapturedHistory {
 						<= MAX_REPORT_BYTES - REPORT_ENVELOPE_BYTES =>
 			{
 				capture.bytes += size;
+				accepted(&record);
 				capture.records.push(record);
 			}
 			_ => capture.too_large = true,

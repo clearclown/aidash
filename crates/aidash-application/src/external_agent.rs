@@ -42,7 +42,8 @@ pub mod findings;
 mod jobs;
 pub use jobs::files::{read_part as read_material_part, resolve as resolve_material};
 pub use jobs::{
-	Continuation, ResolvedMaterial, TransferFile, admit, cancel, login_job, replay_job, view,
+	Continuation, ResolvedMaterial, TransferFile, admit, cancel, login_job, replay_job,
+	replayed_records, view,
 };
 pub(crate) use jobs::{reconcile, runner_acknowledgement};
 

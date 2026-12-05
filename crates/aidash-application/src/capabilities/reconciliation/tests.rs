@@ -955,9 +955,12 @@ async fn external_agent_dispatch_is_committed_once_and_finishes_with_run_history
 }
 
 #[rstest]
+#[case(false)]
+#[case(true)]
 #[tokio::test]
 async fn external_agent_disconnect_recovers_history_without_repeating_the_prompt(
 	repository: Repository,
+	#[case] interrupted: bool,
 ) {
 	use aidash_domain::external_agent::{JOBS_PATH, TOOL};
 
@@ -973,9 +976,10 @@ async fn external_agent_disconnect_recovers_history_without_repeating_the_prompt
 		trace.operation.kind = TOOL.into();
 		trace.operation.state = "running".into();
 		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code"}});
-		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
+		trace.observed = json!({"operation_id":id,
+			"status": if interrupted { "uncertain" } else { "completed" }, "reply":{
 			"status":"failed","reason":"disconnected","prompt_queued":true,
-			"session":"slide-session","history_truncated":false,"records":[original.clone()]}});
+			"session":"slide-session","history_truncated":interrupted,"records":[original.clone()]}});
 	}
 	run(&repository).await.unwrap();
 	let replay_job = {
@@ -985,6 +989,12 @@ async fn external_agent_disconnect_recovers_history_without_repeating_the_prompt
 		trace.operation = trace.saved.pop().unwrap();
 		assert_eq!(trace.operation.state, "running");
 		assert_eq!(trace.operation.result["history_recovery"], "pending");
+		assert_eq!(trace.operation.result["history_truncated"], interrupted);
+		if interrupted {
+			assert!(trace.operation.result["stop_reason"].is_null());
+		}
+		assert_eq!(trace.operation.result["status"], "uncertain");
+		assert_eq!(trace.operation.result["termination_confirmed"], true);
 		let job = crate::external_agent::replay_job(&trace.operation.result).unwrap();
 		trace.observed = json!({"operation_id":job,"status":"accepted"});
 		job
@@ -1007,9 +1017,11 @@ async fn external_agent_disconnect_recovers_history_without_repeating_the_prompt
 				.contains(&format!("request:POST:{JOBS_PATH}/{id}/ack"))
 		);
 		trace.operation = trace.saved.pop().unwrap();
-		trace.observed = json!({"operation_id":replay_job,"status":"completed","reply":{
-			"status":"history_replayed","prompt_queued":false,"session":"slide-session",
-			"history_truncated":false,"records":[{"source":"live","sequence":1}, replayed.clone()]}});
+		trace.observed = json!({"operation_id":replay_job,
+			"status": if interrupted { "uncertain" } else { "completed" }, "reply":{
+			"status": if interrupted { "failed" } else { "history_replayed" },
+			"prompt_queued":false,"session":"slide-session",
+			"history_truncated":interrupted,"records":[{"source":"live","sequence":1}, replayed.clone()]}});
 	}
 	run(&repository).await.unwrap();
 	{
@@ -1020,7 +1032,10 @@ async fn external_agent_disconnect_recovers_history_without_repeating_the_prompt
 			trace.operation.result["recovered_exchange_id"],
 			json!(replay_job)
 		);
-		assert_eq!(trace.operation.result["history_recovery"], "replayed");
+		assert_eq!(
+			trace.operation.result["history_recovery"],
+			if interrupted { "partial" } else { "replayed" }
+		);
 		let mut expected = replayed;
 		expected["sequence"] = json!(1);
 		assert_eq!(

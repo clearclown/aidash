@@ -8,6 +8,7 @@ from uuid import uuid4
 import base64
 import hashlib
 import json
+import subprocess
 import time
 
 import pytest
@@ -86,6 +87,18 @@ class Kubernetes:
 
     def kube_file(self, args, source=None, destination=None, timeout=45):
         assert args[2] in self.pods
+        if args[-4] == '/usr/local/bin/aidash-acp':
+            request = json.load(source)
+            if self.pause:
+                for record in (queued_prompt(), first_reply()):
+                    destination.write(json.dumps(record).encode() + b'\n')
+                destination.write(b'{"actor":"external_agent"')
+                destination.flush()
+            result = self.kube(args, json.dumps(request).encode(), timeout=timeout, check=False)
+            if result.returncode:
+                raise subprocess.CalledProcessError(result.returncode, args)
+            destination.write(result.stdout)
+            return
         action, path, size, digest = args[-4:]
         if action == 'stage':
             with external_agent_files.workspace_file(self.work, path, create=True) as target:
@@ -190,7 +203,21 @@ def test_profile_keys_change_for_another_person_or_harness(runner_endpoint):
     assert len(kube.executions) == len(requests)
 
 
-def test_cancel_after_dispatch_retires_the_pod_before_reporting_unknown_outcome(runner_endpoint):
+def queued_prompt():
+    return {'actor': 'external_agent', 'source': 'client', 'sequence': 1,
+            'observed_at_unix_ms': 1000, 'session_id': 'delegated',
+            'method': 'session/prompt', 'payload': {'phase': 'queued',
+            'prompt': [{'type': 'text', 'text': 'Create an editable slide deck'}]}}
+
+
+def first_reply():
+    return {'actor': 'external_agent', 'source': 'live', 'sequence': 2,
+            'observed_at_unix_ms': 1400, 'session_id': 'delegated',
+            'method': 'session/update', 'payload': {'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'Draft started'}}}
+
+
+def test_cancel_after_dispatch_keeps_complete_records_and_retires_the_pod(runner_endpoint):
     kube, request = runner_endpoint
     kube.pause = True
     item = job()
@@ -200,8 +227,13 @@ def test_cancel_after_dispatch_retires_the_pod_before_reporting_unknown_outcome(
     assert request('POST', path + '/cancel')[0] == 200
     result = terminal(lambda: request('GET', path)[1])
     assert result['status'] == 'uncertain'
+    assert result['reply']['records'] == [queued_prompt(), first_reply()]
+    assert result['reply']['history_truncated'] is True
+    assert result['reply']['session'] == 'delegated'
     assert kube.stopped.is_set() and not kube.pods
     assert len(kube.executions) == 1
+    assert request('POST', path + '/ack')[1] == {'acknowledged': True}
+    assert 'reply' not in request('GET', path)[1]
 
 
 def test_restart_retires_dispatched_pod_without_delivering_again(tmp_path: Path):
@@ -213,11 +245,16 @@ def test_restart_retires_dispatched_pod_without_delivering_again(tmp_path: Path)
     save(directory / (operation + '.json'), {'job': item['job'], 'operation_id': operation,
                                              'profile': 'c' * 64, 'digest': 'old-digest',
                                              'status': 'dispatching', 'cancel': False})
+    journal = directory / (operation + '.acp-history')
+    journal.write_bytes(json.dumps(queued_prompt()).encode() + b'\n{"actor":')
     name = 'acp-job-' + operation
     kube.pods[name] = {'metadata': {'annotations': {'aidash/digest': 'old-digest'}}}
     jobs = ExternalAgentJobs(kube, PROFILE)
     result = terminal(lambda: jobs.status(operation))
     assert result['status'] == 'uncertain'
+    assert result['reply']['records'] == [queued_prompt()]
+    assert result['reply']['history_truncated'] is True
+    assert not journal.exists()
     assert not kube.executions and not kube.pods
     assert 'job' not in jobs.read(operation)
 

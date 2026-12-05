@@ -37,7 +37,8 @@ test("a Task execution shows its saved External Agent exchange on demand", async
               delegation_id: "slide-exchange",
               previous_exchange_id: "slide-exchange",
               harness: "claude_code",
-              status: "completed",
+              status: "uncertain",
+              history_truncated: true,
               captured_at: "2026-11-30T00:05:00Z",
               record_count: 4,
             },
@@ -116,6 +117,9 @@ test("a Task execution shows its saved External Agent exchange on demand", async
   await expect(dialog.getByText("Follow-up", { exact: true })).toBeVisible();
   await expect(
     dialog.getByText("Recovered history", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByText("Captured history is incomplete", { exact: true }),
   ).toBeVisible();
   const exchange = dialog.locator("summary").filter({ hasText: "1 record" });
   await expect(exchange).toBeVisible();

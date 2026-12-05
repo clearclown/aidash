@@ -90,6 +90,7 @@ async fn external_agent_history_round_trips_under_run_visibility(
 	assert_eq!(page["exchanges"][0]["exchange_id"], exchange.to_string());
 	assert_eq!(page["exchanges"][0]["record_count"], 4);
 	assert!(page["exchanges"][0].get("records").is_none());
+	assert!(page["exchanges"][0].get("history_truncated").is_none());
 	assert!(page["next_before"].is_null());
 	assert_eq!(
 		assert_json(reader.get(&details).await.unwrap(), 200),
@@ -165,6 +166,22 @@ async fn external_agent_history_round_trips_under_run_visibility(
 		reader.put(&managed_details, &report, "json").await.unwrap(),
 		409,
 	);
+	let interrupted = Query::update()
+		.table(Alias::new("core_operations"))
+		.value(Alias::new("state"), Expr::value("uncertain"))
+		.value(
+			Alias::new("result"),
+			Expr::value(json!({"status":"uncertain","history_truncated":true})),
+		)
+		.and_where(Expr::col(Alias::new("id")).eq(managed))
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&interrupted)
+		.execute(execution.app.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let page = assert_json(reader.get(&list).await.unwrap(), 200);
+	assert_eq!(page["exchanges"][0]["status"], "uncertain");
+	assert_eq!(page["exchanges"][0]["history_truncated"], true);
 	let previous = assert_json(
 		reader
 			.get(&format!("{list}?before={managed}"))
