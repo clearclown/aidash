@@ -758,25 +758,21 @@ fn configurator_sandbox_metadata_is_limited_to_pinned_local_operations() {
 }
 
 #[test]
-fn a_pinned_team_tool_keeps_its_prior_declaration_when_the_exchange_schema_changes() {
+fn task_plan_calls_are_registered_without_committing_a_new_conductor_guide() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let current = entries(&validation, NODE).unwrap();
-	let previous = legacy_team_tool_entries(&validation, NODE).unwrap();
-	for operation in aidash_domain::topology::team::TOOLS {
+	let [_, conductor] = conductor::definitions(NODE).unwrap();
+	for operation in aidash_domain::tool::conductor::TASK_PLAN_TOOLS {
 		let id = format!("aidash.{operation}");
-		let before = previous.iter().find(|entry| entry.id == id).unwrap();
-		let after = current.iter().find(|entry| entry.id == id).unwrap();
-		assert_eq!(before.version, "1.0.0");
-		assert_eq!(after.version, "1.1.0");
-		assert!(before.schema["properties"].get("files").is_none());
-		let introduced = if *operation == "topology_request" {
-			"task_plan"
-		} else {
-			"files"
-		};
+		let entry = current.iter().find(|entry| entry.id == id).unwrap();
+		assert_eq!(entry.config["provider"], "core.conductor@1");
+		assert_eq!(entry.config["operation"], *operation);
 		assert!(
-			after.schema["properties"].get(introduced).is_some(),
-			"{after:?}"
+			conductor.config["bindings"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.all(|binding| binding["target"]["id"] != id)
 		);
 	}
 }

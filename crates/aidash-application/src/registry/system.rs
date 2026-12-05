@@ -483,36 +483,6 @@ fn legacy_conducted_tool_entries(
 	Ok(entries)
 }
 
-fn legacy_team_tool_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
-	let mut old = entries(validation, node)?;
-	old.retain_mut(|entry| {
-		let operation = entry.id.trim_start_matches("aidash.");
-		if !aidash_domain::topology::team::TOOLS.contains(&operation) {
-			return false;
-		}
-		entry.version = "1.0.0".into();
-		if let Some(properties) = entry.schema["properties"].as_object_mut() {
-			for introduced in ["files", "result", "continue_work", "task_plan"] {
-				properties.remove(introduced);
-			}
-		}
-		let description = match operation {
-			"work_return" => {
-				Some("Return held work, or answer the named question from a receiving Node.")
-			}
-			"topology_request" => {
-				Some("Ask the Conductor to change the Topology and give the reason.")
-			}
-			_ => None,
-		};
-		if let Some(description) = description {
-			entry.description.insert("en".into(), description.into());
-		}
-		true
-	});
-	Ok(old)
-}
-
 fn legacy_agent_discovery_entries(
 	validation: &DefinitionValidation,
 	node: &str,
@@ -577,7 +547,6 @@ pub fn pinned_declarations(
 		.chain(legacy_task_model_entries(validation, node)?)
 		.chain(legacy_memory_and_skill_entries(validation, node)?)
 		.chain(legacy_conducted_tool_entries(validation, node)?)
-		.chain(legacy_team_tool_entries(validation, node)?)
 		.chain(legacy_agent_discovery_entries(validation, node)?)
 		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
@@ -703,7 +672,6 @@ pub async fn seed(
 		.chain(legacy_task_model_entries(validation, node)?)
 		.chain(legacy_memory_and_skill_entries(validation, node)?)
 		.chain(legacy_conducted_tool_entries(validation, node)?)
-		.chain(legacy_team_tool_entries(validation, node)?)
 		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?)
