@@ -19,6 +19,58 @@ pub async fn list(
 	crate::http::json(capacity_limits::list(&service.runtime.store, &actor).await)
 }
 
+#[get(
+	"/api/deployment/outages",
+	name = "deployment-outages",
+	auth = "protected"
+)]
+pub async fn outages(
+	#[inject] service: Depends<CapabilitiesManagement>,
+	#[inject] actor: Actor,
+) -> ViewResult<Response> {
+	if !matches!(actor, Actor::DeploymentAdministrator) {
+		return crate::http::json::<Vec<super::super::serializers::capacity::OutageRow>>(Err(
+			crate::Error::Forbidden,
+		));
+	}
+	crate::http::json(
+		crate::apps::execution::repositories::outages::list(
+			&service.runtime.store.pool,
+			aidash_application::tenancy::DeploymentScopeReason::DeploymentAdministratorList,
+		)
+		.await,
+	)
+}
+
+#[get(
+	"/api/deployment/allocations",
+	name = "deployment-allocations",
+	auth = "protected"
+)]
+pub async fn allocations(
+	#[inject] service: Depends<CapabilitiesManagement>,
+	#[inject] actor: Actor,
+) -> ViewResult<Response> {
+	use super::super::serializers::capacity::AllocationHealth;
+	use aidash_application::ports::capabilities::runner::RunnerTransport;
+	crate::http::json::<Vec<AllocationHealth>>(
+		async {
+			if !matches!(actor, Actor::DeploymentAdministrator) {
+				return Err(crate::Error::Forbidden);
+			}
+			let store = &service.runtime.store;
+			if store.capabilities.0.runner.is_none() {
+				return Ok(Vec::new());
+			}
+			let runner = crate::bootstrap::operation_runner(store)?;
+			Ok(serde_json::from_value(
+				runner.request("GET", "/v2/allocations", None).await?,
+			)?)
+		}
+		.await,
+	)
+}
+
 #[put(
 	"/api/capacity-limits/deployment",
 	name = "capacity-limits-deployment",

@@ -637,15 +637,11 @@ fn wipe_done(id: Uuid) {
 /// Process one wipe while holding the row. The acknowledgment follows physical
 /// deletion; a lost acknowledgment retries before this space can start a Pod.
 pub(crate) async fn wipe_pending_space(store: &Store) -> Result<()> {
-	use aidash_application::{
-		ports::capabilities::execution_pod::ExecutionPodRuntime,
-		tenancy::{DeploymentScopeReason, TenancyScope},
-	};
+	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 
 	if store.capabilities.0.runner.is_none() {
 		return Ok(());
 	}
-	let runner = crate::bootstrap::operation_runner(store)?;
 	let mut tx = store
 		.pool
 		.begin(&TenancyScope::Deployment(
@@ -667,7 +663,11 @@ pub(crate) async fn wipe_pending_space(store: &Store) -> Result<()> {
 		let id: Uuid = row.get("id").map_err(err)?;
 		let tenant: String = row.get("tenant").map_err(err)?;
 		let generation: i64 = row.get("wipe_generation").map_err(err)?;
-		if let Err(error) = runner.delete(&id.to_string()).await {
+		if let Err(error) = crate::apps::execution::repositories::task_pods::purge_space(
+			store, &mut tx, &tenant, id,
+		)
+		.await
+		{
 			wipe_failed(id);
 			return Err(Error::External(error.to_string()));
 		}
@@ -727,7 +727,8 @@ pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
 		.await?;
 	let (sql, values) = Query::select()
 		.columns(["id", "tenant", "scratch_space_id"].map(Alias::new))
-		.expr_as(Expr::col("deleted_at").is_not_null(), Alias::new("deleted"))
+		.expr_as(Expr::col("xmin").cast_as("text"), Alias::new("wipe_ticket"))
+        .expr_as(Expr::col("deleted_at").is_not_null(), Alias::new("deleted"))
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("scratch_wipe_requested").eq(true))
 		.and_where(Expr::col("id").is_not_in(deferred_wipes()))
@@ -754,6 +755,7 @@ pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
 		let thread: Uuid = row.get("id").map_err(err)?;
 		let tenant: String = row.get("tenant").map_err(err)?;
 		let space_id: Uuid = row.get("scratch_space_id").map_err(err)?;
+		let ticket: String = row.get("wipe_ticket").map_err(err)?;
 		let deleted: bool = row.get("deleted").map_err(err)?;
 		let space = read(&mut *tx, &tenant, space_id)
 			.await?
@@ -797,10 +799,10 @@ pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
 						.map_err(|error| Error::External(error.to_string()))?;
 				}
 			}
-			runner
-				.clear_thread(&settings, thread)
-				.await
-				.map_err(|error| Error::External(error.to_string()))
+			crate::apps::execution::repositories::task_pods::wipe_thread(
+				store, &tenant, space_id, thread, &ticket, deleted, &settings,
+			)
+			.await
 		}
 		.await;
 		if let Err(error) = cleared {

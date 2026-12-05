@@ -26,6 +26,65 @@ pub fn check_call_arguments(schema: &Value, input: &Value) -> Result<()> {
 		.map_err(|error| Error::Invalid(argument_error(&error)))
 }
 
+/// Strict callers send null for every omitted optional property. Keep required
+/// properties and payloads without a declared object shape intact.
+pub(super) fn nullable_optional_properties(schema: &mut Value) {
+	let required = schema["required"].as_array().cloned().unwrap_or_default();
+	if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+		for (name, field) in properties {
+			nullable_optional_properties(field);
+			if !required
+				.iter()
+				.any(|key| key.as_str() == Some(name.as_str()))
+			{
+				let original = field.take();
+				*field = serde_json::json!({"anyOf": [original, {"type": "null"}]});
+			}
+		}
+	}
+	if let Some(items) = schema.get_mut("items") {
+		nullable_optional_properties(items);
+	}
+}
+
+pub(super) fn omit_optional_placeholders(schema: &Value, input: &mut Value) {
+	if let (Some(properties), Some(object)) =
+		(schema["properties"].as_object(), input.as_object_mut())
+	{
+		object.retain(|name, value| {
+			let Some(field) = properties.get(name) else {
+				return true;
+			};
+			let required = schema["required"]
+				.as_array()
+				.is_some_and(|keys| keys.iter().any(|key| key.as_str() == Some(name.as_str())));
+			if !required {
+				let optional_uuid = field["format"] == "uuid";
+				let empty_invalid = optional_uuid
+					|| field["minLength"]
+						.as_u64()
+						.is_some_and(|minimum| minimum > 0);
+				if (value.is_null()
+					&& jsonschema::validator_for(field).is_ok_and(|schema| !schema.is_valid(value)))
+					|| (value.as_str() == Some("") && empty_invalid)
+					|| (optional_uuid
+						&& value
+							.as_str()
+							.is_some_and(|s| uuid::Uuid::parse_str(s).is_ok_and(|id| id.is_nil())))
+				{
+					return false;
+				}
+			}
+			omit_optional_placeholders(field, value);
+			true
+		});
+	} else if let Some(items) = input.as_array_mut() {
+		for item in items {
+			omit_optional_placeholders(&schema["items"], item);
+		}
+	}
+}
+
 /// Validate arguments against a tool's own schema. A schema that does not compile refuses
 /// the call.
 pub(crate) fn validate_arguments(schema: &Value, input: &Value) -> Result<()> {

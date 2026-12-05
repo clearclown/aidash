@@ -406,3 +406,27 @@ def test_manifest_stops_within_the_runner_response_bound(tmp_path, monkeypatch):
 
     assert manifest['truncated']
     assert 1 <= len(manifest['files']) < 10
+
+
+@pytest.mark.parametrize('error,code', [
+    (FileNotFoundError(), 'file_not_found'),
+    (OSError(28, 'full'), 'scratch_disk_full'),
+    (OSError(5, 'I/O'), 'file_io_unavailable'),
+    (KeyError('limit'), 'file_protocol_mismatch'),
+    (ValueError('invalid patch'), 'invalid_file_request'),
+])
+def test_file_error_preserves_the_cause(error, code):
+    from files_v2 import file_error
+    assert file_error(error)['code'] == code
+
+
+def test_file_errors_split_caller_mistakes_from_real_io_and_runner_bugs():
+    import errno
+    from files_v2 import file_error, parts
+    assert file_error(OSError(errno.EACCES, 'denied'))['code'] == 'invalid_path'
+    assert file_error(OSError(errno.EISDIR, 'a directory'))['code'] == 'invalid_path'
+    assert file_error(OSError(errno.ELOOP, 'a symlink'))['code'] == 'invalid_path'
+    assert file_error(OSError(errno.EIO, 'io'))['code'] == 'file_io_unavailable'
+    assert file_error(RuntimeError('bug'))['code'] == 'runner_internal_error'
+    with pytest.raises(InvalidPath):
+        parts('a' * 256)

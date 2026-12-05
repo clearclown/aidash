@@ -2,8 +2,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0207_completion_attachment_limits", "execution")
-		.add_dependency("execution", "0206_capacity_limits_state")
+	Migration::new("0239_completion_attachment_limits", "execution")
+		.add_dependency("execution", "0238_completion_fold_leftovers_state")
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
 			table: "core_capacity_limits".into(),

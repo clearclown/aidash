@@ -28,6 +28,13 @@ impl Change {
 			Self::Put { path, .. } | Self::Trash { path } => path,
 		}
 	}
+
+	pub fn digest(&self) -> Option<&str> {
+		match self {
+			Self::Put { digest, .. } => Some(digest),
+			Self::Trash { .. } => None,
+		}
+	}
 }
 
 pub fn conflicts(

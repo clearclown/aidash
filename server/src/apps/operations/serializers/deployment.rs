@@ -93,6 +93,9 @@ pub struct DeploymentSettings {
 	/// USD nanocredits per GiB received through the Egress gateway.
 	#[setting(default = "60000000")]
 	pub egress_received_nanocredits_per_gib: u32,
+	/// Permit shared Task Pods once their isolation has been qualified.
+	#[setting(default = "false")]
+	pub scratch_shared_pods_allowed: bool,
 	/// Whether every Tenant on this Offering may enable Docker.
 	#[setting(default = "false")]
 	pub scratch_docker_allowed: bool,

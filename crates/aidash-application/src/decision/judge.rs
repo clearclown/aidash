@@ -162,6 +162,7 @@ impl DecisionGate<'_> {
 		};
 		let mut failed_routes = vec![];
 		let mut last_unanswered = None;
+		let mut all_outages = !config.routes.is_empty();
 		for (index, route) in config.routes.iter().enumerate() {
 			let index = u32::try_from(index)
 				.map_err(|_| Error::Invalid("too many Decider Routes".into()))?;
@@ -184,12 +185,16 @@ impl DecisionGate<'_> {
 					);
 					failed_routes.push(index);
 					let stop = unanswered.stop;
+					all_outages &= matches!(unanswered.error, Error::DeciderOutage);
 					last_unanswered = Some(unanswered);
 					if stop {
 						break;
 					}
 				}
 			}
+		}
+		if all_outages {
+			return Err(Error::DeciderOutage);
 		}
 		let unanswered = last_unanswered.unwrap_or(Unanswered {
 			state_digest: None,
@@ -384,7 +389,9 @@ impl DecisionGate<'_> {
 			}
 			if let Some((_, error)) = batch.failure {
 				unavailable &= batch.next_route;
-				failure.get_or_insert(error);
+				if failure.is_none() || !matches!(error, Error::DeciderOutage) {
+					failure = Some(error);
+				}
 			}
 		}
 		if let Some(error) = failure {

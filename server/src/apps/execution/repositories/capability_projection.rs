@@ -43,6 +43,7 @@ impl From<OperationResult> for NativeResult {
 			exit_code: v.exit_code,
 			output: v.output,
 			output_unchanged: v.output_unchanged,
+			corrected_offset: v.corrected_offset,
 			next_offset: v.next_offset,
 			operation_deadline: v.operation_deadline,
 			truncated: v.truncated,

@@ -1,4 +1,6 @@
 //! Authorized Scratch Space operations. The scope owns the transaction.
+pub mod space_base;
+
 use aidash_domain::{
 	Run,
 	nodes::NodeName,

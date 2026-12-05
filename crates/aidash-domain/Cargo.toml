@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+ignore = "0.4"
 base64 = "0.22"
 chrono.workspace = true
 # Duty time triggers read cron expressions in IANA time zones (#557, #1011).
@@ -20,6 +21,10 @@ pulldown-cmark = { version = "0.13", default-features = false }
 serde.workspace = true
 schemars.workspace = true
 serde_json.workspace = true
+csv = "1.4"
+similar = "2.7"
+serde_yaml = "0.9"
+toml = "1.1"
 regex = "1"
 thiserror.workspace = true
 uuid.workspace = true
@@ -44,5 +49,4 @@ token-encodings = ["dep:tokenizers", "dep:ruzstd"]
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
-toml = "1.1"
 rstest.workspace = true

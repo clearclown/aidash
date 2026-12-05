@@ -53,3 +53,33 @@ pub struct CapacityLimitsList {
 pub struct CapacityLimitsRemoved {
 	pub removed: bool,
 }
+
+/// A Deployment Administrator's view of one open dependency outage.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct OutageRow {
+	pub id: String,
+	pub tenant: String,
+	pub kind: String,
+	pub reason: String,
+	/// Who the representative asked for help, when it did.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub asked: Option<String>,
+	pub since: chrono::DateTime<chrono::Utc>,
+	pub next_try: chrono::DateTime<chrono::Utc>,
+	pub representative: uuid::Uuid,
+	pub waiting: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AllocationHealth {
+	pub scratch_space_id: String,
+	pub pod_uid: Option<String>,
+	pub cause: Option<String>,
+	pub asked: Option<String>,
+	pub detail: Option<String>,
+	pub memory_bytes: Option<u64>,
+	pub memory_limit: Option<u64>,
+	pub threads: Option<u64>,
+	pub process_limit: Option<u64>,
+	pub commands: Option<u64>,
+}

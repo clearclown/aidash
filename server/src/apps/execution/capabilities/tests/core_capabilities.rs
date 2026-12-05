@@ -138,12 +138,31 @@ struct CoreFixture {
 	task: Uuid,
 	url: String,
 	schema: String,
+	/// The schema owner's URL, for fixture-only DDL.
+	owner_url: String,
 	root: std::path::PathBuf,
+	#[cfg(feature = "capability-runtime-tests")]
+	runtime_space: Option<Uuid>,
 }
 impl CoreFixture {
 	async fn close(self) {
 		if let Some(runner) = &self.f.store.capabilities.0.runner {
 			use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
+			#[cfg(feature = "capability-runtime-tests")]
+			if let Some(id) = self.runtime_space {
+				self.http_client
+					.post(format!(
+						"{}/v2/pods/delete",
+						runner.endpoint.trim_end_matches('/')
+					))
+					.bearer_auth(std::env::var(&runner.token_env).unwrap())
+					.json(&json!({"scratch_space_id":id}))
+					.send()
+					.await
+					.unwrap()
+					.error_for_status()
+					.unwrap();
+			}
 			// Tear down only this fixture's persisted interpreter identities. The
 			// real node guardian proves termination before the database is removed.
 			let sessions: Vec<Value> = sqlx::query_scalar(
@@ -312,7 +331,7 @@ fn capability_fixture(
 	application: common::ApplicationFuture,
 	#[from(reinhardt::test::fixtures::http_client)] http_client: reqwest::Client,
 ) -> CoreFuture {
-	async move {let application=application.await;let (f,url,schema)=application.runtime.parts();let app=application.application;let root=storage.path().to_owned();let endpoint=endpoint.await;
+	async move {let application=application.await;let (f,url,schema)=application.runtime.parts();let owner_url=application.runtime.owner_url().to_owned();let app=application.application;let root=storage.path().to_owned();let endpoint=endpoint.await;
 let (mut policy, token, task) = bootstrap(&f, &app, &endpoint).await;
 	policy["subjects"]
 		[aidash_server::domain::qualified_agent(&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"), "research", "1.1.0")] =
@@ -419,7 +438,10 @@ http_client,
 		task,
 		url,
 		schema,
+		owner_url,
 		root,
+		#[cfg(feature = "capability-runtime-tests")]
+		runtime_space: None,
 	}
 } .boxed().shared()
 }
@@ -457,11 +479,43 @@ async fn runtime_fixture(
 	#[with("aidash://execution-test", async { "http://localhost:19999".into() }.boxed().shared(), FixtureRunner::Profile)]
 	core: CoreFuture,
 ) -> CoreFixture {
-	let c = core.await;
+	let mut c = core.await;
 	assert!(
 		c.f.store.capabilities.0.runner.is_some(),
 		"set a verified isolated runner profile"
 	);
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, spaces) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/scratch-spaces?node={node}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{spaces}");
+	let space = spaces
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|space| space["is_default"] == true)
+		.unwrap();
+	let id: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
+	let mut settings = space["settings"].clone();
+	let profile = &c.f.store.capabilities.0;
+	settings["cpu_millis"] = json!(profile.cpu * 1000);
+	settings["memory_bytes"] = json!(profile.memory_bytes);
+	settings["capacity_bytes"] = json!(5_u64 << 30);
+	let (status, result) = request(
+		&c.app,
+		&c.token,
+		"PUT",
+		&format!("/api/scratch-spaces/{id}/settings"),
+		json!({"revision":space["revision"], "settings":settings}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	c.runtime_space = Some(id);
 	c
 }
 
@@ -473,7 +527,8 @@ async fn operation_until(
 	operation: &Value,
 	wanted: &[&str],
 ) -> Value {
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+	// The first operation provisions the PVC, copies the image and admits the Pod.
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
 	loop {
 		let (status, result) = request(
 			&c.app,
@@ -606,7 +661,8 @@ async fn isolated_python_keeps_its_heap_across_a_scratch_patch(
 	let (status, first) = request(&c.app, &c.token, "POST", &path, input.clone()).await;
 	assert_eq!(status, 200, "{first}");
 	let done = operation_until(&c, run.id, "python", &first["operation_id"], &["completed"]).await;
-	assert_eq!(done["writer_frozen"], true, "{done}");
+	assert_eq!(done["termination_confirmed"], true, "{done}");
+	assert!(done["session_id"].is_string(), "{done}");
 	assert!(done["output"].as_str().unwrap().contains("41"));
 	let (status, duplicate) = request(&c.app, &c.token, "POST", &path, input).await;
 	assert_eq!(status, 200, "{duplicate}");
@@ -719,6 +775,24 @@ async fn only_the_requester_can_steer_with_an_idempotent_request(
 			.is_empty(),
 		"another requester cannot steer a privileged Run"
 	);
+	// The requester may correct a refused input and reuse its idempotency key.
+	let mut invalid = steer.clone();
+	invalid["read_pages"] = json!(["https://example.com/page", "https://example.com/page"]);
+	let (status, denied) = request(&c.app, &c.token, "POST", &steer_path, invalid).await;
+	assert_eq!(status, 400, "{denied}");
+	assert!(
+		denied
+			.to_string()
+			.contains("a page is requested more than once"),
+		"{denied}"
+	);
+	assert!(
+		c.f.store
+			.run_inputs(&TEST_FIXTURE, run.id)
+			.await
+			.unwrap()
+			.is_empty()
+	);
 	let (status, result) = request(&c.app, &c.token, "POST", &steer_path, steer.clone()).await;
 	assert_eq!(status, 200, "{result}");
 	assert_eq!(
@@ -750,6 +824,28 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 	assert_ne!(skills[0]["skill_id"], skills[1]["skill_id"]);
 	assert_ne!(skills[0]["origin"], skills[1]["origin"]);
 	assert!(!list.to_string().contains("Load this only"));
+	let (status, page) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("{base}/list"),
+		json!({"limit":1}),
+	)
+	.await;
+	assert_eq!(status, 200, "{page}");
+	assert_eq!(page["skills"], json!([skills[0]]));
+	assert_eq!(page["next_cursor"], 1);
+	let (status, last) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("{base}/list"),
+		json!({"cursor":page["next_cursor"],"limit":1}),
+	)
+	.await;
+	assert_eq!(status, 200, "{last}");
+	assert_eq!(last["skills"], json!([skills[1]]));
+	assert_eq!(last["next_cursor"], Value::Null);
 	let skill = &skills[0];
 	let (status, loaded) = request(
 		&c.app,
@@ -771,6 +867,10 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 	assert_eq!(status, 200, "{read}");
 	assert_eq!(read["content"], "東");
 	assert_eq!(read["next_offset"], 1);
+	let (status, tail) = request(&c.app,&c.token,"POST",&format!("{base}/read"),json!({"skill_id":skill["skill_id"],"digest":skill["digest"],"path":"references/guide.md","offset":read["next_offset"],"max_chars":2})).await;
+	assert_eq!(status, 200, "{tail}");
+	assert_eq!(tail["content"], "京\n");
+	assert_eq!(tail["truncated"], false);
 	for (path, digest, expected) in [
 		("references/guide.md", "stale", 409),
 		(

@@ -275,9 +275,9 @@ async fn exhausted_semantic_retries_enter_outage_wait(repository: Repository, no
 #[rstest]
 #[case(1, None, 2)]
 #[case(2, Some(12), 12)]
-#[case(5, Some(90), 32)]
+#[case(5, Some(90), 90)]
 #[tokio::test]
-async fn tool_retry_uses_invocation_count_and_bounded_retry_after(
+async fn tool_retry_jitters_local_backoff_and_honors_the_service_minimum(
 	repository: Repository,
 	now: DateTime<Utc>,
 	#[case] count: u32,
@@ -301,7 +301,11 @@ async fn tool_retry_uses_invocation_count_and_bounded_retry_after(
 	let run = repository.run.lock().unwrap();
 	let retry = run.as_ref().unwrap().recovery.retry.as_ref().unwrap();
 	assert_eq!(retry.count, count);
-	assert_eq!(retry.at, now + chrono::Duration::seconds(seconds));
+	if retry_after.is_some() {
+		assert_eq!(retry.at, now + chrono::Duration::seconds(seconds));
+	} else {
+		assert!((seconds * 800..=seconds * 1200).contains(&(retry.at - now).num_milliseconds()));
+	}
 }
 
 #[rstest]
@@ -1446,10 +1450,13 @@ fn only_a_plain_tool_name_is_shown_as_the_stage(#[case] name: &str, #[case] plai
 	assert_eq!(plain_tool_name(name), plain);
 }
 
-/// #728: a Run waiting on the database spends none of its attempts.
+/// Database and Pod capacity waits spend no attempts.
 #[rstest]
+#[case::database(false)]
+#[case::pod_capacity(true)]
 #[tokio::test]
-async fn waiting_on_the_database_spends_no_retry_allowance(
+async fn waiting_for_resources_spends_no_retry_allowance(
+	#[case] capacity: bool,
 	repository: Repository,
 	now: DateTime<Utc>,
 ) {
@@ -1463,7 +1470,11 @@ async fn waiting_on_the_database_spends_no_retry_allowance(
 		recover(
 			&repository,
 			repository.token,
-			ExecutionFailure::DatabaseUnavailable,
+			if capacity {
+				ExecutionFailure::TaskPodCapacityPending
+			} else {
+				ExecutionFailure::DatabaseUnavailable
+			},
 			now,
 		)
 		.await

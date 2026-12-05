@@ -6,7 +6,7 @@ use crate::ports::execution::Tools;
 use aidash_domain::{
 	context::{self, Context, ContextEvent},
 	provider::ToolCall,
-	tool::concurrency::{ConcurrentCall, RESULT_ENVELOPE_BYTES, batchable},
+	tool::concurrency::{ConcurrentCall, OutputKind, RESULT_ENVELOPE_BYTES, batchable},
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -54,12 +54,19 @@ pub fn plan_tool_batch(
 		if admitted.iter().any(|held| held.conflicts(&concurrent)) {
 			break;
 		}
-		// Measure the worst encoding of the bounded result in the request
-		// estimator: every byte a control character, escaped at each level.
-		let event = ContextEvent::tool(
-			call.clone(),
-			json!({"bound": "\u{1}".repeat(concurrent.output_bytes + RESULT_ENVELOPE_BYTES)}),
-		);
+		// Measure the bounded result in the request estimator. Free text reserves
+		// the worst encoding, every byte a control character escaped at each
+		// level. A structured result's bound is already the encoded page (a
+		// search page is JSON). Reserve up to two provider bytes per JSON
+		// byte for quotes and backslashes when the page enters a string.
+		let bytes = concurrent
+			.output_bytes
+			.saturating_add(RESULT_ENVELOPE_BYTES);
+		let filler = match concurrent.output {
+			OutputKind::Json => "a".repeat(bytes.saturating_mul(2)),
+			OutputKind::Text => "\u{1}".repeat(bytes),
+		};
+		let event = ContextEvent::tool(call.clone(), json!({"bound": filler}));
 		let growth = context::tool_event_growth(&probe, &event);
 		let remaining = calls.len() - (index + 1);
 		let maximum = budget

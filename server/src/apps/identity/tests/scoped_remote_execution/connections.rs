@@ -1,4 +1,4 @@
-//! Two live Nodes, a real encrypted Secret Store and a wiremock MCP endpoint.
+//! Two live Nodes, a real encrypted Secret Store and an msw MCP endpoint.
 use super::*;
 use aidash_application::oauth_connections::Owner;
 use aidash_domain::{
@@ -7,20 +7,17 @@ use aidash_domain::{
 };
 use aidash_server::tool::{PluginTool, Tool, ToolContext};
 use reinhardt::query::{ExprTrait, QueryStatementBuilder};
-use wiremock::{
-	Mock, MockServer, Request, ResponseTemplate,
-	matchers::{method, path},
-};
+use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 #[allow(dead_code)] // Reuse the real Store setup; lifecycle helpers belong to other suites.
 #[path = "../support/personal_credentials.rs"]
 mod personal_credentials;
 
 const CANARY: &str = "owner-only-oauth-canary";
-async fn mcp() -> MockServer {
-	let server = MockServer::start().await;
-	Mock::given(method("POST")).and(path("/mcp")).respond_with(|request: &Request| {
-        if request.headers.get("authorization").and_then(|h| h.to_str().ok()) != Some("Bearer owner-only-oauth-canary") {
-            return ResponseTemplate::new(401).insert_header("www-authenticate", "Bearer");
+async fn mcp() -> MockServiceWorker {
+	let server = MockServiceWorker::new();
+	server.handle(rest::post("/mcp").respond_with(|request| {
+        if request.headers.get("authorization").map(String::as_str) != Some("Bearer owner-only-oauth-canary") {
+            return MockResponse::empty().with_status(401).with_header("www-authenticate", "Bearer");
         }
         let body: Value = request.body_json().unwrap();
         let result = match body["method"].as_str().unwrap_or_default() {
@@ -28,28 +25,25 @@ async fn mcp() -> MockServer {
             "initialize" => json!({"protocolVersion":body["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"home-only","version":"1"}}),
             "tools/list" => json!({"tools":[{"name":"lookup","inputSchema":{"type":"object"}},{"name":"interactive","inputSchema":{"type":"object"}}]}),
             "tools/call" => json!({"resultType":"complete","content":[{"type":"text","text":"home called"}]}),
-            _ => return ResponseTemplate::new(202),
+            _ => return MockResponse::empty().with_status(202),
         };
-        ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0","id":body["id"],"result":result}))
-    }).mount(&server).await;
-	Mock::given(method("POST"))
-		.and(path("/http"))
-		.respond_with(|request: &Request| {
-			assert_eq!(request.headers["authorization"], format!("Bearer {CANARY}"));
-			let input: Value = request.body_json().unwrap();
-			if input["shape"] == "failure" {
-				return ResponseTemplate::new(500);
-			}
-			ResponseTemplate::new(200).set_body_json(if input["shape"] == "fallback" {
-				json!({"outcome":"not_personal"})
-			} else if input["shape"] == "null" {
-				Value::Null
-			} else {
-				json!({"error":"connection_required","resource":"tool-owned-json"})
-			})
+        MockResponse::json(json!({"jsonrpc":"2.0","id":body["id"],"result":result}))
+    }));
+	server.handle(rest::post("/http").respond_with(|request| {
+		assert_eq!(request.headers["authorization"], format!("Bearer {CANARY}"));
+		let input: Value = request.body_json().unwrap();
+		if input["shape"] == "failure" {
+			return MockResponse::empty().with_status(500);
+		}
+		MockResponse::json(if input["shape"] == "fallback" {
+			json!({"outcome":"not_personal"})
+		} else if input["shape"] == "null" {
+			Value::Null
+		} else {
+			json!({"error":"connection_required","resource":"tool-owned-json"})
 		})
-		.mount(&server)
-		.await;
+	}));
+	server.start().await;
 	server
 }
 async fn install(p: &mut Pair, resource: &str) -> (Value, Value) {
@@ -196,7 +190,7 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 ) {
 	let mut p = scoped_pair;
 	let mcp = mcp().await;
-	let resource = format!("{}/mcp", mcp.uri());
+	let resource = format!("{}/mcp", mcp.url());
 	let store = personal_credentials::configure(&mut p.a).await;
 	// The executor registers the personal-only HTTP tool with no shared row at all and holds
 	// none of the person's values.
@@ -312,9 +306,7 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 		called
 	);
 	let calls = mcp
-		.received_requests()
-		.await
-		.unwrap()
+		.all_calls()
 		.into_iter()
 		.filter(|r| {
 			r.body_json::<Value>()
@@ -412,11 +404,9 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	}
 
 	assert_eq!(
-		mcp.received_requests()
-			.await
-			.unwrap()
+		mcp.all_calls()
 			.iter()
-			.filter(|request| request.url.path() == "/http")
+			.filter(|request| request.url.split('?').next() == Some("/http"))
 			.count(),
 		4
 	);
@@ -448,7 +438,7 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	let before = mcp.received_requests().await.unwrap().len();
+	let before = mcp.all_calls().len();
 	// SQL NULL and a completed JSON null result remain distinct on Home replay.
 	assert_eq!(
 		http_tool
@@ -464,7 +454,7 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 			.unwrap(),
 		json!({"error":"mcp_connection_call_failed"})
 	);
-	assert_eq!(mcp.received_requests().await.unwrap().len(), before);
+	assert_eq!(mcp.all_calls().len(), before);
 	assert_eq!(
 		tool.invoke(
 			&context,
@@ -475,7 +465,7 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 		.unwrap()["error"],
 		"mcp_call_outcome_unknown"
 	);
-	assert_eq!(mcp.received_requests().await.unwrap().len(), before);
+	assert_eq!(mcp.all_calls().len(), before);
 	assert!(
 		!store
 			.versions("acme", &store.connection_resource(connection))
@@ -506,7 +496,7 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	.await;
 	assert_eq!(status, 200, "{result}");
 	let rows = journal(&p).await;
-	let requests = mcp.received_requests().await.unwrap().len();
+	let requests = mcp.all_calls().len();
 	let (status, result) = peer(&p, "mcp.connection_call", registry_data).await;
 	assert_eq!(status, 200, "{result}");
 	assert_eq!(result, json!({"outcome":"not_personal"}));
@@ -519,21 +509,20 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 		json!({"outcome":"result","result":{"error":"secret_unavailable","resource":http["config"]["transport"]["endpoint"]}})
 	);
 	assert_eq!(journal(&p).await, rows);
-	assert_eq!(mcp.received_requests().await.unwrap().len(), requests);
+	assert_eq!(mcp.all_calls().len(), requests);
 	p.close().await;
 }
 
 /// Home's MCP server refuses every request with a real Bearer challenge.
-async fn mcp_refusing() -> MockServer {
-	let server = MockServer::start().await;
-	Mock::given(method("POST"))
-		.and(path("/mcp"))
-		.respond_with(ResponseTemplate::new(401).insert_header(
+async fn mcp_refusing() -> MockServiceWorker {
+	let server = MockServiceWorker::new();
+	server.handle(
+		rest::post("/mcp").respond(MockResponse::empty().with_status(401).with_header(
 			"www-authenticate",
 			"Bearer resource_metadata=\"https://mcp.example/.well-known/oauth-protected-resource\"",
-		))
-		.mount(&server)
-		.await;
+		)),
+	);
+	server.start().await;
 	server
 }
 
@@ -546,7 +535,7 @@ async fn a_real_401_at_home_crosses_the_envelope_as_a_typed_connection_cause(
 ) {
 	let mut p = scoped_pair;
 	let mcp = mcp_refusing().await;
-	let resource = format!("{}/mcp", mcp.uri());
+	let resource = format!("{}/mcp", mcp.url());
 	personal_credentials::configure(&mut p.a).await;
 	let credentials = p.b.store.provider_credentials.clone();
 	let reader = p.b.store.provider_key_material_reader.clone();
@@ -612,7 +601,7 @@ async fn a_real_401_at_home_crosses_the_envelope_as_a_typed_connection_cause(
 		aidash_domain::oauth_connections::canonical_resource(&resource).unwrap()
 	);
 	// The refusal happened at the auth layer: no operation was sent.
-	assert!(mcp.received_requests().await.unwrap().iter().all(|r| {
+	assert!(mcp.all_calls().iter().all(|r| {
 		r.body_json::<Value>()
 			.is_ok_and(|v| v["method"] != "tools/call")
 	}));

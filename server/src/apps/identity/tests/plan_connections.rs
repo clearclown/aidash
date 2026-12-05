@@ -1,7 +1,6 @@
 //! Plan Connections through the production router and PostgreSQL (#159,
-//! ADR 0007, ADR 0031). An in-process fake OpenAI enforces PKCE, the nonce and
-//! single-use codes; the HTTP adapter itself is exercised against a fake
-//! provider in `aidash-integrations`.
+//! ADR 0007, ADR 0031). The lifecycle fixtures also exercise the production
+//! OpenAI HTTP adapter against a local provider.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
@@ -276,6 +275,7 @@ struct Parts {
 	openai: FakeOpenAi,
 	store: Arc<MemoryStore>,
 	enabled: bool,
+	authorization: Option<Arc<dyn Authorization>>,
 }
 impl Default for Parts {
 	fn default() -> Self {
@@ -283,6 +283,7 @@ impl Default for Parts {
 			openai: FakeOpenAi::default(),
 			store: Arc::default(),
 			enabled: true,
+			authorization: None,
 		}
 	}
 }
@@ -410,7 +411,9 @@ fn plan_runtime(
 			}),
 			store: parts.store.clone(),
 			reader: parts.store.clone(),
-			authorization: Arc::new(parts.openai.clone()),
+			authorization: parts
+				.authorization
+				.unwrap_or_else(|| Arc::new(parts.openai.clone())),
 		}));
 		f.store.plan_connections_enabled = parts.enabled;
 		f.registry = f.registry.clone().with_plan_connections(parts.enabled);
@@ -2118,3 +2121,5 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 
 #[path = "plan_connections/recovery.rs"]
 mod recovery;
+#[path = "plan_connections/upstream.rs"]
+mod upstream;

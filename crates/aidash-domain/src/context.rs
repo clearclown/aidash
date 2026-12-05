@@ -893,6 +893,10 @@ pub enum ContextEvent {
 		tasks: Vec<ToldTask>,
 		instruction: String,
 	},
+	TaskLayerNotice {
+		stint: uuid::Uuid,
+		instruction: String,
+	},
 	GoalFeedback {
 		instruction: String,
 	},
