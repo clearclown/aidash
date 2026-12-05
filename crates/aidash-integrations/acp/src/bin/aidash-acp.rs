@@ -4,6 +4,7 @@ use std::{
 	env,
 	error::Error,
 	io::{self, Read, Write},
+	num::NonZeroU16,
 	path::PathBuf,
 };
 
@@ -28,10 +29,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
 		.collect::<Vec<_>>()
 		.try_into()
 		.map_err(|_| "expected adapter, profile and workspace directory arguments")?;
+	let authentication_browser_port = env::var_os("AIDASH_ACP_AUTH_BROWSER_PORT")
+		.map(|port| {
+			port.to_str()
+				.and_then(|port| port.parse::<NonZeroU16>().ok())
+				.ok_or("invalid ACP authentication browser port")
+		})
+		.transpose()?;
 	let mounts = Mounts {
 		adapters: &adapters,
 		profile: &profile,
 		work: &work,
+		authentication_browser_port,
 	};
 	if terminal_login {
 		process::claude_terminal_login(mounts).await?;

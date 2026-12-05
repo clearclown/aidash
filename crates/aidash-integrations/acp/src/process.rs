@@ -4,6 +4,7 @@
 use std::{
 	ffi::OsString,
 	io,
+	num::NonZeroU16,
 	path::{Path, PathBuf},
 	process::Stdio,
 	sync::{Arc, Mutex},
@@ -174,10 +175,14 @@ impl Progress {
 
 /// Paths come from the supervisor. The profile belongs to the requesting
 /// person and one harness. Work contains only this job's authorized materials.
+/// Browser Handover runs Chromium in the same job's network namespace. Its
+/// loopback DevTools port is supplied by the supervisor, outside the job input.
+#[derive(Clone, Copy)]
 pub struct Mounts<'a> {
 	pub adapters: &'a Path,
 	pub profile: &'a Path,
 	pub work: &'a Path,
+	pub authentication_browser_port: Option<NonZeroU16>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -211,7 +216,11 @@ pub async fn run(
 		Err(TurnError::CancelledBeforePrompt)
 	} else {
 		let (program, args) = job.harness.command();
-		let mut child = command(&adapters, &profile, &work, program)
+		let browser_port = match job.request {
+			JobRequest::Authenticate => mounts.authentication_browser_port,
+			_ => None,
+		};
+		let mut child = command(&adapters, &profile, &work, program, browser_port)
 			.args(args)
 			.stdin(Stdio::piped())
 			.stdout(Stdio::piped())
@@ -271,7 +280,13 @@ pub async fn claude_terminal_login(mounts: Mounts<'_>) -> Result<(), ProcessErro
 	}
 	let (adapters, profile, work) = directories(mounts)?;
 	let (program, _) = Harness::ClaudeCode.command();
-	let mut login = command(&adapters, &profile, &work, program);
+	let mut login = command(
+		&adapters,
+		&profile,
+		&work,
+		program,
+		mounts.authentication_browser_port,
+	);
 	if let Some(term) = std::env::var_os("TERM") {
 		login.env("TERM", term);
 	}
@@ -287,15 +302,27 @@ pub async fn claude_terminal_login(mounts: Mounts<'_>) -> Result<(), ProcessErro
 	Ok(())
 }
 
-fn command(adapters: &Path, profile: &Path, work: &Path, program: &str) -> Command {
-	let mut path = OsString::from(adapters.as_os_str());
-	path.push(":/usr/local/bin:/usr/bin:/bin");
+fn command(
+	adapters: &Path,
+	profile: &Path,
+	work: &Path,
+	program: &str,
+	browser_port: Option<NonZeroU16>,
+) -> Command {
 	let mut command = Command::new(adapters.join(program));
-	command
-		.env_clear()
-		.env("HOME", profile)
-		.env("PATH", path)
-		.current_dir(work);
+	command.env_clear().env("HOME", profile).current_dir(work);
+	let mut path = OsString::new();
+	if let Some(port) = browser_port {
+		let browser = adapters.join("login");
+		path.push(browser.as_os_str());
+		path.push(":");
+		command
+			.env("BROWSER", browser.join("xdg-open"))
+			.env("AIDASH_ACP_AUTH_BROWSER_PORT", port.to_string());
+	}
+	path.push(adapters.as_os_str());
+	path.push(":/usr/local/bin:/usr/bin:/bin");
+	command.env("PATH", path);
 	command
 }
 

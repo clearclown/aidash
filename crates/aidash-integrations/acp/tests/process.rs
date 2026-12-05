@@ -31,6 +31,7 @@ fn run_job(root: &Path, harness: &str, request: Value) -> Value {
 			root.join("work"),
 		])
 		.env("AIDASH_FIXTURE_SECRET", "supervisor-only")
+		.env("AIDASH_ACP_AUTH_BROWSER_PORT", "41234")
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
 		.spawn()
@@ -70,6 +71,8 @@ assert sys.argv[1:] == ["acp"]
 assert Path.cwd().name == "work"
 assert Path(os.environ["HOME"], "signed-in").is_file()
 assert "AIDASH_FIXTURE_SECRET" not in os.environ
+assert "AIDASH_ACP_AUTH_BROWSER_PORT" not in os.environ
+assert "BROWSER" not in os.environ
 
 def receive(method):
     request = json.loads(input())
@@ -154,7 +157,8 @@ fn account_login_uses_only_the_vendor_subscription_method() {
 		fs::create_dir(root.path().join(dir)).unwrap();
 	}
 	let agent = r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
+from pathlib import Path
 
 initial = json.loads(input())
 assert initial["params"]["clientCapabilities"]["auth"]["terminal"]
@@ -171,6 +175,10 @@ print(json.dumps({"jsonrpc": "2.0", "id": initial["id"], "result": {
 }}), flush=True)
 for line in sys.stdin:
     assert method == "chat-gpt"
+    browser = Path(os.environ["BROWSER"])
+    assert browser.parts[-3:] == ("adapters", "login", "xdg-open")
+    assert os.environ["PATH"].split(os.pathsep)[0] == str(browser.parent)
+    assert os.environ["AIDASH_ACP_AUTH_BROWSER_PORT"] == "41234"
     request = json.loads(line)
     assert request["method"] == "authenticate"
     assert request["params"] == {"methodId": method}

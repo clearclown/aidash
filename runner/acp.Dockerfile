@@ -40,6 +40,7 @@ RUN apt-get update && \
     install -d -o 10000 -g 10000 -m 0700 /profile /work
 COPY --from=acp /build/target/release/aidash-acp /usr/local/bin/aidash-acp
 COPY --from=antigravity /out/agy /opt/aidash/adapters/node_modules/.bin/agy
+COPY --chmod=0755 runner/acp/open-login-browser.cjs /opt/aidash/adapters/node_modules/.bin/login/xdg-open
 USER 10000:10000
 WORKDIR /work
 ENTRYPOINT ["/usr/local/bin/aidash-acp"]

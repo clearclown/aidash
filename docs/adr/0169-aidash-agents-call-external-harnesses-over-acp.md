@@ -55,7 +55,12 @@ creating a session. The account sign-in job chooses ChatGPT for Codex and
 the personal Google account method for Antigravity. The Claude Subscription
 method runs in the person's terminal through the executable's
 `claude-terminal-login` mode. The supervisor provides that terminal. The ACP job reports method identifiers and
-transport types. Authentication payloads stay out of the Task history.
+transport types. For a sign-in, the supervisor can set
+`AIDASH_ACP_AUTH_BROWSER_PORT` to the dedicated handover Chromium's DevTools
+port in the same network namespace. The worker then opens vendor HTTPS sign-in
+links there and leaves the browser available to receive the vendor's loopback
+redirect. The worker passes this setting only to sign-in processes.
+Authentication payloads stay out of the Task history.
 
 The worker image builds from `runner/acp.Dockerfile` for Linux amd64 and arm64.
 It includes the pinned Claude and Codex adapters, the verified Antigravity
