@@ -2899,7 +2899,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 		if matches {
 			assert_eq!(
 				updated["task_plan"]["observations"][0]["event_id"],
-				receipt["id"]
+				receipt["event_id"]
 			);
 		}
 	}
