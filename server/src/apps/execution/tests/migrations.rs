@@ -300,6 +300,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0108_agent_resource_kind_state"),
 	("registry", "0109_preinstalled_integrations"),
 	("registry", "0110_web_request_descriptor"),
+	("registry", "0111_document_descriptors"),
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
@@ -460,6 +461,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0108_agent_resource_kind_state"),
 	("registry", "0109_preinstalled_integrations"),
 	("registry", "0110_web_request_descriptor"),
+	("registry", "0111_document_descriptors"),
 ];
 
 /// Goal and Completion Message migrations depend on the Thread and Model Call
@@ -506,6 +508,7 @@ const REGISTRY_PRUNING_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0108_agent_resource_kind_state"),
 	("registry", "0109_preinstalled_integrations"),
 	("registry", "0110_web_request_descriptor"),
+	("registry", "0111_document_descriptors"),
 ];
 
 const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
@@ -716,7 +719,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0110_web_request_descriptor"]);
+	assert_eq!(head("registry"), ["0111_document_descriptors"]);
 	assert_eq!(head("identity"), ["0133_disabled_preinstalled_tools"]);
 	assert_eq!(head("execution"), ["0242_merge_topology_and_actual_usage"]);
 	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
@@ -3218,6 +3221,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0108_agent_resource_kind_state"),
 			("registry", "0109_preinstalled_integrations"),
 			("registry", "0110_web_request_descriptor"),
+			("registry", "0111_document_descriptors"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -5974,6 +5978,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0108_agent_resource_kind_state"),
 	("registry", "0109_preinstalled_integrations"),
 	("registry", "0110_web_request_descriptor"),
+	("registry", "0111_document_descriptors"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
