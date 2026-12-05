@@ -287,6 +287,8 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	.await
 	.unwrap();
 	assert_eq!(archives.len(), 2, "{archives:?}");
+	let client = p.app.client();
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 	for (archive, bytes) in archives
 		.iter()
 		.zip([b"first\0\xff".as_slice(), b"second\0\xfe".as_slice()])
@@ -299,6 +301,27 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			archive["changes"][0]["digest"],
 			aidash_server::capabilities::objects::digest(bytes)
 		);
+		let path = archive["changes"][0]["path"].as_str().unwrap();
+		let path: String = url::form_urlencoded::byte_serialize(path.as_bytes()).collect();
+		let download = format!("/api/nodes/{}/drive/file?path={path}", address.node);
+		loop {
+			let response = client
+				.request(http::Method::GET, &download)
+				.header(http::header::AUTHORIZATION, format!("Bearer {}", p.token))
+				.send()
+				.await
+				.unwrap();
+			if response.status_code() == 200 {
+				assert_eq!(response.body().as_ref(), bytes);
+				break;
+			}
+			assert_eq!(response.status_code(), 404, "{}", response.text());
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"Drive file {path} was never published."
+			);
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
 	}
 	p.close().await;
 }
