@@ -882,6 +882,28 @@ async fn a_finished_shell_row_publishes_nothing(repository: Repository) {
 
 #[rstest]
 #[tokio::test]
+async fn external_agent_opt_out_prevents_dispatch_of_a_prepared_operation(repository: Repository) {
+	use aidash_domain::external_agent::TOOL;
+	{
+		let mut trace = repository.0.lock().unwrap();
+		assert!(!trace.capabilities.external_agent);
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "prepared".into();
+		trace.operation.runner_instance = None;
+		trace.operation.input = json!({"profile_id":"person-hash", "job":{"harness":"claude_code",
+			"request":{"operation":"prompt","text":"Make an outline"}}});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert!(trace.calls.iter().any(|call| call == "withdraw"));
+	assert!(!trace.calls.iter().any(|call| call.starts_with("request:")));
+	assert!(trace.bodies.is_empty());
+	assert!(trace.saved.is_empty());
+	assert!(!trace.commit);
+}
+
+#[rstest]
+#[tokio::test]
 async fn external_agent_dispatch_is_committed_once_and_finishes_with_run_history(
 	repository: Repository,
 ) {

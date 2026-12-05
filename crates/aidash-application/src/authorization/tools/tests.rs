@@ -164,7 +164,7 @@ async fn external_agent_alias_checks_its_admitted_source_before_dispatch(
 	mut agent: AgentConfig,
 ) {
 	use aidash_domain::{external_agent::TOOL, tool::providers::core_descriptor};
-	agent.core_capabilities.external_agent = true;
+	assert!(!agent.core_capabilities.external_agent);
 	let descriptor = core_descriptor("aidash://local", TOOL).unwrap();
 	let contract = descriptor
 		.declared_contract(QualifiedRef {
@@ -186,6 +186,34 @@ async fn external_agent_alias_checks_its_admitted_source_before_dispatch(
 		}),
 	);
 
+	repository.direction = Some((Some(message), "Use Claude Code for the slides.".into()));
+	// Descriptor availability comes from an admitted Binding. The standalone
+	// builtin contract also checks the runtime capability flag on invocation.
+	let builtin = aidash_domain::tool::builtin_contract(TOOL).unwrap();
+	let disabled = super::authorize(&repository, &run, &agent, &call, &builtin).await;
+	assert!(
+		matches!(&disabled, Err(Error::AuthorityRefused(refusal)) if refusal.check == RefusalCheck::CoreCapability),
+		"{disabled:?}"
+	);
+	assert!(
+		!repository
+			.journal
+			.lock()
+			.unwrap()
+			.calls
+			.iter()
+			.any(|call| call == "external_agent_direction")
+	);
+
+	agent.core_capabilities.external_agent = true;
+	call.arguments["direction"] = json!("Create an editable deck.");
+	repository.direction = Some((Some(message), "Create an editable deck.".into()));
+	assert!(matches!(
+		super::authorize(&repository, &run, &agent, &call, &contract).await,
+		Err(Error::Invalid(_))
+	));
+	call.arguments["direction"] = json!("Use Claude Code for the slides.");
+	repository.direction = None;
 	// An alias and a believable model-supplied quote grant nothing by themselves.
 	assert!(matches!(
 		super::authorize(&repository, &run, &agent, &call, &contract).await,
@@ -197,6 +225,12 @@ async fn external_agent_alias_checks_its_admitted_source_before_dispatch(
 		Err(Error::Invalid(_))
 	));
 	repository.direction = Some((Some(message), "Use Claude Code for the slides.".into()));
+	super::authorize(&repository, &run, &agent, &call, &contract)
+		.await
+		.unwrap();
+
+	call.arguments["direction"] = json!("Use ACP for the slides.");
+	repository.direction = Some((Some(message), "Use ACP for the slides.".into()));
 	super::authorize(&repository, &run, &agent, &call, &contract)
 		.await
 		.unwrap();
