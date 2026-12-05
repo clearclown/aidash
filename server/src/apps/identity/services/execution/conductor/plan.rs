@@ -853,10 +853,17 @@ async fn apply_next_group(
 			return Err(Error::Conflict("The Task Plan revision changed.".into()));
 		}
 		let tasks = active_team_tasks(&mut **access.tx, &state).await?;
-		if tasks.is_empty()
-			&& !has_pending_observation(&mut **access.tx, run.id).await?
-			&& !has_pending_setup(&mut **access.tx, &state).await?
-		{
+		if tasks.is_empty() && !has_pending_observation(&mut **access.tx, run.id).await? {
+			let setups = setup_waits(&state);
+			let registered = setup_events(&mut **access.tx, &setups).await?;
+			if let Some((id, _)) = setups
+				.iter()
+				.find(|(_, wait)| !registered.contains_key(*wait))
+			{
+				return Err(Error::Refused(format!(
+					"Task {id} ended without starting its declared Duty observation."
+				)));
+			}
 			return Err(Error::Refused(
 				"There is no active work or Duty observation to wait on.".into(),
 			));
@@ -1145,11 +1152,6 @@ async fn setup_events(
 	.fetch_all(tx)
 	.await?;
 	Ok(rows.into_iter().collect())
-}
-
-async fn has_pending_setup(tx: &mut dyn TransactionExecutor, state: &State) -> Result<bool> {
-	let setups = setup_waits(state);
-	Ok(setup_events(tx, &setups).await?.len() < setups.len())
 }
 
 async fn release_setup_wait(access: &mut Access, card: Uuid) -> Result<()> {

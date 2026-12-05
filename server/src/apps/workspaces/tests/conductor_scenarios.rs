@@ -2871,6 +2871,38 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 		registered["condition"],
 		"Wait for the exact archive status."
 	);
+	let client = scenario.app.client();
+	let hook = format!("/hooks/duties/{}", trigger["id"].as_str().unwrap());
+	let secret = trigger["secret"].as_str().unwrap();
+	for (state, matches) in [("queued", false), ("published", true)] {
+		use hmac::{Hmac, Mac};
+		let payload = json!({"state":state});
+		let body = serde_json::to_vec(&payload).unwrap();
+		let mut signer = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+		signer.update(&body);
+		let signature = format!("sha256={:x}", signer.finalize().into_bytes());
+		let response = client
+			.request(http::Method::POST, &hook)
+			.header("X-Aidash-Signature", signature)
+			.body(bytes::Bytes::from(body))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(response.status_code(), 200, "{}", response.text());
+		let receipt: Value = serde_json::from_slice(response.body()).unwrap();
+		let updated = scenario.card().await;
+		assert_eq!(
+			updated["task_plan"]["observations"][0]["event_id"].is_null(),
+			!matches,
+			"{updated}"
+		);
+		if matches {
+			assert_eq!(
+				updated["task_plan"]["observations"][0]["event_id"],
+				receipt["id"]
+			);
+		}
+	}
 
 	let (status, history) = common::get(
 		&scenario.app,
