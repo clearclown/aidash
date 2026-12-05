@@ -729,6 +729,16 @@ async fn create_card(
 	f.store
 		.record_thread_tenant_in(&mut access.tx, id, &tenant, &owner)
 		.await?;
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("conducted"), true)
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await?;
+	access.tx.forget_thread_owner(id);
 	let mut description = format!(
 		"{}\n\nCompletion criteria\n{}",
 		task.deliverable, task.completion_criteria,

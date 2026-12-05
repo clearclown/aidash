@@ -184,7 +184,15 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 					tokio::time::Instant::now() < deadline,
 					"Conducted Runs stalled: {:?}",
 					runs.iter()
-						.map(|run| (&run.agent_id, run.phase(), &run.error))
+						.map(|run| {
+							let tool = run.context.events().rev().find_map(|event| match event {
+								aidash_domain::context::ContextEvent::Tool { call, result } => {
+									Some((&call.name, result))
+								}
+								_ => None,
+							});
+							(&run.agent_id, run.phase(), &run.error, tool)
+						})
 						.collect::<Vec<_>>()
 				);
 				if !harness.worker_once().await.unwrap() {

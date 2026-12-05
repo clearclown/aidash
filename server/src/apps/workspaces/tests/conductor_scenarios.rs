@@ -519,12 +519,12 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 	assert!(
 		run.context.events().any(|event| matches!(event,
 			aidash_domain::context::ContextEvent::Tool { call, result }
-				if call.name == "topology_apply"
+				if call.name == "work_handoff"
 					&& result.to_string().contains("Cannot hand work to research@1.0.0")
 		)),
 		"The Conductor must explain the incompatible read before handoff."
 	);
-	assert!(scenario.card().await["topology"].is_null());
+	assert_eq!(scenario.card().await["topology"]["revision"], 1);
 	assert!(
 		scenario
 			.runtime
