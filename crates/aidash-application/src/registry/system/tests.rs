@@ -841,3 +841,46 @@ fn configurator_sandbox_metadata_is_limited_to_pinned_local_operations() {
 		assert!(sandbox_operation(&agent, &target).is_none());
 	}
 }
+
+#[tokio::test]
+async fn each_builtin_agent_is_seeded_and_canonical() {
+	use aidash_domain::registry::bindings::AgentBindings;
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	for id in agents::IDS {
+		let entry = writer.definition(id, agents::VERSION).await.unwrap();
+		assert!(is_builtin(&entry), "{id}");
+		assert!(builtin_reference(&EntityRef {
+			id: id.into(),
+			version: agents::VERSION.into(),
+		}));
+		let config: AgentBindings = serde_json::from_value(entry.config.clone()).unwrap();
+		assert!(config.model.is_none(), "{id}");
+		assert!(config.exposure_policy().is_deferred(), "{id}");
+		let mut changed = entry;
+		changed.config["instructions"] = json!("Different instructions");
+		assert!(!is_builtin(&changed), "{id}");
+	}
+	let reviewer = writer
+		.definition("aidash.code-reviewer", agents::VERSION)
+		.await
+		.unwrap();
+	let aliases = reviewer.normalized_bindings(NODE).unwrap();
+	for binding in aliases {
+		assert!(
+			!matches!(
+				binding.binding.target.id.as_str(),
+				"aidash.shell"
+					| "aidash.apply_patch"
+					| "aidash.code_interpreter"
+					| "aidash.attachment_copy"
+					| "aidash.task_delegate"
+			),
+			"{:?}",
+			binding.binding.target
+		);
+	}
+}

@@ -290,11 +290,28 @@ pub async fn resolve_with_model(
 			continue;
 		}
 		target.validate()?;
-		// Sandboxed operations are offered by this Deployment. The Configurator
-		// can still configure the Tenant on a Deployment without a runner.
-		if let Some(op) = super::system::configurator::sandbox_operation(&agent, &target) {
-			let descriptor =
-				aidash_domain::tool::providers::core_descriptor(&target.registry_deployment, op)?;
+		use aidash_domain::registry::bindings::builtin_agents::{optional_page, optional_tool};
+		if remote && optional_page(&agent, &target) {
+			// The local page reader does not accept federated Runs.
+			continue;
+		}
+		let optional = optional_tool(&agent, &target);
+		let entry = if let Some(entry) = definitions.get(&target) {
+			entry.clone()
+		} else {
+			match catalog.definition(&target).await {
+				Err(Error::NotFound(_)) if optional => continue,
+				result => result?,
+			}
+		};
+		if entry.id != target.id || entry.version != target.version {
+			return Err(Error::Invalid(
+				"qualified definition lookup returned a different identity".into(),
+			));
+		}
+		// These release-owned Agents also run without the corresponding provider.
+		if optional {
+			let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone())?;
 			match providers.implementation(&descriptor) {
 				Err(Error::Invalid(message)) if message.starts_with("PROVIDER_UNAVAILABLE:") => {
 					continue;
@@ -303,16 +320,6 @@ pub async fn resolve_with_model(
 					result?;
 				}
 			}
-		}
-		let entry = if let Some(entry) = definitions.get(&target) {
-			entry.clone()
-		} else {
-			catalog.definition(&target).await?
-		};
-		if entry.id != target.id || entry.version != target.version {
-			return Err(Error::Invalid(
-				"qualified definition lookup returned a different identity".into(),
-			));
 		}
 		if let Some(projection) = &entry.installation {
 			catalog.installation(projection).await?;
@@ -399,6 +406,10 @@ pub async fn resolve_with_model(
 			}
 			config.exposure_policy().admit_tool(&descriptor)?;
 			let mut contract = providers.contract(&descriptor, &target)?;
+			if optional && remote && contract.reach == aidash_domain::tool::ToolReach::Never {
+				definitions.remove(&target);
+				continue;
+			}
 			if remote_without_mounted_skills
 				&& origin == BindingOrigin::Default
 				&& let Some(previous) = contract.legacy_skill_reach()
@@ -453,10 +464,11 @@ pub async fn resolve_with_model(
 					"mandatory tools retain their canonical aliases".into(),
 				));
 			}
-			if !aidash_domain::tool::conductor::permits(
+			if !aidash_domain::tool::conductor::permits_tool(
 				&agent.id,
 				&agent.version,
-				&descriptor.operation,
+				&descriptor,
+				&contract,
 			) {
 				return Err(Error::Forbidden);
 			}
@@ -663,8 +675,9 @@ pub async fn resolve_with_model(
 		}
 		for (reference, kind) in definition_references(&identity, &entry)? {
 			if identity == agent
-				&& super::system::configurator::sandbox_operation(&agent, &reference).is_some()
-				&& !resolved.contains_key(&reference)
+				&& aidash_domain::registry::bindings::builtin_agents::optional_tool(
+					&agent, &reference,
+				) && !resolved.contains_key(&reference)
 			{
 				continue;
 			}

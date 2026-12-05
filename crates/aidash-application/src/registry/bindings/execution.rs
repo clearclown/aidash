@@ -4,6 +4,7 @@ use crate::{
 	ports::{bindings::*, execution::*, tools::PluginSessions},
 	tools::{agent_plugin::pinned_tools, validate_arguments},
 };
+use aidash_domain::registry::bindings::builtin_agents::optional_tool;
 use aidash_domain::{
 	Run,
 	provider::ToolSpec,
@@ -54,14 +55,9 @@ impl BindingResolver for PinnedResolver {
 				self.authority.check_metadata(run, binding).await?;
 				continue;
 			}
-			if super::super::system::configurator::sandbox_operation(
-				&snapshot.agent,
-				&binding.identity,
-			)
-			.is_some()
-			{
-				// An unapproved sandbox tool is absent from the model's tools.
-				// Reassemble on the next step after the Configurator reviews its closure.
+			if optional_tool(&snapshot.agent, &binding.identity) {
+				// A disabled page reader or unapproved Runner tool stays out of
+				// the model's tools. Check availability again at the next step.
 				let (check, _) =
 					crate::authorization::refusal_note::scoped(self.authority.check(run, binding))
 						.await;

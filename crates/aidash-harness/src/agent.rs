@@ -1815,11 +1815,16 @@ impl<'a> Executor<'a> {
 					&fragments,
 					&index,
 				);
-				let floor = aidash_domain::harness_contract::fragments_start(
+				let mut floor = aidash_domain::harness_contract::fragments_start(
 					contract,
 					&standing,
 					&agent.instructions,
 				);
+				if let Some(role) = &run.context.role_prompt {
+					let prefix = format!("{}\n\n", role.text());
+					floor += prefix.len();
+					instructions.insert_str(0, &prefix);
+				}
 				for (slot, text) in &instruction_fragments {
 					if text.is_empty() {
 						continue;
