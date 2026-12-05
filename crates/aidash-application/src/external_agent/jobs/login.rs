@@ -2,8 +2,11 @@
 use super::{State, acknowledge, verify_observation};
 use crate::{Error, Result, ports::capabilities::reconciliation::OperationReconciliationScope};
 use aidash_domain::{
-	browser::HANDOVER_SECONDS, capabilities::operations::reconciliation::Snapshot,
-	external_agent::JOBS_PATH,
+	capabilities::operations::reconciliation::Snapshot,
+	external_agent::{
+		Harness, JOBS_PATH, SIGN_IN_SECONDS,
+		sign_in::{Challenge, validate_challenge},
+	},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,14 +40,19 @@ impl Login {
 			acknowledge(scope, self.job_id).await?;
 			if !cancelling && let Some(request) = self.request {
 				scope
-					.close_external_agent_handover(request, signed_in)
+					.close_external_agent_sign_in(request, signed_in)
 					.await?;
 			}
 			finish(operation, signed_in, cancelling, true);
 			return Ok(());
 		}
+		let declined = if !cancelling && let Some(request) = self.request {
+			scope.external_agent_sign_in_declined(request).await?
+		} else {
+			false
+		};
 		let path = format!("{JOBS_PATH}/{}", self.job_id);
-		let observed = if cancelling {
+		let observed = if cancelling || declined {
 			scope
 				.request("POST", &format!("{path}/cancel"), None)
 				.await?
@@ -55,7 +63,7 @@ impl Login {
 			// sign-in job was prepared. Repeating either call is idempotent.
 			acknowledge(scope, operation.id).await?;
 			let body = json!({"operation_id":self.job_id,"profile_id":operation.input["profile_id"],
-				"job":{"harness":operation.input["job"]["harness"], "timeout_seconds":HANDOVER_SECONDS + 90,
+				"job":{"harness":operation.input["job"]["harness"], "timeout_seconds":SIGN_IN_SECONDS + 90,
 					"request":{"operation":"authenticate"}}});
 			scope.request("POST", JOBS_PATH, Some(body)).await?
 		};
@@ -76,19 +84,24 @@ impl Login {
 			return Ok(());
 		}
 		if !cancelling && self.request.is_none() && matches!(observed.state, State::Dispatching) {
-			let screen = scope
-				.request("GET", &format!("{path}/screen"), None)
-				.await?;
-			if let Some(token) = screen["token"].as_str() {
+			let harness_raw = operation.input["job"]["harness"]
+				.as_str()
+				.ok_or_else(|| Error::Invalid("invalid External Agent selection".into()))?;
+			let harness: Harness =
+				serde_json::from_value(operation.input["job"]["harness"].clone())
+					.map_err(|_| Error::Invalid("invalid External Agent selection".into()))?;
+			let challenge = match scope.request("GET", &format!("{path}/auth"), None).await {
+				Ok(value) => Some(value),
+				Err(Error::NotFound(_)) => None,
+				Err(error) => return Err(error),
+			};
+			if let Some(value) = challenge {
+				let parsed: Challenge = serde_json::from_value(value).map_err(|_| {
+					Error::Invalid("invalid External Agent sign-in challenge".into())
+				})?;
+				validate_challenge(harness, &parsed)?;
 				let request = scope
-					.open_external_agent_handover(
-						operation.id,
-						self.job_id,
-						operation.input["job"]["harness"].as_str().ok_or_else(|| {
-							Error::Invalid("invalid External Agent selection".into())
-						})?,
-						token,
-					)
+					.open_external_agent_sign_in(operation.id, self.job_id, harness_raw)
 					.await?;
 				self.request = Some(request);
 			}

@@ -41,7 +41,10 @@ fn spawn_job(root: &Path, harness: &str, request: Value, stream: bool) -> Child 
 		.env("HTTPS_PROXY", "http://untrusted.test:5555")
 		.env("AIDASH_ACP_HTTPS_PROXY", "http://192.0.2.20:3128")
 		.env("AIDASH_FIXTURE_SECRET", "supervisor-only")
-		.env("AIDASH_ACP_AUTH_BROWSER_PORT", "41234")
+		.env(
+			"AIDASH_ACP_AUTH_CHALLENGE_FILE",
+			root.join("challenge.json"),
+		)
 		.env("AIDASH_ACP_STREAM_HISTORY", if stream { "1" } else { "0" })
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
@@ -80,7 +83,9 @@ assert sys.argv[1:] == ["acp"]
 assert Path.cwd().name == "work"
 assert Path(os.environ["HOME"], "signed-in").is_file()
 assert "AIDASH_FIXTURE_SECRET" not in os.environ
-assert "AIDASH_ACP_AUTH_BROWSER_PORT" not in os.environ
+assert "AIDASH_ACP_AUTH_CHALLENGE_FILE" not in os.environ
+assert "AIDASH_ACP_AUTH_HARNESS" not in os.environ
+assert "DISPLAY" not in os.environ
 assert "BROWSER" not in os.environ
 assert os.environ["HTTPS_PROXY"] == "http://192.0.2.20:3128"
 assert os.environ["NO_PROXY"] == "localhost,127.0.0.1,::1"
@@ -297,27 +302,41 @@ options = [
     {"id": "claude-ai-login", "type": "terminal", "name": "Claude Subscription",
      "args": ["--cli", "auth", "login", "--claudeai"],
      "env": {"DO_NOT_RECORD": "sensitive"}},
+    {"id": "oauth-personal", "name": "Log in with Google"},
 ]
 print(json.dumps({"jsonrpc": "2.0", "id": initial["id"], "result": {
     "protocolVersion": 1, "authMethods": options,
 }}), flush=True)
 for line in sys.stdin:
-    assert method == "chat-gpt"
+    assert method in ("chat-gpt", "oauth-personal")
     browser = Path(os.environ["BROWSER"])
     assert browser.parts[-3:] == ("adapters", "login", "xdg-open")
     assert os.environ["PATH"].split(os.pathsep)[0] == str(browser.parent)
-    assert os.environ["AIDASH_ACP_AUTH_BROWSER_PORT"] == "41234"
+    assert os.environ["AIDASH_ACP_AUTH_CHALLENGE_FILE"].endswith("/challenge.json")
+    assert os.environ["AIDASH_ACP_AUTH_HARNESS"] == ("codex" if method == "chat-gpt" else "antigravity")
+    if method == "oauth-personal":
+        assert os.environ["DISPLAY"] == ":99"
+    else:
+        assert "DISPLAY" not in os.environ
     request = json.loads(line)
     assert request["method"] == "authenticate"
     assert request["params"] == {"methodId": method}
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {}}), flush=True)
 "#;
 	fs::write(root.path().join("adapters/vendor.py"), agent).unwrap();
-	for (program, method) in [("codex-acp", "chat-gpt"), ("claude-agent-acp", "terminal")] {
-		fixture(
-			&root.path().join("adapters").join(program),
-			&format!("#!/bin/sh\nexec python3 \"$(dirname \"$0\")/vendor.py\" {method}\n"),
-		);
+	for (program, method) in [
+		("codex-acp", "chat-gpt"),
+		("agy", "oauth-personal"),
+		("claude-agent-acp", "terminal"),
+	] {
+		let script = if program == "claude-agent-acp" {
+			format!(
+				"#!/bin/sh\nif [ \"$1\" = \"--cli\" ]; then\n  exec python3 -c 'import os, sys; from pathlib import Path; assert sys.argv[1:] == [\"--cli\", \"auth\", \"login\", \"--claudeai\"]; assert not os.isatty(0); assert os.environ[\"AIDASH_ACP_AUTH_HARNESS\"] == \"claude_code\"; assert os.environ[\"AIDASH_ACP_AUTH_CHALLENGE_FILE\"].endswith(\"/challenge.json\"); assert Path(os.environ[\"BROWSER\"]).parts[-3:] == (\"adapters\", \"login\", \"xdg-open\"); assert \"DISPLAY\" not in os.environ; Path(os.environ[\"HOME\"], \"signed-in\").write_text(\"fixture\")' \"$@\"\nfi\nexec python3 \"$(dirname \"$0\")/vendor.py\" {method}\n"
+			)
+		} else {
+			format!("#!/bin/sh\nexec python3 \"$(dirname \"$0\")/vendor.py\" {method}\n")
+		};
+		fixture(&root.path().join("adapters").join(program), &script);
 	}
 	let inspect = run_job(
 		root.path(),
@@ -335,60 +354,17 @@ for line in sys.stdin:
 		"claude_code",
 		json!({"operation":"authenticate"}),
 	);
-	assert_eq!(result["reason"], "interactive_authentication_required");
-	assert_eq!(result["prompt_queued"], false);
-	let result = run_job(root.path(), "codex", json!({"operation":"authenticate"}));
 	assert_eq!(result["status"], "authenticated");
 	assert_eq!(result["records"], json!([]));
 	assert_eq!(result["prompt_queued"], false);
-}
-
-#[test]
-fn terminal_login_uses_the_claude_subscription_command() {
-	let root = tempfile::tempdir().unwrap();
-	for dir in ["adapters", "profile", "work"] {
-		fs::create_dir(root.path().join(dir)).unwrap();
-	}
-	fixture(
-		&root.path().join("adapters/claude-agent-acp"),
-		r#"#!/usr/bin/env python3
-import os, sys
-from pathlib import Path
-
-assert sys.argv[1:] == ["--cli", "auth", "login", "--claudeai"]
-assert os.isatty(0) and os.isatty(1)
-assert Path(os.environ["HOME"]).name == "profile"
-assert "AIDASH_FIXTURE_SECRET" not in os.environ
-Path(os.environ["HOME"], "signed-in").write_text("fixture")
-"#,
-	);
-	let status = Command::new("python3")
-		.arg("-c")
-		.arg(
-			r#"
-import os, pty, subprocess, sys
-
-master, slave = pty.openpty()
-try:
-    subprocess.run(sys.argv[1:], stdin=slave, stdout=slave, timeout=5, check=True)
-finally:
-    os.close(slave)
-    os.close(master)
-"#,
-		)
-		.arg(env!("CARGO_BIN_EXE_aidash-acp"))
-		.arg("claude-terminal-login")
-		.args([
-			root.path().join("adapters"),
-			root.path().join("profile"),
-			root.path().join("work"),
-		])
-		.env("AIDASH_FIXTURE_SECRET", "supervisor-only")
-		.status()
-		.unwrap();
-	assert!(status.success());
 	assert_eq!(
 		fs::read_to_string(root.path().join("profile/signed-in")).unwrap(),
 		"fixture"
 	);
+	for harness in ["codex", "antigravity"] {
+		let result = run_job(root.path(), harness, json!({"operation":"authenticate"}));
+		assert_eq!(result["status"], "authenticated");
+		assert_eq!(result["records"], json!([]));
+		assert_eq!(result["prompt_queued"], false);
+	}
 }

@@ -6,9 +6,9 @@ status: accepted
 
 Aidash provides one Preinstalled tool for delegating work to Claude Code, Codex and Antigravity over the Agent Client Protocol. The tool starts disabled for every Agent. Calling it requires both enabling it for that Agent and an explicit direction to delegate the work, either from the requester in the Thread or from an applicable Agent Instruction. The Aidash harness directs the work and uses the result to complete the Task.
 
-The external harness runs in an Aidash-managed environment dedicated to the person. The person signs in through the product's own flow to use their subscription allowance. The existing [Browser Handover](https://github.com/kent8192/aidash/issues/1182) provides a screen the person can operate for the browser step. Compatibility for each product requires checking that its ACP agent completes sign-in in that environment and can return the requested work.
+The external harness runs in an Aidash-managed environment dedicated to the person. The person signs in through the product's own OAuth flow in their own real browser (RFC 8252) to use their subscription allowance. Aidash captures the vendor authorization URL produced by the adapter inside the isolated sign-in Pod and relays only the single-use PKCE loopback callback back to the Pod's loopback listener (following ADR 0031), with no VNC desktop, no Pod-hosted Chromium, no Pod ingress, and no stdin code-pasting. Compatibility for each product requires checking that its ACP agent completes sign-in in that environment and can return the requested work.
 
-A Duty follows the same enablement and instruction rules when using its requester's signed-in harness in their absence. If sign-in expires, the requester receives a Browser Handover in the Thread and the work can resume after sign-in. A successor who takes over a Duty connects their own account.
+A Duty follows the same enablement and instruction rules when using its requester's signed-in harness in their absence. If sign-in expires, the requester receives an External Agent sign-in request in the Thread and the work can resume after sign-in. A successor who takes over a Duty connects their own account.
 
 Aidash supplies initial selection guidance in the tool. Each Agent's settings can customize that guidance. Once explicitly directed to delegate, the Aidash harness honors any named harness or model, uses the guidance for choices left open, selects the materials needed, and checks the returned work before delivery. Each delegation records the originating Thread message or Agent Instruction, the tool version, the guidance used, the chosen harness and model, and a brief selection reason.
 
@@ -116,18 +116,18 @@ point to begin the person's sign-in. After a prompt is queued, a disconnect or
 timeout leaves its outcome unknown and requires reconciliation.
 
 The login check first inspects the adapter's advertised methods without
-creating a session. The account sign-in job chooses ChatGPT for Codex and
-the personal Google account method for Antigravity. The Claude Subscription
-method runs in the person's terminal through the executable's
-`claude-terminal-login` mode. The supervisor provides that terminal. The ACP job reports method identifiers and
-transport types. For a sign-in, the supervisor can set
-`AIDASH_ACP_AUTH_BROWSER_PORT` to the dedicated handover Chromium's DevTools
-port in the same network namespace. The worker then opens vendor HTTPS sign-in
-links there and leaves the browser available to receive the vendor's loopback
-redirect. The worker passes this setting only to sign-in processes. Before prompting Claude, the worker also checks the
-native account status in the isolated profile. A reported sign-out opens
-the handover before the worker queues the prompt.
-Authentication payloads stay out of the Task history.
+creating a session. The account sign-in job chooses ChatGPT for Codex, the
+personal Google account method for Antigravity, and the non-interactive
+`claude-agent-acp --cli auth login --claudeai` loopback flow for Claude Code.
+The ACP job reports method identifiers and transport types. For a sign-in, the
+supervisor sets `AIDASH_ACP_AUTH_CHALLENGE_FILE` and `AIDASH_ACP_AUTH_HARNESS`
+(and a non-graphical `DISPLAY` marker for Antigravity) so the `$BROWSER` hook
+validates the vendor's HTTPS authorization URL and loopback `redirect_uri` and
+records the pending OAuth challenge without starting X11, Chromium, VNC, or a
+terminal. The worker passes these settings only to sign-in processes. Before
+prompting Claude, the worker also checks the native account status in the
+isolated profile. A reported sign-out starts the sign-in flow before the worker
+queues the prompt. Authentication payloads stay out of the Task history.
 
 The job receives only the selected file versions. Aidash stages their bytes in
 a private workspace and checks the digests before opening the ACP turn. After
@@ -136,13 +136,25 @@ collected bytes and saves them under `external-agent/<operation-id>/` in the
 Run's Scratch Space before acknowledging the Runner. The result includes each
 saved path, SHA-256 digest, and size.
 
-With Preview enabled, a request that needs authentication opens a separate
-sign-in Pod with the same account profile and an empty work directory. The
-existing Browser Handover routes a screen to the Run's requester, using a
-token tied to the active sign-in job. The Preview gateway can reach only
-that screen port. The sign-in result is committed before the Runner reply
-is acknowledged. If the first request had queued the prompt, Aidash reports
-that fact and requires reconciliation before sending the work again.
+A request that needs authentication opens a separate sign-in Pod with the same
+account profile, an empty work directory, and no Pod ingress (Preview is not
+required). The Thread displays an `EXTERNAL_AGENT_SIGN_IN` request whose public
+prompt contains only non-secret routing metadata; only the Run's requester may
+fetch the live authorization URL or submit its single-use callback. In Aidash
+Desktop, a one-use loopback listener binds the challenge's port on `127.0.0.1`
+(and `[::1]` for `localhost` redirects), opens the person's OS browser, catches
+the vendor redirect automatically, and posts it to Aidash. In a browser without
+Desktop (or if the local port is busy), the person opens the authorization URL
+in their own browser and pastes the redirected loopback URL once, as in ADR 0031. The server verifies requester ownership, `redirect_uri`, and `state`, then
+delivers a single HTTP `GET` to `127.0.0.1:<port>` inside the sign-in Pod over
+the Runner's private `kubectl exec` channel. The adapter itself performs the
+PKCE token exchange through the CONNECT proxy and writes credentials directly to
+`/profile`; access and refresh tokens never leave the Pod. The sign-in result is
+committed before the Runner reply is acknowledged. If the first request had
+queued the prompt, Aidash reports that fact and requires reconciliation before
+sending the work again. The challenge model carries an explicit `flow` field
+(`loopback_redirect`) so future RFC 8628 Device Code or ACP Remote OAuth methods
+can be added without changing the boundary.
 
 Claude's ACP adapter uses the Claude Agent SDK. Anthropic distinguishes a
 person signing in to the unmodified Claude Code binary from a hosted product
@@ -201,7 +213,8 @@ Use the narrowest delegation that produces the needed result. If the requester s
 Verify zero ACP calls with the tool disabled, even for an explicit Thread request or Agent Instruction. With it enabled and no applicable Agent Instruction, verify zero calls for generic slide creation and for a quoted product mention. Exercise both positive paths. An explicit Thread request to use ACP lets the Agent select a harness. A matching Agent Instruction to use Claude Code for slides sends a generic slide request to Claude Code. Check the harness selection against any named target and trace the call back to its instruction.
 
 For each of the three products, verify a real sign-in with the person's subscription, delivery of the chosen materials over ACP, and receipt of a file that opens in Aidash.
-For ChatGPT and Claude Subscription, start from a fresh hosted profile, have
-the requester complete the vendor sign-in through the handover, and verify
-that a new ACP process can open a session and receive a reply using that
-profile. For Claude Code, create slides and ask for a change to slide three after delivery. Both versions must remain accessible to an authorized reader. Reproducible tests cover disconnects, allowance exhaustion and reconnection. The compatibility record identifies what ran against each real product and what ran against a fixture.
+For each of the three products (Antigravity / Google personal account, ChatGPT /
+Codex, and Claude Subscription), start from a fresh hosted profile, have the
+requester complete the vendor sign-in in their own real browser through the
+OAuth loopback relay, and verify that a new ACP process can open a session and
+receive a reply using that profile. For Claude Code, create slides and ask for a change to slide three after delivery. Both versions must remain accessible to an authorized reader. Reproducible tests cover disconnects, allowance exhaustion and reconnection. The compatibility record identifies what ran against each real product and what ran against a fixture.

@@ -5,12 +5,19 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod direction;
+pub mod sign_in;
 
 pub const POLL: &str = "external_agent_poll";
 pub const JOBS_PATH: &str = "/v3/external-agent-jobs";
 pub const TOOL: &str = "external_agent_delegate";
 pub const PROVIDER: &str = "core.external_agent@1";
 pub const GROUP: &str = "external_agent";
+
+/// The human request kind that asks the requester to sign in to an external harness
+/// in their own real browser (ADR 0187).
+pub const SIGN_IN_REQUEST_KIND: &str = "EXTERNAL_AGENT_SIGN_IN";
+/// How long an External Agent sign-in waits for the requester, matching Browser Handover.
+pub const SIGN_IN_SECONDS: i64 = 1800;
 
 /// The fixed set of account-backed harnesses supported by this tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

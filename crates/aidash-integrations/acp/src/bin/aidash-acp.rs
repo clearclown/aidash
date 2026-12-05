@@ -5,7 +5,6 @@ use std::{
 	error::Error,
 	io::{self, Read, Write},
 	net::SocketAddr,
-	num::NonZeroU16,
 	path::PathBuf,
 };
 
@@ -18,23 +17,20 @@ const MAX_INPUT_BYTES: u64 = 1024 * 1024;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-	let mut args = env::args_os().skip(1).peekable();
-	let terminal_login = args
-		.peek()
-		.is_some_and(|arg| arg == "claude-terminal-login");
-	if terminal_login {
-		args.next();
-	}
-	let [adapters, profile, work]: [PathBuf; 3] = args
+	let [adapters, profile, work]: [PathBuf; 3] = env::args_os()
+		.skip(1)
 		.map(PathBuf::from)
 		.collect::<Vec<_>>()
 		.try_into()
 		.map_err(|_| "expected adapter, profile and workspace directory arguments")?;
-	let authentication_browser_port = env::var_os("AIDASH_ACP_AUTH_BROWSER_PORT")
-		.map(|port| {
-			port.to_str()
-				.and_then(|port| port.parse::<NonZeroU16>().ok())
-				.ok_or("invalid ACP authentication browser port")
+	let authentication_challenge_file = env::var_os("AIDASH_ACP_AUTH_CHALLENGE_FILE")
+		.map(|value| {
+			let path = PathBuf::from(value);
+			if path.is_absolute() {
+				Ok(path)
+			} else {
+				Err("invalid ACP authentication challenge file")
+			}
 		})
 		.transpose()?;
 	let proxy = env::var_os("AIDASH_ACP_HTTPS_PROXY")
@@ -51,13 +47,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
 		adapters: &adapters,
 		profile: &profile,
 		work: &work,
-		authentication_browser_port,
+		authentication_challenge_file: authentication_challenge_file.as_deref(),
 		proxy,
 	};
-	if terminal_login {
-		process::claude_terminal_login(mounts).await?;
-		return Ok(());
-	}
 	let mut input = Vec::new();
 	io::stdin()
 		.take(MAX_INPUT_BYTES + 1)

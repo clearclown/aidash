@@ -343,7 +343,6 @@ data:
     {{- $storage := required "execution.runner.externalAgentJobs.storageClassName is required" .storageClassName }}
     {{- $proxyIP := required "execution.runner.externalAgentJobs.proxyIP is required" .proxyIP }}
     {{- $acp := dict "image" $acpImage "storage_class" $storage "proxy_ip" $proxyIP "proxy_port" (int .proxyPort) }}
-    {{- if $.Values.preview.enabled }}{{- $_ := set $acp "handover_port" (int $.Values.preview.handoverPort) }}{{- end }}
     {{- $_ := set $runner "external_agent_jobs" $acp }}
     {{- end }}
     {{- end }}

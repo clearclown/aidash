@@ -36,7 +36,9 @@ class Kubernetes:
         self.running = Event()
         self.stopped = Event()
         self.pause = False
-        self.screen_ready = False
+        self.auth_challenge = None
+        self.challenge_delivered = False
+        self.delivered_callbacks = []
         self.generated = {}
         self.work = root / "pod-work"
         self.work.mkdir()
@@ -68,9 +70,24 @@ class Kubernetes:
             self.stopped.set()
         elif args[0] == 'exec':
             if args[1] != '-i':
-                assert args[1] in self.pods and args[-3:] == ['/usr/bin/test', '-f', '/tmp/acp-handover-ready']
-                return SimpleNamespace(returncode=0 if self.screen_ready else 1, stdout=b'', stderr=b'')
+                assert args[1] in self.pods and args[-2:] == ['/opt/aidash/account_sign_in.py', '--read-challenge']
+                if self.challenge_delivered:
+                    return SimpleNamespace(returncode=2, stdout=b'', stderr=b'')
+                if not self.auth_challenge:
+                    return SimpleNamespace(returncode=1, stdout=b'', stderr=b'')
+                return SimpleNamespace(returncode=0, stdout=json.dumps(self.auth_challenge).encode(), stderr=b'')
             assert args[2] in self.pods
+            if args[-2:] == ['/opt/aidash/account_sign_in.py', '--deliver-callback']:
+                if not self.auth_challenge:
+                    return SimpleNamespace(returncode=1, stdout=b'', stderr=b'')
+                if self.challenge_delivered:
+                    return SimpleNamespace(returncode=2, stdout=b'', stderr=b'')
+                payload = json.loads(data)
+                if 'wrong' in payload['callback_url']:
+                    return SimpleNamespace(returncode=3, stdout=b'', stderr=b'')
+                self.delivered_callbacks.append(payload['callback_url'])
+                self.challenge_delivered = True
+                return SimpleNamespace(returncode=0, stdout=b'{"delivered":true}', stderr=b'')
             if args[-2:] == ['/opt/aidash/external_agent_files.py', 'manifest']:
                 reply = json.dumps(external_agent_files.workspace_manifest(self.work)).encode()
                 return SimpleNamespace(returncode=0, stdout=reply, stderr=b'')
@@ -171,7 +188,7 @@ def test_runner_admits_one_fixed_launch_and_links_only_its_profile(runner_endpoi
     path = '/' + item['operation_id']
     status, _ = request('POST', '', item, authorized=False)
     assert status == 401
-    assert request('GET', '') == (200, {'protocol': 'aidash-external-agent-jobs/1', 'verified': True})
+    assert request('GET', '') == (200, {'protocol': 'aidash-external-agent-jobs/1', 'verified': True, 'sign_in': True})
     assert request('POST', '', item)[0] == 200
     settled = terminal(lambda: request('GET', path)[1])
     assert settled['reply'] == {'status': 'stopped', 'reason': 'end_turn', 'records': []}
@@ -309,32 +326,41 @@ def test_stop_before_delivery_fences_a_delayed_dispatch(runner_endpoint):
 
 
 
-def test_authentication_screen_requires_a_live_sign_in_job_and_token(runner_endpoint):
+def test_authentication_challenge_relays_one_use_loopback_callback(runner_endpoint):
     kube, request = runner_endpoint
     kube.pause = True
     item = job()
     item['job']['request'] = {'operation': 'authenticate'}
     path = '/' + item['operation_id']
-    assert request('POST', '', item)[0] == 409
-    kube.external_agent_jobs.screen_port = 6080
-    assert request('GET', '')[1]['handover'] is True
+    assert request('GET', '')[1]['sign_in'] is True
     assert request('POST', '', item)[0] == 200
     assert kube.running.wait(2)
-    assert request('GET', path + '/screen', authorized=False)[0] == 401
-    assert request('GET', path + '/screen')[0] == 404
-    kube.screen_ready = True
-    status, screen = request('GET', path + '/screen')
-    assert status == 200 and screen['address'] == '10.10.10.10' and screen['port'] == 6080
-    assert 'token' not in request('GET', path)[1]
+    assert request('GET', path + '/auth', authorized=False)[0] == 401
+    assert request('GET', path + '/auth')[0] == 404
+    challenge = {
+        'flow': 'loopback_redirect',
+        'harness': 'codex',
+        'authorization_url': 'https://auth.openai.com/oauth/authorize?response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&state=ok-state',
+        'callback_host': '127.0.0.1',
+        'callback_port': 1455,
+        'callback_path': '/auth/callback',
+    }
+    kube.auth_challenge = challenge
+    status, observed = request('GET', path + '/auth')
+    assert status == 200 and observed == challenge
     [(argv, delivered)] = kube.executions
-    assert argv[-2:] == ['/usr/bin/python3', '/opt/aidash/account_handover.py']
-    assert delivered['job']['request'] == {'operation': 'authenticate'}
-    assert delivered['screen_token'] == screen['token'] and len(screen['token']) == 43
-    assert next(iter(kube.pods.values()))['metadata']['labels']['aidash-external-agent-screen'] == 'true'
+    assert argv[-2:] == ['/usr/bin/python3', '/opt/aidash/account_sign_in.py']
+    assert delivered == {'job': item['job']}
+    assert 'aidash-external-agent-screen' not in next(iter(kube.pods.values()))['metadata']['labels']
+    assert request('POST', path + '/auth/callback', {'callback_url': 'http://127.0.0.1:1455/auth/callback?code=wrong&state=bad'})[0] == 400
+    callback = 'http://127.0.0.1:1455/auth/callback?code=one-use&state=ok-state'
+    assert request('POST', path + '/auth/callback', {'callback_url': callback}) == (200, {'delivered': True})
+    assert kube.delivered_callbacks == [callback]
+    assert request('POST', path + '/auth/callback', {'callback_url': callback})[0] == 409
+    assert request('GET', path + '/auth')[0] == 409
     assert request('POST', path + '/cancel')[0] == 200
     terminal(lambda: request('GET', path)[1])
-    assert request('GET', path + '/screen')[0] == 404
-    assert 'screen_token' not in kube.external_agent_jobs.read(item['operation_id'])
+    assert request('GET', path + '/auth')[0] == 404
 
 
 

@@ -5,7 +5,6 @@ from ipaddress import ip_address, ip_network
 import json
 import os
 import re
-from secrets import token_urlsafe
 import shutil
 import subprocess
 import tempfile
@@ -26,8 +25,8 @@ HISTORY_METHODS = {'session/prompt', 'session/update', 'session/request_permissi
                    'terminal/create', 'terminal/output', 'terminal/wait_for_exit',
                    'terminal/kill', 'terminal/release'}
 LABEL = 'aidash-external-agent'
-SCREEN_LABEL = 'aidash-external-agent-screen'
 ADAPTERS = '/opt/aidash/adapters/node_modules/.bin'
+SIGN_IN_SCRIPT = '/opt/aidash/account_sign_in.py'
 
 
 def canonical(value):
@@ -133,9 +132,6 @@ class ExternalAgentJobs:
         self.root.mkdir(mode=0o700, exist_ok=True)
         self.image = profile['image']
         self.storage_class = profile['storage_class']
-        self.screen_port = profile.get('handover_port')
-        if self.screen_port is not None and (type(self.screen_port) is not int or not 1024 <= self.screen_port <= 65535):
-            raise ValueError('invalid External Agent handover port')
         if not re.fullmatch(r'[^\s]+@sha256:[0-9a-f]{64}', self.image) or not self.storage_class:
             raise ValueError('External Agent image must be digest pinned and have a CSI storage class')
         address = ip_address(profile['proxy_ip'])
@@ -191,9 +187,6 @@ class ExternalAgentJobs:
     def accept(self, request):
         operation, profile = validate_request(request)
         digest = hashlib.sha256(canonical(request)).hexdigest()
-        authenticate = request['job']['request']['operation'] == 'authenticate'
-        if authenticate and self.screen_port is None:
-            raise Rejected(409, 'External Agent handover unavailable')
         with self.lock:
             if (self.root / (operation + '.json')).exists():
                 record = self.read(operation)
@@ -212,8 +205,6 @@ class ExternalAgentJobs:
                       'job': request['job'], 'image': self.image, 'cancel': False, 'accepted_at': time.time()}
             if selected:
                 record['files'] = selected
-            if authenticate:
-                record.update(screen_token=token_urlsafe(32), screen_port=self.screen_port)
             self.write(record)
             self.pending.add(operation)
             if not selected:
@@ -319,31 +310,61 @@ class ExternalAgentJobs:
             return {'data': base64.b64encode(data).decode(), 'offset': offset,
                     'size': entry['size'], 'digest': entry['digest']}
 
-    def screen(self, operation):
+    def _active_auth_pod(self, operation):
         operation = identity(operation)
         with self.lock:
             record = self.read(operation)
-            if record['status'] != 'dispatching' or record['cancel'] or 'screen_token' not in record:
-                raise Rejected(404, 'External Agent handover screen unavailable')
+            job = record.get('job') or {}
+            if (record['status'] != 'dispatching' or record['cancel']
+                    or job.get('request', {}).get('operation') != 'authenticate'):
+                raise Rejected(404, 'External Agent sign-in unavailable')
         name = self.pod_name(operation)
         result = self.runner.kube(['get', 'pod', name, '--ignore-not-found', '-o', 'json'], timeout=5, check=False)
         if result.returncode or not result.stdout.strip():
-            raise Rejected(404, 'External Agent handover screen unavailable')
+            raise Rejected(404, 'External Agent sign-in unavailable')
         pod = json.loads(result.stdout)
         metadata = pod.get('metadata', {})
-        raw_ip = pod.get('status', {}).get('podIP')
-        if (metadata.get('annotations', {}).get('aidash/digest') != record['digest']
-                or metadata.get('labels', {}).get(SCREEN_LABEL) != 'true' or not raw_ip):
-            raise Rejected(404, 'External Agent handover screen unavailable')
-        marker = self.runner.kube(['exec', name, '-c', 'acp', '--', '/usr/bin/test', '-f',
-                                   '/tmp/acp-handover-ready'], timeout=5, check=False)
-        if marker.returncode:
-            raise Rejected(404, 'External Agent handover screen unavailable')
+        if metadata.get('annotations', {}).get('aidash/digest') != record['digest']:
+            raise Rejected(404, 'External Agent sign-in unavailable')
+        return operation, name, record
+
+    def auth_challenge(self, operation):
+        operation, name, _ = self._active_auth_pod(operation)
+        probe = self.runner.kube(
+            ['exec', name, '-c', 'acp', '--', '/usr/bin/python3', SIGN_IN_SCRIPT, '--read-challenge'],
+            timeout=5, check=False,
+        )
+        if probe.returncode == 2:
+            raise Rejected(409, 'External Agent sign-in callback already delivered')
+        if probe.returncode != 0 or not probe.stdout.strip():
+            raise Rejected(404, 'External Agent sign-in challenge unavailable')
         with self.lock:
             current = self.read(operation)
             if current['status'] != 'dispatching' or current['cancel']:
-                raise Rejected(404, 'External Agent handover screen unavailable')
-        return {'address': str(ip_address(raw_ip)), 'port': record['screen_port'], 'token': record['screen_token']}
+                raise Rejected(404, 'External Agent sign-in unavailable')
+        try:
+            challenge = json.loads(probe.stdout)
+        except ValueError:
+            raise Rejected(502, 'Invalid External Agent sign-in challenge') from None
+        return challenge
+
+    def deliver_auth_callback(self, operation, callback_url):
+        if not isinstance(callback_url, str) or not 0 < len(callback_url) <= 8192:
+            raise Rejected(400, 'invalid External Agent callback URL')
+        _, name, _ = self._active_auth_pod(operation)
+        result = self.runner.kube(
+            ['exec', '-i', name, '-c', 'acp', '--', '/usr/bin/python3', SIGN_IN_SCRIPT, '--deliver-callback'],
+            canonical({'callback_url': callback_url}), timeout=15, check=False,
+        )
+        if result.returncode == 1:
+            raise Rejected(404, 'External Agent sign-in challenge unavailable')
+        if result.returncode == 2:
+            raise Rejected(409, 'External Agent sign-in callback already delivered')
+        if result.returncode == 3:
+            raise Rejected(400, 'invalid External Agent callback URL')
+        if result.returncode != 0:
+            raise Rejected(502, 'External Agent callback delivery failed')
+        return {'delivered': True}
 
     def cancel(self, operation):
         with self.lock:
@@ -412,8 +433,6 @@ class ExternalAgentJobs:
         deadline = record['job']['timeout_seconds'] + 180
         mounts = {'profile': '/profile', 'work': '/work', 'temp': '/tmp'}
         labels = {'aidash-sandbox': 'true', LABEL: 'true'}
-        if 'screen_token' in record:
-            labels[SCREEN_LABEL] = 'true'
         env = [{'name': 'AIDASH_ACP_HTTPS_PROXY', 'value': self.proxy}]
         if record['job']['request']['operation'] in HISTORY_JOBS:
             env.append({'name': 'AIDASH_ACP_STREAM_HISTORY', 'value': '1'})
@@ -549,9 +568,9 @@ class ExternalAgentJobs:
         command = ['exec', '-i', name, '-c', 'acp', '--']
         job = record['job']
         request = job
-        if 'screen_token' in record:
-            command += ['/usr/bin/python3', '/opt/aidash/account_handover.py']
-            request = {'job': job, 'screen_token': record['screen_token'], 'screen_port': record['screen_port']}
+        if job['request']['operation'] == 'authenticate':
+            command += ['/usr/bin/python3', SIGN_IN_SCRIPT]
+            request = {'job': job}
         else:
             command += ['/usr/local/bin/aidash-acp', ADAPTERS, '/profile', '/work']
         timeout = job['timeout_seconds'] + 15
@@ -645,7 +664,6 @@ class ExternalAgentJobs:
                         outcome['reply'] = partial
                 record.update(outcome, finished_at=time.time())
                 record.pop('job', None)
-                record.pop('screen_token', None)
                 record.pop('outcome', None)
                 self.write(record)
                 self.clear_history(operation)

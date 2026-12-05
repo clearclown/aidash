@@ -1941,10 +1941,7 @@ class Handler(BaseHTTPRequestHandler):
         if jobs is None:
             raise Rejected(404, 'External Agent jobs unavailable')
         if self.command == 'GET' and path == '/v3/external-agent-jobs':
-            health = {'protocol': 'aidash-external-agent-jobs/1', 'verified': runner.proven}
-            if jobs.screen_port is not None:
-                health['handover'] = True
-            return health
+            return {'protocol': 'aidash-external-agent-jobs/1', 'verified': runner.proven, 'sign_in': True}
         if self.command == 'POST' and path == '/v3/external-agent-jobs':
             from external_agent_jobs import MAX_REQUEST
             size = int(self.headers.get('Content-Length', '0'))
@@ -1963,12 +1960,18 @@ class Handler(BaseHTTPRequestHandler):
                 return jobs.input_chunk(operation, file_id, offset, data)
             if self.command == 'GET' and transfer_kind == 'artifacts':
                 return jobs.output_chunk(operation, file_id, offset)
-        match = re.fullmatch(r'/v3/external-agent-jobs/([0-9a-f-]{36})(/cancel|/ack|/screen|/start)?', path)
+        match = re.fullmatch(r'/v3/external-agent-jobs/([0-9a-f-]{36})(/cancel|/ack|/auth|/auth/callback|/start)?', path)
         if match:
             if self.command == 'GET' and match[2] is None:
                 return jobs.status(match[1])
-            if self.command == 'GET' and match[2] == '/screen':
-                return jobs.screen(match[1])
+            if self.command == 'GET' and match[2] == '/auth':
+                return jobs.auth_challenge(match[1])
+            if self.command == 'POST' and match[2] == '/auth/callback':
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= 16384:
+                    raise Rejected(413, 'External Agent callback request limit')
+                payload = json.loads(self.rfile.read(size))
+                return jobs.deliver_auth_callback(match[1], payload.get('callback_url'))
             if self.command == 'POST' and match[2] == '/start':
                 return jobs.commit_inputs(match[1])
             if self.command == 'POST' and match[2] == '/cancel':

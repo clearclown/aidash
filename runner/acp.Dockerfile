@@ -36,13 +36,13 @@ RUN set -eux; \
 FROM adapters AS job
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-        ca-certificates chromium fonts-liberation git novnc python3 websockify x11vnc xdg-utils xfonts-base xterm xvfb && \
+        ca-certificates git python3 && \
     rm -rf /var/lib/apt/lists/* && \
     install -d -o 10000 -g 10000 -m 0700 /profile /work
 COPY --from=acp /build/target/release/aidash-acp /usr/local/bin/aidash-acp
 COPY --from=antigravity /out/agy /opt/aidash/adapters/node_modules/.bin/agy
 COPY --chmod=0755 runner/acp/open-login-browser.cjs /opt/aidash/adapters/node_modules/.bin/login/xdg-open
-COPY runner/acp/account_handover.py runner/external_agent_files.py runner/runner_journal.py /opt/aidash/
+COPY runner/acp/account_sign_in.py runner/external_agent_files.py runner/runner_journal.py /opt/aidash/
 USER 10000:10000
 WORKDIR /work
 ENTRYPOINT ["/usr/local/bin/aidash-acp"]

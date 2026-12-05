@@ -485,7 +485,7 @@ pub(crate) async fn reconcile(
 			operation.state = match result["status"].as_str() {
 				Some("authentication_required")
 					if !cancelling
-						&& scope.request("GET", JOBS_PATH, None).await?["handover"] == true =>
+						&& scope.request("GET", JOBS_PATH, None).await?["sign_in"] == true =>
 				{
 					result["login"] = serde_json::to_value(login::Login::new())?;
 					"running"

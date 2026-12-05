@@ -64,17 +64,19 @@ pub trait OperationReconciliationScope: Send {
 	) -> Result<()> {
 		Err(crate::Error::Forbidden)
 	}
-	async fn open_external_agent_handover(
+	async fn open_external_agent_sign_in(
 		&mut self,
 		_operation: Uuid,
 		_job: Uuid,
 		_harness: &str,
-		_token: &str,
 	) -> Result<Uuid> {
 		Err(crate::Error::Forbidden)
 	}
-	async fn close_external_agent_handover(&mut self, _request: Uuid, _done: bool) -> Result<()> {
+	async fn close_external_agent_sign_in(&mut self, _request: Uuid, _done: bool) -> Result<()> {
 		Err(crate::Error::Forbidden)
+	}
+	async fn external_agent_sign_in_declined(&mut self, _request: Uuid) -> Result<bool> {
+		Ok(false)
 	}
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
 }

@@ -4,6 +4,7 @@ use super::{
 	external_agent_history::{
 		ExchangeDetail, HistoryQuery, Page as ExternalAgentPage, Report as ExternalAgentReport,
 	},
+	external_agent_sign_in::{CallbackAccepted, CallbackInput, SignInChallenge},
 };
 use crate::apps::execution::serializers::human_requests::HumanRequest;
 use crate::apps::execution::serializers::management::ClaimInput;
@@ -124,6 +125,31 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	contracts.request::<_, ExternalAgentReport>(document, report)?;
 	contracts.path(document, report, &["Uuid", "Uuid"])?;
 	contracts.empty(document, report, 409)?;
+
+	let sign_in_challenge = views::external_agent_sign_in::challenge;
+	contracts.response::<_, SignInChallenge>(
+		document,
+		sign_in_challenge,
+		200,
+		"application/json",
+	)?;
+	contracts.path(document, sign_in_challenge, &["Uuid"])?;
+	for status in [403, 404, 409] {
+		contracts.empty(document, sign_in_challenge, status)?;
+	}
+
+	let sign_in_callback = views::external_agent_sign_in::callback;
+	contracts.response::<_, CallbackAccepted>(
+		document,
+		sign_in_callback,
+		200,
+		"application/json",
+	)?;
+	contracts.request::<_, CallbackInput>(document, sign_in_callback)?;
+	contracts.path(document, sign_in_callback, &["Uuid"])?;
+	for status in [400, 403, 404, 409] {
+		contracts.empty(document, sign_in_callback, status)?;
+	}
 	contracts
 		.response::<_, crate::apps::identity::services::execution::management::RunManagement>(
 			document,

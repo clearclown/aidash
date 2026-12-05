@@ -212,15 +212,22 @@ impl OperationReconciliationScope for Scope {
 		}
 		if method == "GET" && path == aidash_domain::external_agent::JOBS_PATH {
 			return Ok(
-				json!({"protocol":"aidash-external-agent-jobs/1","verified":true, "handover": trace.health["handover"]}),
+				json!({"protocol":"aidash-external-agent-jobs/1","verified":true, "sign_in": trace.health["sign_in"]}),
 			);
 		}
 		if path.starts_with(aidash_domain::external_agent::JOBS_PATH) {
 			if path.ends_with("/ack") {
 				return Ok(json!({"acknowledged":true}));
 			}
-			if path.ends_with("/screen") {
-				return Ok(json!({"token":"fake-private-screen"}));
+			if path.ends_with("/auth") {
+				return Ok(json!({
+					"flow": "loopback_redirect",
+					"harness": "codex",
+					"authorization_url": "https://auth.openai.com/oauth/authorize?response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&state=fake-state",
+					"callback_host": "127.0.0.1",
+					"callback_port": 1455,
+					"callback_path": "/auth/callback"
+				}));
 			}
 		}
 		if path.contains("/files/") {
@@ -267,23 +274,21 @@ impl OperationReconciliationScope for Scope {
 	) -> Result<Vec<u8>> {
 		Ok(b"wrong version".to_vec())
 	}
-	async fn open_external_agent_handover(
+	async fn open_external_agent_sign_in(
 		&mut self,
 		operation: Uuid,
 		_job: Uuid,
 		harness: &str,
-		token: &str,
 	) -> Result<Uuid> {
 		assert_eq!(operation, Uuid::from_u128(1));
 		assert_eq!(harness, "codex");
-		assert_eq!(token, "fake-private-screen");
-		self.0.call("open_external_agent_handover")?;
+		self.0.call("open_external_agent_sign_in")?;
 		Ok(Uuid::from_u128(88))
 	}
-	async fn close_external_agent_handover(&mut self, request: Uuid, done: bool) -> Result<()> {
+	async fn close_external_agent_sign_in(&mut self, request: Uuid, done: bool) -> Result<()> {
 		assert_eq!(request, Uuid::from_u128(88));
 		assert!(done);
-		self.0.call("close_external_agent_handover")
+		self.0.call("close_external_agent_sign_in")
 	}
 	async fn event(&mut self, data: Value) -> Result<()> {
 		self.0.call("event")?;
@@ -1148,7 +1153,7 @@ async fn external_agent_sign_in_uses_the_same_profile_without_repeating_a_queued
 	let parent = Uuid::from_u128(1);
 	{
 		let mut trace = repository.0.lock().unwrap();
-		trace.health["handover"] = json!(true);
+		trace.health["sign_in"] = json!(true);
 		trace.capabilities.external_agent = true;
 		trace.operation.kind = TOOL.into();
 		trace.operation.state = "running".into();
@@ -1220,7 +1225,7 @@ async fn external_agent_sign_in_uses_the_same_profile_without_repeating_a_queued
 	assert!(
 		trace
 			.calls
-			.contains(&"close_external_agent_handover".to_owned())
+			.contains(&"close_external_agent_sign_in".to_owned())
 	);
 	assert_eq!(saved.result["status"], "authenticated");
 	assert_eq!(saved.result["retry_after_sign_in"], false);

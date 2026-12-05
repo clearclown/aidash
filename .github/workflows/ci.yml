@@ -589,7 +589,7 @@ jobs:
       # poppler-utils (pdftoppm, pdfinfo) lets test_render.py draw page images (#1168).
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
       - run: python3 -m pytest -q runner
-      - name: Build and exercise the External Agent authentication desktop
+      - name: Build and exercise the External Agent OAuth sign-in worker
         run: |
           docker build -f runner/acp.Dockerfile -t aidash-acp-smoke .
           timeout 60s docker run --rm --network none --read-only --cap-drop ALL \
@@ -597,7 +597,7 @@ jobs:
             --tmpfs /profile:rw,nodev,nosuid,mode=0700,uid=10000,gid=10000 \
             --tmpfs /work:rw,nodev,nosuid,mode=0700,uid=10000,gid=10000 \
             --tmpfs /tmp:rw,nodev,nosuid,mode=1777 \
-            --entrypoint node -i aidash-acp-smoke - < runner/acp/smoke-handover.cjs
+            --entrypoint node -i aidash-acp-smoke - < runner/acp/smoke-sign-in.cjs
       # Chart invariants render through Helm and parse the manifests with PyYAML.
       - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
         with:

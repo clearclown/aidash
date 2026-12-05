@@ -5,7 +5,6 @@ use std::{
 	ffi::OsString,
 	io,
 	net::SocketAddr,
-	num::NonZeroU16,
 	path::{Path, PathBuf},
 	process::Stdio,
 	sync::{Arc, Mutex},
@@ -29,6 +28,14 @@ pub enum Harness {
 }
 
 impl Harness {
+	fn as_str(self) -> &'static str {
+		match self {
+			Self::ClaudeCode => "claude_code",
+			Self::Codex => "codex",
+			Self::Antigravity => "antigravity",
+		}
+	}
+
 	fn account_method(self) -> &'static str {
 		match self {
 			Self::ClaudeCode => "claude-ai-login",
@@ -189,14 +196,14 @@ impl Progress {
 
 /// Paths come from the supervisor. The profile belongs to the requesting
 /// person and one harness. Work contains only this job's authorized materials.
-/// Browser Handover runs Chromium in the same job's network namespace. Its
-/// loopback DevTools port is supplied by the supervisor, outside the job input.
+/// During sign-in, the supervisor supplies a private file path where the
+/// `$BROWSER` hook records the vendor's OAuth authorization challenge.
 #[derive(Clone, Copy)]
 pub struct Mounts<'a> {
 	pub adapters: &'a Path,
 	pub profile: &'a Path,
 	pub work: &'a Path,
-	pub authentication_browser_port: Option<NonZeroU16>,
+	pub authentication_challenge_file: Option<&'a Path>,
 	/// A Deployment-owned CONNECT proxy selected outside the model request.
 	pub proxy: Option<SocketAddr>,
 }
@@ -209,10 +216,6 @@ pub enum ProcessError {
 	InvalidMounts,
 	#[error("could not launch the configured ACP adapter")]
 	Launch(#[source] io::Error),
-	#[error("interactive ACP login requires a terminal")]
-	TerminalRequired,
-	#[error("Claude Subscription sign-in did not complete")]
-	LoginFailed,
 }
 
 /// Launch the chosen adapter with the mounted profile and no inherited
@@ -260,27 +263,34 @@ pub async fn run_observed(
 		Err(TurnError::CancelledBeforePrompt)
 	} else if requires_login {
 		Err(TurnError::AuthenticationRequired)
-	} else {
-		let (program, args) = job.harness.command();
-		let browser_port = match job.request {
-			JobRequest::Authenticate => mounts.authentication_browser_port,
-			_ => None,
-		};
-		let mut child = command(
+	} else if job.harness == Harness::ClaudeCode && matches!(job.request, JobRequest::Authenticate)
+	{
+		claude_account_login(
 			&adapters,
 			&profile,
 			&work,
-			program,
-			browser_port,
+			mounts.authentication_challenge_file,
 			mounts.proxy,
+			deadline.saturating_duration_since(Instant::now()),
+			&cancel,
 		)
-		.args(args)
-		.stdin(Stdio::piped())
-		.stdout(Stdio::piped())
-		.stderr(Stdio::null())
-		.kill_on_drop(true)
-		.spawn()
-		.map_err(ProcessError::Launch)?;
+		.await?
+	} else {
+		let (program, args) = job.harness.command();
+		let auth = match job.request {
+			JobRequest::Authenticate => mounts
+				.authentication_challenge_file
+				.map(|file| (job.harness, file)),
+			_ => None,
+		};
+		let mut child = command(&adapters, &profile, &work, program, auth, mounts.proxy)
+			.args(args)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::null())
+			.kill_on_drop(true)
+			.spawn()
+			.map_err(ProcessError::Launch)?;
 		let stdin = child.stdin.take().expect("piped adapter stdin");
 		let stdout = child.stdout.take().expect("piped adapter stdout");
 		let observed_history = Arc::clone(&history);
@@ -360,37 +370,51 @@ async fn claude_login_required(
 		.is_some_and(|status| !status.logged_in)
 }
 
-/// Run the vendor's documented account sign-in in the person's terminal.
-/// The terminal operator sees the vendor interaction directly.
-pub async fn claude_terminal_login(mounts: Mounts<'_>) -> Result<(), ProcessError> {
-	use std::io::IsTerminal;
-
-	if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-		return Err(ProcessError::TerminalRequired);
-	}
-	let (adapters, profile, work) = directories(mounts)?;
+/// Run Claude Code's documented subscription OAuth loopback flow without a
+/// terminal or stdin input; the `$BROWSER` hook captures the authorization URL
+/// and the supervisor delivers the single-use loopback HTTP callback.
+async fn claude_account_login(
+	adapters: &Path,
+	profile: &Path,
+	work: &Path,
+	challenge_file: Option<&Path>,
+	proxy: Option<SocketAddr>,
+	timeout: Duration,
+	cancel: &CancellationToken,
+) -> Result<Result<Outcome, TurnError>, ProcessError> {
+	let Some(challenge_file) = challenge_file else {
+		return Ok(Err(TurnError::InteractiveAuthenticationRequired));
+	};
 	let (program, _) = Harness::ClaudeCode.command();
-	let mut login = command(
-		&adapters,
-		&profile,
-		&work,
+	let mut child = command(
+		adapters,
+		profile,
+		work,
 		program,
-		mounts.authentication_browser_port,
-		mounts.proxy,
-	);
-	if let Some(term) = std::env::var_os("TERM") {
-		login.env("TERM", term);
+		Some((Harness::ClaudeCode, challenge_file)),
+		proxy,
+	)
+	.args(["--cli", "auth", "login", "--claudeai"])
+	.stdin(Stdio::null())
+	.stdout(Stdio::null())
+	.stderr(Stdio::null())
+	.kill_on_drop(true)
+	.spawn()
+	.map_err(ProcessError::Launch)?;
+	let outcome = tokio::select! {
+		status = tokio::time::timeout(timeout, child.wait()) => match status {
+			Ok(Ok(status)) if status.success() => Ok(Outcome::Authenticated),
+			Ok(Ok(_)) => Err(TurnError::AuthenticationRequired),
+			Ok(Err(_)) => Err(TurnError::Disconnected),
+			Err(_) => Err(TurnError::TimedOut),
+		},
+		_ = cancel.cancelled() => Err(TurnError::CancelledBeforePrompt),
+	};
+	if outcome.is_err() {
+		let _ = child.start_kill();
+		let _ = child.wait().await;
 	}
-	let status = login
-		.args(["--cli", "auth", "login", "--claudeai"])
-		.kill_on_drop(true)
-		.status()
-		.await
-		.map_err(ProcessError::Launch)?;
-	if !status.success() {
-		return Err(ProcessError::LoginFailed);
-	}
-	Ok(())
+	Ok(outcome)
 }
 
 fn command(
@@ -398,7 +422,7 @@ fn command(
 	profile: &Path,
 	work: &Path,
 	program: &str,
-	browser_port: Option<NonZeroU16>,
+	auth: Option<(Harness, &Path)>,
 	proxy: Option<SocketAddr>,
 ) -> Command {
 	let mut command = Command::new(adapters.join(program));
@@ -412,13 +436,19 @@ fn command(
 			.env("NODE_USE_ENV_PROXY", "1");
 	}
 	let mut path = OsString::new();
-	if let Some(port) = browser_port {
+	if let Some((harness, challenge_file)) = auth {
 		let browser = adapters.join("login");
 		path.push(browser.as_os_str());
 		path.push(":");
 		command
 			.env("BROWSER", browser.join("xdg-open"))
-			.env("AIDASH_ACP_AUTH_BROWSER_PORT", port.to_string());
+			.env("AIDASH_ACP_AUTH_CHALLENGE_FILE", challenge_file)
+			.env("AIDASH_ACP_AUTH_HARNESS", harness.as_str());
+		if harness == Harness::Antigravity {
+			// Antigravity checks for a display variable before invoking xdg-open;
+			// no X server runs because the hook captures the OAuth URL directly.
+			command.env("DISPLAY", ":99");
+		}
 	}
 	path.push(adapters.as_os_str());
 	path.push(":/usr/local/bin:/usr/bin:/bin");
