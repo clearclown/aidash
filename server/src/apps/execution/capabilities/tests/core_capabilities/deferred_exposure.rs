@@ -1307,6 +1307,7 @@ async fn legacy_registry_skill_binding_does_not_require_mounted_skills(
 			.unwrap();
 	agent.version = LEGACY.into();
 	agent.binding_normalization = None;
+	agent.config["remove_default"] = json!(aidash_domain::registry::bindings::builtin_skills::IDS);
 	agent.config["bindings"] = json!([{
 		"kind": "skill",
 		"target": {

@@ -1178,7 +1178,11 @@ impl WorkerAuthority {
 			let result =
 				Self::release_skill_tool(store, &mut access, run, name, input.clone()).await;
 			match access.finish(result).await {
-				Ok(Some(result)) => return Ok(json!({"status":"completed","result":result})),
+				Ok(Some(mut result)) => {
+					result["status"] = json!("completed");
+					result["operation_id"] = json!(key);
+					return Ok(result);
+				}
 				Ok(None) => {}
 				Err(error) => return blocked(key, error),
 			}

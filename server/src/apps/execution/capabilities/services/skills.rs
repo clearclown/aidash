@@ -253,7 +253,7 @@ pub(crate) async fn release_tool(
 			json!({"skill":metadata(binding),"files":files,"loaded":true}),
 		));
 	}
-	let mut listed = release.into_iter().map(metadata).collect::<Vec<_>>();
+	let mut listed = Vec::new();
 	let settings = AgentConfig::from_snapshot(snapshot)?;
 	if settings.core_capabilities.skills {
 		let mut scope = crate::bootstrap::file_scope(Some(store), access, Some(run));
@@ -263,5 +263,6 @@ pub(crate) async fn release_tool(
 			serde_json::from_value(record.data)?;
 		listed.extend(mounted.into_iter().map(|skill| skill.metadata));
 	}
+	listed.extend(release.into_iter().map(metadata));
 	Ok(Some(list_page(&listed, input)?))
 }

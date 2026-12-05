@@ -538,7 +538,8 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 
 	let run = handoff.agent_run.id;
 	let listed = tool_result(&p, &worker, run, "skill_list", json!({})).await;
-	let skill = listed["result"]["skills"]
+	assert_eq!(listed["status"], "completed", "{listed}");
+	let skill = listed["skills"]
 		.as_array()
 		.unwrap_or_else(|| panic!("{listed}"))
 		.iter()
@@ -554,7 +555,8 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 		}),
 	)
 	.await;
-	assert_eq!(loaded["result"]["loaded"], true, "{loaded}");
+	assert_eq!(loaded["status"], "completed", "{loaded}");
+	assert_eq!(loaded["loaded"], true, "{loaded}");
 	let script = tool_result(
 		&p,
 		&worker,
