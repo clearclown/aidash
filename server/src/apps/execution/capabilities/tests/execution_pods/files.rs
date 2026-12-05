@@ -206,8 +206,8 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			.any(|run| run.recovery.team_wait && run.agent_id == aidash_domain::tool::conductor::ID)
 	})
 	.await;
-	let hub_thread: Uuid = sqlx::query_scalar(
-		"SELECT t.thread_id FROM tasks t JOIN authorization_task_origins o ON (o.task_id=t.id) WHERE t.title = 'hub'",
+	let (hub_run, hub_thread): (Uuid, Uuid) = sqlx::query_as(
+		"SELECT r.id, t.thread_id FROM tasks t JOIN task_executions r ON r.task_id = t.id WHERE t.title = 'hub'",
 	)
 	.fetch_one(p.f.store.pool.fixture_driver())
 	.await
@@ -242,9 +242,15 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		p.runner
 			.script(std::iter::once(ask).chain(shell).chain([response]));
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-		let (attachment, sha256): (Uuid, String) = loop {
-			let found = sqlx::query_as("SELECT id,sha256 FROM channel_attachments WHERE thread_id=$1 AND filename=$2 AND message_id IS NOT NULL")
-				.bind(hub_thread).bind(filename).fetch_optional(p.f.store.pool.fixture_driver()).await.unwrap();
+		let (attachment, sha256, thread): (Uuid, String, String) = loop {
+			let found = sqlx::query_as(
+				"SELECT a.id, a.sha256, t.title FROM channel_attachments a JOIN run_inputs i ON i.message_id = a.message_id JOIN threads t ON t.id = a.thread_id WHERE i.run_id = $1 AND a.filename = $2",
+			)
+			.bind(hub_run)
+			.bind(filename)
+			.fetch_optional(p.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
 			if let Some(found) = found {
 				break found;
 			}
@@ -256,6 +262,7 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 				tokio::time::sleep(Duration::from_millis(30)).await;
 			}
 		};
+		assert_eq!(thread, format!("{seat}-file"));
 		assert_eq!(sha256, aidash_server::capabilities::objects::digest(bytes));
 		let path = format!("threads/{hub_thread}/{filename}");
 		p.runner.script([call(

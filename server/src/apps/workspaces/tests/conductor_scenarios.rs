@@ -1542,7 +1542,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		let (selected, producer) = pinned.expect("the local Exit Point confirms its result");
 		let producer: Uuid = serde_json::from_value(producer).unwrap();
 		let unshared: Uuid =
-			sqlx::query_scalar("SELECT id FROM messages WHERE thread_id=$1 AND content=$2")
+			sqlx::query_scalar("SELECT id FROM messages WHERE thread_id=$1 AND content LIKE $2")
 				.bind(producer)
 				.bind("%The unshared receipt version records 900 yen.%")
 				.fetch_one(a.store.pool.fixture_driver())

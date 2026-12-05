@@ -410,6 +410,108 @@ impl RunInput {
 		Ok(())
 	}
 
+	const PLAN_INPUT_PREFIX: &str = "team-notice:confirmed-plan-input:";
+
+	pub(crate) fn plan_input_key(message: Uuid) -> String {
+		format!("{}{message}", Self::PLAN_INPUT_PREFIX)
+	}
+
+	pub(super) fn delivered_inputs(run: Uuid) -> reinhardt::query::SelectStatement {
+		use reinhardt::query::JoinType;
+		Query::select()
+			.from(Alias::new("run_inputs"))
+			.join(
+				JoinType::InnerJoin,
+				Alias::new("messages"),
+				Expr::col((Alias::new("run_inputs"), Alias::new("message_id")))
+					.equals((Alias::new("messages"), Alias::new("id"))),
+			)
+			.and_where(Expr::col(("run_inputs", "run_id")).eq(run))
+			.cond_where(
+				Condition::any()
+					.add(
+						Expr::col(("run_inputs", "idempotency_key"))
+							.like(format!("{}%", Self::PLAN_INPUT_PREFIX)),
+					)
+					.add(Expr::col(("run_inputs", "idempotency_key")).like(format!(
+						"{}%:exchange-files",
+						aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+					))),
+			)
+			.to_owned()
+	}
+
+	pub(crate) async fn delivered_input_thread(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		kind: &str,
+		id: Uuid,
+	) -> Result<Option<Uuid>> {
+		let mut query = Self::delivered_inputs(run);
+		match kind {
+			"message" => query.and_where(Expr::col(("messages", "id")).eq(id)),
+			"attachment" => query.and_where(Expr::exists(
+				Query::select()
+					.expr(Expr::val(1))
+					.from("channel_attachments")
+					.and_where(Expr::col(("channel_attachments", "id")).eq(id))
+					.and_where(
+						Expr::col(("channel_attachments", "message_id")).equals(("messages", "id")),
+					)
+					.and_where(
+						Expr::col(("channel_attachments", "thread_id"))
+							.equals(("messages", "thread_id")),
+					)
+					.to_owned(),
+			)),
+			_ => return Ok(None),
+		};
+		crate::database::native::query_scalar(
+			&query
+				.column(("messages", "thread_id"))
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(tx)
+		.await
+	}
+
+	/// A file publication may be read by its publisher and the Runs to which
+	/// it was delivered. The normal Thread and message policies still apply.
+	pub(crate) async fn exchange_visible(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		message: &MessageContract,
+	) -> Result<bool> {
+		let denied = Query::select()
+			.expr(Expr::val(true))
+			.from("messages")
+			.and_where(Expr::col("id").eq(message.id))
+			.and_where(Expr::col("thread_id").eq(message.thread_id))
+			.cond_where(
+				Condition::any()
+					.add(Expr::col("idempotency_key").like("team-file-source:%"))
+					.add(Expr::col("idempotency_key").like(format!(
+						"{}%:exchange-files",
+						aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+					))),
+			)
+			.and_where(
+				Expr::exists(
+					Self::delivered_inputs(run)
+						.expr(Expr::val(1))
+						.and_where(Expr::col(("messages", "id")).eq(message.id))
+						.to_owned(),
+				)
+				.not(),
+			)
+			.to_string(PostgresQueryBuilder);
+		Ok(!crate::database::native::query_scalar::<bool>(&denied)
+			.scalar_optional(tx)
+			.await?
+			.unwrap_or(false))
+	}
+
 	pub(crate) async fn admit_from_run(
 		tx: &mut dyn TransactionExecutor,
 		node: &str,

@@ -1008,6 +1008,17 @@ impl WorkerAuthority {
 				{
 					return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
 				}
+				let local_input = crate::apps::execution::models::RunInput::delivered_input_thread(
+					&mut **access.tx,
+					run.id,
+					"attachment",
+					attachment_id,
+				)
+				.await?;
+				let source_thread = local_input.unwrap_or(run.thread_id);
+				if let Some(source) = local_input {
+					access.context["subnode_read_threads"] = json!([source]);
+				}
 				let record = match &remote_attachment {
 					Some((record, _)) => {
 						if conductor::teams::node_input_admission(access, &metadata).await?.is_none() {
@@ -1016,7 +1027,7 @@ impl WorkerAuthority {
 						record.clone()
 					}
 					None => access
-						.tool_thread_record(run.thread_id, run.thread_id, "attachment", attachment_id)
+						.tool_thread_record(run.thread_id, source_thread, "attachment", attachment_id)
 						.await?,
 				};
 				// A copy can be the Task's first Pod use, so it places the Task Pod.
@@ -1027,7 +1038,7 @@ impl WorkerAuthority {
 					})?;
 				use reinhardt::query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 				let message: Uuid = serde_json::from_value(record["message_id"].clone())?;
-				let exchange = remote_attachment.is_some() || crate::database::native::query(
+				let exchange = remote_attachment.is_some() || local_input.is_some() || crate::database::native::query(
 					&Query::select()
 						.column(Alias::new("id"))
 						.from(Alias::new("messages"))
@@ -1117,7 +1128,7 @@ impl WorkerAuthority {
 					None => {
 						let (attachment, content) = aidash_application::threads::channels::download(
 							&mut crate::bootstrap::channel_scope(store, &mut lease),
-							run.thread_id,
+							source_thread,
 							attachment_id,
 						)
 						.await?;
@@ -2569,19 +2580,44 @@ impl WorkerAuthority {
 		kind: &str,
 		id: Uuid,
 	) -> Result<Value> {
-		self.access
-			.write()
-			.await
-			.tool_thread_record(thread, thread, kind, id)
-			.await
+		self.worker_thread_record(thread, kind, id, true).await
 	}
 
 	pub async fn thread_record(&self, thread: Uuid, kind: &str, id: Uuid) -> Result<Value> {
-		self.access
-			.write()
-			.await
-			.thread_record(thread, kind, id)
-			.await
+		self.worker_thread_record(thread, kind, id, false).await
+	}
+
+	async fn worker_thread_record(
+		&self,
+		thread: Uuid,
+		kind: &str,
+		id: Uuid,
+		tool: bool,
+	) -> Result<Value> {
+		let mut access = self.access.write().await;
+		let source = if let Some(run) = access.read_run {
+			crate::apps::execution::models::RunInput::delivered_input_thread(
+				&mut **access.tx,
+				run,
+				kind,
+				id,
+			)
+			.await?
+		} else {
+			None
+		};
+		let context = access.context.clone();
+		if let Some(source) = source {
+			access.context["subnode_read_threads"] = json!([source]);
+		}
+		let source = source.unwrap_or(thread);
+		let result = if tool {
+			access.tool_thread_record(thread, source, kind, id).await
+		} else {
+			access.thread_record(source, kind, id).await
+		};
+		access.context = context;
+		result
 	}
 
 	pub async fn thread_child_summary(

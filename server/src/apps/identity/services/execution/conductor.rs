@@ -91,7 +91,7 @@ pub(crate) async fn require_handoff_reads(
 	if chain.last() != Some(&subject) {
 		chain.push(subject);
 	}
-	check_handoff_visibility(access, source, receiver, task, chain).await
+	check_handoff_visibility(access, source, receiver, task, chain, None).await
 }
 
 /// Check the receiving Run's admitted chain rather than passing the sender's
@@ -121,6 +121,7 @@ async fn check_handoff_visibility(
 	receiver: &EntityRef,
 	task: &aidash_domain::Task,
 	chain: Vec<String>,
+	link: Option<Uuid>,
 ) -> Result<()> {
 	use aidash_application::authorization::visibility::provenance::ReadBlock;
 
@@ -128,11 +129,21 @@ async fn check_handoff_visibility(
 	let mut view = access.publisher_view(identity, chain).await?;
 	// This read-only proof checks the sender's recorded sources under the
 	// recipient's chain. The sender's Thread is part of that walk only.
+	let threads: Vec<_> = std::iter::once(source.thread_id).chain(link).collect();
 	view.context = json!({
-		"thread_id":task.thread_id, "task_id":task.id, "subnode_read_threads":[source.thread_id]
+		"thread_id":task.thread_id, "task_id":task.id, "subnode_read_threads":threads
 	});
 	let mark = view.call_mark();
 	let source_thread = view.thread(source.thread_id).await?;
+	if let Some(link) = link {
+		let thread = view.thread(link).await?;
+		if !view.decide(&thread, "thread.read").await? {
+			return Err(Error::Refused(format!(
+				"Cannot hand work to {}@{}: the recipient cannot read the exchange Thread.",
+				receiver.id, receiver.version
+			)));
+		}
+	}
 	let visible = if view.decide(&source_thread, "thread.read").await? {
 		match view.run_reads_visible(source.id).await {
 			Err(Error::Forbidden) => false,

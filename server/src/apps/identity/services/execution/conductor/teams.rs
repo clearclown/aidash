@@ -10,7 +10,6 @@ use aidash_domain::{
 	topology::team::{Notice, Work},
 };
 use reinhardt::query::LockType;
-use std::collections::BTreeSet;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Runtime {
@@ -677,13 +676,14 @@ pub(super) async fn start_script(
 
 struct FileExchange {
 	conductor: bool,
-	recipients: BTreeSet<String>,
+	recipients: BTreeMap<String, Uuid>,
 	files: Vec<ChannelAttachment>,
 }
 
 /// Recheck the precise result records at every receiving Entry Point before launch.
 pub(super) async fn require_entry_inputs(
 	access: &mut Access,
+	f: &Federation,
 	state: &Saved,
 	messages: &[aidash_domain::Message],
 ) -> Result<()> {
@@ -708,17 +708,22 @@ pub(super) async fn require_entry_inputs(
 		let mut reader = access.publisher_view(identity, chain).await?;
 		reader.context = json!({"thread_id":receiver.thread_id,"task_id":receiver.id});
 		for message in messages {
-			if !reader.message_visible(message).await? {
+			reader.context["subnode_read_threads"] = json!([message.thread_id]);
+			let source = reader.thread(message.thread_id).await?;
+			if !reader.decide(&source, "thread.read").await?
+				|| !reader.message_visible(message).await?
+			{
 				return Err(Error::Refused(format!(
 					"Entry Point {id} cannot read confirmed result {}.",
 					message.id
 				)));
 			}
-			crate::apps::identity::models::AuthorizationRunRead::record_sources(
-				&mut **reader.tx,
+			admit_notice(
+				&mut reader,
+				f,
 				run,
-				message.thread_id,
-				&[("message".into(), message.id)],
+				message,
+				&RunInput::plan_input_key(message.id),
 			)
 			.await?;
 		}
@@ -776,13 +781,14 @@ async fn deliver(
 			dispatch.push(json!({"task_id":task.id,"node":target,"model":model}));
 			continue;
 		}
-		let origin = match exchange.filter(|exchange| match &notice.recipient {
-			Some(id) => exchange.recipients.contains(id),
-			None => exchange.conductor,
-		}) {
-			Some(exchange) => NoticeOrigin::Exchange(sender.id, &exchange.files),
-			None => NoticeOrigin::Run(sender.id),
-		};
+		let linked_exchange = exchange.and_then(|exchange| {
+			let thread = match &notice.recipient {
+				Some(id) => Some(*exchange.recipients.get(id)?),
+				None if exchange.conductor => None,
+				None => return None,
+			};
+			Some(NoticeOrigin::Exchange(sender.id, &exchange.files, thread))
+		});
 		deliver_local(
 			access,
 			f,
@@ -791,7 +797,7 @@ async fn deliver(
 			&sender
 				.metadata()
 				.executor_subject(f.config.deployment.as_str()),
-			origin,
+			linked_exchange.unwrap_or(NoticeOrigin::Run(sender.id)),
 			format!(
 				"{}{}:{key}:{i}",
 				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -806,7 +812,7 @@ async fn deliver(
 #[derive(Clone, Copy)]
 enum NoticeOrigin<'a> {
 	Run(Uuid),
-	Exchange(Uuid, &'a [ChannelAttachment]),
+	Exchange(Uuid, &'a [ChannelAttachment], Option<Uuid>),
 	Requester(&'a aidash_domain::Message),
 	System,
 }
@@ -820,7 +826,7 @@ async fn deliver_local(
 	origin: NoticeOrigin<'_>,
 	key: String,
 ) -> Result<()> {
-	let (id, source) = match &notice.recipient {
+	let (id, mut source) = match &notice.recipient {
 		Some(who) => {
 			let member = state.runtime.members.get(who).ok_or(Error::Forbidden)?;
 			let task = goals::task(&mut **access.tx, member.task, false).await?;
@@ -843,7 +849,10 @@ async fn deliver_local(
 	};
 	let mut content = notice.messages.join("\n\n");
 	let mut key = key;
-	if let NoticeOrigin::Exchange(_, files) = origin {
+	if let NoticeOrigin::Exchange(_, files, link) = origin {
+		if let Some(link) = link {
+			source = link;
+		}
 		key.push_str(":exchange-files");
 		content.push_str("\n\nThread Attachments:");
 		for file in files {
@@ -858,7 +867,7 @@ async fn deliver_local(
 	}
 
 	let publisher = match origin {
-		NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, _) => Some(run),
+		NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) => Some(run),
 		_ => None,
 	};
 	let (message, inserted) =
@@ -871,7 +880,7 @@ async fn deliver_local(
 		)
 		.await?;
 	}
-	if inserted && let NoticeOrigin::Exchange(_, files) = origin {
+	if inserted && let NoticeOrigin::Exchange(_, files, _) = origin {
 		ChannelAttachment::copy_exchange(&mut **access.tx, files, &message, &key).await?;
 	}
 	if let Some(id) = id {
@@ -1226,7 +1235,10 @@ pub(super) async fn participate(
 		));
 	}
 	if file_exchange.is_some() || named_result.is_some() {
-		let recipients = posts.values().flatten().cloned().collect::<BTreeSet<_>>();
+		let recipients = posts
+			.iter()
+			.flat_map(|(thread, members)| members.iter().map(move |id| (id.clone(), *thread)))
+			.collect::<BTreeMap<_, _>>();
 		let to_conductor = exit_return && notices.iter().any(|notice| notice.recipient.is_none());
 		if file_exchange.is_some()
 			&& recipients.is_empty()
@@ -1237,7 +1249,7 @@ pub(super) async fn participate(
 				"The file exchange requires a local recipient on a declared relationship.".into(),
 			));
 		}
-		for recipient in &recipients {
+		for (recipient, thread) in &recipients {
 			let member = state
 				.runtime
 				.members
@@ -1249,12 +1261,24 @@ pub(super) async fn participate(
 			let receiver = goals::task(&mut **access.tx, member.task, false).await?;
 			let chain =
 				super::recipient_subjects(access, member.run.ok_or(Error::Forbidden)?).await?;
+			let context = std::mem::replace(
+				&mut access.context,
+				json!({"thread_id":thread,"task_id":run.task_id}),
+			);
+			let can_publish = async {
+				let link = access.thread(*thread).await?;
+				access.require(&link, "message.create").await
+			}
+			.await;
+			access.context = context;
+			can_publish?;
 			super::check_handoff_visibility(
 				access,
 				&run.metadata(),
 				&member.agent,
 				&receiver,
 				chain,
+				Some(*thread),
 			)
 			.await?;
 		}
@@ -1262,12 +1286,17 @@ pub(super) async fn participate(
 			.require_thread(run.thread_id, "message.create")
 			.await?;
 		let sender = run.executor_subject(f.config.deployment.as_str());
+		let publication_key = if file_exchange.is_some() {
+			format!("team-file-source:{key}")
+		} else {
+			format!("team-result:{key}")
+		};
 		let (message, _) = Message::append_keyed(
 			&mut **access.tx,
 			run.thread_id,
 			&sender,
 			text,
-			&format!("team-result:{key}"),
+			&publication_key,
 			Some(run.id),
 		)
 		.await?;
@@ -1368,7 +1397,7 @@ pub(super) async fn participate(
 			}
 		}
 	}
-	for (thread, members) in posts {
+	for thread in posts.into_keys() {
 		let (message, _) = Message::append_keyed(
 			&mut **access.tx,
 			thread,
@@ -1387,18 +1416,6 @@ pub(super) async fn participate(
 			message.id,
 		)
 		.await?;
-		for member in members {
-			let Some(receiver) = state.runtime.members.get(&member).and_then(|m| m.run) else {
-				continue;
-			};
-			crate::apps::identity::models::AuthorizationRunRead::record_sources(
-				&mut **access.tx,
-				receiver,
-				thread,
-				&[("message".into(), message.id)],
-			)
-			.await?;
-		}
 	}
 	if op == "write_note" {
 		notices.retain(|n| {

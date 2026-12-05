@@ -328,6 +328,9 @@ impl ResourceVisibilityScope for ClassifiedOutputs<'_> {
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {
 		self.scope.decide(resource, action).await
 	}
+	async fn message_delivery_visible(&mut self, message: &Message) -> Result<bool> {
+		self.scope.message_delivery_visible(message).await
+	}
 	async fn output_visible(&mut self, thread: Uuid, kind: &str, id: Uuid) -> Result<bool> {
 		match self.scope.output_producers(thread, kind, id).await? {
 			Some(producers) => {

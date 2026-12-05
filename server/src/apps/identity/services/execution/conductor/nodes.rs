@@ -161,6 +161,7 @@ pub(super) async fn confirmed_inputs(
 	let mut seen = std::collections::BTreeSet::new();
 	let mut inputs = Vec::new();
 	for message in messages.iter().filter(|message| seen.insert(message.id)) {
+		reader.context["subnode_read_threads"] = json!([message.thread_id]);
 		let record = reader
 			.thread_record(message.thread_id, "message", message.id)
 			.await?;

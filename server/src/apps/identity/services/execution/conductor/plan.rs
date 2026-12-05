@@ -532,7 +532,7 @@ pub(crate) async fn withdraw(access: &mut Access, thread: Uuid, id: Uuid) -> Res
 }
 
 async fn source(access: &mut Access, id: Uuid) -> Result<Message> {
-	let message: Message = crate::database::query_as(
+	crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
 			.from(Alias::new("messages"))
@@ -541,11 +541,16 @@ async fn source(access: &mut Access, id: Uuid) -> Result<Message> {
 	)
 	.fetch_optional(&mut **access.tx)
 	.await?
-	.ok_or_else(|| Error::NotFound("Task result message".into()))?;
-	if !access.message_visible(&message).await? {
-		return Err(Error::Forbidden);
-	}
-	Ok(message)
+	.ok_or_else(|| Error::NotFound("Task result message".into()))
+}
+
+async fn result_visible(access: &mut Access, root: Uuid, message: &Message) -> Result<bool> {
+	let identity = access.identity.clone();
+	let subjects = access.subjects.clone();
+	let mut reader = access.publisher_view(identity, subjects).await?;
+	reader.context = json!({"thread_id":root,"subnode_read_threads":[message.thread_id]});
+	let thread = reader.thread(message.thread_id).await?;
+	Ok(reader.decide(&thread, "thread.read").await? && reader.message_visible(message).await?)
 }
 
 pub(super) async fn confirm(access: &mut Access, run: &Run, input: Value) -> Result<Value> {
@@ -583,6 +588,9 @@ pub(super) async fn confirm(access: &mut Access, run: &Run, input: Value) -> Res
 		return Err(Error::Refused(
 			"The result must have been published by the producing Task.".into(),
 		));
+	}
+	if !result_visible(access, run.thread_id, &message).await? {
+		return Err(Error::Forbidden);
 	}
 	if !state.results.iter().any(|record| {
 		record.task == input.task
@@ -673,7 +681,12 @@ async fn require_approvals(access: &mut Access, root: Uuid, task: &PlannedTask) 
 	Ok(())
 }
 
-async fn evidence(access: &mut Access, state: &State, task: &PlannedTask) -> Result<Vec<Message>> {
+async fn evidence(
+	access: &mut Access,
+	root: Uuid,
+	state: &State,
+	task: &PlannedTask,
+) -> Result<Vec<Message>> {
 	let mut messages = Vec::new();
 	for dependency in &task.dependencies {
 		let record = state
@@ -687,7 +700,7 @@ async fn evidence(access: &mut Access, state: &State, task: &PlannedTask) -> Res
 				))
 			})?;
 		let message = source(access, record.version).await?;
-		if message.thread_id != record.thread {
+		if message.thread_id != record.thread || !result_visible(access, root, &message).await? {
 			return Err(Error::Forbidden);
 		}
 		messages.push(message);
@@ -951,7 +964,7 @@ async fn apply_next_group(
 			error
 		}));
 		require_approvals(access, run.thread_id, task).await?;
-		let messages = evidence(access, &state, task).await?;
+		let messages = evidence(access, run.thread_id, &state, task).await?;
 		let node_inputs = if topology.participants.iter().any(|seat| {
 			matches!(seat, Participant::Node { .. })
 				&& topology.entry_points.iter().any(|entry| entry == seat.id())
@@ -1024,7 +1037,7 @@ async fn apply_next_group(
 		.await?;
 		if previous.is_some() {
 			let current = read_team(&mut **access.tx, card.thread_id).await?;
-			teams::require_entry_inputs(access, &current, &messages).await?;
+			teams::require_entry_inputs(access, f, &current, &messages).await?;
 			continue;
 		}
 		let mut text = format!("Task {id}\n\n{}", card.description);
@@ -1048,7 +1061,7 @@ async fn apply_next_group(
 		if !errors.is_empty() {
 			return Err(Error::Refused(json!(errors).to_string()));
 		}
-		teams::require_entry_inputs(access, &team_document, &messages).await?;
+		teams::require_entry_inputs(access, f, &team_document, &messages).await?;
 		let handoff = teams::conduct(
 			access,
 			f,
