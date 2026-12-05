@@ -156,6 +156,54 @@ print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -3200
 }
 
 #[test]
+fn claude_checks_the_native_profile_before_queuing_a_prompt() {
+	let root = tempfile::tempdir().unwrap();
+	for dir in ["adapters", "profile", "work"] {
+		fs::create_dir(root.path().join(dir)).unwrap();
+	}
+	fixture(
+		&root.path().join("adapters/claude-agent-acp"),
+		r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+assert "AIDASH_FIXTURE_SECRET" not in os.environ
+signed_in = Path(os.environ["HOME"], "signed-in").is_file()
+if sys.argv[1:]:
+    assert sys.argv[1:] == ["--cli", "auth", "status", "--json"]
+    assert Path.cwd().name == "profile"
+    print(json.dumps({"loggedIn": signed_in, "account": "sensitive"}))
+    sys.exit(0 if signed_in else 1)
+
+assert signed_in and Path.cwd().name == "work"
+for method, result in [
+    ("initialize", {"protocolVersion": 1}),
+    ("session/new", {"sessionId": "slides"}),
+    ("session/prompt", {"stopReason": "end_turn"}),
+]:
+    request = json.loads(input())
+    assert request["method"] == method
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+sys.stdin.read()
+"#,
+	);
+	let result = run(root.path(), "claude_code");
+	assert_eq!(result["status"], "failed");
+	assert_eq!(result["reason"], "authentication_required");
+	assert_eq!(result["prompt_queued"], false);
+	assert_eq!(result["records"], json!([]));
+	assert!(!result.to_string().contains("sensitive"));
+
+	fs::write(root.path().join("profile/signed-in"), "").unwrap();
+	let result = run(root.path(), "claude_code");
+	assert_eq!(result["status"], "stopped");
+	assert_eq!(result["reason"], "end_turn");
+	assert_eq!(result["prompt_queued"], true);
+	assert_eq!(result["records"].as_array().unwrap().len(), 2);
+	assert!(!result.to_string().contains("sensitive"));
+}
+
+#[test]
 fn account_login_uses_only_the_vendor_subscription_method() {
 	let root = tempfile::tempdir().unwrap();
 	for dir in ["adapters", "profile", "work"] {

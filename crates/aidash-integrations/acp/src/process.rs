@@ -13,7 +13,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
+use tokio::{process::Command, time::Instant};
 
 use crate::{
 	AuthenticationMethod, CancellationToken, ExternalAgentRecord, Outcome, Request, StopReason,
@@ -228,8 +228,23 @@ pub async fn run(
 	let (adapters, profile, work) = directories(mounts)?;
 	let history = Arc::new(CapturedHistory::default());
 	let progress = Arc::new(Mutex::new(Progress::default()));
+	let timeout = Duration::from_secs(job.timeout_seconds);
+	let deadline = Instant::now() + timeout;
+	let requires_login = !cancel.is_cancelled()
+		&& job.harness == Harness::ClaudeCode
+		&& matches!(job.request, JobRequest::Prompt { .. })
+		&& claude_login_required(
+			&adapters,
+			&profile,
+			mounts.proxy,
+			(timeout / 4).min(Duration::from_secs(3)),
+			&cancel,
+		)
+		.await;
 	let result = if cancel.is_cancelled() {
 		Err(TurnError::CancelledBeforePrompt)
+	} else if requires_login {
+		Err(TurnError::AuthenticationRequired)
 	} else {
 		let (program, args) = job.harness.command();
 		let browser_port = match job.request {
@@ -260,7 +275,7 @@ pub async fn run(
 			stdout,
 			work,
 			job.request.into_request(job.harness),
-			Duration::from_secs(job.timeout_seconds),
+			deadline.saturating_duration_since(Instant::now()),
 			cancel,
 			move |event| {
 				observed_history.observe(event, |event| {
@@ -291,6 +306,37 @@ pub async fn run(
 		records,
 		history_truncated,
 	})
+}
+
+/// The Claude adapter can accept session/new before discovering that it
+/// needs authentication. Check the native profile before submitting work.
+async fn claude_login_required(
+	adapters: &Path,
+	profile: &Path,
+	proxy: Option<SocketAddr>,
+	timeout: Duration,
+	cancel: &CancellationToken,
+) -> bool {
+	#[derive(Deserialize)]
+	struct AuthStatus {
+		#[serde(rename = "loggedIn")]
+		logged_in: bool,
+	}
+
+	let (program, _) = Harness::ClaudeCode.command();
+	let mut status = command(adapters, profile, profile, program, None, proxy);
+	status
+		.args(["--cli", "auth", "status", "--json"])
+		.stdin(Stdio::null())
+		.stderr(Stdio::null())
+		.kill_on_drop(true);
+	let output = tokio::select! {
+		result = tokio::time::timeout(timeout, status.output()) => result.ok().and_then(Result::ok),
+		_ = cancel.cancelled() => None,
+	};
+	output
+		.and_then(|output| serde_json::from_slice::<AuthStatus>(&output.stdout).ok())
+		.is_some_and(|status| !status.logged_in)
 }
 
 /// Run the vendor's documented account sign-in in the person's terminal.

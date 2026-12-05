@@ -96,7 +96,9 @@ transport types. For a sign-in, the supervisor can set
 `AIDASH_ACP_AUTH_BROWSER_PORT` to the dedicated handover Chromium's DevTools
 port in the same network namespace. The worker then opens vendor HTTPS sign-in
 links there and leaves the browser available to receive the vendor's loopback
-redirect. The worker passes this setting only to sign-in processes.
+redirect. The worker passes this setting only to sign-in processes. Before prompting Claude, the worker also checks the
+native account status in the isolated profile. A reported sign-out opens
+the handover before the worker queues the prompt.
 Authentication payloads stay out of the Task history.
 
 The job receives only the selected file versions. Aidash stages their bytes in
