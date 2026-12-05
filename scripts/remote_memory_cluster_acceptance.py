@@ -180,14 +180,18 @@ class RemoteMemory(Cluster):
             # administrator writes the Peer Mapping, through a browser Mapping (#484).
             peer = self.issue_credential(node, self.tenants[node], PEER_SUBJECT)
             self.ok(self.administer(node, f"/api/authorization/{self.tenants[node]}/peer-mappings", {"node": self.nodes[node]["node"], "source_node": self.nodes[1 - node]["address"], "source_subject": "alice", "credential_id": peer["credential"]["id"], "enabled": True, "expected_revision": 0}))
-            self.register(node, "model", "model", {"provider": "openai_compatible", "model_id": "fixture", "endpoint": "http://provider:8080/v1", "context_window": 128000, "max_output_tokens": 4096, "modalities": ["text"], "cost": {}})
+            self.register(node, "model", "model", {"provider": "openai_compatible", "model_id": "fixture", "endpoint": "http://provider:8080/v1", "context_window": 128000, "provider_max_output_tokens": 4096, "modalities": ["text"], "cost": {}})
             self.register(node, "memory", "home-memory", {"schema_version": 1, "source": {"adapter": "semantic_memory"}})
             self.register(node, "agent", "research", {"model": {"id": "model", "version": "1.0.0"}, "instructions": "Use approved Home memory", "bindings": [{"kind": "memory", "target": {"registry_deployment": f"aidash://tx-{node:02}", "id": "home-memory", "version": "1.0.0"}, "narrow": {}}], "remove_default": []})
         self.embedding = {"provider": "openai_compatible", "endpoint": "http://provider:8080/v1", "model": "home-vector", "model_version": "1", "dimensions": 3}
         self.register(0, "embedding", "home-embedding", self.embedding)
 
+    def open_node_thread(self, title, request):
+        return self.ok(self.user(0, "/api/threads", self.node_thread_payload(0, title, request)))
+
     def thread(self):
-        thread = self.ok(self.user(0, "/api/threads", {"title": "Remote memory acceptance"}))["id"]
+        opened = self.open_node_thread("Remote memory acceptance", "Find the relevant non-keyword archive marker")
+        thread = opened["id"]
         self.ok(self.user(0, f"/api/threads/{thread}/semantic/index", {"expected_revision": 0, "spec": {
             "embedding": self.embedding, "vector": {"provider": "postgres", "endpoint": "local", "credential_env": None},
             "enabled": True, "auto_context": True, "max_sources": 100, "max_results": 10, "max_result_tokens": 4096, "max_input_bytes": 32768}}))
@@ -198,7 +202,7 @@ class RemoteMemory(Cluster):
                                  ("other-version", f"{self.nodes[1]['address']}/agents/research@1.0.1", "DO NOT DISCLOSE: other definition version.")]:
             entries.append(self.ok(self.user(0, f"/api/threads/{thread}/semantic/entries", {"key": key, "expected_revision": 0, "source": {"kind": "memory", "text": text}, "agent": owner, "metadata": {}})))
         self.until(lambda: all(e["state"] == "READY" for e in self.ok(self.user(0, f"/api/threads/{thread}/semantic/entries"))["entries"]), "Home index ready")
-        return thread, entries[0]
+        return opened, entries[0]
 
     def activate(self, task, agent):
         grant = str(uuid.uuid4())
@@ -225,8 +229,8 @@ class RemoteMemory(Cluster):
     def ordinary(self):
         record = {"name": "ordinary-worker-sigkill", "started_at": now(), "result": "failed"}
         self.evidence["cases"].append(record)
-        thread, _ = self.thread()
-        task = self.ok(self.user(0, f"/api/threads/{thread}/tasks", {"title": "Remote research", "description": "Find the relevant non-keyword archive marker"}))["id"]
+        opened, _ = self.thread()
+        task = opened["task"]["id"]
         grant, run = self.activate(task, {"id": "research", "version": "1.0.0"})
         record.update(task=task, grant=grant, run=run)
         embeddings = len(self.captured("embedding"))
@@ -250,19 +254,21 @@ class RemoteMemory(Cluster):
         entry = self.entries[node][name]
         return {"node_id": self.nodes[node]["address"], "entry": ref(entry), "digest": digest(entry), "configuration_digest": digest(entry["config"])}
 
-    def generated_task(self, thread, policy_suffix=""):
+    def generated_task(self, opened, policy_suffix=""):
+        thread = opened["id"]
         parent_policy = "remote-parent" + policy_suffix
         child_policy = "remote-child" + policy_suffix
         capability = "unique-parent-specialist" + policy_suffix
         common = {"enabled": True, "permissions": {"roles": [], "groups": [], "attributes": {}}, "approval_required": False,
-                  "limits": {"max_agents": 4, "max_concurrent": 4, "max_depth": 4, "token_budget": 4000000, "tokens_per_agent": 800000, "lifetime_seconds": 3600}}
+                  "limits": {"max_agents": 4, "max_concurrent": 4, "max_depth": 4, "lifetime_seconds": 3600}}
         parent = copy.deepcopy(common)
         parent["template"] = copy.deepcopy(self.entries[0]["research"])
         parent["template"]["capabilities"] = [capability]
         parent["embedding"] = {"provider": {"id": "home-embedding", "version": "1.0.0"}, "calls_per_agent": 10, "call_budget": 40}
         parent["remote"] = {"inference": [self.descriptor(1, "model")]}
         self.ok(self.user(0, f"/api/generation/{self.tenants[0]}/policies/{parent_policy}", {"expected_revision": 0, "spec": parent}))
-        parent_task = self.ok(self.user(0, f"/api/threads/{thread}/tasks", {"title": "Generated origin", "description": "Delegate scoped memory research", "requirements": {"capability": capability}}))["id"]
+        parent_task = self.ok(self.user(0, f"/api/threads/{thread}/tasks", {"title": "Generated origin", "description": "Delegate scoped memory research",
+            "parent_id": opened["task"]["id"], "requirements": {"capability": capability}}))["id"]
         assigned = self.ok(self.user(0, f"/api/generation/{self.tenants[0]}/tasks/{parent_task}/assign", {"policy_id": parent_policy, "reason": "Generated ancestor acceptance"}))
         assert assigned["kind"] == "generated", assigned
         self.scale(0, "worker", 1)
@@ -299,8 +305,9 @@ class RemoteMemory(Cluster):
     def generated(self):
         record = {"name": "generated-home-sigkill-link-outage-and-restart", "started_at": now(), "result": "failed"}
         self.evidence["cases"].append(record)
-        thread, source = self.thread()
-        child, agent, parent = self.generated_task(thread)
+        opened, source = self.thread()
+        thread = opened["id"]
+        child, agent, parent = self.generated_task(opened)
         task = child["id"]
         # PostgreSQL restarts can legitimately trigger background source reindexing.
         # Count this task's query input so those calls cannot imitate a resend.
@@ -357,7 +364,7 @@ class RemoteMemory(Cluster):
             assert next(u for u in usage if u["attempt_id"] == old["attempt_id"])["state"] == "RESERVED"
             assert len(usage) == 3 and sum(u["state"] == "SETTLED" for u in usage) == 2, usage
             budget = next(b for b in final[node]["budgets"] if b["request_id"] == usage[0]["request_id"])
-            assert budget["used_tokens"] >= old["reserved_tokens"] + 3 and budget["embedding_calls"] >= 2, budget
+            assert budget["used_tokens"] >= 3 and budget["embedding_calls"] >= 2, budget
         record["completed"] = final
         self.ok(self.user(0, f"/api/threads/{thread}/semantic/entries/{source['id']}", {"expected_revision": source["revision"]}, "DELETE"))
         assert self.user(0, f"/api/tasks/{task}/remote-grants/{grant}/semantic")[0] == 403

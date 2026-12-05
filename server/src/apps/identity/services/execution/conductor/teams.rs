@@ -601,6 +601,8 @@ async fn deliver(
 				&request,
 				&notice.messages.join("\n\n"),
 				role,
+				who,
+				state.revision,
 			)
 			.await?;
 			state

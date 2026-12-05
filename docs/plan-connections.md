@@ -54,17 +54,16 @@ plan. Deployment Administrators have no separate execution or connection path.
 ## Configure an agent's model
 
 Choose ChatGPT in the Registry model form and select a model available to your
-connection. Without a connection, enter a model slug manually. The form marks
-its code-defined context and output defaults as unverified by the provider;
-review them before approving the definition. Registration does not authorize
-execution: the Run's owner still needs an eligible connection to that model.
+connection. The picker requires the provider's reported maximum output and
+flags a default context window for review when the catalog omits it.
+The Run's owner still needs an eligible connection to that model.
 Plan model availability depends on that connection and the provider. The model
 source is `plan_connection: "chatgpt"`; do not combine it
 with `provider_credential` or an environment key. The Responses endpoint is
 `https://api.openai.com/v1`.
 
 A model's context window, maximum output tokens and modalities are Registry
-metadata. Review any manually entered defaults before approving a model. The
+metadata. The
 provider model slug must be one the owner's connection can use. Registering or
 approving a model never shares a Plan Connection with another subject.
 
@@ -81,8 +80,7 @@ from encrypted-reasoning replay are not promised.
 
 Plan usage accepts function tools, text and supported image input. Audio and
 OpenRouter-specific media routes or explicit cache breakpoints are unavailable.
-A configured output bound is enforced locally even where the plan endpoint
-does not enforce a requested maximum.
+The request carries the registered provider maximum or the remaining context space, whichever is smaller. Aidash records the usage the plan reports.
 
 Only Runs whose delegation chain starts at the owner may use the connection,
 including their scheduled, event-triggered and local child Runs. It serves the

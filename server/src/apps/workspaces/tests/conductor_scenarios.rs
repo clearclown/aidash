@@ -196,7 +196,7 @@ impl Scenario {
 			let entry = json!({"id":reference["id"],"version":reference["version"],"kind":"model",
 				"name":{"en":"Settings model"},"description":{"en":"Model for the Configurator"},
 				"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{}/v1",provider.url),
-					"context_window":262144,"max_output_tokens":4096,"modalities":["text"],"cost":{}}});
+					"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
 			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 			runtime
 				.registry
@@ -1311,6 +1311,26 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		scenario.run
 	};
 	assert_eq!(received.agent_id, conductor::ID);
+	let history_path = format!(
+		"/api/threads/{}/topology/history?limit=100",
+		scenario.thread
+	);
+	let (status, history) = common::get(&aa, &scenario.token, &history_path).await;
+	assert_eq!(status, 200, "{history}");
+	let frames = history["events"].as_array().unwrap();
+	assert!(
+		frames
+			.iter()
+			.filter_map(|event| event["snapshot"]["participants"].as_array())
+			.flatten()
+			.any(|seat| {
+				seat["id"] == "auditor"
+					&& seat["state"] == "awake"
+					&& seat["result"].is_null()
+					&& seat.get("current_work").is_none()
+			}),
+		"{history}"
+	);
 	let run_id = received.id;
 	let (status, board) = common::get(&ba, &bt, &format!("/api/nodes/{}/kanban", bn.node)).await;
 	assert_eq!(status, 200, "{board}");
@@ -1461,6 +1481,27 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		assert!(
 			returned,
 			"the asking member receives the Node's final result"
+		);
+		let (status, history) = common::get(&aa, &scenario.token, &history_path).await;
+		assert_eq!(status, 200, "{history}");
+		let frames = history["events"].as_array().unwrap();
+		let results = frames
+			.iter()
+			.filter_map(|event| event["snapshot"]["participants"].as_array())
+			.flatten()
+			.filter(|seat| seat["id"] == "auditor");
+		assert!(
+			results
+				.clone()
+				.any(|seat| seat["state"] == "awake" && seat["result"].is_null())
+		);
+		assert!(
+			results.clone().any(|seat| {
+				seat["state"] == "asleep"
+					&& seat["result"] == "All twelve receipts use yen."
+					&& seat.get("current_work").is_none()
+			}),
+			"{history}"
 		);
 		let (status, board) =
 			common::get(&ba, &bt, &format!("/api/nodes/{}/kanban", bn.node)).await;

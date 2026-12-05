@@ -85,7 +85,6 @@ fn generated() -> Request {
 		status: "PENDING_APPROVAL".into(),
 		reason: "reason".into(),
 		depth: 1,
-		token_limit: 100,
 		quota_released: false,
 		expires_at: Utc::now(),
 		created_at: Utc::now(),

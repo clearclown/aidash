@@ -1090,7 +1090,7 @@ async fn team_operation(
 		.iter()
 		.filter(|p| !matches!(p, Participant::Person { .. }))
 		.collect();
-	if let [Participant::Node { node, role, .. }] = workers.as_slice()
+	if let [Participant::Node { id, node, role, .. }] = workers.as_slice()
 		&& saved.as_ref().is_none_or(|s| !s.is_team())
 	{
 		if op == "work_handoff" {
@@ -1098,8 +1098,20 @@ async fn team_operation(
 			let instruction = input["instruction"]
 				.as_str()
 				.ok_or_else(|| Error::Invalid("A work instruction is required".into()))?;
-			let (child, selection) =
-				nodes::handoff(access, f, run, task, &target, key, instruction, role).await?;
+			let revision = saved.as_ref().ok_or(Error::Forbidden)?.revision;
+			let (child, selection) = nodes::handoff(
+				access,
+				f,
+				run,
+				task,
+				&target,
+				key,
+				instruction,
+				role,
+				id,
+				revision,
+			)
+			.await?;
 			let result = json!({"task_id":child.id,"wait_seconds":3600,"dispatch":[{"task_id":child.id,"node":target,"model":selection}]});
 			return record_receipt(access, run, op, &input, key, result).await;
 		}

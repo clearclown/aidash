@@ -34,6 +34,7 @@ pub(super) fn migration() -> Migration {
 			},
 		})
 		.add_dependency("registry", "0107_saved_topology_state")
+		.add_dependency("registry", "0107_reply_room_state")
 		.atomic(true)
 		.with_initial(None)
 		.state_only(true)
