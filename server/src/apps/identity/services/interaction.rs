@@ -163,6 +163,7 @@ pub(crate) async fn conducted(
 	node: Option<&aidash_domain::nodes::NodeName>,
 	explicit: Option<aidash_domain::TaskModel>,
 	topology: StartTopology<'_>,
+	scratch_space_id: Option<Uuid>,
 ) -> Result<aidash_domain::threads::ThreadOpened> {
 	use aidash_application::registry::system::conductor;
 	let mut access = Access::begin(&f.store, identity).await?;
@@ -193,6 +194,9 @@ pub(crate) async fn conducted(
 		})?;
 		let mut mutations = crate::bootstrap::thread_mutations(&mut access, &f.store);
 		mutations.scratch_policy = Some(&f.config.scratch_policy);
+		// A named space passes the same use and same-Node checks as for a
+		// direct Thread; without one the Card works in the Node's space.
+		mutations.requested_scratch = scratch_space_id;
 		let (thread, task) = aidash_application::threads::mutations::open_conducted(
 			&mut mutations,
 			title,

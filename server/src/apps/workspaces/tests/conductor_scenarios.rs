@@ -24,6 +24,8 @@ struct Scenario {
 	token: String,
 	thread: Uuid,
 	run: Uuid,
+	/// The named Scratch Space the request was started in, if any.
+	space: Option<Uuid>,
 	responses: Arc<Mutex<VecDeque<Value>>>,
 	requests: Arc<Mutex<Vec<Value>>>,
 	_provider: TestServerGuard,
@@ -66,6 +68,21 @@ impl Scenario {
 		script: Vec<Value>,
 		topology: Start,
 	) -> Self {
+		Self::start_with(fixture, tenant_default, false, script, topology).await
+	}
+
+	/// Start the request in a named Scratch Space the requester creates.
+	async fn open_in_named_space(fixture: &common::ApplicationFixture, script: Vec<Value>) -> Self {
+		Self::start_with(fixture, false, true, script, Start::Design).await
+	}
+
+	async fn start_with(
+		fixture: &common::ApplicationFixture,
+		tenant_default: bool,
+		named_space: bool,
+		script: Vec<Value>,
+		topology: Start,
+	) -> Self {
 		use reinhardt::Injectable;
 
 		let runtime = Federation::inject(&fixture.application.context)
@@ -76,6 +93,7 @@ impl Scenario {
 			fixture.application.clone(),
 			tenant_default,
 			false,
+			named_space,
 			script,
 			topology,
 		)
@@ -87,6 +105,7 @@ impl Scenario {
 		app: common::TestApplication,
 		tenant_default: bool,
 		node_readable: bool,
+		named_space: bool,
 		script: Vec<Value>,
 		topology: Start,
 	) -> Self {
@@ -123,6 +142,20 @@ impl Scenario {
 			assert_eq!(status, 200, "{setting}");
 		}
 		let mut start = json!({"request":"Check the report.", "node":node.node});
+		let space = if named_space {
+			let (status, space) = common::post(
+				&app,
+				&token,
+				"/api/scratch-spaces",
+				json!({"node":node.node,"name":"Isolated work"}),
+			)
+			.await;
+			assert_eq!(status, 200, "{space}");
+			start["scratch_space_id"] = space["id"].clone();
+			Some(serde_json::from_value(space["id"].clone()).unwrap())
+		} else {
+			None
+		};
 		let model = json!({"model":{"id":"model","version":"1.0.0"}});
 		if tenant_default {
 			let admin = common::BrowserMapping::new(&runtime, "acme", "alice").await;
@@ -203,6 +236,7 @@ impl Scenario {
 			token,
 			thread,
 			run,
+			space,
 			responses,
 			requests,
 			_provider: provider,
@@ -1130,8 +1164,16 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			json!({"thread":"audit","to":"auditor","content":"Audit the twelve receipts."}),
 		));
 	}
-	let scenario =
-		Scenario::open_on(a.clone(), aa.clone(), false, false, script, Start::Design).await;
+	let scenario = Scenario::open_on(
+		a.clone(),
+		aa.clone(),
+		false,
+		false,
+		false,
+		script,
+		Start::Design,
+	)
+	.await;
 	// The receiving Conductor needs its own scripted queue: the two Nodes'
 	// model requests must not consume each other's responses.
 	let receiver_responses = Arc::new(Mutex::new(VecDeque::<Value>::new()));
@@ -1450,6 +1492,7 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 		fixture.application.clone(),
 		false,
 		true,
+		false,
 		vec![
 			call("goal_propose", json!({"goal":"Check the total."})),
 			call("topology_apply", json!({"document":team.to_string()})),
@@ -1832,6 +1875,48 @@ async fn three_participants_return_a_single_handoff(
 	}
 	scenario.until(RunPhase::Completed).await;
 	assert!(scenario.responses.lock().unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_request_in_a_named_space_keeps_its_team_threads_in_that_space(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut doc = document(&[]);
+	let member = doc["participants"][0].clone();
+	doc["participants"] = json!(["lead", "writer"].map(|id| {
+		let mut p = member.clone();
+		p["id"] = json!(id);
+		p
+	}));
+	doc["shape"] = json!({"star":{"hub":"lead","spokes":["writer"]},"why":"one check"});
+	doc["entry_points"] = json!(["lead"]);
+	doc["exit_points"] = json!(["lead"]);
+	doc["threads"] = json!([{"id":"to-writer","participants":["lead","writer"],
+		"writers":["lead","writer"],"ask":[["lead","writer"]],"pass":[],"why":"standard"}]);
+	let script = vec![
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call("topology_apply", json!({"document":doc.to_string()})),
+		call("work_handoff", json!({"instruction":"Check the report."})),
+	];
+	let scenario = Scenario::open_in_named_space(&fixture, script).await;
+	let space = json!(scenario.space.unwrap());
+	scenario.advance_until(|r| r.recovery.team_wait).await;
+	let links = scenario.card().await["thread_ids"].clone();
+	let links = links.as_object().unwrap();
+	assert_eq!(links.len(), 1, "{links:?}");
+	for thread in std::iter::once(json!(scenario.thread)).chain(links.values().cloned()) {
+		let (status, detail) = common::get(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/threads/{}", thread.as_str().unwrap()),
+		)
+		.await;
+		assert_eq!(status, 200, "{detail}");
+		assert_eq!(detail["thread"]["scratch_space_id"], space, "{thread}");
+	}
 }
 
 #[rstest::rstest]
