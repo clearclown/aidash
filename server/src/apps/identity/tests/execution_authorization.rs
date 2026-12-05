@@ -6254,15 +6254,46 @@ async fn memory_learning_roles_enter_catalog_approval_without_a_grant(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let (f, url, schema) = fixture.runtime.parts();
+	let (mut f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let openrouter = tenant_openrouter::install(&mut f);
+	app.context.set_singleton(f.clone());
+	let (_, alice, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	for role in aidash_domain::memory::learning_roles::openrouter_roles() {
+	let [luna, terra, deepseek] = aidash_domain::memory::learning_roles::openrouter_roles();
+	let reference =
+		|agent: &aidash_domain::registry::Entry| json!({"id":agent.id,"version":agent.version});
+	let entry = [&luna, &terra].map(|role| reference(&role.agent));
+	let enrollment = format!("/api/threads/{thread}/memory/learning");
+	let (status, initial) = request(&app, &alice, "GET", &enrollment, Value::Null).await;
+	assert_eq!(status, 200, "{initial}");
+	let (status, pending) = request(
+		&app,
+		&alice,
+		"PUT",
+		&enrollment,
+		json!({
+			"expected_revision": initial["revision"],
+			"selection": {
+				"extraction_agent":entry[0], "consolidation_agent":entry[1],
+				"route":{"kind":"open_router"}
+			}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{pending}");
+	assert_eq!(
+		pending["awaiting"],
+		json!(entry.map(|root| json!({"kind":"catalog_approval","root":root}))),
+		"{pending}"
+	);
+	assert!(pending["duty_id"].is_null(), "{pending}");
+	for (role, enable) in [(luna, true), (terra, true), (deepseek, false)] {
 		let body = json!({
 			"node": node,
-			"root": {"id": role.agent.id, "version": role.agent.version},
+			"root": reference(&role.agent),
 			"reason": "Enable background memory learning"
 		});
 		let (status, first) = request_create(&app, &alice, &body).await;
@@ -6295,7 +6326,76 @@ async fn memory_learning_roles_enter_catalog_approval_without_a_grant(
 				.any(|item| { item["reference"]["id"] == role.model.id }),
 			"the pinned Model is in the approval closure: {review}"
 		);
+		if enable {
+			let items: Vec<_> = review["items"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.filter(|item| item["approved"] == false || item["widen"] == true)
+				.map(|item| {
+					json!({
+						"reference":item["reference"],
+						"digest":item["digest"],
+						"expected_revision":item["expected_revision"],
+						"restriction":item["proposed_restriction"],
+						"provider_warning_acknowledged":true
+					})
+				})
+				.collect();
+			let (status, decided) = request(
+				&app,
+				&alice,
+				"POST",
+				"/api/authorization/acme/catalog/review",
+				json!({
+					"node":node,
+					"root":reference(&role.agent),
+					"request":first["id"],
+					"closure_digest":review["closure_digest"],
+					"items":items
+				}),
+			)
+			.await;
+			assert_eq!(status, 200, "{decided}");
+		}
 	}
+	let (status, waiting_for_route) = request(&app, &alice, "GET", &enrollment, Value::Null).await;
+	assert_eq!(status, 200, "{waiting_for_route}");
+	assert_eq!(
+		waiting_for_route["awaiting"],
+		json!([{"kind":"inference_route"}]),
+		"{waiting_for_route}"
+	);
+	assert!(
+		waiting_for_route["duty_id"].is_null(),
+		"{waiting_for_route}"
+	);
+
+	let (status, source) = post(
+		&app,
+		&alice,
+		&format!("/api/threads/{thread}/messages"),
+		json!({"content":"Remember that the Kestrel tracker is on channel four."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{source}");
+	aidash_server::semantic::worker::sweep(&f.store)
+		.await
+		.unwrap();
+	let enabled: bool = sqlx::query_scalar(
+		"SELECT payer IS NOT NULL FROM memory_learning_enrollments WHERE tenant = 'acme' AND requester = 'alice'",
+	)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(!enabled);
+	let jobs: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM memory_engine_jobs WHERE tenant = 'acme'")
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(jobs, 0);
+	assert!(openrouter.mints.lock().unwrap().is_empty());
 	cleanup(f, &url, &schema).await;
 }
 
