@@ -612,15 +612,22 @@ ${running_tasks.join("\n")}`
       {!space.is_default && (
         <Button
           disabled={saving}
-          onClick={() => {
-            const running = threads.data?.pages[0]?.running_tasks ?? [];
-            if (
-              window.confirm(
-                `${space.name}: ${t("scratchDeleteConfirm")}${affected(running)}`,
+          onClick={() =>
+            void act(async () => {
+              // The server refuses a delete that does not name the running
+              // Tasks it sees, so read them now rather than from the list.
+              const fresh = await threads.refetch();
+              const running = fresh.data?.pages[0]?.running_tasks ?? [];
+              if (
+                window.confirm(
+                  `${space.name}: ${t("scratchDeleteConfirm")}${affected(running)}`,
+                )
               )
-            )
-              void act(() => scratchDelete(space.id));
-          }}
+                return scratchDelete(space.id, {
+                  confirmed_tasks: running.join(","),
+                });
+            })
+          }
         >
           {t("scratchDelete")}
         </Button>

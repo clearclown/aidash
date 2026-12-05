@@ -680,6 +680,22 @@ pub(crate) async fn duty_titles(
 	Ok(titles)
 }
 
+/// Refuses a person's message to a Thread whose Scratch Space was deleted,
+/// before it reaches an Agent or the Conductor: the Thread cannot run there
+/// any more (#724 decision 6).
+pub(crate) async fn require_thread_space(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+) -> Result<()> {
+	if thread_space_deleted(tx, thread).await? {
+		return Err(Error::Conflict(
+			"This Thread's Scratch Space was deleted, so it cannot continue. Start a new Thread that references it."
+				.into(),
+		));
+	}
+	Ok(())
+}
+
 /// Whether the Scratch Space a Thread works in was deleted. Deleting a named
 /// space keeps its row in the `cleared` state, and its Threads keep the link.
 pub(crate) async fn thread_space_deleted(

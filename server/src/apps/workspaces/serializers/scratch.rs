@@ -39,6 +39,15 @@ pub(crate) struct ScratchClearResult {
 	pub running_tasks: Vec<uuid::Uuid>,
 }
 
+/// Deleting a named space whose Threads have running Tasks names those
+/// Tasks, as `running_tasks` of its Thread list shows them (#724).
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub(crate) struct ScratchDeleteQuery {
+	/// Comma-separated Task ids, in the order `running_tasks` lists them.
+	#[serde(default)]
+	pub confirmed_tasks: Option<String>,
+}
+
 #[derive(Deserialize, Serialize, JsonSchema)]
 pub(crate) struct ScratchThreadsQuery {
 	/// The `next_cursor` of the previous page.

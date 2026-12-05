@@ -1,8 +1,8 @@
 //! Scratch Space HTTP endpoints.
 use super::super::{
 	serializers::scratch::{
-		ScratchClear, ScratchCreate, ScratchList, ScratchMember, ScratchSettingsUpdate,
-		ScratchThreadsQuery,
+		ScratchClear, ScratchCreate, ScratchDeleteQuery, ScratchList, ScratchMember,
+		ScratchSettingsUpdate, ScratchThreadsQuery,
 	},
 	services::scratch::{Operation, execute},
 };
@@ -178,8 +178,9 @@ pub async fn remove(
 	#[inject] runtime: Federation,
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
+	Query(input): Query<ScratchDeleteQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Delete(id)).await)
+	crate::http::json(execute(&runtime, actor, Operation::Delete(id, input)).await)
 }
 
 #[get(

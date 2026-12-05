@@ -6,9 +6,9 @@ use super::super::{
 		running_tasks_in_named,
 	},
 	serializers::scratch::{
-		ScratchCardDuty, ScratchClear, ScratchClearResult, ScratchCreate, ScratchLimits,
-		ScratchSettingsUpdate, ScratchThreadCard, ScratchThreads, ScratchThreadsQuery, ScratchView,
-		SystemChangeRow, SystemChangeRun, SystemChangesPage,
+		ScratchCardDuty, ScratchClear, ScratchClearResult, ScratchCreate, ScratchDeleteQuery,
+		ScratchLimits, ScratchSettingsUpdate, ScratchThreadCard, ScratchThreads,
+		ScratchThreadsQuery, ScratchView, SystemChangeRow, SystemChangeRun, SystemChangesPage,
 	},
 };
 use crate::{
@@ -40,7 +40,7 @@ pub(crate) enum Operation {
 	RemoveMember(Uuid, String),
 	Clear(Uuid, ScratchClear),
 	ClearThread(Uuid),
-	Delete(Uuid),
+	Delete(Uuid, ScratchDeleteQuery),
 }
 
 pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
@@ -231,7 +231,31 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					.await?;
 				json!({"sent":true})
 			}
-			Operation::Delete(id) => {
+			Operation::Delete(id, input) => {
+				// Deleting stops every Thread in the space, so the person names
+				// the running Tasks they can see, as clearing it does (#724).
+				let space = app::read(&mut scope, id, now).await?;
+				if !space.is_default {
+					let running = running_tasks_in_named(scope.access, &space).await?;
+					let confirmed = input
+						.confirmed_tasks
+						.as_deref()
+						.unwrap_or_default()
+						.split(',')
+						.map(str::trim)
+						.filter(|task| !task.is_empty())
+						.map(|task| {
+							Uuid::parse_str(task).map_err(|_| {
+								Error::Invalid("confirmed_tasks: not a Task id".into())
+							})
+						})
+						.collect::<Result<Vec<_>>>()?;
+					if confirmed != running {
+						return Err(Error::Conflict(
+							"Tasks are running in this Scratch Space; confirm them again".into(),
+						));
+					}
+				}
 				app::delete(&mut scope, id, now).await?;
 				json!({"sent":true})
 			}

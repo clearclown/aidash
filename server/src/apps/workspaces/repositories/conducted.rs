@@ -196,12 +196,7 @@ pub(crate) async fn request_reopen(
 ) -> Result<Message> {
 	// A request cannot continue without the files it worked on. Refuse before
 	// any Conductor call instead of asking it to decide (#724 decision 6).
-	if super::scratch::thread_space_deleted(&mut **tx, thread).await? {
-		return Err(Error::Conflict(
-			"This Thread's Scratch Space was deleted, so it cannot continue. Start a new Thread that references it."
-				.into(),
-		));
-	}
+	super::scratch::require_thread_space(&mut **tx, thread).await?;
 	let (message, inserted) = crate::apps::workspaces::models::Message::append_keyed(
 		&mut **tx, thread, sender, content, key, None,
 	)

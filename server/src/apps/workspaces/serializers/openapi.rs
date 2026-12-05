@@ -242,6 +242,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.path(document, views::scratch::remove, &["Uuid"])?;
+	contracts.query::<_, super::scratch::ScratchDeleteQuery>(document, views::scratch::remove)?;
 	contracts.response::<_, SentResponse>(
 		document,
 		views::scratch::remove,

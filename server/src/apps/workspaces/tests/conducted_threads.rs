@@ -473,11 +473,46 @@ async fn a_named_space_lists_readable_cards_and_a_deleted_space_refuses_reopenin
 		.abandon_task(&scope, root.id, root.revision, "Done")
 		.await
 		.unwrap();
+	// Deleting names the running Tasks the person can see, as clearing does:
+	// an unconfirmed or stale list is refused.
+	let (_, listed) = request(&app, &token, "GET", &path, Value::Null).await;
+	let running: Vec<String> = listed["running_tasks"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|task| task.as_str().unwrap().to_owned())
+		.collect();
+	if !running.is_empty() {
+		let (status, body) = request(
+			&app,
+			&token,
+			"DELETE",
+			&format!("/api/scratch-spaces/{space}"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 409, "{body}");
+	}
 	let (status, body) = request(
 		&app,
 		&token,
 		"DELETE",
-		&format!("/api/scratch-spaces/{space}"),
+		&format!(
+			"/api/scratch-spaces/{space}?confirmed_tasks={}",
+			uuid::Uuid::nil()
+		),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+	let (status, body) = request(
+		&app,
+		&token,
+		"DELETE",
+		&format!(
+			"/api/scratch-spaces/{space}?confirmed_tasks={}",
+			running.join(",")
+		),
 		Value::Null,
 	)
 	.await;
