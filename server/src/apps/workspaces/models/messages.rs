@@ -51,7 +51,7 @@ pub struct Message {
 
 /// The durable receipt also retains internal failure data used to settle the Run.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct StoredCompletion {
+struct StoredCompletion {
 	#[serde(flatten)]
 	details: CompletionDetails,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
