@@ -57,9 +57,12 @@ method runs in the person's terminal through the executable's
 `claude-terminal-login` mode. The supervisor provides that terminal. The ACP job reports method identifiers and
 transport types. Authentication payloads stay out of the Task history.
 
-The supervisor provides `claude-agent-acp` or `codex-acp` with its companion
-files, or an Antigravity CLI release that supports `agy acp`. Use vendor
-artifacts for the deployment's architecture. See the
+The worker image builds from `runner/acp.Dockerfile` for Linux amd64 and arm64.
+It includes the pinned Claude and Codex adapters, the verified Antigravity
+CLI, and the ACP executable. The image runs as an unprivileged user. The
+supervisor mounts the per-person harness profile at `/profile` and the Task
+workspace at `/work`. The image provides the process and its dependencies.
+See the
 [Claude adapter](https://github.com/agentclientprotocol/claude-agent-acp#standalone-executables),
 [Codex adapter](https://github.com/agentclientprotocol/codex-acp), and
 [Antigravity CLI ACP documentation](https://antigravity.google/docs/cli/acp).

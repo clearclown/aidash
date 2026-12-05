@@ -1158,6 +1158,11 @@ impl aidash_application::ports::registry::CoreToolCatalog for NativeCoreToolCata
 		if descriptor.tier != ToolTier::Sandboxed {
 			return Ok(());
 		}
+		if descriptor.operation == aidash_domain::external_agent::TOOL {
+			return Err(aidash_application::Error::Invalid(
+				"PROVIDER_UNAVAILABLE: External Agent delegation requires a dedicated hosted job provider".into(),
+			));
+		}
 		let runtime = crate::capabilities::Runtime::from_env()?;
 		if !runtime.0.admission
 			|| requires_runner(&descriptor.operation) && runtime.0.runner.is_none()
