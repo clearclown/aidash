@@ -251,8 +251,14 @@ pub(super) async fn conduct(
 				.filter(|member| member.run.is_some())
 			{
 				let worker_task = goals::task(&mut **access.tx, member.task, false).await?;
-				super::require_handoff_reads(access, run.id, &member.agent, &node, &worker_task)
-					.await?;
+				super::require_handoff_reads(
+					access,
+					&run.metadata(),
+					&member.agent,
+					&node,
+					&worker_task,
+				)
+				.await?;
 				if let Some(handoff) = received.as_ref().filter(|route| !route.inputs.is_empty()) {
 					member.receives_node_inputs = true;
 					for result in &handoff.inputs {
@@ -1243,8 +1249,14 @@ pub(super) async fn participate(
 			let receiver = goals::task(&mut **access.tx, member.task, false).await?;
 			let chain =
 				super::recipient_subjects(access, member.run.ok_or(Error::Forbidden)?).await?;
-			super::check_handoff_visibility(access, run.id, &member.agent, &receiver, chain)
-				.await?;
+			super::check_handoff_visibility(
+				access,
+				&run.metadata(),
+				&member.agent,
+				&receiver,
+				chain,
+			)
+			.await?;
 		}
 		access
 			.require_thread(run.thread_id, "message.create")

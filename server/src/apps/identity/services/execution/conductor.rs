@@ -81,7 +81,7 @@ struct Team {
 
 pub(crate) async fn require_handoff_reads(
 	access: &mut Access,
-	source: Uuid,
+	source: &aidash_domain::RunMetadata,
 	receiver: &EntityRef,
 	node: &str,
 	task: &aidash_domain::Task,
@@ -117,7 +117,7 @@ pub(super) async fn recipient_subjects(access: &mut Access, run: Uuid) -> Result
 
 async fn check_handoff_visibility(
 	access: &mut Access,
-	source: Uuid,
+	source: &aidash_domain::RunMetadata,
 	receiver: &EntityRef,
 	task: &aidash_domain::Task,
 	chain: Vec<String>,
@@ -126,9 +126,22 @@ async fn check_handoff_visibility(
 
 	let identity = access.identity.clone();
 	let mut view = access.publisher_view(identity, chain).await?;
-	view.context = json!({"thread_id":task.thread_id,"task_id":task.id});
+	// This read-only proof checks the sender's recorded sources under the
+	// recipient's chain. The sender's Thread is part of that walk only.
+	view.context = json!({
+		"thread_id":task.thread_id, "task_id":task.id, "subnode_read_threads":[source.thread_id]
+	});
 	let mark = view.call_mark();
-	if view.run_reads_visible(source).await? {
+	let source_thread = view.thread(source.thread_id).await?;
+	let visible = if view.decide(&source_thread, "thread.read").await? {
+		match view.run_reads_visible(source.id).await {
+			Err(Error::Forbidden) => false,
+			other => other?,
+		}
+	} else {
+		false
+	};
+	if visible {
 		return Ok(());
 	}
 	if let unavailable @ Error::NodeUnreachable { .. } = view.named_since(mark, Error::Forbidden) {

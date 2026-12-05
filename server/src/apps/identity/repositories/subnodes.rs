@@ -274,12 +274,10 @@ impl CreateScope for Creation<'_> {
 		let created_by = if run.agent_id == aidash_domain::tool::conductor::ID
 			&& !run.is_local(self.federation.config.deployment.as_str())
 		{
-			let root = crate::apps::workspaces::repositories::conducted::received_root(
-				self.access,
-				run.id,
-			)
-			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
+			let root =
+				crate::apps::workspaces::repositories::conducted::received_root(self.access, run)
+					.await?
+					.ok_or(aidash_application::Error::Forbidden)?;
 			if root.thread_id != run.thread_id || root.id != run.task_id {
 				return Err(aidash_application::Error::Forbidden);
 			}

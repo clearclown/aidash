@@ -729,16 +729,6 @@ async fn create_card(
 	f.store
 		.record_thread_tenant_in(&mut access.tx, id, &tenant, &owner)
 		.await?;
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("conducted"), true)
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **access.tx)
-	.await?;
-	access.tx.forget_thread_owner(id);
 	let mut description = format!(
 		"{}\n\nCompletion criteria\n{}",
 		task.deliverable, task.completion_criteria,
@@ -751,7 +741,8 @@ async fn create_card(
 			setup.condition, setup.matches,
 		);
 	}
-	f.store
+	let root = f
+		.store
 		.create_task_in(
 			&mut access.tx,
 			id,
@@ -767,7 +758,19 @@ async fn create_card(
 			&owner,
 			None,
 		)
-		.await
+		.await?;
+	// Seal the Card after inserting its Root Task, as for a top-level Card.
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("conducted"), true)
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await?;
+	access.tx.forget_thread_owner(id);
+	Ok(root)
 }
 
 async fn stop_task(
