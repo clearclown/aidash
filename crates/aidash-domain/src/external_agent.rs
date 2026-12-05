@@ -4,6 +4,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod direction;
+
 pub const TOOL: &str = "external_agent_delegate";
 pub const PROVIDER: &str = "core.external_agent@1";
 pub const GROUP: &str = "external_agent";

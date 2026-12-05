@@ -179,6 +179,7 @@ pub enum AuthorizationRequirement {
 		target: ResourceTarget,
 	},
 	LocalDelegation,
+	ExternalAgentDirection,
 	ConfiguredSkill,
 	AgentExecution {
 		node_id: String,
@@ -855,6 +856,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		crate::external_agent::TOOL => {
+			auth.requirements.push(ExternalAgentDirection);
 			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
 			contract.disclosure = DisclosureBoundary::External;

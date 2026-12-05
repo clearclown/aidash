@@ -12,6 +12,12 @@ A Duty follows the same enablement and instruction rules when using its requeste
 
 Aidash supplies initial selection guidance in the tool. Each Agent's settings can customize that guidance. Once explicitly directed to delegate, the Aidash harness honors any named harness or model, uses the guidance for choices left open, selects the materials needed, and checks the returned work before delivery. Each delegation records the originating Thread message or Agent Instruction, the tool version, the guidance used, the chosen harness and model, and a brief selection reason.
 
+Before asking for Tool call approval, Aidash checks the cited words against
+prose in the original source. A Thread message must be visible to this Run,
+authored by the requester, and already included in its inputs. A standing
+instruction must come from the pinned Agent definition. A named harness must
+match the proposed call.
+
 The external harness can edit the files provided for its work and produce new files in its working directory. When it needs more material, it asks the Aidash harness, which checks access under the original Task's authority and supplies the selected version. Actions such as publishing to Drive or sending data to an outside service follow the existing Aidash authorization and approval rules. The work history ties each approval to the action performed.
 
 When the external harness reports that the person's subscription allowance is exhausted, Aidash puts the request on hold. It can continue once the allowance resets, using the time reported by the product when available. The person may choose a different product and authorize sending it the materials. Exhausting the allowance does not authorize metered billing.

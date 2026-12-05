@@ -158,6 +158,64 @@ async fn descriptor_authorization_accepts_only_lowered_concurrency(
 
 #[rstest]
 #[tokio::test]
+async fn external_agent_alias_checks_its_admitted_source_before_dispatch(
+	mut repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	use aidash_domain::{external_agent::TOOL, tool::providers::core_descriptor};
+	let descriptor = core_descriptor("aidash://local", TOOL).unwrap();
+	let contract = descriptor
+		.declared_contract(QualifiedRef {
+			registry_deployment: descriptor.registry_deployment.clone(),
+			id: repository.catalog.id.clone(),
+			version: repository.catalog.version.clone(),
+		})
+		.unwrap();
+	repository.catalog.config = serde_json::to_value(descriptor).unwrap();
+	let message = Uuid::new_v4();
+	let mut call = call(
+		"delegate_slides",
+		json!({
+			"source": {"kind": "thread_message", "id": message},
+			"direction": "Use Claude Code for the slides.",
+			"harness": "claude_code",
+			"selection_reason": "The requester named it.",
+			"prompt": "Create an editable deck."
+		}),
+	);
+
+	// An alias and a believable model-supplied quote grant nothing by themselves.
+	assert!(matches!(
+		authorize(&repository, &run, &agent, &call, &contract).await,
+		Err(Error::Invalid(_))
+	));
+	repository.direction = Some((Some(message), "> Use Claude Code for the slides.".into()));
+	assert!(matches!(
+		authorize(&repository, &run, &agent, &call, &contract).await,
+		Err(Error::Invalid(_))
+	));
+	repository.direction = Some((Some(message), "Use Claude Code for the slides.".into()));
+	authorize(&repository, &run, &agent, &call, &contract)
+		.await
+		.unwrap();
+
+	// The standing instruction must authorize the actual harness as well.
+	call.arguments["source"] = json!({"kind":"agent_instruction"});
+	call.arguments["direction"] = json!("For slides, use Claude Code.");
+	repository.direction = Some((None, "For slides, use Claude Code.".into()));
+	authorize(&repository, &run, &agent, &call, &contract)
+		.await
+		.unwrap();
+	call.arguments["harness"] = json!("codex");
+	assert!(matches!(
+		authorize(&repository, &run, &agent, &call, &contract).await,
+		Err(Error::Invalid(_))
+	));
+}
+
+#[rstest]
+#[tokio::test]
 async fn filter_leaves_remote_tools_to_the_federation_tool_lists(
 	mut repository: Repository,
 	agent: AgentConfig,
@@ -348,6 +406,7 @@ struct Repository {
 	context: Value,
 	catalog: Entry,
 	catalog_denial: Option<Error>,
+	direction: Option<(Option<Uuid>, String)>,
 	outcomes: BTreeMap<(String, String), Outcome>,
 	journal: Arc<Mutex<Journal>>,
 	snapshot: Option<BindingSnapshot>,
@@ -372,6 +431,7 @@ fn repository() -> Repository {
 		context: json!({"current":"authority"}),
 		catalog: entry(),
 		catalog_denial: None,
+		direction: None,
 		outcomes: BTreeMap::new(),
 		journal: Arc::new(Mutex::new(Journal::default())),
 		snapshot: None,
@@ -430,6 +490,23 @@ impl AgentToolRepository for Repository {
 }
 #[async_trait]
 impl AgentToolScope for Scope<'_> {
+	async fn external_agent_direction(
+		&mut self,
+		source: &aidash_domain::external_agent::DirectionSource,
+	) -> Result<Option<String>> {
+		use aidash_domain::external_agent::DirectionSource;
+		self.0.record("external_agent_direction");
+		let id = match source {
+			DirectionSource::ThreadMessage { id } => Some(*id),
+			DirectionSource::AgentInstruction => None,
+		};
+		Ok(self
+			.0
+			.direction
+			.as_ref()
+			.filter(|(expected, _)| *expected == id)
+			.map(|(_, text)| text.clone()))
+	}
 	async fn subnode_allowance(&mut self) -> Result<Option<aidash_domain::subnodes::Allowance>> {
 		Ok(self.0.subnode_allowance.clone())
 	}
