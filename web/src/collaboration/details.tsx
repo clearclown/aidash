@@ -1,5 +1,6 @@
 import { uploadFile } from "../uploads";
 import { ProviderToolActivity } from "../provider-tools";
+import { ExternalAgentHistory } from "./external-agent-history";
 import { SafetyStopPanel } from "./safety-stop";
 import { SettingRequest } from "./setting-request";
 import { ElicitationForm, elicitationMessage } from "./elicitation";
@@ -1032,6 +1033,9 @@ function RunPanel({
           </div>
         )}
       </Panel>
+      {home && data.access.kind === "subject" && (
+        <ExternalAgentHistory run={id} node={node} />
+      )}
       <ProviderToolActivity
         context={run.context}
         journal={query.data?.pages.flatMap(

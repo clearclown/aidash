@@ -42,6 +42,8 @@ use tokio_util::{
 
 const MAX_INCOMING_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+#[cfg(feature = "history")]
+pub mod history;
 mod records;
 pub use records::{ExternalAgentRecord, RecordSource};
 use records::{RecordSequence, payload_without_meta, update_payload};

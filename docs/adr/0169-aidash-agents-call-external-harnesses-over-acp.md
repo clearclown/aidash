@@ -26,6 +26,11 @@ The history also serves observability. One delegation groups its initial call, r
 
 The timeline attributes ACP records to an **External Agent**. It records the prompt Aidash queued for delivery, reported responses and tool call IDs, and the stop reason when the agent returns one. Each record identifies its session, position within the exchange, observation time and source, including whether it was requested by Aidash, received live or recovered from replay. The Task keeps these records under its history access rules.
 
+The standalone adapter can submit a captured exchange to its Aidash Run using
+the requester's credential. A retry uses the same exchange ID. Task readers
+can open **External Agent history** in the Run details to inspect the saved
+records. The reporter accepts up to 4 MiB and 4,096 records per exchange.
+
 Additional observations include explicitly streamed thought chunks, tool names, kinds, arguments, results, states, diffs and file locations, plans and their updates, permission requests and decisions, context usage and cumulative cost in the reported unit, compaction, subagent updates and session messages. A terminal record identifies the request and the reply that was observed. Commands run privately by the external harness are visible to Aidash only through the tool data it reports. Missing fields remain unknown. The ACP adapter omits authentication exchanges and terminal environment variables from these records.
 
 Operators can trace a delegation by identifier, product and adapter version, timestamps, state changes and error categories. Aggregate views by product and model distinguish time to first response, execution time and time spent waiting for approval or allowance. They count completed, failed, interrupted and unknown outcomes separately. Actual model and usage come from the product when reported, and missing values stay unknown. Request text, replies and files are available through the Thread under their original access rules. Operational logs carry only the metadata needed to diagnose the call.

@@ -37,6 +37,115 @@ async fn claim(execution: &ExecutionFixture) -> Run {
 
 #[rstest]
 #[tokio::test]
+async fn external_agent_history_round_trips_under_run_visibility(
+	#[future] execution: ExecutionFixture,
+) {
+	let execution = Box::pin(execution).await;
+	let run = claim(&execution).await;
+	let exchange = Uuid::new_v4();
+	let list = format!("/api/executions/{}/external-agent-history", run.id);
+	let details = format!("{list}/{exchange}");
+	let record = |sequence, source, method, payload| {
+		json!({
+			"actor": "external_agent", "source": source, "sequence": sequence,
+			"observed_at_unix_ms": 1780000000000i64, "session_id": "draft-slides",
+			"method": method, "payload": payload,
+		})
+	};
+	let report = json!({"records": [
+		record(1, "client", "session/prompt", json!({"phase": "queued", "prompt": [{"type": "text", "text": "Draft slides"}]})),
+		record(2, "live", "session/update", json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"Slides ready"}})),
+		record(3, "live", "session/update", json!({"sessionUpdate":"tool_call", "toolCallId":"render", "rawInput":{"format":"slides"}, "rawOutput":{"stdout":"ok\0"}})),
+		record(4, "live", "session/prompt", json!({"phase":"response", "stopReason":"end_turn"})),
+	]});
+	let reader = &execution.subject;
+	assert_json(reader.get(&details).await.unwrap(), 404);
+	assert_json(
+		execution
+			.app
+			.deployment_administrator
+			.put(&details, &report, "json")
+			.await
+			.unwrap(),
+		403,
+	);
+	let mut out_of_order = report.clone();
+	out_of_order["records"][0]["sequence"] = json!(2);
+	assert_json(
+		reader.put(&details, &out_of_order, "json").await.unwrap(),
+		400,
+	);
+	for _ in 0..2 {
+		assert_json(reader.put(&details, &report, "json").await.unwrap(), 200);
+	}
+	let mut conflicting = report.clone();
+	conflicting["records"][3]["payload"]["stopReason"] = json!("cancelled");
+	assert_json(
+		reader.put(&details, &conflicting, "json").await.unwrap(),
+		409,
+	);
+
+	let page = assert_json(reader.get(&list).await.unwrap(), 200);
+	assert_eq!(page["exchanges"].as_array().unwrap().len(), 1);
+	assert_eq!(page["exchanges"][0]["exchange_id"], exchange.to_string());
+	assert_eq!(page["exchanges"][0]["record_count"], 4);
+	assert!(page["exchanges"][0].get("records").is_none());
+	assert!(page["next_before"].is_null());
+	assert_eq!(
+		assert_json(reader.get(&details).await.unwrap(), 200),
+		report
+	);
+
+	let mut policy = execution.policy;
+	policy["subjects"]["bob"] = json!({"kind": "user"});
+	crate::endpoint::replace_policy(&execution.app.runtime.store, "acme", policy.clone()).await;
+	let collaborator = reinhardt::test::fixtures::api_client_from_url(&execution.app.server.url);
+	let token =
+		crate::endpoint::subject_credential(&execution.app.runtime.store, "acme", "bob").await;
+	collaborator
+		.set_header("Authorization", &format!("Bearer {token}"))
+		.await
+		.unwrap();
+	assert_json(
+		collaborator
+			.get(&format!("/api/executions/{}", run.id))
+			.await
+			.unwrap(),
+		403,
+	);
+	assert_json(collaborator.get(&details).await.unwrap(), 403);
+	let new_exchange = format!("{list}/{}", Uuid::new_v4());
+	assert_json(
+		collaborator
+			.put(&new_exchange, &report, "json")
+			.await
+			.unwrap(),
+		403,
+	);
+
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"deny-run-read", "effect":"deny", "subjects":{"any":true},
+		"actions":["run.read"], "resources":{"kinds":["*"]},
+	}));
+	assert_json(
+		execution
+			.app
+			.deployment_administrator
+			.post(
+				"/api/authorization/acme",
+				&json!({"expected_revision":2,"bundle":policy}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_json(reader.get(&list).await.unwrap(), 403);
+	assert_json(reader.get(&details).await.unwrap(), 403);
+}
+
+#[rstest]
+#[tokio::test]
 async fn human_request_list_defaults_to_pending_for_the_requested_run(
 	#[future] execution: ExecutionFixture,
 ) {

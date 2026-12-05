@@ -10,9 +10,17 @@ license = "Apache-2.0"
 # server graph so persisted definitions and signed wire data keep their bytes.
 [workspace]
 
+[features]
+history = ["dep:reqwest", "dep:uuid"]
+
 [dependencies]
 agent-client-protocol = "=5.6.1"
 futures-util = { version = "0.3", features = ["sink"] }
+reqwest = { version = "0.13", default-features = false, features = [
+  "json",
+  "rustls",
+], optional = true }
+uuid = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -20,4 +28,4 @@ tokio = { version = "1", features = ["io-util", "macros", "time"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "test-util"] }

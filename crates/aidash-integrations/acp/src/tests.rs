@@ -590,3 +590,103 @@ async fn writes_separate_external_agent_records_from_the_wire() {
 	assert_eq!(stopped["method"], "session/prompt");
 	assert_eq!(stopped["payload"]["stopReason"], "end_turn");
 }
+
+#[cfg(feature = "history")]
+#[tokio::test]
+async fn reports_real_acp_records_to_the_task_execution_endpoint() {
+	use std::sync::Arc;
+	use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+	use tokio::net::TcpListener;
+	use uuid::Uuid;
+
+	use crate::history::{CapturedHistory, Reporter};
+
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let origin = format!("http://{}/", listener.local_addr().unwrap());
+	let run = Uuid::from_u128(1);
+	let exchange_id = Uuid::from_u128(2);
+	let reporter = Reporter::new(origin.parse().unwrap()).unwrap();
+	let history = Arc::new(CapturedHistory::default());
+	let capture = Arc::clone(&history);
+	let (client, agent) = tokio::io::duplex(4096);
+	let (stdout, stdin) = split(client);
+	let observed = exchange(
+		stdin,
+		stdout,
+		PathBuf::from("/work"),
+		new_prompt(),
+		Duration::from_secs(5),
+		CancellationToken::new(),
+		move |event| capture.observe(event, |_| {}),
+	);
+	let agent = async {
+		let mut agent = Agent::new(agent);
+		let prompt = agent.receive_prompt().await;
+		agent
+			.update(
+				"slide-session",
+				json!({
+					"sessionUpdate": "agent_message_chunk",
+					"content": {"type": "text", "text": "Slides are ready."},
+				}),
+			)
+			.await;
+		agent
+			.reply(&prompt, json!({"stopReason": "end_turn"}))
+			.await;
+	};
+	let (outcome, ()) = tokio::join!(observed, agent);
+	assert_eq!(outcome, Ok(Outcome::Prompt(StopReason::EndTurn)));
+
+	let aidash = async {
+		let (stream, _) = listener.accept().await.unwrap();
+		let mut stream = BufReader::new(stream);
+		let mut line = String::new();
+		stream.read_line(&mut line).await.unwrap();
+		assert_eq!(
+			line.trim_end(),
+			format!("PUT /api/executions/{run}/external-agent-history/{exchange_id} HTTP/1.1")
+		);
+		let (mut length, mut authenticated) = (None, false);
+		loop {
+			line.clear();
+			assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+			if line == "\r\n" {
+				break;
+			}
+			let (name, value) = line.split_once(':').unwrap();
+			if name.eq_ignore_ascii_case("authorization") {
+				assert_eq!(value.trim(), "Bearer fixture-token");
+				authenticated = true;
+			}
+			if name.eq_ignore_ascii_case("content-length") {
+				length = Some(value.trim().parse().unwrap());
+			}
+		}
+		assert!(authenticated);
+		let mut body = vec![0; length.unwrap()];
+		stream.read_exact(&mut body).await.unwrap();
+		let report: Value = serde_json::from_slice(&body).unwrap();
+		assert_eq!(report["records"].as_array().unwrap().len(), 3);
+		assert_eq!(report["records"][0]["actor"], "external_agent");
+		assert_eq!(
+			report["records"][0]["payload"]["prompt"][0]["text"],
+			"Draft slide three"
+		);
+		assert_eq!(
+			report["records"][1]["payload"]["content"]["text"],
+			"Slides are ready."
+		);
+		assert_eq!(report["records"][2]["payload"]["stopReason"], "end_turn");
+		stream
+			.get_mut()
+			.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+			.await
+			.unwrap();
+	};
+	let (saved, ()) = tokio::join!(
+		reporter.save("fixture-token", run, exchange_id, &history),
+		aidash
+	);
+	saved.unwrap();
+}

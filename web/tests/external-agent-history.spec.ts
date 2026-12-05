@@ -1,0 +1,68 @@
+import { expect, test } from "@playwright/test";
+import { setup } from "./collaboration-fixture";
+
+test("a Task execution shows its saved External Agent exchange on demand", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true, locale: "en-US" });
+  const path = "/api/executions/run-0/external-agent-history";
+  let reads = 0;
+  await page.route(
+    (url) => url.pathname === path,
+    (route) =>
+      route.fulfill({
+        json: {
+          exchanges: [
+            {
+              exchange_id: "slide-exchange",
+              captured_at: "2026-11-30T00:00:00Z",
+              record_count: 1,
+            },
+          ],
+          next_before: null,
+        },
+      }),
+  );
+  await page.route(
+    "**/api/executions/run-0/external-agent-history/slide-exchange",
+    (route) => {
+      reads += 1;
+      return route.fulfill({
+        json: {
+          records: [
+            {
+              actor: "external_agent",
+              source: "live",
+              sequence: 1,
+              observed_at_unix_ms: null,
+              session_id: "slides",
+              method: "session/update",
+              payload: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Slides ready" },
+              },
+            },
+          ],
+        },
+      });
+    },
+  );
+
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Execution history", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button").filter({ hasText: "Researcher" }).click();
+  await expect(
+    dialog.getByText("External Agent history", { exact: true }),
+  ).toBeVisible();
+  const exchange = dialog.locator("summary").filter({ hasText: "1 record" });
+  await expect(exchange).toBeVisible();
+  expect(reads).toBe(0);
+  await exchange.click();
+  await dialog.getByText("agent_message_chunk", { exact: true }).click();
+  await expect(dialog.getByText(/Slides ready/)).toBeVisible();
+  expect(reads).toBe(1);
+  expect(errors).toEqual([]);
+});
