@@ -55,19 +55,13 @@ impl Model {
 		} else {
 			PAGE_TOOL
 		};
-		let results: Vec<_> = body["messages"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.filter(|message| message["role"] == "tool")
-			.collect();
-		let described = results
-			.iter()
-			.find(|item| item["tool_call_id"] == "describe");
+		let context = captured_context(&body);
+		let results = context["history"].as_array().unwrap();
+		let described = results.iter().find(|item| item["call"]["id"] == "describe");
 		let count = results
 			.iter()
 			.filter(|item| {
-				item["tool_call_id"]
+				item["call"]["id"]
 					.as_str()
 					.is_some_and(|id| id.starts_with("call-"))
 			})
@@ -79,11 +73,13 @@ impl Model {
 					"id":"describe","type":"function","function":{"name":"capability_describe","arguments":json!({"alias":alias}).to_string()}
 				}]})
 			}
-			Some(_) if !results.iter().any(|item| item["tool_call_id"] == "load") => {
-				let description: Value =
-					serde_json::from_str(described.unwrap()["content"].as_str().unwrap()).unwrap();
+			Some(_) if !results.iter().any(|item| item["call"]["id"] == "load") => {
+				let description = &described.unwrap()["result"];
+				let digest = description["digest"].as_str().unwrap_or_else(|| {
+					panic!("capability_describe did not return a digest: {description}")
+				});
 				json!({"role":"assistant","content":null,"tool_calls":[{
-					"id":"load","type":"function","function":{"name":"capability_load","arguments":json!({"alias":alias,"digest":description["digest"]}).to_string()}
+					"id":"load","type":"function","function":{"name":"capability_load","arguments":json!({"alias":alias,"digest":digest}).to_string()}
 				}]})
 			}
 			Some(arguments) => json!({"role":"assistant","content":null,"tool_calls":[{
