@@ -1509,14 +1509,7 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 		"more":false
 	});
 	let thread_fact = "The inspection interval for Kestrel is eleven months.";
-	let (status, posted) = common::post(
-		&b.app,
-		&b.token,
-		&format!("/api/threads/{}/messages", task.thread_id),
-		json!({"content":thread_fact}),
-	)
-	.await;
-	assert_eq!(status, 200, "{posted}");
+	let message = post_memory_source(&b, &b.token, task.thread_id, thread_fact).await;
 	let source_extraction = json!({
 		"facts":[{
 			"text":thread_fact,"kind":"world","learning":"fact","occurred":null,
@@ -1573,7 +1566,7 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 		.find(|unit| unit["content"]["text"] == thread_fact)
 		.expect("the Duty also learned the message posted after the Run's final inference");
 	assert_eq!(from_message["content"]["evidence"][0]["kind"], "message");
-	assert_eq!(from_message["content"]["evidence"][0]["id"], posted["id"]);
+	assert_eq!(from_message["content"]["evidence"][0]["id"], json!(message));
 	let from_deliverable = listed["units"]
 		.as_array()
 		.unwrap()
@@ -1887,6 +1880,20 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 			)
 			.await
 			.unwrap();
+	let source_model = entry.config["model"].clone();
+	for dependency in [
+		source_model,
+		json!({"id":"research","version":AGENT_VERSION}),
+	] {
+		let (status, approved) = common::post(
+			&b.app,
+			&b.token,
+			"/api/authorization/acme/catalog",
+			json!({"node":sibling,"entry":dependency,"expected_revision":0,"enabled":true}),
+		)
+		.await;
+		assert_eq!(status, 200, "{approved}");
+	}
 	let reader_version = "1.0.2";
 	entry.version = reader_version.into();
 	entry.binding_normalization = None;
@@ -1906,6 +1913,14 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 
 	let mut policy = common::policy(b.f.config.deployment.as_str());
 	policy["subjects"]["bob"] = json!({"kind":"user"});
+	for node in [&home, &sibling] {
+		policy["subjects"][aidash_server::domain::qualified_agent(
+			&b.f.config.deployment.node(node.clone()),
+			"research",
+			AGENT_VERSION,
+		)] = json!({"kind":"agent","node":node});
+	}
+
 	policy["subjects"][aidash_server::domain::qualified_agent(
 		&b.f.config.deployment.node(home.clone()),
 		"research",
@@ -1954,15 +1969,17 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 	let shared_text = "I prefer weekly incident digests on Friday.";
 	let sibling_text = "The Sibling Node archives incident digests every Monday.";
 	let mut sources = Vec::new();
-	for (node, title, text, learning) in [
-		(&home, "Shared preference", shared_text, "preference"),
+	let mut duties = Vec::new();
+	for (node, title, text, learning, start_duty) in [
+		(&home, "Shared preference", shared_text, "preference", true),
 		(
 			&home,
 			"Restricted source",
 			"The restricted digest password is violet.",
 			"fact",
+			false,
 		),
-		(&sibling, "Sibling source", sibling_text, "fact"),
+		(&sibling, "Sibling source", sibling_text, "fact", true),
 	] {
 		let (status, opened) = common::post(
 			&b.app,
@@ -1973,14 +1990,9 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 		.await;
 		assert_eq!(status, 200, "{opened}");
 		let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
-		let (status, posted) = common::post(
-			&b.app,
-			&bob,
-			&format!("/api/threads/{thread}/messages"),
-			json!({"content":text}),
-		)
-		.await;
-		assert_eq!(status, 200, "{posted}");
+		if start_duty {
+			duties.push(b.enable_hosted_memory(thread).await);
+		}
 		let bank = json!({"home":b.f.config.deployment.node(node.clone()),"tenant":"acme","workspace":thread});
 		let (status, configured) = common::post(&b.app, &b.token, &format!("/api/threads/{thread}/memory/operate"), json!({
 			"operation_id":Uuid::now_v7(),"provider":provider,"bank":bank,"action":{"action":"configure_bank","expected_revision":0}
@@ -1993,46 +2005,77 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 				"max_sources":64,"max_results":4,"max_result_tokens":8192,"max_input_bytes":16384
 			}
 		})).unwrap()).await.unwrap();
-		let unit = Uuid::now_v7();
-		let (status, stored) = common::post(&b.app, &b.token, &format!("/api/threads/{thread}/memory/units/mutate"), json!({
-			"operation_id":Uuid::now_v7(),"provider":provider,"bank":bank,"changes":[{
-				"operation":"add","id":unit,"content":{
-					"text":text,"kind":"world","learning":learning,"entities":[],"links":[],
-					"evidence":[{"kind":"message","id":posted["id"],"revision":1,"digest":aidash_domain::semantic::indexing::content_digest(text)}]
-				}
-			}]
-		})).await;
-		assert_eq!(status, 200, "{stored}");
-		sources.push((thread, unit));
+		let extraction = json!({
+			"facts":[{"text":text,"kind":"world","learning":learning,"occurred":null,"entities":[],"evidence":[0]}],
+			"causal":[]
+		});
+		b.responses.lock().unwrap().push_back(json!({
+			"role":"assistant",
+			"content":extraction.to_string(),
+			"when_request_contains":["versioned_source mode",text]
+		}));
+		let message = post_memory_source(&b, &bob, thread, text).await;
+		sources.push((thread, message, bank));
 	}
-	let [
-		(shared_thread, shared),
-		(private_thread, _),
-		(sibling_thread, remote),
-	] = sources.as_slice()
-	else {
-		unreachable!("the fixture publishes three sources");
-	};
-	tokio::time::timeout(Duration::from_secs(15), async {
+	let pool = b.f.store.pool.fixture_driver();
+	sqlx::query("UPDATE memory_learning_enrollments SET next_scan = now() WHERE duty_id = ANY($1)")
+		.bind(&duties)
+		.execute(pool)
+		.await
+		.unwrap();
+	let learned = tokio::time::timeout(Duration::from_secs(15), async {
 		loop {
 			aidash_server::semantic::worker::sweep(&b.f.store)
 				.await
 				.unwrap();
-			let ready: i64 = sqlx::query_scalar(
-				"SELECT count(*) FROM semantic_entries WHERE id = ANY($1) AND state = 'READY'",
-			)
-			.bind(sources.iter().map(|(_, id)| *id).collect::<Vec<_>>())
-			.fetch_one(b.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
-			if ready == 3 {
-				break;
+			let mut units = Vec::new();
+			for (thread, message, bank) in &sources {
+				let (status, rows) = common::post(
+					&b.app,
+					&b.token,
+					&format!("/api/threads/{thread}/memory/units/query"),
+					json!({"provider":provider,"bank":bank}),
+				)
+				.await;
+				assert_eq!(status, 200, "{rows}");
+				if let Some(unit) = rows["units"].as_array().unwrap().iter().find(|unit| {
+					unit["content"]["evidence"]
+						.as_array()
+						.unwrap()
+						.iter()
+						.any(|source| source["kind"] == "message" && source["id"] == json!(message))
+				}) {
+					units.push((
+						*thread,
+						serde_json::from_value::<Uuid>(unit["id"].clone()).unwrap(),
+					));
+				}
+			}
+			if units.len() == sources.len() {
+				let ready: i64 = sqlx::query_scalar(
+					"SELECT count(*) FROM semantic_entries WHERE id = ANY($1) AND state = 'READY'",
+				)
+				.bind(units.iter().map(|(_, id)| *id).collect::<Vec<_>>())
+				.fetch_one(pool)
+				.await
+				.unwrap();
+				if ready == units.len() as i64 {
+					break units;
+				}
 			}
 			tokio::time::sleep(Duration::from_millis(50)).await;
 		}
 	})
 	.await
-	.expect("all three Units must have real vector projections");
+	.expect("all three learned source messages must have real vector projections");
+	let [
+		(shared_thread, shared),
+		(private_thread, _),
+		(sibling_thread, remote),
+	] = learned.as_slice()
+	else {
+		unreachable!("the fixture publishes three sources");
+	};
 	policy["policies"].as_array_mut().unwrap().push(json!({
 		"id":"restricted-thread","effect":"deny","subjects":{"ids":["alice"]},
 		"actions":["thread.read"],"resources":{"kinds":["thread"],"ids":[private_thread]}
@@ -2126,6 +2169,41 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 		}
 	}
 	b.close().await;
+}
+
+/// Post through the normal Thread API and look up the committed source identity.
+async fn post_memory_source(b: &Batching, token: &str, thread: Uuid, content: &str) -> Uuid {
+	let path = format!("/api/threads/{thread}");
+	let nonce = Uuid::now_v7();
+	let (status, posted) = common::post(
+		&b.app,
+		token,
+		&format!("{path}/messages"),
+		json!({"content":content,"idempotency_key":nonce}),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	assert_eq!(posted["sent"], true, "{posted}");
+
+	let (status, snapshot) = common::get(&b.app, token, &path).await;
+	assert_eq!(status, 200, "{snapshot}");
+	let suffix = format!(":{nonce}");
+	let mut matches = snapshot["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|message| {
+			message["idempotency_key"]
+				.as_str()
+				.is_some_and(|key| key.ends_with(&suffix))
+		});
+	let source = matches
+		.next()
+		.expect("the Thread snapshot contains the committed source");
+	assert!(matches.next().is_none(), "the source send key is unique");
+	assert_eq!(source["content"], content);
+	assert_eq!(source["thread_id"], json!(thread));
+	serde_json::from_value(source["id"].clone()).unwrap()
 }
 
 /// Create a task in a fresh Thread and return its id.
