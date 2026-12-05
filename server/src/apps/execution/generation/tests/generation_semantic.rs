@@ -1008,6 +1008,7 @@ use reinhardt::query::QueryStatementBuilder as _;
 #[case("current")]
 #[case("expired")]
 #[case("expires_during_call")]
+#[case("truncated")]
 #[tokio::test]
 async fn native_maintenance_retains_generated_origin_budgets_and_rechecks_expiry(
 	#[case] mode: &str,
@@ -1024,6 +1025,8 @@ async fn native_maintenance_retains_generated_origin_budgets_and_rechecks_expiry
 	let _source = fixture.remember().await;
 	if mode == "expires_during_call" {
 		fixture.response_mode.store(3, Ordering::SeqCst);
+	} else if mode == "truncated" {
+		fixture.response_mode.store(4, Ordering::SeqCst);
 	}
 	let before = fixture.usage().await["used_tokens"].as_i64().unwrap();
 	if mode == "expired" {
@@ -1049,7 +1052,10 @@ async fn native_maintenance_retains_generated_origin_budgets_and_rechecks_expiry
 	.unwrap();
 	assert_eq!(
 		fixture.derivations.load(Ordering::SeqCst),
-		usize::from(matches!(mode, "current" | "expires_during_call")),
+		usize::from(matches!(
+			mode,
+			"current" | "expires_during_call" | "truncated"
+		)),
 		"{mode}"
 	);
 	let state: String = sqlx::query_scalar(
@@ -1076,6 +1082,14 @@ async fn native_maintenance_retains_generated_origin_budgets_and_rechecks_expiry
 			1,
 			"completed work is idempotent"
 		);
+	} else if mode == "truncated" {
+		let after = fixture.usage().await["used_tokens"].as_i64().unwrap();
+		assert_eq!(
+			after,
+			before + 4,
+			"a truncated derivation still reports two tokens alongside the embedding"
+		);
+		assert_ne!(state, "complete");
 	} else {
 		assert!(
 			matches!(state.as_str(), "blocked" | "failed"),
@@ -2115,6 +2129,9 @@ let embedding_calls = embeddings.clone();
                             sqlx::query(&Query::update().table(Alias::new("generation_requests")).value(Alias::new("expires_at"),chrono::Utc::now()-chrono::Duration::seconds(1)).to_string(PostgresQueryBuilder)).execute(&pool).await.unwrap();
                         }
 
+                        if mode.load(Ordering::SeqCst) == 4 {
+                            return reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":"length","message":{"role":"assistant","content":"Incomplete"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap();
+                        }
                         let units: Vec<Unit> = serde_json::from_value(context["units"].clone()).unwrap();
                         let mut result: Content = units[0].content.clone();
                         result.kind = serde_json::from_value(context["kind"].clone()).unwrap();

@@ -1069,19 +1069,22 @@ impl Models {
 				Ok(())
 			})
 			.await;
+		// A truncated or refused answer can carry billable terminal usage.
+		if let Some(observed) = observed {
+			if let Some(attribution) = attribution {
+				attribution.settle(observed).await?;
+			}
+			if let Some(remote) = remote {
+				remote
+					.settle(
+						observed.usage_complete.then_some(
+							observed.input_tokens.saturating_add(observed.output_tokens),
+						),
+					)
+					.await?;
+			}
+		}
 		let response = response?;
-		if let Some(attribution) = attribution {
-			attribution.settle(&response).await?;
-		}
-		if let Some(remote) = remote {
-			remote
-				.settle(
-					response
-						.usage_complete
-						.then_some(response.input_tokens.saturating_add(response.output_tokens)),
-				)
-				.await?;
-		}
 		recorded?;
 		self.require_origins(Some(reference)).await?;
 		if !response.tool_calls.is_empty() {

@@ -18,7 +18,20 @@ pub fn is_internal_role(entry: &Entry) -> bool {
 
 /// Recognize the complete canonical provider, not just its reserved name.
 pub fn is_builtin_memory(entry: &Entry) -> bool {
-	entry.id == MEMORY_ID && definitions().is_ok_and(|entries| entries.contains(entry))
+	if entry.id != MEMORY_ID {
+		return false;
+	}
+	let Ok(Some(mut canonical)) = definition(MEMORY_ID, &entry.version) else {
+		return false;
+	};
+	if entry == &canonical {
+		return true;
+	}
+	// Runs admitted before the retirement of the per-call caps pin these exact
+	// bytes. Only the complete historical definition gets the built-in closure.
+	canonical.config["policy"]["bounds"]["max_model_tokens"] = serde_json::json!(65_536);
+	canonical.config["policy"]["bounds"]["max_cost_micros"] = serde_json::json!(1_000_000);
+	entry == &canonical
 }
 
 pub fn reference(node: &str) -> QualifiedRef {
