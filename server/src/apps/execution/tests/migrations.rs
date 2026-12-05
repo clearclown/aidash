@@ -712,7 +712,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0108_agent_resource_kind_state"]);
+	assert_eq!(head("registry"), ["0109_preinstalled_integrations"]);
 	assert_eq!(head("identity"), ["0132_conductor_model"]);
 	assert_eq!(head("execution"), ["0242_merge_topology_and_actual_usage"]);
 	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
