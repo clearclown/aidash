@@ -12,6 +12,7 @@ pub mod decay;
 pub mod extraction;
 pub mod graph;
 pub mod impact;
+pub mod journal_coverage;
 pub mod recall;
 pub mod recovery;
 

@@ -1,8 +1,12 @@
 //! Durable background extraction adapter for compaction's offloaded ranges.
 use super::*;
 use aidash_application::ports::memory::offloads::{BackgroundExtraction, JournalRange};
-use aidash_domain::semantic::indexing::content_digest;
+use aidash_domain::{
+	memory::journal_coverage::{CompletedPart, Coverage},
+	semantic::indexing::content_digest,
+};
 use async_trait::async_trait;
+use reinhardt::query::{BinOper, types::PgBinOper};
 use std::sync::Arc;
 
 /// Queue a persisted batch outside the foreground Run step.
@@ -47,6 +51,62 @@ impl OffloadVersion {
 		}
 		Ok(parts)
 	}
+}
+
+/// Only clean, fully processed versions cover a range. This includes a
+/// successful empty extraction. Legacy receipts cannot prove the final part.
+async fn completed(
+	lease: &mut Lease<'_>,
+	bank: Uuid,
+	provider: &EntityRef,
+	run: Uuid,
+) -> Result<Coverage> {
+	let inputs: Vec<serde_json::Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("input"))
+			.from(Alias::new("memory_engine_jobs"))
+			.and_where(Expr::col("bank_id").eq(Expr::value(bank)))
+			.and_where(Expr::col("provider_id").eq(provider.id.as_str()))
+			.and_where(Expr::col("provider_version").eq(provider.version.as_str()))
+			.and_where(Expr::col("kind").eq("learn"))
+			.and_where(Expr::col("state").eq("complete"))
+			.and_where(Expr::col("dropped_facts").eq(0))
+			.and_where(
+				Expr::col("input")
+					.binary(
+						BinOper::PgOperator(PgBinOper::JsonGetAsText),
+						Expr::value("run"),
+					)
+					.eq(run.to_string()),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **lease.tx())
+	.await?;
+	let inputs = inputs
+		.into_iter()
+		.map(serde_json::from_value::<Input>)
+		.collect::<std::result::Result<Vec<_>, _>>()?;
+	Ok(Coverage::from_parts(inputs.iter().filter_map(|input| {
+		let Input::OffloadedRange {
+			from,
+			through,
+			part,
+			version: Some(version),
+			..
+		} = input
+		else {
+			return None;
+		};
+		Some(CompletedPart {
+			from: *from,
+			through: *through,
+			digest: &version.digest,
+			max_part_bytes: version.max_part_bytes,
+			part_count: version.part_count,
+			part: *part,
+		})
+	})))
 }
 
 pub(crate) struct OffloadQueue {
@@ -98,6 +158,16 @@ impl BackgroundExtraction for OffloadQueue {
 					&binding.provider,
 				)
 				.await?;
+				let bank = repository::bank_id(&mut lease, &binding.bank, false)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				if completed(&mut lease, bank, &binding.provider, range.run)
+					.await?
+					.uncovered(range.from..=range.through)
+					.is_empty()
+				{
+					return Ok(());
+				}
 				// Loading the range also checks it under the Run's authority.
 				let text = super::super::learning::offloaded_range(
 					&mut lease,
