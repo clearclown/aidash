@@ -28,7 +28,7 @@ When an input changes after work has started, the Conductor judges which existin
 
 The Conductor may remove an obsolete Task from the active plan, recording why and resolving each dependency on it in the same change. The Task and its past work remain in the history. Root Task completion is judged against the current plan and Goal.
 
-To stop work, the Conductor issues a command carrying the Task ID and the reason. The Task's Thread displays the command. The host prevents new work on that Task and lets work in progress reach a safe stopping point. The Graph View shows when a stop has been requested and when execution has actually stopped. A late result stays with its original Task and requires an explicit decision by the Conductor before reuse elsewhere.
+To stop work, the Conductor issues a command carrying the Task ID and the reason. The Task's Thread displays the command. The host prevents new work on that Task and lets work in progress reach a safe stopping point. For a Node handoff, the host records the stop request and waits for the receiving Node to confirm termination before admitting a replacement. The Graph View shows when a stop has been requested and when execution has actually stopped. A late result stays with its original Task and requires an explicit decision by the Conductor before reuse elsewhere.
 
 An Edit that changes the expected deliverable or its input version applies before the Task starts. To replace a running Task, the Conductor uses the stop procedure. A successor that can affect the same destination enters the plan after the host confirms the stop.
 

@@ -1675,6 +1675,12 @@ pub(crate) async fn returned(
 	if !lock_open_root(access, root).await? {
 		return Ok(());
 	}
+	// The Home retains the returned result in Task history. Once a stop was
+	// requested it does not release another seat or confirm a result.
+	if super::plan::node_stops::requested(&mut **access.tx, child.id).await? {
+		return Ok(());
+	}
+
 	let Some(mut state) = saved(access, root).await? else {
 		return Ok(());
 	};

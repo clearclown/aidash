@@ -8,8 +8,8 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoIden, IntoValue, JoinType, LockBehavior, LockType,
-	Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Condition, Expr, ExprTrait, IntoValue, JoinType, LockBehavior, LockType, Order,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -566,38 +566,8 @@ pub(crate) async fn take_booking(
 /// Wakes the Run an event was delivered to, as a finished child Task wakes
 /// its parent: the activation is the Run's Thread event.
 pub(crate) async fn wake(tx: &mut dyn TransactionExecutor, run: Uuid, event: Uuid) -> Result<()> {
-	// The lock orders this producer as the Thread wait triggers order
-	// theirs (`aidash_thread_task_activation`).
-	native::query(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![
-						Expr::value(format!("aidash:thread-wait:{run}")).into(),
-						Expr::value(71_500_644_i64).into(),
-					],
-				)],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	native::query(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"aidash_request_activation".into_iden(),
-				vec![
-					Expr::value(run).into(),
-					Expr::value(format!("duty_event:{event}")).into(),
-				],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	Ok(())
+	crate::apps::execution::models::RunInput::request_wake(tx, run, &format!("duty_event:{event}"))
+		.await
 }
 
 /// What a Thread wait's activation names for a delivered event.

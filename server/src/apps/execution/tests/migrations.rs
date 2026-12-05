@@ -486,6 +486,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0085_duty_plan_waits"),
 	("workspaces", "0086_task_plan_revisions"),
 	("workspaces", "0087_node_handoff_cards"),
+	("workspaces", "0088_task_plan_node_stops"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -719,7 +720,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("identity"), ["0133_task_pod_capacity"]);
 	assert_eq!(head("execution"), ["0242_merge_topology_and_actual_usage"]);
 	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
-	assert_eq!(head("workspaces"), ["0087_node_handoff_cards"]);
+	assert_eq!(head("workspaces"), ["0088_task_plan_node_stops"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations

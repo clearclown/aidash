@@ -15,8 +15,8 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, LockType, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Condition, Expr, ExprTrait, IntoIden, LockType, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr,
 };
 use uuid::Uuid;
 
@@ -29,6 +29,42 @@ enum Publication {
 }
 
 impl RunInput {
+	pub(crate) async fn request_wake(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		reason: &str,
+	) -> Result<()> {
+		// The lock orders this producer as the Thread wait triggers order
+		// theirs (`aidash_thread_task_activation`).
+		crate::database::native::query(
+			&Query::select()
+				.expr(SimpleExpr::FunctionCall(
+					"pg_advisory_xact_lock".into_iden(),
+					vec![SimpleExpr::FunctionCall(
+						"hashtextextended".into_iden(),
+						vec![
+							Expr::value(format!("aidash:thread-wait:{run}")).into(),
+							Expr::value(71_500_644_i64).into(),
+						],
+					)],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?;
+		crate::database::native::query(
+			&Query::select()
+				.expr(SimpleExpr::FunctionCall(
+					"aidash_request_activation".into_iden(),
+					vec![Expr::value(run).into(), Expr::value(reason).into()],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?;
+		Ok(())
+	}
+
 	pub(crate) async fn for_run(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,

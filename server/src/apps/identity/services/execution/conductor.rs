@@ -749,14 +749,35 @@ impl WorkerAuthority {
 				.and_then(|o| o.remove("dispatch"))
 				.unwrap_or_else(|| json!([])),
 		)?;
+		let mut failed_dispatches = Vec::new();
 		for dispatch in dispatches {
 			let node = dispatch["node"].as_str().ok_or(Error::Forbidden)?;
 			let model = serde_json::from_value(dispatch["model"].clone())?;
 			let child = serde_json::from_value(dispatch["task_id"].clone())?;
 			if run.is_local(f.config.deployment.as_str()) {
 				drop(lease);
-				self.delegate_selected(f, run, child, node, &nodes::executor(), Some(&model))
-					.await?;
+				let delegated = self
+					.delegate_selected(f, run, child, node, &nodes::executor(), Some(&model))
+					.await;
+				match delegated {
+					Err(
+						error @ (Error::NodeUnreachable { .. } | Error::RemoteExecutionRefused(_)),
+					) if op == "task_plan_apply" => {
+						let unknown = matches!(
+							&error,
+							Error::NodeUnreachable {
+								after_effect: true,
+								..
+							}
+						);
+						failed_dispatches.push(json!({
+							"task_id":child,"node":node,"message":error.to_string(),"effects_unknown":unknown
+						}));
+					}
+					other => {
+						other?;
+					}
+				}
 				lease = self.access.write().await;
 			} else {
 				let repository = crate::apps::identity::repositories::home_execution::Repository {
@@ -784,6 +805,13 @@ impl WorkerAuthority {
 						.ok_or(Error::Forbidden)?;
 				*lease = fresh;
 				result?;
+			}
+		}
+		if !failed_dispatches.is_empty() {
+			output["dispatch_failures"] = json!(failed_dispatches);
+			output["team_wait"] = json!(false);
+			if let Some(output) = output.as_object_mut() {
+				output.remove("wait_seconds");
 			}
 		}
 		Ok(output)

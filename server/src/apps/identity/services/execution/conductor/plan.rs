@@ -1,5 +1,8 @@
 //! The Root Task's committed plan. Its Thread lock serializes structural
 //! decisions; each participating team has its own private Card and Run state.
+#[path = "plan/node_stops.rs"]
+pub(crate) mod node_stops;
+
 use super::*;
 use aidash_domain::{
 	Message, Task,
@@ -196,7 +199,7 @@ async fn terminal(tx: &mut dyn TransactionExecutor, members: &teams::Runtime) ->
 	)
 	.scalar_optional(tx)
 	.await?;
-	Ok(open.is_none())
+	Ok(open.is_none() && !node_stops::pending(tx, members.node_tasks.keys().copied()).await?)
 }
 
 async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<()> {
@@ -739,6 +742,14 @@ async fn stop_task(
 ) -> Result<()> {
 	teams::lock_root(access, card).await?;
 	let team = read_team(&mut **access.tx, card).await?;
+	node_stops::enqueue(
+		&mut **access.tx,
+		&access.identity.tenant,
+		card,
+		source.id,
+		team.runtime.node_tasks.keys().copied(),
+	)
+	.await?;
 	let sender = source.executor_subject(f.config.deployment.as_str());
 	release_setup_wait(access, card).await?;
 	let key = format!("task-stop:{}:{id}", source.id);
@@ -863,13 +874,13 @@ async fn apply_next_group(
 		if topology
 			.participants
 			.iter()
-			.any(|p| !matches!(p, Participant::Agent { .. } | Participant::Person { .. }))
+			.any(|p| matches!(p, Participant::Draft { .. }))
 		{
 			violations.push(Violation::new(
 				Rule::Authority,
 				"plan_participant_unavailable",
 				format!("/tasks/{id}/topology/participants"),
-				"Choose approved local Agents and people who can read this Card.",
+				"Choose an approved Agent, a person who can read this Card, or a registered Node.",
 			));
 			continue;
 		}
@@ -892,6 +903,18 @@ async fn apply_next_group(
 		}));
 		require_approvals(access, run.thread_id, task).await?;
 		let messages = evidence(access, &state, task).await?;
+		if !messages.is_empty()
+			&& topology.participants.iter().any(|seat| {
+				matches!(seat, Participant::Node { .. })
+					&& topology.entry_points.iter().any(|entry| entry == seat.id())
+			}) {
+			violations.push(Violation::new(
+				Rule::Authority,
+				"plan_node_input_unavailable",
+				format!("/tasks/{id}/dependencies"),
+				"The receiving Node does not have access to the confirmed input Thread.",
+			));
+		}
 		checked.insert(id, (topology.clone(), team, messages, previous));
 	}
 	if !violations.is_empty() {
@@ -923,6 +946,7 @@ async fn apply_next_group(
 	}
 	let root_context = access.context.clone();
 	let root_subjects = access.subjects.clone();
+	let mut dispatch = Vec::new();
 	for (id, (document, team, messages, previous)) in checked {
 		access.context.clone_from(&root_context);
 		access.subjects.clone_from(&root_subjects);
@@ -976,7 +1000,7 @@ async fn apply_next_group(
 			return Err(Error::Refused(json!(errors).to_string()));
 		}
 		teams::require_entry_inputs(access, &team_document, &messages).await?;
-		teams::conduct(
+		let handoff = teams::conduct(
 			access,
 			f,
 			run,
@@ -988,6 +1012,9 @@ async fn apply_next_group(
 			&format!("{operation}:handoff"),
 		)
 		.await?;
+		if let Some(requests) = handoff["dispatch"].as_array() {
+			dispatch.extend(requests.iter().cloned());
+		}
 		state.cards.insert(id.clone(), card.thread_id);
 		entry.execution = Execution::Running;
 	}
@@ -1027,6 +1054,9 @@ async fn apply_next_group(
 	let team_tasks = active_team_tasks(&mut **access.tx, &state).await?;
 	let mut result =
 		json!({"revision":state.plan.revision,"team_tasks":team_tasks,"violations":[]});
+	if !dispatch.is_empty() {
+		result["dispatch"] = json!(dispatch);
+	}
 	if wait_for_team && !team_tasks.is_empty() {
 		result["team_wait"] = json!(true);
 		result["wait_seconds"] = json!(3600);

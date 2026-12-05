@@ -73,6 +73,29 @@ pub fn grants_nothing(document: &str) -> bool {
 	})
 }
 
+/// A planned Node seat uses the same exact-call approval as a Topology seat.
+pub fn plan_names_nodes(document: &str) -> bool {
+	use crate::topology::{
+		Participant,
+		task_plan::{Change, Operation},
+	};
+	serde_json::from_str::<Change>(document).is_ok_and(|change| {
+		change.operations.into_iter().any(|operation| {
+			let task = match operation {
+				Operation::Append { task } | Operation::Edit { task } => Some(task),
+				Operation::Replace { successor, .. } => successor,
+				Operation::Stop { .. } => None,
+			};
+			task.and_then(|task| task.topology).is_some_and(|topology| {
+				topology
+					.participants
+					.iter()
+					.any(|seat| matches!(seat, Participant::Node { .. }))
+			})
+		})
+	})
+}
+
 /// The requester approves the exact call. Private roles, instructions, and discussions
 /// of the receiving Card are never copied into that approval.
 pub fn approval_summary(arguments: &serde_json::Value) -> String {
@@ -130,6 +153,33 @@ mod tests {
 		assert!(summary.contains(node));
 		assert!(summary.contains(&crate::registry::rules::digest(&args)));
 		assert!(!summary.contains("Unreleased figures"));
+	}
+
+	#[test]
+	fn a_planned_node_seat_requires_the_exact_call_to_be_approved() {
+		let mut task = serde_json::json!({
+			"id":"audit", "deliverable":"The audit", "completion_criteria":"Signed result",
+			"topology":{
+				"participants":[{"id":"seat","node":"aidash://receiver/audit","role":"Audit the entries","why":"Local evidence"}],
+				"shape":{"one":"seat","why":"One owner"},"threads":[],"entry_points":["seat"],"exit_points":["seat"],"why_entry_exit":"Own the audit"
+			}
+		});
+		let change = |task| {
+			serde_json::json!({
+				"revision":0, "operations":[{"operation":"append","task":task}]
+			})
+			.to_string()
+		};
+		assert!(plan_names_nodes(&change(task.clone())));
+		task["topology"]["participants"][0]
+			.as_object_mut()
+			.unwrap()
+			.remove("node");
+		task["topology"]["participants"][0]["agent"] = "audit@1.0.0".into();
+		assert!(!plan_names_nodes(&change(task)));
+		assert!(!plan_names_nodes(
+			r#"{"revision":1,"operations":[{"operation":"stop","id":"audit","reason":"No longer needed"}]}"#
+		));
 	}
 
 	#[test]

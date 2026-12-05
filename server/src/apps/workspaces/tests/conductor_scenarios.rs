@@ -1328,8 +1328,9 @@ async fn a_draft_handoff_reserves_the_policy_and_waits_for_its_approval(
 }
 
 #[rstest::rstest]
-#[case::conductor(false)]
-#[case::team_member(true)]
+#[case::conductor(false, false)]
+#[case::team_member(true, false)]
+#[case::planned_node(false, true)]
 #[tokio::test]
 async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	#[future(awt)]
@@ -1340,6 +1341,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	#[with("aidash://receiving-node")]
 	receiver: common::PeerFixture,
 	#[case] by_member: bool,
+	#[case] planned: bool,
 ) {
 	use aidash_domain::tool::conductor;
 	let (a, _, _) = home.runtime.parts();
@@ -1361,14 +1363,27 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		team["entry_points"] = json!(["worker"]);
 		team["exit_points"] = json!(["worker"]);
 	}
-	let mut script = vec![
-		call("goal_propose", json!({"goal":goal})),
-		call("topology_apply", json!({"document":team.to_string()})),
-		call(
-			"work_handoff",
-			json!({"instruction":"Check the twelve receipts."}),
-		),
-	];
+	let mut script = vec![call("goal_propose", json!({"goal":goal}))];
+	if planned {
+		let change = json!({
+			"revision":0,"operations":[{"operation":"append","task":{
+				"id":"audit","deliverable":"Check the twelve receipts.","completion_criteria":"Report discrepancies with evidence.",
+				"topology":team
+			}}]
+		});
+		script.push(call(
+			"task_plan_apply",
+			json!({"document":change.to_string()}),
+		));
+	} else {
+		script.extend([
+			call("topology_apply", json!({"document":team.to_string()})),
+			call(
+				"work_handoff",
+				json!({"instruction":"Check the twelve receipts."}),
+			),
+		]);
+	}
 	if by_member {
 		script.push(call(
 			"ask",
@@ -1526,28 +1541,41 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	.scalar_one(a.store.pool.in_scope(&TEST_FIXTURE))
 	.await
 	.unwrap();
-	assert_eq!(source_card, scenario.thread);
+	if planned {
+		let card = scenario.card().await;
+		assert_eq!(card["task_plan"]["plan"]["revision"], 1);
+		assert_eq!(
+			card["task_plan"]["plan"]["entries"]["audit"]["execution"],
+			"running"
+		);
+		assert_eq!(card["task_plan"]["cards"]["audit"], json!(source_card));
+		assert_ne!(source_card, scenario.thread);
+	} else {
+		assert_eq!(source_card, scenario.thread);
+	}
 	assert_eq!(received.agent_id, conductor::ID);
-	let history_path = format!(
-		"/api/threads/{}/topology/history?limit=100",
-		scenario.thread
-	);
-	let (status, history) = common::get(&aa, &scenario.token, &history_path).await;
-	assert_eq!(status, 200, "{history}");
-	let frames = history["events"].as_array().unwrap();
-	assert!(
-		frames
-			.iter()
-			.filter_map(|event| event["snapshot"]["participants"].as_array())
-			.flatten()
-			.any(|seat| {
-				seat["id"] == "auditor"
-					&& seat["state"] == "awake"
-					&& seat["result"].is_null()
-					&& seat.get("current_work").is_none()
-			}),
-		"{history}"
-	);
+	if !planned {
+		let history_path = format!(
+			"/api/threads/{}/topology/history?limit=100",
+			scenario.thread
+		);
+		let (status, history) = common::get(&aa, &scenario.token, &history_path).await;
+		assert_eq!(status, 200, "{history}");
+		let frames = history["events"].as_array().unwrap();
+		assert!(
+			frames
+				.iter()
+				.filter_map(|event| event["snapshot"]["participants"].as_array())
+				.flatten()
+				.any(|seat| {
+					seat["id"] == "auditor"
+						&& seat["state"] == "awake"
+						&& seat["result"].is_null()
+						&& seat.get("current_work").is_none()
+				}),
+			"{history}"
+		);
+	}
 	let run_id = received.id;
 	let (status, board) = common::get(&ba, &bt, &format!("/api/nodes/{}/kanban", bn.node)).await;
 	assert_eq!(status, 200, "{board}");
@@ -1576,6 +1604,87 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	)
 	.await;
 	assert!(matches!(status, 401 | 403 | 404), "{denied}");
+	if planned {
+		use aidash_server::authorization::services::execution::StepAuthority;
+		let root = a.store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
+		let authority = StepAuthority::begin(&a, &root).await.unwrap();
+		let stop = json!({
+			"revision":1,"operations":[{"operation":"stop","id":"audit","reason":"The audit was withdrawn."}]
+		});
+		let stopped = authority
+			.task_plan_call(
+				&a,
+				&root,
+				"task_plan_apply",
+				json!({"document":stop.to_string()}),
+				"stop-audit",
+			)
+			.await
+			.unwrap();
+		assert_eq!(stopped["revision"], 2, "{stopped}");
+		let replacement = json!({
+			"revision":2,"operations":[{"operation":"replace","id":"audit","reason":"Use a different audit plan."}]
+		});
+		let replace_arguments = json!({"document":replacement.to_string()});
+		let refused = authority
+			.task_plan_call(
+				&a,
+				&root,
+				"task_plan_apply",
+				replace_arguments.clone(),
+				"early-replace-audit",
+			)
+			.await
+			.unwrap();
+		assert_eq!(
+			refused["violations"][0]["code"], "task_stop_pending",
+			"{refused}"
+		);
+		drop(authority);
+		assert_eq!(
+			scenario.card().await["task_plan"]["plan"]["entries"]["audit"]["execution"],
+			"stopping"
+		);
+
+		let remote_worker = Harness {
+			federation: b.clone(),
+		};
+		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+		loop {
+			aidash_server::generation::provision::reconcile(&a)
+				.await
+				.unwrap();
+			let execution =
+				scenario.card().await["task_plan"]["plan"]["entries"]["audit"]["execution"].clone();
+			if execution == "stopped" {
+				break;
+			}
+			assert_eq!(execution, "stopping");
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"The remote Task did not settle"
+			);
+			tick(&remote_worker).await;
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		}
+		let remote = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+		assert_eq!(remote.control, aidash_domain::RunControl::Cancelled);
+		assert!(remote.phase().is_terminal());
+		let root = a.store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
+		let authority = StepAuthority::begin(&a, &root).await.unwrap();
+		let replaced = authority
+			.task_plan_call(
+				&a,
+				&root,
+				"task_plan_apply",
+				replace_arguments,
+				"replace-audit",
+			)
+			.await
+			.unwrap();
+		assert_eq!(replaced["revision"], 3, "{replaced}");
+		return;
+	}
 	receiver_responses.lock().unwrap().extend([
 		call("topology_check", json!({"document":doc(&an).to_string()})),
 		call(
