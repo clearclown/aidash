@@ -18,9 +18,12 @@ async fn sandbox_cpu_and_memory_limits_are_enforced_under_load(
 	let command = "python - <<'PY'\nfrom pathlib import Path\nPath('before-memory-limit.txt').write_text('saved')\nchunks=[]\ntry:\n for i in range(80):\n  block=bytearray(64*1024*1024)\n  block[::4096]=bytes([1])*(len(block)//4096)\n  chunks.append(block)\nexcept MemoryError:\n raise SystemExit(17)\nraise RuntimeError('memory ceiling failed')\nPY";
 	let (status,op)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":cpu["revision"],"timeout_seconds":30,"command":command})).await;
 	assert_eq!(status, 200, "{op}");
-	let memory = operation_until(&c, run.id, "shell", &op["operation_id"], &["failed"]).await;
+	let memory = operation_until(&c, run.id, "shell", &op["operation_id"], &["completed"]).await;
 	assert_eq!(memory["termination_confirmed"], true, "{memory}");
-	assert_ne!(memory["exit_code"], 0);
+	assert!(
+		matches!(memory["exit_code"].as_i64(), Some(17 | 137)),
+		"expected MemoryError or a killed process: {memory}"
+	);
 	assert!(
 		!memory["output"]
 			.as_str()
@@ -231,8 +234,16 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 ) {
 	let (c, run, worker) = Box::pin(runtime_fixture).await;
 	let stop = worker.stop.clone();
-	let (status,operation)=common::post(&c.app, &c.token, &format!("/api/executions/{}/shell",run.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"python -c 'import sys,time; sys.stdout.write(\"x\"*(10*1024*1024)); sys.stdout.flush(); time.sleep(30)'"})).await;
+	let (status,operation)=common::post(&c.app, &c.token, &format!("/api/executions/{}/shell",run.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"timeout_seconds":180,"command":"python -c 'import sys,time; sys.stdout.write(\"x\"*(10*1024*1024)); sys.stdout.flush(); time.sleep(120)'"})).await;
 	assert_eq!(status, 200, "{operation}");
+	operation_until(
+		&c,
+		run.id,
+		"shell",
+		&operation["operation_id"],
+		&["running"],
+	)
+	.await;
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
 	loop {
 		let (status, result) = common::post(
@@ -277,17 +288,26 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 	assert_eq!(result["truncated"], true);
 	assert!(result["output"].as_str().unwrap().len() <= 16384);
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
-	let captured: Vec<i64> = sqlx::query_scalar(
+	let operation_id: Uuid = serde_json::from_value(operation["operation_id"].clone()).unwrap();
+	// Pod commands persist the Runner's output in the operation result.
+	let persisted: Value = sqlx::query_scalar(
 		&Query::select()
-			.column(Alias::new("size"))
-			.from(Alias::new("core_objects"))
-			.and_where(Expr::col(Alias::new("kind")).eq("output"))
+			.column(Alias::new("result"))
+			.from(Alias::new("core_operations"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(operation_id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(c.f.store.pool.fixture_driver())
+	.fetch_one(c.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(captured, vec![8 << 20]);
+	let captured = base64::Engine::decode(
+		&base64::engine::general_purpose::STANDARD,
+		persisted["preview_bytes"]
+			.as_str()
+			.expect("retained Pod output"),
+	)
+	.unwrap();
+	assert_eq!(captured.len(), 8 << 20);
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	c.close().await;
@@ -326,6 +346,7 @@ async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 	let (status, denied) = common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"code":"raise RuntimeError('disabled work ran')"})).await;
 	assert_eq!(status, 409, "{denied}");
 	assert_eq!(denied["error"]["code"], "CAPABILITIES_DISABLED");
+	assert_eq!(denied["error"]["retryable"], false);
 	// The operational rollback drains existing work through the Runner.
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
 	c.task_pod_runner()
@@ -366,7 +387,7 @@ async fn profile_drift_still_cancels_an_active_operation(
 ) {
 	let (mut c, run, worker) = Box::pin(runtime_fixture).await;
 	let stop = worker.stop.clone();
-	let (status, operation) = common::post(&c.app, &c.token, &format!("/api/executions/{}/shell", run.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf started; sleep 30"}))
+	let (status, operation) = common::post(&c.app, &c.token, &format!("/api/executions/{}/shell", run.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"timeout_seconds":180,"command":"printf started; sleep 120"}))
 	.await;
 	assert_eq!(status, 200, "{operation}");
 	operation_until(
