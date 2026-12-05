@@ -256,6 +256,27 @@ mod tests {
 	}
 
 	#[test]
+	fn an_external_agent_handover_routes_the_sign_in_job() {
+		let run = Uuid::new_v4();
+		let target = HandoverTarget::ExternalAgent {
+			external_agent_operation: Uuid::new_v4(),
+			external_agent_job: Uuid::new_v4(),
+		};
+		let facts = HandoverFacts {
+			reason: "Sign in to Codex".into(),
+			run_id: run.to_string(),
+			screen_token: "a".repeat(43),
+			target: target.clone(),
+		};
+		let prompt = serde_json::to_string(&facts).unwrap();
+		let screen = handover_screen(&prompt).unwrap();
+		assert_eq!(screen.target, target);
+		assert_eq!(screen.screen_token, facts.screen_token);
+		assert!(validate_request("BROWSER_HANDOVER", &prompt, run).is_ok());
+		assert!(validate_request("BROWSER_HANDOVER", &prompt, Uuid::new_v4()).is_err());
+	}
+
+	#[test]
 	fn a_handover_is_answered_with_done_only() {
 		assert!(valid_handover_answer(&json!({"done": true})));
 		assert!(valid_handover_answer(&json!({"done": false})));

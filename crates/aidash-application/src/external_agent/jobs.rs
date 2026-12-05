@@ -217,7 +217,7 @@ pub(crate) async fn reconcile(
 	if !operation.result["login"].is_null() {
 		let login = serde_json::from_value::<login::Login>(operation.result["login"].clone())?;
 		login.drive(scope, &mut operation, cancelling).await?;
-		return scope.persist(&operation).await;
+		return persist(scope, &operation, &before).await;
 	}
 	let path = format!("{JOBS_PATH}/{id}");
 	let observed = if cancelling {
@@ -266,10 +266,18 @@ pub(crate) async fn reconcile(
 			operation.result = json!({});
 		}
 	}
-	scope.persist(&operation).await?;
-	if before != operation.state {
+	persist(scope, &operation, &before).await
+}
+
+async fn persist(
+	scope: &mut dyn OperationReconciliationScope,
+	operation: &Snapshot,
+	previous: &str,
+) -> Result<()> {
+	scope.persist(operation).await?;
+	if previous != operation.state {
 		scope
-			.event(json!({"operation_id": id, "status": operation.state, "kind": TOOL}))
+			.event(json!({"operation_id": operation.id, "status": operation.state, "kind": TOOL}))
 			.await?;
 	}
 	Ok(())
