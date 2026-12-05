@@ -20,6 +20,7 @@ impl TenantAdministrations {
 		update: Option<TenantExecutionSettingsUpdate>,
 	) -> Result<TenantExecutionSettings> {
 		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let policy = &self.runtime.config.scratch_policy.task_pods;
 		let result = self
 			.runtime
 			.store
@@ -28,15 +29,7 @@ impl TenantAdministrations {
 				if let Some(update) = update {
 					administrator.locked_for(tx, TENANT_UPDATE, true).await?;
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
-					repository::set(
-						tx,
-						&tenant,
-						update.lease_recovery_limit,
-						update.archived_thread_retention_days,
-						update.expected_revision,
-						&by.decision_actor(),
-					)
-					.await?;
+					repository::set(tx, &tenant, update, policy, &by.decision_actor()).await?;
 					by.record(
 						tx,
 						AdministrationEvent {
@@ -57,7 +50,9 @@ impl TenantAdministrations {
 					tx, &tenant, file,
 				)
 				.await?;
-				Ok(TenantExecutionSettings::from_stored(settings, limits, file))
+				Ok(TenantExecutionSettings::from_stored(
+					settings, limits, file, policy,
+				))
 			})
 			.await;
 		self.finish(&administrator, result).await

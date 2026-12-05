@@ -45,6 +45,8 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		scratch_space_id: space.to_string(),
 		image: format!("host/image@sha256:{}", "a".repeat(64)),
 		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
 		memory_bytes: 2 << 30,
 		capacity_bytes: 40 << 30,
 		docker_enabled: false,
@@ -220,6 +222,8 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let bigger = ExecutionPodSettings {
 		cpu: 2,
+		cpu_millis: None,
+		task_capacity: None,
 		memory_bytes: 4 << 30,
 		..settings.clone()
 	};
@@ -278,6 +282,8 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	let third = Uuid::new_v4();
 	let third_settings = ExecutionPodSettings {
 		cpu: 3,
+		cpu_millis: None,
+		task_capacity: None,
 		memory_bytes: 6 << 30,
 		capacity_bytes: 61 << 30,
 		..settings
@@ -309,6 +315,8 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.unwrap();
 	let too_small = ExecutionPodSettings {
 		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
 		memory_bytes: 2 << 30,
 		..third_settings.clone()
 	};
@@ -318,6 +326,8 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	);
 	let sufficient = ExecutionPodSettings {
 		cpu: 4,
+		cpu_millis: None,
+		task_capacity: None,
 		memory_bytes: 8 << 30,
 		..third_settings
 	};

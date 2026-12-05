@@ -96,6 +96,15 @@ async fn context(
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
 	let binding = if allocate {
+		settings.task_capacity = Some(
+			crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+				&mut *placement_tx,
+				tenant,
+				&policy.task_pods,
+			)
+			.await?
+			.capacity,
+		);
 		crate::apps::execution::repositories::task_pods::place(
 			store,
 			&mut placement_tx,

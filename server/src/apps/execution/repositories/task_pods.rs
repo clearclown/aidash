@@ -196,7 +196,7 @@ pub(crate) async fn place(
 		}
 	}
 	let existing = pods.iter().find(|p| p.task_id == Some(task));
-	let size = PodCapacity::default();
+	let size = settings.task_capacity.unwrap_or_default();
 	let pooled = pods.iter().find(|p| {
 		p.state == "pooled"
 			&& p.task_id.is_none()
@@ -204,11 +204,7 @@ pub(crate) async fn place(
 			&& recorded_capacity(p) == size
 			&& p.lease_expires_at.is_some_and(|d| d > now)
 	});
-	let budget = PodCapacity {
-		cpu_millis: settings.cpu.saturating_mul(1000),
-		memory_bytes: settings.memory_bytes,
-		storage_bytes: settings.capacity_bytes,
-	};
+	let budget = settings.capacity();
 	let minimum = existing.map_or(size, recorded_capacity);
 	if existing.is_none_or(|pod| matches!(pod.state.as_str(), "lost" | "stopped"))
 		&& !budget.can_place(occupied(&[]), minimum)

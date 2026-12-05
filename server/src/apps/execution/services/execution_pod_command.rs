@@ -148,6 +148,15 @@ async fn try_place(
 		.control_pool
 		.begin(&TenancyScope::tenant(&tenant)?)
 		.await?;
+	settings.task_capacity = Some(
+		crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+			&mut *tx,
+			&tenant,
+			&policy.task_pods,
+		)
+		.await?
+		.capacity,
+	);
 	let layers = TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(id))
 		.filter(TaskLayer::field_task_id().eq(task))
@@ -200,7 +209,6 @@ pub(crate) fn pod_settings(
 	{
 		return Err(Error::Forbidden);
 	}
-	// The Runner protocol accepts whole cores only. Never exceed the Space's limit.
 	let cpu = settings.cpu_millis / 1000;
 	let mut fallback_images = policy
 		.tenant_images
@@ -221,6 +229,8 @@ pub(crate) fn pod_settings(
 			.execution_image
 			.unwrap_or_else(|| default_image.to_owned()),
 		cpu,
+		cpu_millis: Some(settings.cpu_millis),
+		task_capacity: None,
 		memory_bytes: settings.memory_bytes,
 		capacity_bytes: settings.capacity_bytes,
 		docker_enabled: settings.docker_enabled,
@@ -389,6 +399,8 @@ mod tests {
 			scratch_space_id: id.to_string(),
 			image: "image".into(),
 			cpu: 2,
+			cpu_millis: None,
+			task_capacity: None,
 			memory_bytes: 1024,
 			capacity_bytes: 2048,
 			docker_enabled: false,
