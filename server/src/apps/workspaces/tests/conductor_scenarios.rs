@@ -867,7 +867,7 @@ async fn a_conducted_author_can_read_its_bound_skill_asset(
 				"work_handoff",
 				json!({"instruction":"Read your Skill and its checklist."}),
 			),
-			call("capability_search", json!({})),
+			call("capability_search", json!({"query":"author guide"})),
 		],
 	)
 	.await;
@@ -929,7 +929,7 @@ async fn a_conducted_author_can_read_its_bound_skill_asset(
 	let guide = found
 		.iter()
 		.find(|result| result["name"] == "Author guide")
-		.expect("bound Skill");
+		.unwrap_or_else(|| panic!("Missing bound Skill in {search}"));
 	scenario.responses.lock().unwrap().push_back(call(
 		"capability_load",
 		json!({"alias":guide["alias"],"digest":guide["digest"]}),
