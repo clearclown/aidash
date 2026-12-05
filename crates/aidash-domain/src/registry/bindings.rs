@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const BINDING_SCHEMA: u8 = 1;
+pub mod builtin_agents;
 pub mod memory_defaults;
 mod snapshot;
 pub mod source_defaults;
@@ -1255,11 +1256,14 @@ impl BindingSnapshot {
 			for (reference, kind) in
 				definition_references(&definition.identity, &definition.definition)?
 			{
-				// An unavailable Configurator sandbox operation has no snapshot
+				// An unavailable optional sandbox operation has no snapshot
 				// definition or dispatch. All retained edges must match their type.
 				if definition.identity == self.agent
-					&& crate::tool::configurator::sandbox_operation(&self.agent, &reference)
-						.is_some() && !definitions.contains_key(&reference)
+					&& crate::registry::bindings::builtin_agents::optional_sandbox_operation(
+						&self.agent,
+						&reference,
+					)
+					.is_some() && !definitions.contains_key(&reference)
 				{
 					continue;
 				}

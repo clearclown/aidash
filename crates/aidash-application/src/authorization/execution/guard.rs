@@ -129,33 +129,34 @@ async fn check_binding(
 		{
 			return Ok(UseRecheck::EmbeddingUnavailable(saved.identity.local()));
 		}
-		let current = if crate::registry::system::configurator::sandbox_operation(
-			&snapshot.agent,
-			&saved.identity,
-		)
-		.is_some()
-		{
-			scope.sandbox_metadata(&saved.identity.local()).await
-		} else if aidash_domain::registry::bindings::sources::is_selection_decider(
-			&saved.definition,
-		) {
-			// Dispatch approval may be deferred; readable immutable metadata may not.
-			scope.metadata(&saved.identity.local()).await
-		} else {
-			match delegated.get(&saved.identity) {
-				Some(users) => {
-					let users = users.iter().map(|user| user.local()).collect::<Vec<_>>();
-					scope
-						.closure_catalog(&saved.identity.local(), "registry.read", &users)
-						.await
+		let current =
+			if aidash_domain::registry::bindings::builtin_agents::optional_sandbox_operation(
+				&snapshot.agent,
+				&saved.identity,
+			)
+			.is_some()
+			{
+				scope.sandbox_metadata(&saved.identity.local()).await
+			} else if aidash_domain::registry::bindings::sources::is_selection_decider(
+				&saved.definition,
+			) {
+				// Dispatch approval may be deferred; readable immutable metadata may not.
+				scope.metadata(&saved.identity.local()).await
+			} else {
+				match delegated.get(&saved.identity) {
+					Some(users) => {
+						let users = users.iter().map(|user| user.local()).collect::<Vec<_>>();
+						scope
+							.closure_catalog(&saved.identity.local(), "registry.read", &users)
+							.await
+					}
+					None => {
+						scope
+							.catalog(&saved.identity.local(), "registry.read")
+							.await
+					}
 				}
-				None => {
-					scope
-						.catalog(&saved.identity.local(), "registry.read")
-						.await
-				}
-			}
-		};
+			};
 		let mut current = match current {
 			Ok(current) => current,
 			Err(Error::Forbidden) => return Ok(UseRecheck::Blocked(saved.identity.local())),

@@ -15,6 +15,7 @@ use aidash_domain::{
 	tool::providers::core_descriptor,
 };
 use serde_json::json;
+pub mod agents;
 pub mod conductor;
 pub mod configurator;
 
@@ -24,24 +25,26 @@ pub fn install_subjects(
 	bundle: &mut aidash_domain::policy::PolicyBundle,
 	node: &aidash_domain::nodes::NodeAddress,
 ) -> bool {
-	let changed = configurator::install_subject(bundle, node);
-	let id = aidash_domain::qualified_agent(node, conductor::ID, conductor::VERSION);
-	if bundle.subjects.contains_key(&id) {
-		return changed;
+	let mut changed = configurator::install_subject(bundle, node);
+	for (agent, version) in [(conductor::ID, conductor::VERSION)]
+		.into_iter()
+		.chain(agents::IDS.map(|id| (id, agents::VERSION)))
+	{
+		let id = aidash_domain::qualified_agent(node, agent, version);
+		if let std::collections::btree_map::Entry::Vacant(slot) = bundle.subjects.entry(id) {
+			slot.insert(aidash_domain::policy::Subject {
+				kind: aidash_domain::policy::SubjectKind::Agent,
+				node: Some(node.node.clone()),
+				groups: Default::default(),
+				roles: Default::default(),
+				enabled: true,
+				delegated_by: None,
+				attributes: json!({}),
+			});
+			changed = true;
+		}
 	}
-	bundle.subjects.insert(
-		id,
-		aidash_domain::policy::Subject {
-			kind: aidash_domain::policy::SubjectKind::Agent,
-			node: Some(node.node.clone()),
-			groups: Default::default(),
-			roles: Default::default(),
-			enabled: true,
-			delegated_by: None,
-			attributes: json!({}),
-		},
-	);
-	true
+	changed
 }
 
 /// The Decider that judges pending Tool calls in the Auto Approval Mode (ADR 0077).
@@ -658,6 +661,7 @@ pub async fn seed(
 		.chain(offered)
 		.chain([tenant_default_embedding()?])
 		.chain(configurator::definitions(node)?)
+		.chain(agents::definitions(node)?)
 		.chain(conductor::definitions(node)?)
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
 		.collect();
@@ -710,16 +714,19 @@ fn dependencies_first(entries: Vec<Entry>, node: &str) -> Vec<Entry> {
 }
 
 pub fn is_builtin(entry: &Entry) -> bool {
+	let node = entry
+		.config
+		.pointer("/bindings/0/target/registry_deployment")
+		.and_then(|v| v.as_str())
+		.unwrap_or("");
+	if agents::is_builtin(entry, node) {
+		return true;
+	}
 	let conductor = matches!(entry.id.as_str(), conductor::ID | conductor::GUIDE)
 		&& aidash_domain::tool::conductor::supports_version(&entry.version);
 	let configurator = matches!(entry.id.as_str(), configurator::ID | configurator::GUIDE)
 		&& entry.version == configurator::VERSION;
 	if conductor || configurator {
-		let node = entry
-			.config
-			.pointer("/bindings/0/target/registry_deployment")
-			.and_then(|v| v.as_str())
-			.unwrap_or("");
 		let definitions = if conductor {
 			conductor::definitions_for_version(node, &entry.version)
 		} else {
@@ -747,6 +754,9 @@ pub fn is_builtin(entry: &Entry) -> bool {
 
 pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool {
 	use aidash_domain::registry::bindings::memory_defaults;
+	if reference.version == agents::VERSION && agents::IDS.contains(&reference.id.as_str()) {
+		return true;
+	}
 	if (matches!(
 		reference.id.as_str(),
 		configurator::ID | configurator::GUIDE

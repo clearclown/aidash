@@ -125,8 +125,11 @@ impl BindingSnapshot {
 				continue;
 			}
 			if binding.kind == BindingKind::Tool
-				&& crate::tool::configurator::sandbox_operation(&self.agent, &binding.target)
-					.is_some() && !definitions.contains_key(&binding.target)
+				&& crate::registry::bindings::builtin_agents::optional_sandbox_operation(
+					&self.agent,
+					&binding.target,
+				)
+				.is_some() && !definitions.contains_key(&binding.target)
 			{
 				continue;
 			}

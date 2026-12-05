@@ -272,9 +272,11 @@ pub async fn resolve_with_model(
 			continue;
 		}
 		target.validate()?;
-		// Sandboxed operations are offered by this Deployment. The Configurator
-		// can still configure the Tenant on a Deployment without a runner.
-		if let Some(op) = super::system::configurator::sandbox_operation(&agent, &target) {
+		// Release-owned Agents also run on Deployments with no Runner.
+		if let Some(op) =
+			aidash_domain::registry::bindings::builtin_agents::optional_sandbox_operation(
+				&agent, &target,
+			) {
 			let descriptor =
 				aidash_domain::tool::providers::core_descriptor(&target.registry_deployment, op)?;
 			match providers.implementation(&descriptor) {
@@ -646,8 +648,10 @@ pub async fn resolve_with_model(
 		}
 		for (reference, kind) in definition_references(&identity, &entry)? {
 			if identity == agent
-				&& super::system::configurator::sandbox_operation(&agent, &reference).is_some()
-				&& !resolved.contains_key(&reference)
+				&& aidash_domain::registry::bindings::builtin_agents::optional_sandbox_operation(
+					&agent, &reference,
+				)
+				.is_some() && !resolved.contains_key(&reference)
 			{
 				continue;
 			}

@@ -54,7 +54,7 @@ impl BindingResolver for PinnedResolver {
 				self.authority.check_metadata(run, binding).await?;
 				continue;
 			}
-			if super::super::system::configurator::sandbox_operation(
+			if aidash_domain::registry::bindings::builtin_agents::optional_sandbox_operation(
 				&snapshot.agent,
 				&binding.identity,
 			)
