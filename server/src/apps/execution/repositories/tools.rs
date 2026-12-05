@@ -473,7 +473,7 @@ impl ToolOperations for Operations {
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
 		authority
-			.copy_thread_attachment(&self.0.store, &self.0.run, input)
+			.copy_thread_attachment(&self.0.store, &self.0.run, &self.0.home, input)
 			.await
 			.map_err(|error| match error {
 				crate::Error::Forbidden => error.into(),

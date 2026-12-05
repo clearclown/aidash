@@ -3572,7 +3572,7 @@ connection: None,
 							tool_step!(*call, guard.action("human.request", "run", run.id));
 						}
 						// The person who can approve is at the Node the Run executes for.
-						let prompt = if run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply" {
+						let prompt = if planned_node_grants || (run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply") {
                             aidash_domain::tool::conductor::approval_summary(&call.arguments)
                         } else {
                             format!("Approve this exact external tool action once? Tool: {}; call: {}",target.label(),serde_json::to_string(call)?)

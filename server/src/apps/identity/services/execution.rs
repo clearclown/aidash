@@ -974,6 +974,7 @@ impl WorkerAuthority {
 		&self,
 		store: &Store,
 		run: &Run,
+		home: &Home,
 		input: Value,
 	) -> Result<Value> {
 		use crate::apps::{
@@ -987,6 +988,7 @@ impl WorkerAuthority {
 		use aidash_domain::registry::rules::validate_path;
 
 		let (attachment_id, key) = attachment_copy_ids(&input)?;
+		let remote_attachment = home.download_confirmed_attachment(attachment_id).await?;
 		let mut outer = self.access.write().await;
 		let was_active = outer.tx.is_active();
 		let result = async {
@@ -1006,9 +1008,17 @@ impl WorkerAuthority {
 				{
 					return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
 				}
-				let record = access
-					.tool_thread_record(run.thread_id, run.thread_id, "attachment", attachment_id)
-					.await?;
+				let record = match &remote_attachment {
+					Some((record, _)) => {
+						if conductor::teams::node_input_admission(access, &metadata).await?.is_none() {
+							return Err(Error::Forbidden);
+						}
+						record.clone()
+					}
+					None => access
+						.tool_thread_record(run.thread_id, run.thread_id, "attachment", attachment_id)
+						.await?,
+				};
 				// A copy can be the Task's first Pod use, so it places the Task Pod.
 				let pod = pods::tool_context(store, access, &metadata)
 					.await?
@@ -1017,7 +1027,7 @@ impl WorkerAuthority {
 					})?;
 				use reinhardt::query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 				let message: Uuid = serde_json::from_value(record["message_id"].clone())?;
-				let exchange = crate::database::native::query(
+				let exchange = remote_attachment.is_some() || crate::database::native::query(
 					&Query::select()
 						.column(Alias::new("id"))
 						.from(Alias::new("messages"))
@@ -1099,16 +1109,25 @@ impl WorkerAuthority {
 				if let Some(cached) = sessions::cached(access, key, &digest).await? {
 					return Ok(cached);
 				}
-				let (attachment, content) = aidash_application::threads::channels::download(
-					&mut crate::bootstrap::channel_scope(store, &mut lease),
-					run.thread_id,
-					attachment_id,
-				)
-				.await?;
+				let (media_type, content) = match remote_attachment {
+					Some((_, content)) => (
+						serde_json::from_value::<String>(record["attachment"]["media_type"].clone())?,
+						content,
+					),
+					None => {
+						let (attachment, content) = aidash_application::threads::channels::download(
+							&mut crate::bootstrap::channel_scope(store, &mut lease),
+							run.thread_id,
+							attachment_id,
+						)
+						.await?;
+						(attachment.media_type, content)
+					}
+				};
 				let size = files::write(&pod, &run.id.to_string(), &path, &content, None).await?;
 				let value = json!({
 					"status":"completed", "location":if exchange {"task_layer"} else {"scratch"}, "path":path, "size":size,
-					"digest":record["sha256"], "media_type":attachment.media_type,
+					"digest":record["sha256"], "media_type":media_type,
 					"source":{"message_id":record["message_id"],"attachment_id":attachment_id},
 				});
 				sessions::cache(lease.access_mut(), key, &digest, &value).await?;
@@ -2497,6 +2516,14 @@ impl WorkerAuthority {
 		crate::capabilities::skills::direct_file(store, &mut access, run, skill_id, digest, path)
 			.await
 	}
+	pub(crate) async fn node_input_admission(&self, run: &RunMetadata) -> Result<Option<Uuid>> {
+		let mut access = self.access.write().await;
+		if access.read_run != Some(run.id) {
+			return Err(Error::Forbidden);
+		}
+		conductor::teams::node_input_admission(&mut access, run).await
+	}
+
 	pub(crate) async fn subnode_thread_record(
 		&self,
 		run: &Run,
@@ -2836,11 +2863,14 @@ impl Guard {
 	}
 
 	pub async fn begin(f: &Federation, run: &Run) -> Result<Self> {
-		let entry = aidash_application::authorization::worker_entry::execution(
+		let mut entry = aidash_application::authorization::worker_entry::execution(
 			&crate::bootstrap::worker_entry_repository(f),
 			run,
 		)
 		.await?;
+		if !entry.remote {
+			Self::require_node_inputs(f, &mut entry.scope, &run.metadata()).await?;
+		}
 		Ok(Self {
 			scratch_space_id: entry.scratch_space_id.ok_or(Error::Forbidden)?,
 			tenancy: entry.scope.tenancy()?,
@@ -2897,8 +2927,27 @@ impl Guard {
 				self.scratch_space_id,
 			),
 		)
-		.await
-		.map_err(Into::into)
+		.await?;
+		if self.remote.is_none() {
+			Self::require_node_inputs(f, &mut *self.access.write().await, &self.run.metadata())
+				.await?;
+		}
+		Ok(())
+	}
+
+	async fn require_node_inputs(
+		f: &Federation,
+		access: &mut Access,
+		run: &RunMetadata,
+	) -> Result<()> {
+		let Some(admission) = conductor::teams::node_input_admission(access, run).await? else {
+			return Ok(());
+		};
+		let parent = f.store.run(&access.tenancy()?, admission).await?;
+		let (lease, _) = super::peer::admission::worker_lease(f, &parent.metadata())
+			.await?
+			.ok_or(Error::Forbidden)?;
+		lease.finish(Ok(())).await
 	}
 
 	pub fn local_authority(&self) -> Option<WorkerAuthority> {

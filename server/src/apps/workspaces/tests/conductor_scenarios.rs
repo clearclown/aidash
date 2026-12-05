@@ -1328,9 +1328,10 @@ async fn a_draft_handoff_reserves_the_policy_and_waits_for_its_approval(
 }
 
 #[rstest::rstest]
-#[case::conductor(false, false)]
-#[case::team_member(true, false)]
-#[case::planned_node(false, true)]
+#[case::conductor(false, false, false)]
+#[case::team_member(true, false, false)]
+#[case::planned_node(false, true, false)]
+#[case::planned_node_with_input(false, true, true)]
 #[tokio::test]
 async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	#[future(awt)]
@@ -1342,6 +1343,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	receiver: common::PeerFixture,
 	#[case] by_member: bool,
 	#[case] planned: bool,
+	#[case] with_input: bool,
 ) {
 	use aidash_domain::tool::conductor;
 	let (a, _, _) = home.runtime.parts();
@@ -1364,7 +1366,30 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		team["exit_points"] = json!(["worker"]);
 	}
 	let mut script = vec![call("goal_propose", json!({"goal":goal}))];
-	if planned {
+	if with_input {
+		let local = json!({"revision":0,"operations":[{"operation":"append","task":{
+			"id":"intake","deliverable":"Prepare the receipts.","completion_criteria":"Return the signed receipt.",
+			"topology":document(&["thread_message"])
+		}}]});
+		script.extend([
+			call("task_plan_apply", json!({"document":local.to_string()})),
+			call(
+				"work_return",
+				json!({
+					"content":"The signed receipt version records 120 yen.",
+					"result":"signed receipt",
+					"continue_work":true
+				}),
+			),
+			call(
+				"work_return",
+				json!({
+					"content":"The unshared receipt version records 900 yen.",
+					"result":"signed receipt"
+				}),
+			),
+		]);
+	} else if planned {
 		let change = json!({
 			"revision":0,"operations":[{"operation":"append","task":{
 				"id":"audit","deliverable":"Check the twelve receipts.","completion_criteria":"Report discrepancies with evidence.",
@@ -1496,7 +1521,58 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	)
 	.await;
 	assert_eq!(status, 200, "{accepted}");
-	let waiting = scenario.until(RunPhase::Waiting).await;
+	let pinned = if with_input {
+		let credentials = common::issued_credential(&a.store, "acme", "alice").await;
+		let (status, mapping) = common::set_peer_mapping(
+			&a,
+			"acme",
+			"alice",
+			json!({
+				"node":an.node,"source_node":bn,"source_subject":"alice",
+				"credential_id":credentials["credential"]["id"],"enabled":true,"expected_revision":0
+			}),
+		)
+		.await;
+		assert_eq!(status, 200, "{mapping}");
+		let worker = Harness {
+			federation: a.clone(),
+		};
+		let mut pinned = None;
+		for _ in 0..45 {
+			let card = scenario.card().await;
+			let result = &card["task_plan"]["results"][0];
+			if let Some(version) = result.get("version") {
+				pinned = Some((version.clone(), result["thread"].clone()));
+				break;
+			}
+			tick(&worker).await;
+		}
+		let (selected, producer) = pinned.expect("the local Exit Point confirms its result");
+		let producer: Uuid = serde_json::from_value(producer).unwrap();
+		let unshared: Uuid =
+			sqlx::query_scalar("SELECT id FROM messages WHERE thread_id=$1 AND content=$2")
+				.bind(producer)
+				.bind("The unshared receipt version records 900 yen.")
+				.fetch_one(a.store.pool.fixture_driver())
+				.await
+				.expect("the worker published an unrelated message in the same Thread");
+		let change = json!({"revision":1,"operations":[{"operation":"append","task":{
+			"id":"audit","deliverable":"Check the twelve receipts.","completion_criteria":"Report discrepancies with evidence.",
+			"topology":team,"dependencies":[{
+				"producer":"intake","result":"signed receipt","confirmed_by":{"exit_point":"worker"},"version":selected
+			}]
+		}}]});
+		scenario.responses.lock().unwrap().push_back(call(
+			"task_plan_apply",
+			json!({"document":change.to_string()}),
+		));
+		Some((selected, unshared))
+	} else {
+		None
+	};
+	let waiting = scenario
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
 	let (approval, _) =
 		common::awaited_tool_call(&waiting).expect("the requester must approve a Node seat");
 	assert!(scenario.card().await["topology"].is_null());
@@ -1543,7 +1619,10 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	.unwrap();
 	if planned {
 		let card = scenario.card().await;
-		assert_eq!(card["task_plan"]["plan"]["revision"], 1);
+		assert_eq!(
+			card["task_plan"]["plan"]["revision"],
+			if with_input { 2 } else { 1 }
+		);
 		assert_eq!(
 			card["task_plan"]["plan"]["entries"]["audit"]["execution"],
 			"running"
@@ -1604,6 +1683,48 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	)
 	.await;
 	assert!(matches!(status, 401 | 403 | 404), "{denied}");
+	if let Some((selected, unshared)) = pinned {
+		receiver_responses.lock().unwrap().extend([
+			call("thread_read", json!({"kind":"message","id":selected})),
+			call("thread_read", json!({"kind":"message","id":unshared})),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Verify the currency."}),
+			),
+		]);
+		let worker = Harness {
+			federation: b.clone(),
+		};
+		for _ in 0..40 {
+			if receiver_requests.lock().unwrap().len() >= 3 {
+				break;
+			}
+			tick(&worker).await;
+		}
+		let requests = receiver_requests.lock().unwrap();
+		assert!(requests.len() >= 3, "{requests:?}");
+		let messages = requests[2]["messages"].to_string();
+		assert!(
+			messages.contains("The signed receipt version records 120 yen."),
+			"{messages}"
+		);
+		assert!(
+			!messages.contains("The unshared receipt version records 900 yen."),
+			"{messages}"
+		);
+		let grant: Uuid =
+			sqlx::query_scalar("SELECT grant_id FROM authorization_remote_admissions WHERE id=$1")
+				.bind(run_id)
+				.fetch_one(b.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		let (status, response) = common::peer_request(
+			&aa, (&b, "acme"), &an, "alice", "/federation/v0.1/scoped/execution/commands",
+			json!({"grant_id":grant,"admission_id":run_id,"operation":"thread_record","data":{"kind":"message","id":unshared}}),
+		).await;
+		assert!(matches!(status, 403 | 404), "{status}: {response}");
+		return;
+	}
 	if planned {
 		use aidash_server::authorization::services::execution::StepAuthority;
 		let root = a.store.run(&TEST_FIXTURE, scenario.run).await.unwrap();

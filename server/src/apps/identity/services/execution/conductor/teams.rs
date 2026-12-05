@@ -6,6 +6,7 @@ use crate::apps::execution::models::subnodes::SubnodeOperationReceipt;
 use crate::apps::workspaces::models::{ChannelAttachment, Message};
 use aidash_domain::{
 	Task,
+	federation::execution::node_handoff::ConfirmedInput,
 	topology::team::{Notice, Work},
 };
 use reinhardt::query::LockType;
@@ -36,6 +37,8 @@ pub(crate) struct Member {
 	pending: Vec<(Uuid, String)>,
 	pub allowance: Allowance,
 	pub(super) agent: EntityRef,
+	#[serde(default)]
+	receives_node_inputs: bool,
 	#[serde(default)]
 	model: Option<TaskModel>,
 }
@@ -106,6 +109,34 @@ pub(super) async fn parent_card(access: &mut Access, thread: Uuid) -> Result<Opt
 	.scalar_optional(&mut **access.tx)
 	.await
 	.map(Option::flatten)
+}
+
+/// Resolve the admitted Conductor for a local Entry Point to which the host
+/// handed confirmed inputs. A sibling, replacement or arbitrary Subnode Run
+/// never inherits this read path from the shared Node.
+pub(crate) async fn node_input_admission(
+	access: &mut Access,
+	run: &aidash_domain::RunMetadata,
+) -> Result<Option<Uuid>> {
+	let Some(card) = parent_card(access, run.thread_id).await? else {
+		return Ok(None);
+	};
+	let Some(state) = saved(access, card).await? else {
+		return Ok(None);
+	};
+	if !state.runtime.members.values().any(|member| {
+		member.task == run.task_id && member.run == Some(run.id) && member.receives_node_inputs
+	}) {
+		return Ok(None);
+	}
+	let Some(admission) = state.runtime.conductor else {
+		return Ok(None);
+	};
+	let received =
+		crate::apps::workspaces::repositories::conducted::received_root(access, admission).await?;
+	Ok(received
+		.filter(|root| root.thread_id == card)
+		.map(|_| admission))
 }
 
 pub(crate) async fn lock_root(access: &mut Access, root: Uuid) -> Result<()> {
@@ -191,6 +222,7 @@ pub(super) async fn conduct(
 	op: &str,
 	input: &Value,
 	key: &str,
+	node_inputs: &[ConfirmedInput],
 ) -> Result<Value> {
 	let previous = saved(access, task.thread_id).await?;
 
@@ -200,25 +232,53 @@ pub(super) async fn conduct(
 			return Err(Error::Refused("A team execution ended. Reapply the current document and revision before handing work over again.".into()));
 		}
 		let text = content(input, "instruction")?;
-		let notices = state
+		let received = if run.is_local(f.config.deployment.as_str()) {
+			None
+		} else {
+			nodes::arrival(access, task.thread_id).await?
+		};
+		let mut notices = state
 			.runtime
 			.work
 			.handoff(&state.document, text)
 			.map_err(refusal)?;
 		let node = f.config.deployment.node(run.node.clone()).to_string();
-		for notice in &notices {
+		for notice in &mut notices {
 			if let Some(member) = notice
 				.recipient
 				.as_ref()
-				.and_then(|id| state.runtime.members.get(id))
+				.and_then(|id| state.runtime.members.get_mut(id))
 				.filter(|member| member.run.is_some())
 			{
 				let worker_task = goals::task(&mut **access.tx, member.task, false).await?;
 				super::require_handoff_reads(access, run.id, &member.agent, &node, &worker_task)
 					.await?;
+				if let Some(handoff) = received.as_ref().filter(|route| !route.inputs.is_empty()) {
+					member.receives_node_inputs = true;
+					for result in &handoff.inputs {
+						use std::fmt::Write as _;
+						let mut text = format!("Confirmed input Message {}", result.message);
+						for file in &result.attachments {
+							let _ =
+								write!(text, "\n- Attachment {} SHA-256 {}", file.id, file.sha256);
+						}
+						notice.messages.push(text);
+					}
+				}
 			}
 		}
-		let dispatch = deliver(access, f, &mut state, run, task, key, notices, None).await?;
+		let dispatch = deliver(
+			access,
+			f,
+			&mut state,
+			run,
+			task,
+			key,
+			notices,
+			None,
+			node_inputs,
+		)
+		.await?;
 		let result = json!({"team_wait":true,"dispatch":dispatch,"team_tasks":state.runtime.members.values().map(|m|m.task).collect::<Vec<_>>(),"wait_seconds":3600});
 		persist(access, task.thread_id, &state).await?;
 		record_work(access, f, &state, run, "Work handed to the Entry Points").await?;
@@ -463,6 +523,7 @@ pub(super) async fn conduct(
 				pending: vec![],
 				agent,
 				model: t.model,
+				receives_node_inputs: false,
 				allowance: t.allowance,
 			},
 		);
@@ -603,7 +664,7 @@ pub(super) async fn start_script(
 		recipient: Some(entry.clone()),
 		messages: vec![description.to_owned()],
 	};
-	deliver(access, f, state, run, task, key, vec![notice], None).await?;
+	deliver(access, f, state, run, task, key, vec![notice], None, &[]).await?;
 	persist(access, run.thread_id, state).await?;
 	Ok(json!({"task_id":member_task,"wait_seconds":3600}))
 }
@@ -624,6 +685,15 @@ pub(super) async fn require_entry_inputs(
 		return Ok(());
 	}
 	for id in &state.document.entry_points {
+		if state
+			.document
+			.participants
+			.iter()
+			.any(|seat| matches!(seat, Participant::Node { id: node, .. } if node == id))
+		{
+			// The Node grant pins and rechecks its own copy of the input references.
+			continue;
+		}
 		let member = state.runtime.members.get(id).ok_or(Error::Forbidden)?;
 		let run = member.run.ok_or(Error::Forbidden)?;
 		let receiver = goals::task(&mut **access.tx, member.task, false).await?;
@@ -667,6 +737,7 @@ async fn deliver(
 	key: &str,
 	notices: Vec<Notice>,
 	exchange: Option<&FileExchange>,
+	node_inputs: &[ConfirmedInput],
 ) -> Result<Vec<Value>> {
 	let mut dispatch = vec![];
 	for (i, notice) in notices.into_iter().enumerate() {
@@ -687,6 +758,7 @@ async fn deliver(
 				role,
 				who,
 				state.revision,
+				node_inputs,
 			)
 			.await?;
 			state
@@ -939,9 +1011,17 @@ pub(super) async fn participate(
 		let plan_root = plan_root.ok_or(Error::Forbidden)?;
 		let proposal = Uuid::new_v5(&run.id, format!("plan-proposal:{key}").as_bytes());
 		let sender = run.executor_subject(f.config.deployment.as_str());
-		let mut review =
-			super::plan::propose(access, plan_root, proposal, &sender, change.clone(), text)
-				.await?;
+		let reviewer = state.runtime.conductor.ok_or(Error::Forbidden)?;
+		let mut review = super::plan::propose(
+			access,
+			plan_root,
+			proposal,
+			&sender,
+			reviewer,
+			change.clone(),
+			text,
+		)
+		.await?;
 		if review["status"] == "reviewing" {
 			deliver_local(
 				access,
@@ -1333,6 +1413,7 @@ pub(super) async fn participate(
 		&key,
 		notices,
 		exchange.as_ref(),
+		&[],
 	)
 	.await?;
 	// A request asks the Conductor to decide; the asking Participant must not
@@ -1647,6 +1728,7 @@ pub(crate) async fn returned(
 	child: &Task,
 	owner: &str,
 	text: &str,
+	version: Option<Uuid>,
 ) -> Result<()> {
 	let Some(asking) = crate::apps::identity::repositories::remote_commands::humans::asking_run(
 		&mut **access.tx,
@@ -1688,7 +1770,7 @@ pub(crate) async fn returned(
 		return Ok(());
 	};
 	let key = format!("node-result:{}", child.id);
-	let signature = crate::registry::digest(&json!([child.id, owner, text]));
+	let signature = crate::registry::digest(&json!([child.id, owner, text, version]));
 	if SubnodeOperationReceipt::replay(
 		&mut **access.tx,
 		&access.identity.tenant,
@@ -1706,7 +1788,14 @@ pub(crate) async fn returned(
 		.work
 		.answer_node(&state.document, &seat, child.id, text)
 		.map_err(refusal)?;
-	for (i, notice) in notices.into_iter().enumerate() {
+	for (i, mut notice) in notices.into_iter().enumerate() {
+		if notice.recipient.is_none()
+			&& let Some(version) = version
+		{
+			notice
+				.messages
+				.push(format!("Node result version is Message {version}."));
+		}
 		deliver_local(
 			access,
 			f,

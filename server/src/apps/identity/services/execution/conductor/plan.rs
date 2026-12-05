@@ -27,6 +27,8 @@ struct State {
 struct Proposal {
 	id: Uuid,
 	author: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	reviewer: Option<Uuid>,
 	reason: String,
 	change: Change,
 	status: ProposalStatus,
@@ -434,16 +436,32 @@ pub(crate) async fn replay(
 	Ok(Some(project(access, thread, state).await?))
 }
 
+/// A new Conductor Run can resume reviewing proposals after an interruption.
+/// A proposal whose base has since changed remains available as a draft.
+fn recover_review(state: &mut State, reviewer: Uuid) {
+	for proposal in &mut state.proposals {
+		if proposal.status == ProposalStatus::Reviewing
+			&& (proposal.reviewer != Some(reviewer)
+				|| proposal.change.revision != state.plan.revision)
+		{
+			proposal.status = ProposalStatus::Draft;
+			proposal.reviewer = None;
+		}
+	}
+}
+
 pub(crate) async fn propose(
 	access: &mut Access,
 	thread: Uuid,
 	id: Uuid,
 	author: &str,
+	reviewer: Uuid,
 	change: Value,
 	reason: &str,
 ) -> Result<Value> {
 	teams::lock_root(access, thread).await?;
 	let mut state = read(&mut **access.tx, thread).await?;
+	recover_review(&mut state, reviewer);
 	if let Some(prior) = state.proposals.iter().find(|proposal| proposal.id == id) {
 		return Ok(json!({"proposal":id,"status":prior.status}));
 	}
@@ -464,6 +482,7 @@ pub(crate) async fn propose(
 	state.proposals.push(Proposal {
 		id,
 		author: author.into(),
+		reviewer: (status == ProposalStatus::Reviewing).then_some(reviewer),
 		reason: reason.into(),
 		change,
 		status,
@@ -475,13 +494,17 @@ pub(crate) async fn propose(
 pub(super) async fn reject(access: &mut Access, run: &Run, input: Value) -> Result<Value> {
 	let id: Uuid = serde_json::from_value(input["proposal"].clone())?;
 	let mut state = read(&mut **access.tx, run.thread_id).await?;
+	recover_review(&mut state, run.id);
 	let proposal = state
 		.proposals
 		.iter_mut()
 		.find(|proposal| proposal.id == id)
 		.ok_or(Error::NotFound("Task Plan proposal".into()))?;
 	match proposal.status {
-		ProposalStatus::Reviewing => proposal.status = ProposalStatus::Rejected,
+		ProposalStatus::Reviewing | ProposalStatus::Draft => {
+			proposal.status = ProposalStatus::Rejected;
+			proposal.reviewer = None;
+		}
 		ProposalStatus::Rejected => return Ok(json!({"proposal":id,"status":"rejected"})),
 		_ => return Err(Error::Refused("This proposal is not under review.".into())),
 	}
@@ -499,7 +522,8 @@ pub(crate) async fn withdraw(access: &mut Access, thread: Uuid, id: Uuid) -> Res
 		.ok_or(Error::NotFound("Task Plan proposal".into()))?;
 	match proposal.status {
 		ProposalStatus::Reviewing | ProposalStatus::Draft => {
-			proposal.status = ProposalStatus::Withdrawn
+			proposal.status = ProposalStatus::Withdrawn;
+			proposal.reviewer = None;
 		}
 		ProposalStatus::Withdrawn => return Ok(()),
 		_ => return Err(Error::Refused("This proposal is no longer open.".into())),
@@ -545,13 +569,17 @@ pub(super) async fn confirm(access: &mut Access, run: &Run, input: Value) -> Res
 		.copied()
 		.ok_or(Error::Forbidden)?;
 	let team = read_team(&mut **access.tx, card).await?;
-	if message.run_id.is_none()
-		|| !team
-			.runtime
+	let local_result = message.run_id.is_some_and(|producer| {
+		team.runtime
 			.members
 			.values()
-			.any(|member| member.run == message.run_id)
-	{
+			.any(|member| member.run == Some(producer))
+	});
+	let node_result = message
+		.completion
+		.as_ref()
+		.is_some_and(|completion| team.runtime.node_tasks.contains_key(&completion.task_id));
+	if !local_result && !node_result {
 		return Err(Error::Refused(
 			"The result must have been published by the producing Task.".into(),
 		));
@@ -838,6 +866,7 @@ async fn apply_next_group(
 			"team_tasks":tasks,"team_wait":true,"wait_seconds":3600
 		}));
 	}
+	recover_review(&mut state, run.id);
 	let proposal = input
 		.get("proposal")
 		.filter(|v| !v.is_null())
@@ -903,19 +932,18 @@ async fn apply_next_group(
 		}));
 		require_approvals(access, run.thread_id, task).await?;
 		let messages = evidence(access, &state, task).await?;
-		if !messages.is_empty()
-			&& topology.participants.iter().any(|seat| {
-				matches!(seat, Participant::Node { .. })
-					&& topology.entry_points.iter().any(|entry| entry == seat.id())
-			}) {
-			violations.push(Violation::new(
-				Rule::Authority,
-				"plan_node_input_unavailable",
-				format!("/tasks/{id}/dependencies"),
-				"The receiving Node does not have access to the confirmed input Thread.",
-			));
-		}
-		checked.insert(id, (topology.clone(), team, messages, previous));
+		let node_inputs = if topology.participants.iter().any(|seat| {
+			matches!(seat, Participant::Node { .. })
+				&& topology.entry_points.iter().any(|entry| entry == seat.id())
+		}) {
+			nodes::confirmed_inputs(access, &messages).await?
+		} else {
+			Vec::new()
+		};
+		checked.insert(
+			id,
+			(topology.clone(), team, messages, node_inputs, previous),
+		);
 	}
 	if !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
@@ -947,7 +975,7 @@ async fn apply_next_group(
 	let root_context = access.context.clone();
 	let root_subjects = access.subjects.clone();
 	let mut dispatch = Vec::new();
-	for (id, (document, team, messages, previous)) in checked {
+	for (id, (document, team, messages, node_inputs, previous)) in checked {
 		access.context.clone_from(&root_context);
 		access.subjects.clone_from(&root_subjects);
 		let entry = state.plan.entries.get_mut(id).ok_or(Error::Forbidden)?;
@@ -971,6 +999,7 @@ async fn apply_next_group(
 			"topology_apply",
 			&json!({"revision":revision,"document":serde_json::to_string(&document)?}),
 			&format!("{operation}:apply"),
+			&[],
 		)
 		.await?;
 		if previous.is_some() {
@@ -1010,6 +1039,7 @@ async fn apply_next_group(
 			"work_handoff",
 			&json!({"instruction":text}),
 			&format!("{operation}:handoff"),
+			&node_inputs,
 		)
 		.await?;
 		if let Some(requests) = handoff["dispatch"].as_array() {
@@ -1027,7 +1057,9 @@ async fn apply_next_group(
 			.find(|proposal| proposal.id == id)
 	{
 		proposal.status = ProposalStatus::Adopted;
+		proposal.reviewer = None;
 	}
+	recover_review(&mut state, run.id);
 	write(access, run.thread_id, &state).await?;
 	native::query(
 		&Query::insert()

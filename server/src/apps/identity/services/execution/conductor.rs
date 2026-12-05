@@ -1232,6 +1232,7 @@ async fn team_operation(
 				role,
 				id,
 				revision,
+				&[],
 			)
 			.await?;
 			let result = json!({"task_id":child.id,"wait_seconds":3600,"dispatch":[{"task_id":child.id,"node":target,"model":selection}]});
@@ -1272,7 +1273,7 @@ async fn team_operation(
 		.count()
 		> 1 || saved.as_ref().is_some_and(|s| s.is_team())
 	{
-		return teams::conduct(access, f, run, task, doc, team, op, &input, key).await;
+		return teams::conduct(access, f, run, task, doc, team, op, &input, key, &[]).await;
 	}
 	let team = team.into_values().next().ok_or(Error::Forbidden)?;
 	let draft_member = team.draft.as_ref().map(|_| team.agent.clone());

@@ -73,27 +73,28 @@ pub fn grants_nothing(document: &str) -> bool {
 	})
 }
 
+fn planned_tasks(document: &str) -> impl Iterator<Item = crate::topology::task_plan::PlannedTask> {
+	use crate::topology::task_plan::{Change, Operation};
+	serde_json::from_str::<Change>(document)
+		.into_iter()
+		.flat_map(|change| change.operations)
+		.filter_map(|operation| match operation {
+			Operation::Append { task } | Operation::Edit { task } => Some(task),
+			Operation::Replace { successor, .. } => successor,
+			Operation::Stop { .. } => None,
+		})
+}
+
 /// A planned Node seat uses the same exact-call approval as a Topology seat.
 pub fn plan_names_nodes(document: &str) -> bool {
-	use crate::topology::{
-		Participant,
-		task_plan::{Change, Operation},
-	};
-	serde_json::from_str::<Change>(document).is_ok_and(|change| {
-		change.operations.into_iter().any(|operation| {
-			let task = match operation {
-				Operation::Append { task } | Operation::Edit { task } => Some(task),
-				Operation::Replace { successor, .. } => successor,
-				Operation::Stop { .. } => None,
-			};
-			task.and_then(|task| task.topology).is_some_and(|topology| {
-				topology
-					.participants
-					.iter()
-					.any(|seat| matches!(seat, Participant::Node { .. }))
-			})
+	planned_tasks(document)
+		.filter_map(|task| task.topology)
+		.any(|topology| {
+			topology
+				.participants
+				.iter()
+				.any(|seat| matches!(seat, crate::topology::Participant::Node { .. }))
 		})
-	})
 }
 
 /// The requester approves the exact call. Private roles, instructions, and discussions
@@ -103,32 +104,45 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 	let mut nodes = std::collections::BTreeSet::new();
 	let mut tools = std::collections::BTreeSet::new();
 	let mut secrets = std::collections::BTreeSet::new();
-	if let Some(doc) = arguments["document"]
-		.as_str()
-		.and_then(|d| crate::topology::decode(d).ok())
-	{
-		for p in doc.participants {
-			let (t, s) = match p {
-				Participant::Node {
-					node,
-					tools,
-					secrets,
-					..
-				} => {
-					nodes.insert(node);
-					(tools, secrets)
-				}
-				Participant::Agent { tools, secrets, .. }
-				| Participant::Person { tools, secrets, .. }
-				| Participant::Draft { tools, secrets, .. } => (tools, secrets),
-			};
-			tools.extend(t);
-			secrets.extend(s);
+	let mut inputs = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+	if let Some(document) = arguments["document"].as_str() {
+		let plans =
+			planned_tasks(document).filter_map(|task| Some((task.topology?, task.dependencies)));
+		let ordinary = crate::topology::decode(document)
+			.ok()
+			.map(|doc| (doc, Vec::new()));
+		for (topology, dependencies) in ordinary.into_iter().chain(plans) {
+			for participant in topology.participants {
+				let (allowed_tools, allowed_secrets) = match participant {
+					Participant::Node {
+						id,
+						node,
+						tools,
+						secrets,
+						..
+					} => {
+						if topology.entry_points.contains(&id) {
+							let versions = dependencies
+								.iter()
+								.filter_map(|dependency| dependency.version);
+							inputs.entry(node.clone()).or_default().extend(versions);
+						}
+						nodes.insert(node);
+						(tools, secrets)
+					}
+					Participant::Agent { tools, secrets, .. }
+					| Participant::Person { tools, secrets, .. }
+					| Participant::Draft { tools, secrets, .. } => (tools, secrets),
+				};
+				tools.extend(allowed_tools);
+				secrets.extend(allowed_secrets);
+			}
 		}
 	}
+	inputs.retain(|_, versions| !versions.is_empty());
 	format!(
 		"Approve this receiving team's grants once? {}",
-		serde_json::json!({"nodes":nodes,"tools":tools,"secrets":secrets,"call_digest":crate::registry::rules::digest(arguments)})
+		serde_json::json!({"nodes":nodes,"tools":tools,"secrets":secrets,"confirmed_messages":inputs,"call_digest":crate::registry::rules::digest(arguments)})
 	)
 }
 
@@ -170,7 +184,16 @@ mod tests {
 			})
 			.to_string()
 		};
-		assert!(plan_names_nodes(&change(task.clone())));
+		let version = uuid::Uuid::from_u128(1);
+		task["dependencies"] = serde_json::json!([{
+			"producer":"ledger","result":"receipt","confirmed_by":"conductor","version":version
+		}]);
+		let document = change(task.clone());
+		assert!(plan_names_nodes(&document));
+		let summary = approval_summary(&serde_json::json!({"document":document}));
+		assert!(summary.contains("aidash://receiver/audit"));
+		assert!(summary.contains(&version.to_string()));
+		assert!(!summary.contains("Audit the entries"));
 		task["topology"]["participants"][0]
 			.as_object_mut()
 			.unwrap()

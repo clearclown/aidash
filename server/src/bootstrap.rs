@@ -2171,6 +2171,7 @@ pub(crate) fn remote_command_scope<'a>(
 		access,
 		runtime,
 		bindings: None,
+		confirmed_input: None,
 	}
 }
 
