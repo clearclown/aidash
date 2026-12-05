@@ -4,7 +4,7 @@ use super::access::Lease;
 use crate::{Error, Result, authorization::access::Access, database::native};
 use aidash_domain::{
 	Run,
-	memory::{Evidence, enrollment::ExternalScope},
+	memory::{Evidence, citable_tool_result, enrollment::ExternalScope},
 	registry::{EntityRef, Entry},
 	semantic::indexing::content_digest,
 	tool::{ToolConfig, providers::ToolDescriptor},
@@ -104,7 +104,7 @@ pub(crate) async fn source(
 	let run_id: Uuid = invocation.try_get("run_id")?;
 	let alias: String = invocation.try_get("tool")?;
 	let result: Value = invocation.try_get("result")?;
-	if result.is_null() || result.get("error").is_some_and(|error| !error.is_null()) {
+	if !citable_tool_result(&result) {
 		return Err(Error::Forbidden);
 	}
 	let run: Run = crate::database::query_as(

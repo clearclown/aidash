@@ -140,9 +140,7 @@ fn eligible(entry: &HistoryEntry, final_turn: Option<u64>) -> bool {
 		ContextEvent::Tool { call, result } => {
 			!call.name.starts_with("memory_")
 				&& !call.name.starts_with("journal_")
-				&& result.get("error").is_none_or(serde_json::Value::is_null)
-				&& !ContextEvent::is_elided_result(result)
-				&& !ContextEvent::is_withheld_result(result)
+				&& super::citable_tool_result(result)
 		}
 		ContextEvent::Assistant { text, calls, .. } => {
 			final_turn == Some(entry.seq) && !text.trim().is_empty() && calls.is_empty()
@@ -331,6 +329,29 @@ mod tests {
 		assert!(!contains(&ranges, 1, 6));
 		assert!(!contains(&ranges, 3, 3));
 	}
+
+	#[test]
+	fn mcp_error_results_cannot_support_memory() {
+		let entries = [
+			tool(
+				1,
+				"read_document",
+				json!({"is_error":true,"content":[{"type":"text","text":"Access denied"}]}),
+			),
+			tool(
+				2,
+				"read_document",
+				json!({"isError":true,"content":[{"type":"text","text":"Document missing"}]}),
+			),
+			tool(
+				3,
+				"read_document",
+				json!({"isError":false,"content":[{"type":"text","text":"Document text"}]}),
+			),
+		];
+		assert_eq!(eligible_ranges(&entries, &Coverage::default()), [3..=3]);
+	}
+
 	#[test]
 	fn replay_inserts_one_message_without_rewriting_the_provider_prefix() {
 		use crate::model::WireApi;
