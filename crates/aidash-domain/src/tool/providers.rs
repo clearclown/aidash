@@ -23,6 +23,8 @@ pub enum ToolTier {
 	/// Executed inside a model request by its provider; Catalog Approval only.
 	Provider,
 	Integration,
+	/// A Deployment-owned integration whose work reaches outside Aidash.
+	Preinstalled,
 	Fixture,
 }
 
