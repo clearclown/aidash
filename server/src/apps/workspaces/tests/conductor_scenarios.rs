@@ -2921,3 +2921,94 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 	assert_eq!(mark["snapshot"]["task_plan"]["plan"]["revision"], 1);
 	assert!(mark["snapshot"]["task_plan"]["plan"]["entries"]["verification"].is_null());
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_planned_local_participant_receives_only_the_confirmed_result(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let task = |id: &str, deliverable: &str, dependencies: Value| {
+		json!({
+			"operation":"append",
+			"task":{"id":id,"deliverable":deliverable,"completion_criteria":"Cite the signed report.",
+				"topology":document(&[]),"dependencies":dependencies}
+		})
+	};
+	let original = "The signed version reports 120 yen.";
+	let sibling = "The unshared version reports 900 yen.";
+	let first = json!({"revision":0,"operations":[task("source", sibling, json!([]))]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Verify the signed amount."})),
+			call("task_plan_apply", json!({"document":first.to_string()})),
+			call(
+				"work_return",
+				json!({"content":original,"result":"signed report"}),
+			),
+		],
+	)
+	.await;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let result = loop {
+		let card = scenario.card().await;
+		if let Some(result) = card["task_plan"]["results"].get(0) {
+			break result.clone();
+		}
+		assert!(tokio::time::Instant::now() < deadline, "{card}");
+		tick(&worker).await;
+	};
+	let selected: Uuid = serde_json::from_value(result["version"].clone()).unwrap();
+	let source: Uuid = serde_json::from_value(result["thread"].clone()).unwrap();
+	let store = &scenario.runtime.store;
+	let unshared: Uuid =
+		sqlx::query_scalar("SELECT id FROM messages WHERE thread_id = $1 AND content LIKE $2")
+			.bind(source)
+			.bind(format!("%{sibling}%"))
+			.fetch_one(store.pool.fixture_driver())
+			.await
+			.unwrap();
+	let verify = task(
+		"verify",
+		"Verify the signed amount.",
+		json!([{"producer":"source","result":"signed report",
+			"confirmed_by":{"exit_point":"worker"},"version":selected}]),
+	);
+	let second = json!({"revision":1,"operations":[verify]});
+	scenario.responses.lock().unwrap().push_back(call(
+		"task_plan_apply",
+		json!({"document":second.to_string()}),
+	));
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let card: Uuid = loop {
+		let card = scenario.card().await;
+		if let Some(id) = card["task_plan"]["cards"].get("verify") {
+			break serde_json::from_value(id.clone()).unwrap();
+		}
+		assert!(tokio::time::Instant::now() < deadline, "{card}");
+		tick(&worker).await;
+	};
+	let receiver: Uuid = sqlx::query_scalar(
+		"SELECT r.id FROM task_executions r JOIN threads t ON t.id = r.thread_id WHERE t.card_thread_id = $1",
+	)
+	.bind(card)
+	.fetch_one(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let bound: Vec<Uuid> = sqlx::query_scalar(
+		"SELECT message_id FROM run_inputs WHERE run_id = $1 AND message_id IN ($2, $3)",
+	)
+	.bind(receiver)
+	.bind(selected)
+	.bind(unshared)
+	.fetch_all(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(bound, [selected]);
+}
