@@ -129,10 +129,13 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	let mut policy = serde_json::from_value(p.policy.clone()).unwrap();
 	aidash_application::registry::system::install_subjects(&mut policy, &address);
 	common::replace_policy(&p.f.store, "acme", json!(policy)).await;
-	let doc = json!({
-		"participants": ["hub", "first", "second"].map(|id| json!({
+	let participants = ["hub", "first", "second"].map(|id| {
+		json!({
 			"id":id,"agent":"research@1.1.0","role":id,"why":"Independent artifact production"
-		})),
+		})
+	});
+	let doc = json!({
+		"participants": participants,
 		"shape":{"star":{"hub":"hub","spokes":["first","second"]},"why":"Integrate both files"},
 		"threads":[
 			{"id":"first-file","participants":["hub","first"],"writers":["hub","first"],"ask":[["hub","first"]],"pass":[],"why":"Receive the first file"},
