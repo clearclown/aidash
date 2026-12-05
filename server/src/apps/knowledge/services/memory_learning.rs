@@ -84,14 +84,16 @@ pub(crate) enum Awaiting {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(crate) struct EnrollmentView {
+	pub(crate) node: NodeName,
 	pub(crate) revision: i64,
 	pub(crate) selection: Option<Selection>,
 	pub(crate) duty_id: Option<Uuid>,
 	pub(crate) awaiting: Vec<Awaiting>,
 }
 
-fn view(enrollment: Enrollment, awaiting: Vec<Awaiting>) -> EnrollmentView {
+fn view(node: &NodeName, enrollment: Enrollment, awaiting: Vec<Awaiting>) -> EnrollmentView {
 	EnrollmentView {
+		node: node.clone(),
 		revision: enrollment.revision,
 		selection: enrollment.selection,
 		duty_id: enrollment.duty,
@@ -130,12 +132,15 @@ pub(crate) async fn enrollment(
 			memory_enrollment::read(&mut access, &node).await?
 		};
 		let Some(selected) = &current.selection else {
-			return Ok(view(current, vec![]));
+			return Ok(view(&node, current, vec![]));
 		};
 		let roots = [&selected.extraction_agent, &selected.consolidation_agent];
 		let mut awaiting = Vec::new();
 		let mut roles = Vec::new();
-		for root in roots {
+		for (index, root) in roots.into_iter().enumerate() {
+			if index == 1 && root == &selected.extraction_agent {
+				continue;
+			}
 			if update.is_some() {
 				provision_requested_role(&mut access, runtime, &node, root).await?;
 			}
@@ -145,18 +150,18 @@ pub(crate) async fn enrollment(
 			}
 		}
 		if !awaiting.is_empty() {
-			return Ok(view(current, awaiting));
+			return Ok(view(&node, current, awaiting));
 		}
 		let payer = match current_payer(&mut access, &runtime.store, selected, &roles).await? {
 			Some(payer) => payer,
-			None => return Ok(view(current, vec![Awaiting::InferenceRoute])),
+			None => return Ok(view(&node, current, vec![Awaiting::InferenceRoute])),
 		};
 		if current
 			.payer
 			.as_ref()
 			.is_some_and(|pinned| *pinned != payer)
 		{
-			return Ok(view(current, vec![Awaiting::PayerAuthorization]));
+			return Ok(view(&node, current, vec![Awaiting::PayerAuthorization]));
 		}
 
 		let existing = match current.duty {
@@ -171,7 +176,7 @@ pub(crate) async fn enrollment(
 				ensure_duty(runtime, &mut access, thread, selected, existing).await?
 			}
 			(false, Some(duty)) => duty,
-			(false, None) => return Ok(view(current, vec![Awaiting::PayerAuthorization])),
+			(false, None) => return Ok(view(&node, current, vec![Awaiting::PayerAuthorization])),
 		};
 		let budget_available = match &payer {
 			Payer::OpenRouter { .. } => has_duty_budget(&mut access, &node, duty.id).await?,
@@ -189,7 +194,7 @@ pub(crate) async fn enrollment(
 		}
 		// A read can report missing prerequisites but cannot register or activate a Duty.
 		if !update_is_requested {
-			return Ok(view(current, awaiting));
+			return Ok(view(&node, current, awaiting));
 		}
 		memory_enrollment::attach(
 			&mut access,
@@ -207,6 +212,7 @@ pub(crate) async fn enrollment(
 			awaiting.clear();
 		}
 		Ok(view(
+			&node,
 			memory_enrollment::read(&mut access, &node).await?,
 			awaiting,
 		))
