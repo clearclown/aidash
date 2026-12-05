@@ -1606,6 +1606,50 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	assert_eq!(source["file"]["version"], published["version"]["version"]);
 	assert!(b.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
 
+	// Model usage and Unit admission are durable before the worker settles a
+	// claim. Recreate that crash boundary and let the normal sweep reclaim it.
+	let pool = b.f.store.pool.fixture_driver();
+	let (job,): (Uuid,) = sqlx::query_as(
+		"UPDATE memory_engine_jobs SET state = 'running', next_attempt = now() \
+		 WHERE input->>'kind' = 'versioned_source' AND input->'source'->>'kind' = 'drive_file' \
+		 AND state = 'complete' RETURNING id",
+	)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	// Consolidation is a separate model operation. Leave it pending while
+	// observing the charge for this extraction retry.
+	sqlx::query("UPDATE memory_engine_jobs SET next_attempt = now() + interval '1 hour' WHERE kind = 'observation'")
+		.execute(pool)
+		.await
+		.unwrap();
+	let charges = || {
+		sqlx::query_as::<_, (i64, i64)>(
+			"SELECT coalesce(sum(spent_nanocredits), 0)::bigint, coalesce(sum(unpriced_calls), 0)::bigint \
+			 FROM budget_spend WHERE duty_id = $1",
+		)
+		.bind(duty)
+		.fetch_one(pool)
+	};
+	let charged = charges().await.unwrap();
+	assert!(charged.0 > 0 || charged.1 > 0, "{charged:?}");
+	let request_count = b.requests.lock().unwrap().len();
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+	let retried: (String, i32) =
+		sqlx::query_as("SELECT state, attempts FROM memory_engine_jobs WHERE id = $1")
+			.bind(job)
+			.fetch_one(pool)
+			.await
+			.unwrap();
+	assert_eq!(retried, ("complete".into(), 2));
+	assert_eq!(b.requests.lock().unwrap().len(), request_count);
+	assert_eq!(charges().await.unwrap(), charged);
+	let (status, replayed) = common::post(&b.app, &b.token, &list_path, bank.clone()).await;
+	assert_eq!(status, 200, "{replayed}");
+	assert_eq!(replayed["units"], listed["units"]);
+
 	let mut policy = common::policy(b.f.config.deployment.as_str());
 	policy["subjects"]["reader"] = json!({"kind":"user"});
 	policy["policies"].as_array_mut().unwrap().push(json!({
