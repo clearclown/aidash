@@ -95,6 +95,15 @@ pub(super) async fn matches_filter(
 					}
 				}
 			}
+			Evidence::DriveFile { file } => {
+				let origin = units::drive_file_origin(lease, unit.bank.thread, &file).await?;
+				runs.extend(origin.run_id);
+				if filter.role.is_none_or(|role| role == UserRole::Author)
+					&& filter.user.as_deref() == Some(origin.author.as_str())
+				{
+					user_matches = true;
+				}
+			}
 			// An explicit publication can disclose its text without disclosing
 			// identities from the private bank that produced it.
 			_ => {}
@@ -112,7 +121,6 @@ pub(super) async fn matches_filter(
 			&Query::select()
 				.column(Alias::new("run_id"))
 				.from(Alias::new("authorization_execution"))
-				.and_where(Expr::col("thread_id").eq(Expr::value(unit.bank.thread)))
 				.and_where(Expr::col("run_id").is_in(runs))
 				.and_where(Expr::col("root_subject").eq(user.as_str()))
 				.limit(1)

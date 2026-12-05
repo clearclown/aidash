@@ -913,6 +913,7 @@ pub(crate) async fn refresh_dependencies(
 				}
 				Evidence::Unit { id, revision, .. } => ("unit", *id, *revision),
 				Evidence::Message { id, revision, .. } => ("message", *id, *revision),
+				Evidence::DriveFile { file } => ("artifact", file.entry_id, file.version),
 				Evidence::Run { id, revision, .. } => ("run", *id, *revision),
 			};
 			if !dependencies.insert((kind, id, revision)) {

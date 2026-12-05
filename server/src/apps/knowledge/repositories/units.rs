@@ -287,6 +287,16 @@ pub(crate) enum UnitChanges {
 	Forgive,
 }
 
+pub(super) async fn drive_file_origin(
+	lease: &mut Lease<'_>,
+	thread: Uuid,
+	file: &aidash_domain::drive::FileEvidence,
+) -> Result<crate::apps::drives::repository::MemoryFileOrigin> {
+	let access = lease.access().ok_or(Error::Forbidden)?;
+	let node = access.thread_node(thread).await?;
+	crate::apps::drives::repository::memory_file_origin(access, &node, file).await
+}
+
 /// [`current_in_reader`] with a choice of how changed Units count.
 pub(crate) fn sources_in_reader<'a>(
 	lease: &'a mut Lease<'_>,
@@ -499,6 +509,9 @@ pub(crate) fn sources_in_reader<'a>(
 						{
 							return Err(Error::Conflict("memory message source changed".into()));
 						}
+					}
+					Evidence::DriveFile { file } => {
+						Box::pin(drive_file_origin(lease, thread, &file)).await?;
 					}
 					Evidence::Run {
 						id,
