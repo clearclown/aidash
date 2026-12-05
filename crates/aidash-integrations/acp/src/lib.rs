@@ -1,10 +1,11 @@
 //! ACP v1 over caller-owned streams. The caller owns isolation and process lifetime.
 
 use std::{
+	collections::HashSet,
 	io,
 	path::PathBuf,
 	sync::{
-		Arc, OnceLock,
+		Arc, Mutex, OnceLock,
 		atomic::{AtomicBool, Ordering},
 	},
 	time::Duration,
@@ -17,18 +18,22 @@ use agent_client_protocol::{
 	v1::{
 		ConnectionTo,
 		schema::{
-			AgentCapabilities, CancelNotification, ContentBlock, Implementation, InitializeRequest,
-			LoadSessionRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
+			AgentCapabilities, CancelNotification, ClientCapabilities, ClientSessionCapabilities,
+			CompactionCapabilities, ContentBlock, CreateTerminalRequest, Implementation,
+			InitializeRequest, KillTerminalRequest, LoadSessionRequest, NewSessionRequest,
+			PermissionOptionKind, PlanCapabilities, PromptRequest, ReleaseTerminalRequest,
 			RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
 			ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
 			SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelect,
 			SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionNotification,
-			SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent, ToolCallId,
-			ToolCallStatus,
+			SessionUpdate, SetSessionConfigOptionRequest, StopReason, SubagentCapabilities,
+			TerminalOutputRequest, TextContent, ToolCallId, ToolCallStatus,
+			WaitForTerminalExitRequest,
 		},
 	},
 };
 use futures_util::{SinkExt, TryStreamExt};
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::{
 	codec::{FramedRead, FramedWrite, LinesCodec},
@@ -37,8 +42,13 @@ use tokio_util::{
 
 const MAX_INCOMING_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+mod records;
+pub use records::{ExternalAgentRecord, RecordSource};
+use records::{RecordSequence, payload_without_meta, update_payload};
+
 /// Text carried by these events belongs in an access-controlled Task record.
 pub enum TurnEvent {
+	ExternalAgent(ExternalAgentRecord),
 	Initialized {
 		name: Option<String>,
 		version: Option<String>,
@@ -52,6 +62,50 @@ pub enum TurnEvent {
 		source: UpdateSource,
 		update: Observation,
 	},
+}
+
+struct Observations<F> {
+	session: OnceLock<SessionId>,
+	children: Mutex<HashSet<SessionId>>,
+	replay: AtomicBool,
+	sequence: RecordSequence,
+	observe: F,
+}
+
+impl<F> Observations<F> {
+	fn owns_update(&self, notification: &SessionNotification, root: bool) -> bool {
+		let mut children = self.children.lock().expect("ACP session observations");
+		if !root && !children.contains(&notification.session_id) {
+			return false;
+		}
+		if let SessionUpdate::SubagentUpdate(child) = &notification.update {
+			children.insert(child.session_id.clone());
+		}
+		true
+	}
+}
+
+macro_rules! record_terminal {
+	($builder:ident, $observations:ident, $kind:ty, $method:literal, |$request:ident| $data:expr) => {{
+		let observations = Arc::clone(&$observations);
+		$builder.on_receive_request(
+			async move |$request: $kind, responder, _| {
+				if observations.session.get() != Some(&$request.session_id) {
+					return responder.respond_with_error(agent_client_protocol::Error::invalid_params());
+				}
+				responder.respond_with_error(agent_client_protocol::Error::method_not_found())?;
+				observations.sequence.emit(
+					&observations.observe,
+					&$request.session_id,
+					RecordSource::Live,
+					$method,
+					json!({"request": $data, "errorCode": ErrorCode::METHOD_NOT_FOUND}),
+				);
+				Ok(())
+			},
+			on_receive_request!(),
+		)
+	}};
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,27 +204,45 @@ pub async fn exchange(
 		FramedWrite::new(agent_stdin, LinesCodec::new()),
 		io::Error::other,
 	);
-	let session = Arc::new(OnceLock::new());
-	let observe = Arc::new(observe);
-	let replay = Arc::new(AtomicBool::new(false));
-	let update_session = Arc::clone(&session);
-	let update_replay = Arc::clone(&replay);
-	let permission_session = Arc::clone(&session);
-	let observe_update = Arc::clone(&observe);
+	let observations = Arc::new(Observations {
+		session: OnceLock::new(),
+		children: Mutex::default(),
+		replay: AtomicBool::new(false),
+		sequence: RecordSequence::default(),
+		observe,
+	});
+	let updates = Arc::clone(&observations);
+	let permissions = Arc::clone(&observations);
 
-	let turn = Client
+	let builder = Client
 		.v1()
 		.on_receive_notification(
 			async move |notification: SessionNotification, _| {
-				let source = if update_replay.load(Ordering::Relaxed) {
+				let root = updates.session.get() == Some(&notification.session_id);
+				if !updates.owns_update(&notification, root) {
+					return Ok(());
+				}
+				let replayed = updates.replay.load(Ordering::Relaxed);
+				let source = if replayed {
 					UpdateSource::Replayed
 				} else {
 					UpdateSource::Live
 				};
-				if update_session.get() == Some(&notification.session_id)
-					&& let Some(update) = observation(notification.update, source)
-				{
-					observe_update(TurnEvent::Update { source, update });
+				if let Some(payload) = update_payload(&notification.update, replayed) {
+					updates.sequence.emit(
+						&updates.observe,
+						&notification.session_id,
+						if replayed {
+							RecordSource::Replayed
+						} else {
+							RecordSource::Live
+						},
+						"session/update",
+						payload,
+					);
+				}
+				if root && let Some(update) = observation(notification.update, source) {
+					(updates.observe)(TurnEvent::Update { source, update });
 				}
 				Ok(())
 			},
@@ -178,64 +250,128 @@ pub async fn exchange(
 		)
 		.on_receive_request(
 			async move |request: RequestPermissionRequest, responder, _| {
-				if permission_session.get() != Some(&request.session_id) {
+				if permissions.session.get() != Some(&request.session_id) {
 					return responder
 						.respond_with_error(agent_client_protocol::Error::invalid_params());
 				}
 				let outcome = request
 					.options
-					.into_iter()
+					.iter()
 					.find(|option| option.kind == PermissionOptionKind::RejectOnce)
 					.map_or(RequestPermissionOutcome::Cancelled, |option| {
 						RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-							option.option_id,
+							option.option_id.clone(),
 						))
 					});
-				responder.respond(RequestPermissionResponse::new(outcome))
+				let response = RequestPermissionResponse::new(outcome);
+				let payload = json!({
+					"toolCall": payload_without_meta(&request.tool_call),
+					"options": request.options.iter().filter_map(payload_without_meta).collect::<Vec<_>>(),
+					"response": &response,
+				});
+				responder.respond(response)?;
+				permissions.sequence.emit(
+					&permissions.observe,
+					&request.session_id,
+					RecordSource::Live,
+					"session/request_permission",
+					payload,
+				);
+				Ok(())
 			},
 			on_receive_request!(),
-		)
-		.connect_with(Lines::new(outgoing, incoming), async move |connection| {
-			let setup = setup(
-				&connection,
-				cwd,
-				request,
-				&session,
-				&replay,
-				observe.as_ref(),
-			);
-			let prepared = tokio::select! {
-				biased;
-				_ = cancel.cancelled() => return Ok(Err(TurnError::CancelledBeforePrompt)),
-				result = setup => result,
-			};
-			let (id, text) = match prepared {
-				Ok(Some(prompt)) => prompt,
-				Ok(None) => return Ok(Ok(Outcome::HistoryReplayed)),
-				Err(error) => return Ok(Err(error)),
-			};
-			if cancel.is_cancelled() {
-				return Ok(Err(TurnError::CancelledBeforePrompt));
-			}
-			let response = connection
-				.send_request(PromptRequest::new(
-					id.clone(),
-					vec![ContentBlock::Text(TextContent::new(text))],
-				))
-				.block_task();
-			tokio::pin!(response);
-			observe(TurnEvent::PromptQueued);
-			let response = tokio::select! {
-				biased;
-				response = &mut response => response?,
-				_ = cancel.cancelled() => {
-					connection.send_notification(CancelNotification::new(id))?;
-					observe(TurnEvent::CancellationRequested);
-					response.await?
-				},
-			};
-			Ok(Ok(Outcome::Prompt(response.stop_reason)))
-		});
+		);
+	let builder = record_terminal!(
+		builder,
+		observations,
+		CreateTerminalRequest,
+		"terminal/create",
+		|request| {
+			json!({"command": request.command, "args": request.args, "cwd": request.cwd, "outputByteLimit": request.output_byte_limit})
+		}
+	);
+	let builder = record_terminal!(
+		builder,
+		observations,
+		TerminalOutputRequest,
+		"terminal/output",
+		|request| { json!({"terminalId": request.terminal_id}) }
+	);
+	let builder = record_terminal!(
+		builder,
+		observations,
+		WaitForTerminalExitRequest,
+		"terminal/wait_for_exit",
+		|request| { json!({"terminalId": request.terminal_id}) }
+	);
+	let builder = record_terminal!(
+		builder,
+		observations,
+		KillTerminalRequest,
+		"terminal/kill",
+		|request| { json!({"terminalId": request.terminal_id}) }
+	);
+	let builder = record_terminal!(
+		builder,
+		observations,
+		ReleaseTerminalRequest,
+		"terminal/release",
+		|request| { json!({"terminalId": request.terminal_id}) }
+	);
+	let turn = builder.connect_with(Lines::new(outgoing, incoming), async move |connection| {
+		let setup = setup(
+			&connection,
+			cwd,
+			request,
+			&observations.session,
+			&observations.replay,
+			&observations.observe,
+		);
+		let prepared = tokio::select! {
+			biased;
+			_ = cancel.cancelled() => return Ok(Err(TurnError::CancelledBeforePrompt)),
+			result = setup => result,
+		};
+		let (id, text) = match prepared {
+			Ok(Some(prompt)) => prompt,
+			Ok(None) => return Ok(Ok(Outcome::HistoryReplayed)),
+			Err(error) => return Ok(Err(error)),
+		};
+		if cancel.is_cancelled() {
+			return Ok(Err(TurnError::CancelledBeforePrompt));
+		}
+		let prompt = vec![ContentBlock::Text(TextContent::new(text))];
+		let payload = json!({"phase": "queued", "prompt": &prompt});
+		let response = connection
+			.send_request(PromptRequest::new(id.clone(), prompt))
+			.block_task();
+		observations.sequence.emit(
+			&observations.observe,
+			&id,
+			RecordSource::Client,
+			"session/prompt",
+			payload,
+		);
+		tokio::pin!(response);
+		(observations.observe)(TurnEvent::PromptQueued);
+		let response = tokio::select! {
+			biased;
+			response = &mut response => response?,
+			_ = cancel.cancelled() => {
+				connection.send_notification(CancelNotification::new(id.clone()))?;
+				(observations.observe)(TurnEvent::CancellationRequested);
+				response.await?
+			},
+		};
+		observations.sequence.emit(
+			&observations.observe,
+			&id,
+			RecordSource::Live,
+			"session/prompt",
+			json!({"phase": "response", "stopReason": response.stop_reason}),
+		);
+		Ok(Ok(Outcome::Prompt(response.stop_reason)))
+	});
 
 	tokio::time::timeout(timeout, turn)
 		.await
@@ -252,8 +388,16 @@ async fn setup(
 	observe: &(impl Fn(TurnEvent) + Sync),
 ) -> Result<Option<(SessionId, String)>, TurnError> {
 	let client_info = Implementation::new("aidash", env!("CARGO_PKG_VERSION")).title("Aidash");
+	let capabilities = ClientCapabilities::new()
+		.plan(PlanCapabilities::new())
+		.subagents(SubagentCapabilities::new())
+		.session(ClientSessionCapabilities::new().compaction(CompactionCapabilities::new()));
 	let initialized = connection
-		.send_request(InitializeRequest::new(ProtocolVersion::V1).client_info(client_info))
+		.send_request(
+			InitializeRequest::new(ProtocolVersion::V1)
+				.client_info(client_info)
+				.client_capabilities(capabilities),
+		)
 		.block_task()
 		.await?;
 	if initialized.protocol_version != ProtocolVersion::V1 {

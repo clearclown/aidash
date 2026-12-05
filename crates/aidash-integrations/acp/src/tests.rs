@@ -6,8 +6,8 @@ use tokio::io::{
 };
 
 use super::{
-	CancellationToken, Observation, Outcome, Request, StopReason, ToolCallStatus, TurnError,
-	TurnEvent, UpdateSource, exchange,
+	CancellationToken, Observation, Outcome, RecordSource, Request, StopReason, ToolCallStatus,
+	TurnError, TurnEvent, UpdateSource, exchange,
 };
 
 fn new_prompt() -> Request {
@@ -92,7 +92,11 @@ async fn streams_only_the_requested_session_and_declines_permission() {
 		new_prompt(),
 		Duration::from_secs(5),
 		CancellationToken::new(),
-		move |event| events.send(event).unwrap(),
+		move |event| {
+			if !matches!(event, TurnEvent::ExternalAgent(_)) {
+				events.send(event).unwrap();
+			}
+		},
 	);
 	let agent = async {
 		let mut agent = Agent::new(agent);
@@ -277,6 +281,12 @@ async fn replays_history_without_sending_a_prompt() {
 		observed.try_recv().unwrap(),
 		TurnEvent::Initialized { .. }
 	));
+	assert!(matches!(
+		observed.try_recv().unwrap(),
+		TurnEvent::ExternalAgent(record)
+			if record.source == RecordSource::Replayed
+				&& record.payload["content"]["text"] == "Draft slide three"
+	));
 	assert!(matches!(observed.try_recv().unwrap(), TurnEvent::Update {
 		source: UpdateSource::Replayed,
 		update: Observation::RequestText(text),
@@ -426,4 +436,157 @@ async fn unavailable_named_model_prevents_the_prompt() {
 	};
 	let (result, ()) = tokio::join!(requester, agent);
 	assert_eq!(result, Err(TurnError::ModelUnavailable));
+}
+
+#[tokio::test]
+async fn writes_separate_external_agent_records_from_the_wire() {
+	let (client, agent) = tokio::io::duplex(8192);
+	let (stdout, stdin) = split(client);
+	let (events, mut records) = tokio::sync::mpsc::unbounded_channel();
+	let requester = exchange(
+		stdin,
+		stdout,
+		PathBuf::from("/work"),
+		new_prompt(),
+		Duration::from_secs(5),
+		CancellationToken::new(),
+		move |event| {
+			if let TurnEvent::ExternalAgent(record) = event {
+				events.send(record).unwrap();
+			}
+		},
+	);
+	let reported = [
+		json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Outline the options."}}),
+		json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Slide prepared."}}),
+		json!({"sessionUpdate": "tool_call", "toolCallId": "edit", "title": "Edit slides", "name": "edit_file", "kind": "edit", "status": "in_progress", "rawInput": {"slide": 3}, "locations": [{"path": "/work/slides.md", "line": 3}]}),
+		json!({"sessionUpdate": "tool_call_update", "toolCallId": "edit", "status": "completed", "rawOutput": {"exitCode": 0, "stdout": "Saved"}, "content": [{"type": "diff", "path": "/work/slides.md", "oldText": "Before", "newText": "After"}]}),
+		json!({"sessionUpdate": "plan", "entries": [{"content": "Verify slide", "priority": "high", "status": "completed"}]}),
+		json!({"sessionUpdate": "plan_update", "plan": {"type": "markdown", "planId": "plan-1", "content": "Check the slide."}}),
+		json!({"sessionUpdate": "plan_removed", "planId": "plan-1"}),
+		json!({"sessionUpdate": "usage_update", "used": 12, "size": 100}),
+		json!({"sessionUpdate": "usage_update", "used": 13, "size": 100, "cost": {"amount": 0.2, "currency": "credits"}}),
+		json!({"sessionUpdate": "compaction_update", "compactionId": "compact-1", "status": "completed"}),
+		json!({"sessionUpdate": "compaction_summary_chunk", "compactionId": "compact-1", "content": {"type": "text", "text": "Retained slide requirements."}}),
+		json!({"sessionUpdate": "subagent_update", "sessionId": "helper-1", "title": "Layout reviewer"}),
+		json!({"sessionUpdate": "session_message", "messageId": "msg-1", "recipientSessionId": "helper-1", "content": [{"type": "text", "text": "Review layout."}]}),
+	];
+	let agent = async {
+		let mut agent = Agent::new(agent);
+		let prompt = agent.receive_prompt().await;
+		agent
+			.update(
+				"unrelated",
+				json!({
+					"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Unrelated"}
+				}),
+			)
+			.await;
+		agent.update("helper-1", json!({
+			"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Before announcement"}
+		})).await;
+		for update in &reported {
+			agent.update("slide-session", update.clone()).await;
+		}
+		agent
+			.update(
+				"helper-1",
+				json!({
+					"sessionUpdate": "session_message_chunk", "messageId": "msg-1",
+					"content": {"type": "text", "text": "Layout checked."}
+				}),
+			)
+			.await;
+		agent
+			.send(json!({
+				"jsonrpc": "2.0", "id": 41, "method": "session/request_permission",
+				"params": {
+					"sessionId": "slide-session", "toolCall": {"toolCallId": "edit"},
+					"options": [{"optionId": "no", "name": "Reject", "kind": "reject_once"}]
+				}
+			}))
+			.await;
+		assert_eq!(agent.receive().await["result"]["outcome"]["optionId"], "no");
+		agent
+			.send(json!({
+				"jsonrpc": "2.0", "id": 42, "method": "terminal/create",
+				"params": {
+					"sessionId": "slide-session", "command": "render", "args": ["slides.md"],
+					"env": [{"name": "EXAMPLE_SECRET", "value": "not recorded"}]
+				}
+			}))
+			.await;
+		assert_eq!(agent.receive().await["error"]["code"], -32601);
+		agent
+			.reply(&prompt, json!({"stopReason": "end_turn"}))
+			.await;
+	};
+	let (result, ()) = tokio::join!(requester, agent);
+	assert_eq!(result, Ok(Outcome::Prompt(StopReason::EndTurn)));
+
+	let mut saved = Vec::new();
+	while let Ok(record) = records.try_recv() {
+		record.write_json_line(&mut saved).unwrap();
+	}
+	let saved: Vec<Value> = std::str::from_utf8(&saved)
+		.unwrap()
+		.lines()
+		.map(|line| serde_json::from_str(line).unwrap())
+		.collect();
+	assert_eq!(saved.len(), reported.len() + 5);
+	for (index, record) in saved.iter().enumerate() {
+		assert_eq!(record["actor"], "external_agent");
+		let session = if index == reported.len() + 1 {
+			"helper-1"
+		} else {
+			"slide-session"
+		};
+		assert_eq!(record["session_id"], session);
+		assert_eq!(record["sequence"], index + 1);
+		assert!(record["observed_at_unix_ms"].is_u64());
+	}
+	assert_eq!(saved[0]["method"], "session/prompt");
+	assert_eq!(saved[0]["source"], "client");
+	assert_eq!(saved[0]["payload"]["phase"], "queued");
+	assert_eq!(
+		saved[0]["payload"]["prompt"][0]["text"],
+		"Draft slide three"
+	);
+	for (record, expected) in saved[1..].iter().zip(reported) {
+		assert_eq!(record["method"], "session/update");
+		assert_eq!(record["source"], "live");
+		for (key, value) in expected.as_object().unwrap() {
+			assert_eq!(&record["payload"][key], value, "{key} in {expected}");
+		}
+	}
+	let first_usage = saved
+		.iter()
+		.find(|record| record["payload"]["sessionUpdate"] == "usage_update")
+		.unwrap();
+	assert!(first_usage["payload"].get("cost").is_none());
+	let permission = &saved[saved.len() - 3];
+	let child_message = &saved[saved.len() - 4];
+	assert_eq!(
+		child_message["payload"]["sessionUpdate"],
+		"session_message_chunk"
+	);
+	assert_eq!(
+		child_message["payload"]["content"]["text"],
+		"Layout checked."
+	);
+	assert_eq!(permission["method"], "session/request_permission");
+	assert_eq!(permission["payload"]["toolCall"]["toolCallId"], "edit");
+	assert_eq!(
+		permission["payload"]["response"]["outcome"]["optionId"],
+		"no"
+	);
+	let terminal = &saved[saved.len() - 2];
+	assert_eq!(terminal["method"], "terminal/create");
+	assert_eq!(terminal["payload"]["request"]["command"], "render");
+	assert!(terminal["payload"]["request"].get("env").is_none());
+	assert!(terminal["payload"].get("output").is_none());
+	assert_eq!(terminal["payload"]["errorCode"], -32601);
+	let stopped = saved.last().unwrap();
+	assert_eq!(stopped["method"], "session/prompt");
+	assert_eq!(stopped["payload"]["stopReason"], "end_turn");
 }

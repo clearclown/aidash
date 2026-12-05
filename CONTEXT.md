@@ -996,6 +996,9 @@ _Avoid_: ACP server, MCP server (unqualified), outward adapter, connector
 An agent program an Aidash Agent calls to do part of its Task, such as preparing slides from a brief. The Aidash Agent decides how to use the result and remains responsible for completing the Task.
 _Avoid_: Harness Bridge, model provider
 
+**External Agent**:
+The participant in a Task's work history that performs delegated work through an External harness. A record attributed to this participant may describe a request Aidash sent or an event it received from the harness.
+
 **Thread Attachment**:
 A file a person or an Agent posts together with one message in a Thread. Every reader of the Thread sees that it is there; an Agent's model sees its content only after that Agent selects it, under its own Run's authority. Its content belongs to the message.
 _Avoid_: attachment (unqualified), upload, channel attachment
