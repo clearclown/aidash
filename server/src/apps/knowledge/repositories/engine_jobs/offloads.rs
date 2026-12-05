@@ -1,5 +1,5 @@
 //! Durable background extraction adapter for compaction's offloaded ranges.
-use super::*;
+use super::{super::external_memory, *};
 use aidash_application::ports::memory::offloads::{BackgroundExtraction, JournalRange};
 use aidash_domain::{
 	Run,
@@ -164,13 +164,14 @@ pub(super) async fn eligible(
 			"offload Journal exceeds its event bound".into(),
 		));
 	}
-	let mut external = false;
+	let sources = external_memory::RunSources::load(lease, run).await?;
+	let mut external = sources.has_external_invocation;
 	let mut eligible = Vec::new();
 	let mut start = from;
 	for row in rows {
 		let seq = row.try_get::<i64>("seq")? as u64;
 		let event: ContextEvent = row.try_get("event")?;
-		let connected_tool = super::closing::external_tool(run, &event);
+		let connected_tool = sources.is_external(&event);
 		external |= connected_tool;
 		if seq >= from
 			&& (connected_tool || (external && matches!(event, ContextEvent::Assistant { .. })))
@@ -304,7 +305,7 @@ async fn enqueue_range(
 
 #[cfg(test)]
 mod tests {
-	use super::*;
+	use super::{super::external_memory, *};
 	use std::sync::Mutex;
 
 	#[derive(Default)]

@@ -1,5 +1,5 @@
 //! Closing Extraction over the Run's retained and still authorized Journal.
-use super::*;
+use super::{super::external_memory, *};
 use aidash_application::ports::memory::Allowance;
 use aidash_domain::{
 	Run,
@@ -46,38 +46,6 @@ async fn events(lease: &mut Lease<'_>, run: Uuid) -> Result<Vec<HistoryEntry>> {
 		.collect()
 }
 
-pub(super) fn external_tool(run: &Run, event: &ContextEvent) -> bool {
-	let ContextEvent::Tool { call, .. } = event else {
-		return false;
-	};
-	if matches!(call.name.as_str(), "outbound_get" | "mcp_stdio")
-		|| aidash_domain::browser::is_browser_tool(&call.name)
-	{
-		return true;
-	}
-	run.context
-		.binding_snapshot
-		.as_ref()
-		.is_some_and(|snapshot| {
-			snapshot.bindings.iter().any(|binding| {
-				binding.alias.as_deref() == Some(call.name.as_str())
-					&& serde_json::from_value::<aidash_domain::tool::providers::ToolDescriptor>(
-						binding.definition.config.clone(),
-					)
-					.is_ok_and(|tool| {
-						matches!(
-							tool.transport,
-							Some(
-								aidash_domain::tool::ToolConfig::Mcp { .. }
-									| aidash_domain::tool::ToolConfig::Http { .. }
-									| aidash_domain::tool::ToolConfig::Agent { .. }
-							)
-						) || tool.provider == "core.egress@1"
-					})
-			})
-		})
-}
-
 pub(super) async fn eligible(
 	lease: &mut Lease<'_>,
 	bank: &Bank,
@@ -89,9 +57,13 @@ pub(super) async fn eligible(
 		.ok_or(Error::Forbidden)?;
 	let coverage = offloads::completed(lease, bank_id, provider, run.id).await?;
 	let mut entries = events(lease, run.id).await?;
-	let contains_external = entries.iter().any(|entry| external_tool(run, &entry.event));
+	let sources = external_memory::RunSources::load(lease, run).await?;
+	let contains_external = sources.has_external_invocation
+		|| entries
+			.iter()
+			.any(|entry| sources.is_external(&entry.event));
 	entries.retain(|entry| {
-		!external_tool(run, &entry.event)
+		!sources.is_external(&entry.event)
 			&& !(contains_external && matches!(entry.event, ContextEvent::Assistant { .. }))
 	});
 	Ok(closing::eligible_ranges(&entries, &coverage)
@@ -149,9 +121,11 @@ pub(super) async fn learn(
 		.await?;
 	}
 	let entries = events(scope.lease, run).await?;
-	let contains_external = entries
-		.iter()
-		.any(|entry| external_tool(&record, &entry.event));
+	let sources = external_memory::RunSources::load(scope.lease, &record).await?;
+	let contains_external = sources.has_external_invocation
+		|| entries
+			.iter()
+			.any(|entry| sources.is_external(&entry.event));
 	let ranges: Vec<RangeInclusive<u64>> = ranges
 		.iter()
 		.map(|range| range.from_seq..=range.through_seq)
@@ -163,7 +137,7 @@ pub(super) async fn learn(
 		.into_iter()
 		.filter(|entry| ranges.iter().any(|range| range.contains(&entry.seq)))
 	{
-		if external_tool(&record, &entry.event)
+		if sources.is_external(&entry.event)
 			|| (contains_external && matches!(entry.event, ContextEvent::Assistant { .. }))
 		{
 			return Err(Error::Forbidden);

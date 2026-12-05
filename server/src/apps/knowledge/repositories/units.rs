@@ -543,6 +543,8 @@ pub(crate) fn sources_in_reader<'a>(
 						}
 						// Message bodies are immutable version 1; Run input sequence is tracked separately.
 						let text = if deliverable {
+							Box::pin(super::learning::require_deliverable_source(lease, &message))
+								.await?;
 							super::learning::deliverable_text(&message)?
 						} else {
 							message.content
@@ -616,6 +618,12 @@ pub(crate) fn sources_in_reader<'a>(
 							return Err(Error::Conflict(
 								"memory Run evidence has a failed outcome".into(),
 							));
+						}
+						if super::external_memory::RunSources::load(lease, &run)
+							.await?
+							.has_external_invocation
+						{
+							return Err(Error::Forbidden);
 						}
 						// A Run can carry an admitted unit into extracted candidates or
 						// later memory. Preserve this exact dependency for Deployment Administrator

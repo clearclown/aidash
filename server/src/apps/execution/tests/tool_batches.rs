@@ -1403,24 +1403,49 @@ async fn offloaded_result_enqueues_while_the_next_worker_step_runs(
 }
 
 #[rstest::rstest]
+#[case::native_deliverable(false)]
+#[case::external_result_summary(true)]
 #[tokio::test]
 async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
+	#[case] used_external_tool: bool,
 	#[future(awt)]
 	#[from(common::runtime)]
 	runtime: RuntimeFixture,
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
 	let fact = "The calibration threshold for Kestrel is 37 millivolts.";
+	let deliverable_fact = "Kestrel must be recalibrated in room B16.";
 	let b = Batching::with_files(runtime, scripted_model, 1, &[fact.to_owned()]).await;
 	let task = b.f.store.task(&TEST_FIXTURE, b.task).await.unwrap();
 	let duty = b.enable_hosted_memory(task.thread_id).await;
 
 	let run = b.delegate(b.task).await;
+	let pool = b.f.store.pool.fixture_driver();
+	if used_external_tool {
+		// Reproduce a previous Plugin MCP round whose Journal text is absent.
+		// Only the durable invocation can identify the completion's provenance.
+		sqlx::query(
+			"INSERT INTO invocations (idempotency_key, tenant, run_id, tool, input, status, result, replay_safe) \
+			 VALUES ($1, 'acme', $2, 'mcp.round', $3, 'COMPLETED', $4, true)",
+		)
+		.bind(format!("{}:plugin-read:round:0", run.id))
+		.bind(run.id)
+		.bind(json!({"call":{"name":"plugin_read"}}))
+		.bind(json!({"outcome":"complete","data":{"text":deliverable_fact}}))
+		.execute(pool)
+		.await
+		.unwrap();
+	}
 	b.script(&[(
 		"small-read",
 		"file_read",
 		json!({"file_id":b.files[0]["file_id"],"representation":"text","max_bytes":512}),
 	)]);
+	b.responses.lock().unwrap().push_back(json!({
+		"role":"assistant",
+		"content":deliverable_fact,
+		"when_request_contains":["small-read"]
+	}));
 	complete(&b.f, run.id).await;
 	let finished = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	let (_, _, read) = tool_events(&finished)
@@ -1429,7 +1454,14 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 		.expect("the Run retained the read result");
 	assert_eq!(read["content"], fact, "{read}");
 
-	let pool = b.f.store.pool.fixture_driver();
+	let completion: String = sqlx::query_scalar(
+		"SELECT content FROM messages WHERE run_id = $1 AND completion IS NOT NULL",
+	)
+	.bind(run.id)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	assert_eq!(completion, deliverable_fact);
 	let read_seq: i64 = sqlx::query_scalar(
 		"SELECT seq FROM run_context_events WHERE run_id = $1 AND event->'call'->>'id' = 'small-read'",
 	)
@@ -1492,7 +1524,13 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 		}],
 		"causal":[]
 	});
-	let deliverable = json!({"facts":[],"causal":[]});
+	let deliverable = json!({
+		"facts":[{
+			"text":deliverable_fact,"kind":"world","learning":"fact","occurred":null,
+			"entities":[],"evidence":[0]
+		}],
+		"causal":[]
+	});
 	for (extraction, conditions) in [
 		(closing_extraction, json!(["eligible_tool_results"])),
 		(source_extraction, json!([thread_fact])),
@@ -1536,6 +1574,21 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 		.expect("the Duty also learned the message posted after the Run's final inference");
 	assert_eq!(from_message["content"]["evidence"][0]["kind"], "message");
 	assert_eq!(from_message["content"]["evidence"][0]["id"], posted["id"]);
+	let from_deliverable = listed["units"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|unit| unit["content"]["text"] == deliverable_fact);
+	if used_external_tool {
+		assert!(from_deliverable.is_none(), "{listed}");
+		assert!(!b.requests.lock().unwrap().iter().any(|request| {
+			let request = request.to_string();
+			request.contains("versioned_source mode") && request.contains(deliverable_fact)
+		}));
+	} else {
+		let unit = from_deliverable.expect("a native completion is eligible for learning");
+		assert_eq!(unit["content"]["evidence"][0]["kind"], "deliverable");
+	}
 
 	let reader = b
 		.delegate(

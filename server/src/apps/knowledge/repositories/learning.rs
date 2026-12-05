@@ -330,7 +330,7 @@ mod offload_part_tests {
 	}
 }
 
-/// A Completion Message's text is visible under its normal source policy.
+/// The stable text of a Completion Message.
 pub(super) fn deliverable_text(message: &aidash_domain::Message) -> Result<String> {
 	let completion = message
 		.completion
@@ -346,6 +346,50 @@ pub(super) fn deliverable_text(message: &aidash_domain::Message) -> Result<Strin
 		"outcome": completion.outcome,
 		"text": message.content,
 	}))?)
+}
+
+pub(super) async fn require_deliverable_source(
+	lease: &mut Lease<'_>,
+	message: &aidash_domain::Message,
+) -> Result<()> {
+	let Some(run) = message.run_id else {
+		// Human Task completions are independent publications. A remote
+		// agent's completion without a local Run lacks verifiable provenance.
+		if let Some(access) = lease.access()
+			&& !crate::apps::identity::repositories::approval_preferences::is_person(
+				&access.snapshot.bundle,
+				&message.sender,
+			) {
+			return Err(Error::Forbidden);
+		}
+		return Ok(());
+	};
+	let record: Run = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(message.thread_id)))
+			.lock(LockType::KeyShare)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **lease.tx())
+	.await?
+	.ok_or(Error::Forbidden)?;
+	if let Some(access) = lease.access()
+		&& !Box::pin(access.run_visible(&record)).await?
+	{
+		return Err(Error::Forbidden);
+	}
+	// Completions cannot attribute individual statements to the external
+	// result and its scope. The exact invocation has its own intake path.
+	if super::external_memory::RunSources::load(lease, &record)
+		.await?
+		.has_external_invocation
+	{
+		return Err(Error::Forbidden);
+	}
+	Ok(())
 }
 
 pub(super) async fn human_response(
@@ -473,6 +517,7 @@ pub(crate) async fn versioned_text(
 			if !disclosure.message_visible(&message).await? {
 				return Err(Error::Forbidden);
 			}
+			require_deliverable_source(lease, &message).await?;
 			let text = deliverable_text(&message)?;
 			if *revision != 1 || aidash_domain::semantic::indexing::content_digest(&text) != *digest
 			{

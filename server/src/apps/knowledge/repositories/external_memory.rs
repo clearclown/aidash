@@ -1,9 +1,10 @@
-//! Canonical external source intake from an authenticated, completed read-only
-//! invocation, limited to an explicitly selected Tool version and Connection.
+//! External input boundaries and canonical intake through an explicitly
+//! selected Tool version and Connection.
 use super::access::Lease;
 use crate::{Error, Result, authorization::access::Access, database::native};
 use aidash_domain::{
 	Run,
+	context::ContextEvent,
 	memory::{Evidence, citable_tool_result, enrollment::ExternalScope},
 	registry::{EntityRef, Entry},
 	semantic::indexing::content_digest,
@@ -11,10 +12,92 @@ use aidash_domain::{
 };
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, BinOper, ColumnRef, Condition, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, types::PgBinOper,
 };
 use serde_json::Value;
+use std::collections::BTreeSet;
 use uuid::Uuid;
+
+fn tool_aliases(run: &Run) -> BTreeSet<&str> {
+	use aidash_domain::browser::{FORWARDED_TOOLS, HANDOVER_TOOL, PROVIDER};
+	let mut aliases = BTreeSet::from(["outbound_get", "mcp_stdio", HANDOVER_TOOL, "mcp.round"]);
+	aliases.extend(FORWARDED_TOOLS.iter().copied());
+	if let Some(snapshot) = &run.context.binding_snapshot {
+		aliases.extend(snapshot.bindings.iter().filter_map(|binding| {
+			let alias = binding.alias.as_deref()?;
+			let descriptor =
+				serde_json::from_value::<ToolDescriptor>(binding.definition.config.clone()).ok()?;
+			(matches!(
+				descriptor.transport,
+				Some(ToolConfig::Mcp { .. } | ToolConfig::Http { .. } | ToolConfig::Agent { .. })
+			) || matches!(
+				descriptor.provider.as_str(),
+				"core.egress@1" | "core.mcp_stdio@1" | PROVIDER
+			))
+			.then_some(alias)
+		}));
+	}
+	aliases
+}
+
+pub(super) struct RunSources {
+	aliases: BTreeSet<String>,
+	pub has_external_invocation: bool,
+}
+
+impl RunSources {
+	/// The invocation ledger retains provenance when the corresponding Journal
+	/// events expire. Plugin MCP rounds store the model-facing alias in their input.
+	pub(super) async fn load(lease: &mut Lease<'_>, run: &Run) -> Result<Self> {
+		let known = tool_aliases(run);
+		let invocations = native::query(
+			&Query::select()
+				.column(Alias::new("tool"))
+				.expr_as(
+					Expr::col("input").binary(
+						BinOper::PgOperator(PgBinOper::JsonGetPathAsText),
+						Expr::value("{call,name}"),
+					),
+					Alias::new("call_alias"),
+				)
+				.from(Alias::new("invocations"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.cond_where(
+					Condition::any()
+						.add(Expr::col("tool").is_in(known.iter().copied()))
+						.add(Expr::col("connection_id").is_not_null()),
+				)
+				.limit(10_001)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **lease.tx())
+		.await?;
+		if invocations.len() > 10_000 {
+			return Err(Error::Invalid(
+				"external memory invocation bound exceeded".into(),
+			));
+		}
+		let mut aliases: BTreeSet<_> = known.into_iter().map(str::to_owned).collect();
+		for row in &invocations {
+			let tool: String = row.try_get("tool")?;
+			if tool == "mcp.round"
+				&& let Some(alias) = row.try_get::<Option<String>>("call_alias")?
+			{
+				aliases.insert(alias);
+			}
+			aliases.insert(tool);
+		}
+		Ok(Self {
+			aliases,
+			has_external_invocation: !invocations.is_empty(),
+		})
+	}
+
+	pub(super) fn is_external(&self, event: &ContextEvent) -> bool {
+		matches!(event, ContextEvent::Tool { call, .. } if self.aliases.contains(&call.name))
+	}
+}
 
 fn read_only_mcp(entry: &Entry) -> Result<(String, Option<Vec<String>>)> {
 	let descriptor = serde_json::from_value::<ToolDescriptor>(entry.config.clone())?;
