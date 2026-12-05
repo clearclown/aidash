@@ -537,6 +537,31 @@ async fn web_request_uses_method_approval_and_stores_the_response(
 	world.close().await;
 }
 
+#[tokio::test]
+async fn web_request_rechecks_the_destination_before_a_redirect_connection() {
+	let first = MockServiceWorker::new();
+	let blocked = MockServiceWorker::new();
+	blocked.handle(rest::get("/private").respond(MockResponse::text("private")));
+	blocked.start().await;
+	first.handle(
+		rest::get("/redirect").respond(
+			MockResponse::empty()
+				.with_status(302)
+				.with_header("location", format!("{}/private", blocked.url())),
+		),
+	);
+	first.start().await;
+	let url = format!("{}/redirect", first.url());
+	let _public_fixture = test_support::permit_origin_of(&first.url());
+	let result = aidash_integrations::web_request::send("GET", &url, None, async |_| Ok(())).await;
+	assert!(
+		matches!(result, Err(aidash_application::Error::Forbidden)),
+		"{result:?}"
+	);
+	first.calls_to("/redirect").assert_count(1);
+	blocked.calls_to("/private").assert_not_called();
+}
+
 /// Run the planned reads through the model and the worker, then inspect the
 /// tool results in the persisted Context Journal.
 async fn read<const N: usize>(world: &World, inputs: [Value; N]) -> [Value; N] {

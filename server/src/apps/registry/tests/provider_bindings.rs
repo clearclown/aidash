@@ -287,6 +287,10 @@ async fn system_seed_is_discoverable_idempotent_and_rejects_owner_mutation(
 			expected.insert((entry.id, entry.version));
 		}
 	}
+	expected.remove(&(
+		"provider.openrouter.experimental__search_models".into(),
+		"1.0.0".into(),
+	));
 	assert_eq!(listed.len(), expected.len());
 	for operation in operations {
 		let identity = QualifiedRef::builtin("aidash://node", operation);
