@@ -17,6 +17,7 @@ use aidash_domain::{
 use serde_json::json;
 pub mod conductor;
 pub mod configurator;
+mod skills;
 
 /// Install each release-owned Agent as a Run-only subject. The Conductor borrows
 /// the requester's subject chain and has no roles or groups of its own.
@@ -508,6 +509,7 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	let mut declared = entries(validation, node)?;
 	declared.extend(configurator::definitions(node)?);
 	declared.extend(conductor::definitions(node)?);
+	declared.extend(skills::definitions()?);
 	declared.push(tenant_default_embedding()?);
 	declared.push(aidash_domain::registry::bindings::source_defaults::workspace_observation()?);
 	declared.extend(aidash_domain::registry::bindings::memory_defaults::definitions()?);
@@ -659,6 +661,7 @@ pub async fn seed(
 		.chain([tenant_default_embedding()?])
 		.chain(configurator::definitions(node)?)
 		.chain(conductor::definitions(node)?)
+		.chain(skills::definitions()?)
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
 		.collect();
 	for entry in dependencies_first(entries, node) {
@@ -710,6 +713,9 @@ fn dependencies_first(entries: Vec<Entry>, node: &str) -> Vec<Entry> {
 }
 
 pub fn is_builtin(entry: &Entry) -> bool {
+	if aidash_domain::registry::bindings::builtin_skills::contains(&entry.id, &entry.version) {
+		return skills::definitions().is_ok_and(|canonical| canonical.contains(entry));
+	}
 	let conductor = matches!(entry.id.as_str(), conductor::ID | conductor::GUIDE)
 		&& aidash_domain::tool::conductor::supports_version(&entry.version);
 	let configurator = matches!(entry.id.as_str(), configurator::ID | configurator::GUIDE)
@@ -746,7 +752,10 @@ pub fn is_builtin(entry: &Entry) -> bool {
 }
 
 pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool {
-	use aidash_domain::registry::bindings::memory_defaults;
+	use aidash_domain::registry::bindings::{builtin_skills, memory_defaults};
+	if builtin_skills::contains(&reference.id, &reference.version) {
+		return true;
+	}
 	if (matches!(
 		reference.id.as_str(),
 		configurator::ID | configurator::GUIDE

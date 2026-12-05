@@ -156,6 +156,18 @@ pub async fn resolve_with_model(
 	if conductor {
 		normalized.retain(|item| item.binding.kind != BindingKind::Memory);
 	}
+	let mut builtin_skills = BTreeMap::new();
+	for binding in builtin_skills::bindings(&config, &agent.registry_deployment) {
+		let target = &binding.binding.target;
+		match catalog.definition(target).await {
+			Ok(entry) => {
+				builtin_skills.insert(target.clone(), entry);
+				normalized.push(binding);
+			}
+			Err(crate::Error::NotFound(_)) => {}
+			Err(error) => return Err(error),
+		}
+	}
 	let overrides = NormalizedBinding::member_overrides(&normalized);
 	let mut pending: Vec<_> = normalized
 		.into_iter()
@@ -165,7 +177,7 @@ pub async fn resolve_with_model(
 			lifecycle: None,
 		})
 		.collect();
-	let mut definitions: BTreeMap<QualifiedRef, Entry> = BTreeMap::new();
+	let mut definitions: BTreeMap<QualifiedRef, Entry> = builtin_skills;
 	// Pin the stored entry, not the normalized copy: the receiving Node
 	// compares this digest with its own Registry row.
 	definitions.insert(agent.clone(), stored_agent_definition);
@@ -238,7 +250,13 @@ pub async fn resolve_with_model(
 				.is_some_and(|source| source.requires_skill_support());
 		}
 	}
-	let remote_without_mounted_skills = remote && !source_skill_support;
+	let remote_without_mounted_skills = remote
+		&& !source_skill_support
+		&& !pending.iter().any(|item| {
+			let binding = &item.normalized.binding;
+			binding.kind == BindingKind::Skill
+				&& builtin_skills::contains(&binding.target.id, &binding.target.version)
+		});
 	if !memory_provider && !conductor {
 		pending.push(Pending {
 			normalized: aidash_domain::registry::bindings::memory_defaults::binding(

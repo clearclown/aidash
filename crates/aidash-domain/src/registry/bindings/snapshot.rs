@@ -107,6 +107,10 @@ impl BindingSnapshot {
 				&self.agent.registry_deployment,
 			));
 		}
+		normalized.extend(
+			super::builtin_skills::bindings(config, &self.agent.registry_deployment)
+				.filter(|binding| definitions.contains_key(&binding.binding.target)),
+		);
 		let overrides = NormalizedBinding::member_overrides(&normalized);
 		let mut pending = normalized
 			.into_iter()

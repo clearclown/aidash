@@ -1120,6 +1120,32 @@ impl WorkerAuthority {
 		key: &str,
 		shared_read: bool,
 	) -> Result<Value> {
+		if matches!(name, "skill_list" | "skill_load") {
+			let outer = self.access.write().await;
+			let mut access = Access::under_lease(&outer).await?;
+			let result = async {
+				crate::apps::execution::repositories::subnodes::require_writable(
+					access.tx.native_mut(),
+					run.thread_id,
+				)
+				.await?;
+				crate::capabilities::skills::release_tool(
+					store,
+					&mut access,
+					run,
+					name,
+					input.clone(),
+				)
+				.await
+			}
+			.await;
+			match access.finish(result).await {
+				Ok(Some(result)) => return Ok(json!({"status":"completed","result":result})),
+				Ok(None) => {}
+				Err(error) => return blocked(key, error),
+			}
+		}
+
 		if matches!(name, "live_preview_start" | "live_preview_stop") {
 			return self.live_preview_tool(store, run, name, input).await;
 		}
@@ -2425,6 +2451,18 @@ impl WorkerAuthority {
 			.await;
 		access.lists = lists;
 		result
+	}
+
+	pub(crate) async fn release_skill_loaded(
+		&self,
+		run: &Run,
+		binding: &aidash_domain::registry::bindings::ResolvedBinding,
+	) -> Result<bool> {
+		let outer = self.access.read().await;
+		let mut access = Access::under_lease(&outer).await?;
+		access.shared_area = true;
+		let result = crate::capabilities::skills::release_loaded(&mut access, run, binding).await;
+		access.finish(result).await
 	}
 
 	pub async fn skill_context(&self, store: &Store, run: &Run) -> Result<String> {
