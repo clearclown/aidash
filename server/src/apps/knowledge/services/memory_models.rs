@@ -594,6 +594,15 @@ impl Models {
 		Ok(())
 	}
 
+	pub(crate) fn may_learn_external(
+		&self,
+		scope: &aidash_domain::memory::enrollment::ExternalScope,
+	) -> bool {
+		self.managed_duty
+			.as_ref()
+			.is_some_and(|duty| duty.external_scopes.contains(scope))
+	}
+
 	pub(crate) fn managed_pin(&self) -> Option<&super::memory_learning::DutyPin> {
 		self.managed_duty.as_ref().map(|duty| &duty.pin)
 	}

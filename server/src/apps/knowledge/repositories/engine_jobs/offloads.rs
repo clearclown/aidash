@@ -2,12 +2,14 @@
 use super::*;
 use aidash_application::ports::memory::offloads::{BackgroundExtraction, JournalRange};
 use aidash_domain::{
+	Run,
+	context::ContextEvent,
 	memory::journal_coverage::{CompletedPart, Coverage},
 	semantic::indexing::content_digest,
 };
 use async_trait::async_trait;
 use reinhardt::query::{BinOper, types::PgBinOper};
-use std::sync::Arc;
+use std::{ops::RangeInclusive, sync::Arc};
 
 /// Queue a persisted batch outside the foreground Run step.
 pub(crate) fn schedule(
@@ -126,10 +128,69 @@ pub(crate) struct OffloadQueue {
 	pub(crate) store: Store,
 }
 
+/// An earlier external result can also be quoted by later assistant turns.
+/// Preserve every independent offload range and leave external results to
+/// their Connection-scoped intake.
+pub(super) async fn eligible(
+	lease: &mut Lease<'_>,
+	run: &Run,
+	from: u64,
+	through: u64,
+) -> Result<Vec<RangeInclusive<u64>>> {
+	let rows = native::query(
+		&Query::select()
+			.columns(["seq", "event"].map(Alias::new))
+			.from(Alias::new(
+				crate::apps::execution::repositories::context_journal::EVENTS,
+			))
+			.and_where(Expr::col("run_id").eq(run.id))
+			.and_where(Expr::col("seq").lte(through as i64))
+			.and_where(
+				Expr::col("event")
+					.binary(
+						BinOper::PgOperator(PgBinOper::JsonGetAsText),
+						Expr::value("kind"),
+					)
+					.is_in(["tool", "assistant"]),
+			)
+			.order_by(Alias::new("seq"), Order::Asc)
+			.limit(10_001)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **lease.tx())
+	.await?;
+	if rows.len() > 10_000 {
+		return Err(Error::Invalid(
+			"offload Journal exceeds its event bound".into(),
+		));
+	}
+	let mut external = false;
+	let mut eligible = Vec::new();
+	let mut start = from;
+	for row in rows {
+		let seq = row.try_get::<i64>("seq")? as u64;
+		let event: ContextEvent = row.try_get("event")?;
+		let connected_tool = super::closing::external_tool(run, &event);
+		external |= connected_tool;
+		if seq >= from
+			&& (connected_tool || (external && matches!(event, ContextEvent::Assistant { .. })))
+		{
+			if start < seq {
+				eligible.push(start..=seq - 1);
+			}
+			start = seq + 1;
+		}
+	}
+	if start <= through {
+		eligible.push(start..=through);
+	}
+	Ok(eligible)
+}
+
 #[async_trait]
 impl BackgroundExtraction for OffloadQueue {
 	async fn enqueue(&self, range: JournalRange) -> aidash_application::Result<()> {
-		let proof = range.evidence()?;
+		range.evidence()?;
 		let store = &self.store;
 		let result: Result<()> = async {
 			let run: aidash_domain::Run = crate::database::query_as(
@@ -174,53 +235,22 @@ impl BackgroundExtraction for OffloadQueue {
 				let bank = repository::bank_id(&mut lease, &binding.bank, false)
 					.await?
 					.ok_or(Error::Forbidden)?;
-				if completed(&mut lease, bank, &binding.provider, range.run)
-					.await?
-					.uncovered(range.from..=range.through)
-					.is_empty()
-				{
-					return Ok(());
-				}
-				// Loading the range also checks it under the Run's authority.
-				let text = super::super::learning::offloaded_range(
-					&mut lease,
-					&binding.bank,
-					&proof,
-					&policy.bounds,
-				)
-				.await?;
-				let max_part_bytes = policy.bounds.max_input_bytes;
-				let part_count = super::super::learning::offload_parts(&text, max_part_bytes).len();
-				let version = OffloadVersion {
-					digest: content_digest(&text),
-					max_part_bytes,
-					part_count,
-				};
-				// Each part uses the same Run's existing allowance. The bank's
-				// job capacity bounds enqueueing the range in this transaction.
-				for part in 0..part_count {
-					let key = if part == 0 {
-						format!("offloaded:{}:{}", range.from, range.through)
-					} else {
-						format!("offloaded:{}:{}:{part}", range.from, range.through)
-					};
-					super::enqueue(
-						&mut lease,
-						&binding.bank,
-						&binding.provider,
-						&policy,
-						crate::semantic::native_memory::request_id(range.run, &key)?,
-						Input::OffloadedRange {
-							run: range.run,
-							from: range.from,
-							through: range.through,
-							part,
-							version: Some(version.clone()),
-						},
-						"pending",
-						None,
-					)
-					.await?;
+				let covered = completed(&mut lease, bank, &binding.provider, range.run).await?;
+				for eligible in eligible(&mut lease, &run, range.from, range.through).await? {
+					for uncovered in covered.uncovered(eligible) {
+						enqueue_range(
+							&mut lease,
+							&binding.bank,
+							&binding.provider,
+							&policy,
+							JournalRange {
+								run: range.run,
+								from: *uncovered.start(),
+								through: *uncovered.end(),
+							},
+						)
+						.await?;
+					}
 				}
 				Ok(())
 			}
@@ -230,6 +260,46 @@ impl BackgroundExtraction for OffloadQueue {
 		.await;
 		result.map_err(Into::into)
 	}
+}
+
+async fn enqueue_range(
+	lease: &mut Lease<'_>,
+	bank: &Bank,
+	provider: &EntityRef,
+	policy: &Policy,
+	range: JournalRange,
+) -> Result<()> {
+	let text =
+		super::super::learning::offloaded_range(lease, bank, &range.evidence()?, &policy.bounds)
+			.await?;
+	let Some(version) = OffloadVersion::from_text(&text, policy.bounds.max_input_bytes) else {
+		return Ok(());
+	};
+	for part in 0..version.part_count() {
+		let key = if part == 0 {
+			format!("offloaded:{}:{}", range.from, range.through)
+		} else {
+			format!("offloaded:{}:{}:{part}", range.from, range.through)
+		};
+		super::enqueue(
+			lease,
+			bank,
+			provider,
+			policy,
+			crate::semantic::native_memory::request_id(range.run, &key)?,
+			Input::OffloadedRange {
+				run: range.run,
+				from: range.from,
+				through: range.through,
+				part,
+				version: Some(version.clone()),
+			},
+			"pending",
+			None,
+		)
+		.await?;
+	}
+	Ok(())
 }
 
 #[cfg(test)]

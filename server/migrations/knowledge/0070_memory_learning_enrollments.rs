@@ -24,6 +24,10 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("drive_cursor", FieldType::Uuid),
 				ColumnDefinition::new("run_cursor", FieldType::Uuid),
 				ColumnDefinition::new("human_cursor", FieldType::Uuid),
+				ColumnDefinition::new("external_cursor", FieldType::Text),
+				ColumnDefinition::new("source_event_cursor", FieldType::BigInteger),
+				ColumnDefinition::new("published_drive_version", FieldType::BigInteger),
+				ColumnDefinition::new("published_drive_entry", FieldType::Uuid),
 			],
 			constraints: vec![
 				Constraint::ForeignKey {

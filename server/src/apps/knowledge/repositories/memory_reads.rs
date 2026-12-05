@@ -61,26 +61,33 @@ fn mentions(text: &str, subject: &str) -> bool {
 		})
 }
 
-async fn correction_runs(
+async fn associated_runs(
 	lease: &mut Lease<'_>,
 	thread: Uuid,
 	message: Uuid,
 	cap: usize,
+	direct_input_only: bool,
 ) -> Result<Vec<Uuid>> {
+	let mut inputs = Query::select();
+	inputs
+		.column(Alias::new("run_id"))
+		.from(Alias::new("run_inputs"))
+		.and_where(Expr::col("message_id").eq(message));
+	if direct_input_only {
+		use aidash_domain::run_input::{CHANNEL_MESSAGE_PREFIX, THREAD_CONTINUATION_PREFIX};
+		inputs
+			.and_where(Expr::col("reference_only").eq(false))
+			.and_where(Expr::col("idempotency_key").not_like(format!("{CHANNEL_MESSAGE_PREFIX}%")))
+			.and_where(
+				Expr::col("idempotency_key").not_like(format!("{THREAD_CONTINUATION_PREFIX}%")),
+			);
+	}
 	let runs: Vec<RunMetadata> = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("thread_id").eq(thread))
-			.and_where(
-				Expr::col("id").in_subquery(
-					Query::select()
-						.column(Alias::new("run_id"))
-						.from(Alias::new("run_inputs"))
-						.and_where(Expr::col("message_id").eq(message))
-						.to_owned(),
-				),
-			)
+			.and_where(Expr::col("id").in_subquery(inputs))
 			.limit(cap.saturating_add(1) as u64)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -100,6 +107,34 @@ async fn correction_runs(
 		}
 	}
 	Ok(visible)
+}
+
+pub(super) async fn is_correction(
+	lease: &mut Lease<'_>,
+	thread: Uuid,
+	message: Uuid,
+	cap: usize,
+) -> Result<bool> {
+	Ok(!associated_runs(lease, thread, message, cap, true)
+		.await?
+		.is_empty())
+}
+
+/// Rank corrections only after source and bank admission, including for a
+/// derived Unit whose support is an authorized human correction.
+pub(crate) async fn is_corrected(lease: &mut Lease<'_>, unit: &Unit, cap: usize) -> Result<bool> {
+	if lease.access().is_none() {
+		return Ok(false);
+	}
+	let sources = source_references(lease, unit, cap).await?;
+	for source in sources.evidence {
+		if let Evidence::Message { id, .. } = source
+			&& is_correction(lease, unit.bank.thread, id, cap).await?
+		{
+			return Ok(true);
+		}
+	}
+	Ok(false)
 }
 
 /// Report a missing original only after the Unit has passed its retained
@@ -182,7 +217,7 @@ pub(super) async fn matches_filter(
 	let mut user_matches = filter.user.is_none();
 	for source in sources.evidence {
 		match source {
-			Evidence::JournalRange { run_id, .. } => {
+			Evidence::JournalRange { run_id, .. } | Evidence::ExternalCall { run_id, .. } => {
 				runs.insert(run_id);
 			}
 			Evidence::Run { id, .. } => {
@@ -209,7 +244,9 @@ pub(super) async fn matches_filter(
 						|| (!user_matches
 							&& filter.role.is_none_or(|role| role == UserRole::Requester))
 					{
-						runs.extend(correction_runs(lease, unit.bank.thread, id, limit).await?);
+						runs.extend(
+							associated_runs(lease, unit.bank.thread, id, limit, false).await?,
+						);
 					}
 				}
 			}

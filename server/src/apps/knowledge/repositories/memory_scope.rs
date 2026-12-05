@@ -429,6 +429,25 @@ impl Scope<'_, '_> {
 }
 #[async_trait]
 impl MemoryScope for Scope<'_, '_> {
+	async fn corrections(
+		&mut self,
+		units: &[Unit],
+	) -> aidash_application::Result<std::collections::BTreeSet<Uuid>> {
+		let mut ids = std::collections::BTreeSet::new();
+		for unit in units {
+			if super::memory_reads::is_corrected(
+				self.lease,
+				unit,
+				self.models.policy.bounds.max_graph_visits,
+			)
+			.await?
+			{
+				ids.insert(unit.id);
+			}
+		}
+		Ok(ids)
+	}
+
 	async fn authorize(
 		&mut self,
 		bank: &Bank,

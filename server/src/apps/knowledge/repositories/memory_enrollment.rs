@@ -108,6 +108,30 @@ pub(crate) async fn configure(
 	expected_revision: i64,
 	selection: Option<Selection>,
 ) -> Result<Enrollment> {
+	if let Some(selection) = &selection {
+		if selection.external_scopes.len() > 16
+			|| selection
+				.external_scopes
+				.iter()
+				.enumerate()
+				.any(|(index, scope)| {
+					scope.connection.is_nil() || selection.external_scopes[..index].contains(scope)
+				}) {
+			return Err(Error::Invalid("invalid external learning scopes".into()));
+		}
+	}
+	if let Some(selection) = &selection {
+		let versions = &selection.historical_drive_versions;
+		if versions.len() > 16
+			|| versions
+				.iter()
+				.enumerate()
+				.any(|(index, version)| *version <= 0 || versions[..index].contains(version))
+		{
+			return Err(Error::Invalid("invalid historical Drive versions".into()));
+		}
+	}
+
 	let current = lock(access, node).await?;
 	if current.revision != expected_revision {
 		return Err(Error::Conflict("memory enrollment revision changed".into()));
@@ -234,6 +258,8 @@ mod tests {
 			extraction_agent: reference("memory-learning-luna"),
 			consolidation_agent: reference("memory-learning-terra"),
 			route: Route::OpenRouter,
+			external_scopes: vec![],
+			historical_drive_versions: vec![],
 		};
 		let pending = configure(&mut access, &node, 0, Some(selection.clone()))
 			.await

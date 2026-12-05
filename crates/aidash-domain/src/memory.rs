@@ -234,6 +234,13 @@ pub enum Evidence {
 		revision: i64,
 		digest: String,
 	},
+	/// A completed read-only invocation through an explicitly selected OAuth scope.
+	ExternalCall {
+		run_id: Uuid,
+		key: String,
+		scope: enrollment::ExternalScope,
+		digest: String,
+	},
 	DriveFile {
 		file: crate::drive::FileEvidence,
 	},
@@ -257,6 +264,7 @@ impl Evidence {
 			Self::Message { .. }
 				| Self::Deliverable { .. }
 				| Self::HumanResponse { .. }
+				| Self::ExternalCall { .. }
 				| Self::DriveFile { .. }
 		)
 	}
@@ -413,6 +421,17 @@ impl Content {
 					revision,
 					digest,
 				} => !id.is_nil() && !run_id.is_nil() && *revision > 0 && !digest.is_empty(),
+				Evidence::ExternalCall {
+					run_id,
+					key,
+					scope,
+					digest,
+				} => {
+					!run_id.is_nil()
+						&& !key.is_empty() && key.len() <= 512
+						&& !scope.connection.is_nil()
+						&& !digest.is_empty()
+				}
 				Evidence::DriveFile { file } => file.valid(),
 				Evidence::Run {
 					id,

@@ -93,6 +93,10 @@ pub trait MemoryScope: Send {
 	) -> Result<std::collections::BTreeMap<Uuid, f64>> {
 		Ok(std::collections::BTreeMap::new())
 	}
+	/// Identify authorized corrections within the already selected recall candidates.
+	async fn corrections(&mut self, _units: &[Unit]) -> Result<std::collections::BTreeSet<Uuid>> {
+		Ok(std::collections::BTreeSet::new())
+	}
 	/// Current-generation embedding vectors of already authorized Units, for diversification.
 	/// A Unit whose vector is missing or stale is omitted; callers must treat that as
 	/// "diversification skipped for this Unit", never as an error or a reason to drop it.

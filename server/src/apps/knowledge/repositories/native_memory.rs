@@ -8,7 +8,7 @@ use reinhardt::query::{
 	Alias, ArrayType, ColumnRef, Expr, ExprTrait, Func, LockType, OnConflict, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, Value,
 };
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod dependencies;
 #[cfg(test)]
@@ -172,6 +172,84 @@ pub(super) async fn mutate_versioned(
 	.await
 }
 
+fn deleted_text_digest(text: &str) -> String {
+	aidash_domain::semantic::indexing::content_digest(
+		&text.split_whitespace().collect::<Vec<_>>().join(" "),
+	)
+}
+
+fn same_source(left: &Evidence, right: &Evidence) -> bool {
+	match (left, right) {
+		(
+			Evidence::JournalRange {
+				run_id: run,
+				from_seq: first,
+				through_seq: last,
+			},
+			Evidence::JournalRange {
+				run_id: other,
+				from_seq: start,
+				through_seq: end,
+			},
+		) => run == other && first <= end && start <= last,
+		_ => left == right,
+	}
+}
+
+async fn without_deleted_facts(
+	lease: &mut Lease<'_>,
+	mutation: &Mutation,
+	bank_id: Uuid,
+) -> Result<Mutation> {
+	if mutation.provider.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+		|| !mutation
+			.changes
+			.iter()
+			.any(|change| matches!(change, Change::Add { .. }))
+	{
+		return Ok(mutation.clone());
+	}
+	let digests: BTreeSet<String> = mutation
+		.changes
+		.iter()
+		.filter_map(|change| match change {
+			Change::Add { content, .. } => Some(deleted_text_digest(&content.text)),
+			_ => None,
+		})
+		.collect();
+	let mut fences = BTreeMap::<String, Vec<Evidence>>::new();
+	for row in native::query(
+		&Query::select()
+			.columns(["deleted_text_digest", "evidence"].map(Alias::new))
+			.from(Alias::new("memory_units"))
+			.and_where(Expr::col("bank_id").eq(bank_id))
+			.and_where(Expr::col("deleted").eq(true))
+			.and_where(Expr::col("deleted_text_digest").is_in(digests))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **lease.tx())
+	.await?
+	{
+		fences
+			.entry(row.try_get("deleted_text_digest")?)
+			.or_default()
+			.extend(row.try_get::<Vec<Evidence>>("evidence")?);
+	}
+	let mut filtered = mutation.clone();
+	filtered.changes.retain(|change| match change {
+		Change::Add { content, .. } => !fences
+			.get(&deleted_text_digest(&content.text))
+			.is_some_and(|sources| {
+				content
+					.evidence
+					.iter()
+					.any(|current| sources.iter().any(|old| same_source(current, old)))
+			}),
+		_ => true,
+	});
+	Ok(filtered)
+}
+
 async fn mutate_from(
 	lease: &mut Lease<'_>,
 	mutation: &Mutation,
@@ -237,6 +315,18 @@ async fn mutate_from(
 		}
 		return Ok(result);
 	}
+	// Keep the original request digest and receipt identity even if a
+	// manual deletion masks part of the automatic result.
+	let filtered;
+	let mutation = if matches!(
+		source,
+		MutationSource::Automatic | MutationSource::VersionedSource
+	) {
+		filtered = without_deleted_facts(lease, mutation, bank_id).await?;
+		&filtered
+	} else {
+		mutation
+	};
 	let policy =
 		crate::semantic::native_memory::policy(lease, &mutation.bank.tenant, &mutation.provider)
 			.await?;
@@ -619,6 +709,19 @@ async fn mutate_from(
 		Box::pin(mutate_origin(lease, &eviction, bounds, origin)).await?;
 	}
 	for deleted in &person_deletions {
+		native::query(
+			&Query::update()
+				.table(Alias::new("memory_units"))
+				.value(
+					Alias::new("deleted_text_digest"),
+					deleted_text_digest(&deleted.content.text),
+				)
+				.and_where(Expr::col("id").eq(deleted.id))
+				.and_where(Expr::col("deleted").eq(true))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **lease.tx())
+		.await?;
 		super::deletion_marks::apply(lease, deleted, bounds.max_graph_visits).await?;
 	}
 	let changed: Vec<Unit> = result
@@ -946,7 +1049,9 @@ pub(crate) async fn refresh_dependencies(
 				Evidence::Unit { id, revision, .. } => ("unit", *id, *revision),
 				Evidence::Message { id, revision, .. }
 				| Evidence::Deliverable { id, revision, .. } => ("message", *id, *revision),
-				Evidence::HumanResponse { run_id, .. } => ("run", *run_id, 1),
+				Evidence::HumanResponse { run_id, .. } | Evidence::ExternalCall { run_id, .. } => {
+					("run", *run_id, 1)
+				}
 				Evidence::DriveFile { file } => ("artifact", file.entry_id, file.version),
 				Evidence::Run { id, revision, .. } => ("run", *id, *revision),
 			};

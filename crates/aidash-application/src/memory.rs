@@ -891,7 +891,13 @@ impl Engine<'_> {
 			}
 			_ => scores,
 		};
-		scores.sort_by_key(|(id, _)| !by_id[id].deletion_marks.is_empty());
+		let corrections = scope.corrections(&candidates).await?;
+		scores.sort_by_key(|(id, _)| {
+			(
+				!by_id[id].deletion_marks.is_empty(),
+				!corrections.contains(id),
+			)
+		});
 		let mut selected = Vec::new();
 		if matches!(mode, RecallMode::TaskStart { .. }) {
 			for (id, _) in scores {

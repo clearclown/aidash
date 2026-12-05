@@ -79,6 +79,7 @@ pub(crate) enum Awaiting {
 	InferenceRoute,
 	DutyBudget,
 	DutyPaused,
+	ExternalConnection { root: EntityRef },
 	PayerAuthorization,
 }
 
@@ -147,6 +148,32 @@ pub(crate) async fn enrollment(
 			match approved_model(&mut access, &node, root).await? {
 				Some(role) => roles.push(role),
 				None => awaiting.push(Awaiting::CatalogApproval { root: root.clone() }),
+			}
+		}
+		for scope in &selected.external_scopes {
+			if !identity::catalog_approvals::approved(
+				&mut access.tx,
+				&person.tenant,
+				&node,
+				&scope.tool,
+			)
+			.await?
+			{
+				awaiting.push(Awaiting::CatalogApproval {
+					root: scope.tool.clone(),
+				});
+				continue;
+			}
+			match super::super::repositories::external_memory::require_scope(&mut access, scope)
+				.await
+			{
+				Ok(()) => {}
+				Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::NotFound(_)) => {
+					awaiting.push(Awaiting::ExternalConnection {
+						root: scope.tool.clone(),
+					});
+				}
+				Err(error) => return Err(error),
 			}
 		}
 		if !awaiting.is_empty() {
@@ -433,6 +460,7 @@ pub(crate) struct DutyPin {
 }
 
 pub(crate) struct AuthorizedDuty {
+	pub external_scopes: Vec<aidash_domain::memory::enrollment::ExternalScope>,
 	pub pin: DutyPin,
 	pub payer: Payer,
 	pub model: aidash_domain::registry::Entry,
@@ -503,6 +531,7 @@ pub(crate) async fn authorize_duty(
 		return Err(Error::Forbidden);
 	}
 	Ok(AuthorizedDuty {
+		external_scopes: selection.external_scopes,
 		pin: pin.clone(),
 		payer,
 		model,

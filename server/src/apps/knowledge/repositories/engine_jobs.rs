@@ -54,6 +54,8 @@ pub(crate) enum Input {
 		source_key: String,
 		part: usize,
 		partition: Option<OffloadVersion>,
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		priority: bool,
 	},
 	Observation {
 		source: Evidence,
@@ -437,6 +439,7 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 
 /// Safe to run from both the janitor and deterministic recovery tests.
 pub(crate) async fn sweep(store: &Store) -> Result<usize> {
+	use reinhardt::query::{BinOper, Func, types::PgBinOper};
 	schedule_learning(store).await?;
 	managed::schedule(store).await?;
 	super::closing_prefixes::prune(store).await?;
@@ -446,6 +449,19 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 			.from(Alias::new("memory_engine_jobs"))
 			.and_where(Expr::col("state").is_in(["pending", "running"]))
 			.and_where(Expr::col("next_attempt").lte(Expr::value(Utc::now())))
+			.order_by_expr(
+				Func::coalesce(vec![
+					Expr::col("input")
+						.binary(
+							BinOper::PgOperator(PgBinOper::JsonGetAsText),
+							Expr::value("priority"),
+						)
+						.eq("true"),
+					Expr::value(false).into(),
+				])
+				.into(),
+				Order::Desc,
+			)
 			.order_by(Alias::new("next_attempt"), Order::Asc)
 			.limit(32)
 			.to_string(PostgresQueryBuilder),
@@ -837,6 +853,20 @@ async fn execute(
 				{
 					return Err(Error::Forbidden);
 				}
+				let record: aidash_domain::Run = crate::database::query_as(
+					&Query::select()
+						.column(ColumnRef::Asterisk)
+						.from(Alias::new("task_executions"))
+						.and_where(Expr::col("id").eq(*run))
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_one(&mut **scope.lease.tx())
+				.await?;
+				if offloads::eligible(scope.lease, &record, *from, *through).await?
+					!= [*from..=*through]
+				{
+					return Err(Error::Forbidden);
+				}
 				let proof = Evidence::JournalRange {
 					run_id: *run,
 					from_seq: *from,
@@ -913,6 +943,12 @@ async fn execute(
 				partition,
 				..
 			} => {
+				if let Evidence::ExternalCall {
+					scope: external, ..
+				} = source && !models.may_learn_external(external)
+				{
+					return Err(Error::Forbidden);
+				}
 				let text = super::learning::versioned_text(
 					store,
 					scope.lease,

@@ -71,7 +71,8 @@ pub(crate) async fn record(
 		for proof in &unit.content.evidence {
 			match proof {
 				aidash_domain::memory::Evidence::JournalRange { run_id, .. }
-				| aidash_domain::memory::Evidence::HumanResponse { run_id, .. } => {
+				| aidash_domain::memory::Evidence::HumanResponse { run_id, .. }
+				| aidash_domain::memory::Evidence::ExternalCall { run_id, .. } => {
 					runs.insert(*run_id);
 				}
 				aidash_domain::memory::Evidence::Run { id, .. } => {

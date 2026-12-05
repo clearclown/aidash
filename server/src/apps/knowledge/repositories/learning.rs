@@ -507,6 +507,19 @@ pub(crate) async fn versioned_text(
 			Ok(Some(text))
 		}
 
+		Evidence::ExternalCall { key, .. } => {
+			let (current, text) = super::external_memory::source(lease, bank.thread, key).await?;
+			if &current != source {
+				return Err(Error::Conflict("memory external source changed".into()));
+			}
+			if text.len() > max_bytes {
+				return Err(Error::Invalid(
+					"memory external source exceeds its byte bound".into(),
+				));
+			}
+			Ok(Some(text))
+		}
+
 		Evidence::DriveFile { file } => {
 			let access = lease.access().ok_or(Error::Forbidden)?;
 			let node = access.thread_node(bank.thread).await?;

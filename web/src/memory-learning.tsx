@@ -1,21 +1,28 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { authorizationCreateCatalogRequest } from "./generated/aidash";
+import {
+  authorizationCreateCatalogRequest,
+  connectionList,
+} from "./generated/aidash";
 import { Button } from "./components/ui/button";
 import { NativeSelect } from "./components/ui/native-select";
+import { Input } from "./components/ui/input";
 import { Alert, Disclosure, Hint, Notice } from "./components/patterns";
 import { Field, useI18n } from "./ui";
 import { apiFetch } from "./transport";
 import type { EntityRef, State } from "./types";
 
 type Route = "chat_gpt_plan" | "open_router" | "deployment_hosted";
+type ExternalScope = { tool: EntityRef; connection: string };
 type Selection = {
   extraction_agent: EntityRef;
   consolidation_agent: EntityRef;
   route: { kind: Route };
+  external_scopes: ExternalScope[];
+  historical_drive_versions: number[];
 };
 type Awaiting =
-  | { kind: "catalog_approval"; root: EntityRef }
+  | { kind: "catalog_approval" | "external_connection"; root: EntityRef }
   | {
       kind:
         | "inference_route"
@@ -75,19 +82,43 @@ function selectionOf(value: unknown): Selection | null {
   const extract = reference(value.extraction_agent);
   const consolidate = reference(value.consolidation_agent);
   const kind = route(value.route.kind);
-  return extract && consolidate && kind
-    ? {
-        extraction_agent: extract,
-        consolidation_agent: consolidate,
-        route: { kind },
-      }
-    : null;
+  const scopes = value.external_scopes ?? [];
+  const versions: unknown = value.historical_drive_versions ?? [];
+  if (
+    !extract ||
+    !consolidate ||
+    !kind ||
+    !Array.isArray(scopes) ||
+    !Array.isArray(versions) ||
+    !versions.every(
+      (version) =>
+        typeof version === "number" &&
+        Number.isSafeInteger(version) &&
+        version > 0,
+    )
+  )
+    return null;
+  const parsed: ExternalScope[] = [];
+  for (const scope of scopes) {
+    if (!record(scope) || typeof scope.connection !== "string") return null;
+    const tool = reference(scope.tool);
+    if (!tool) return null;
+    parsed.push({ tool, connection: scope.connection });
+  }
+  return {
+    extraction_agent: extract,
+    consolidation_agent: consolidate,
+    route: { kind },
+    external_scopes: parsed,
+    historical_drive_versions: versions,
+  };
 }
 
 function prerequisite(value: unknown): Awaiting {
   if (record(value)) {
     switch (value.kind) {
-      case "catalog_approval": {
+      case "catalog_approval":
+      case "external_connection": {
         const root = reference(value.root);
         if (root) return { kind: value.kind, root };
         break;
@@ -152,6 +183,23 @@ function availableAgents(
   });
 }
 
+function matchesEndpoint(resource: string, endpoint: string): boolean {
+  try {
+    const scope = new URL(resource);
+    const target = new URL(endpoint);
+    const prefix = scope.pathname.replace(/\/$/, "");
+    return (
+      scope.origin === target.origin &&
+      (target.pathname === prefix || target.pathname.startsWith(`${prefix}/`))
+    );
+  } catch {
+    return false;
+  }
+}
+
+const scopeKey = (scope: ExternalScope) =>
+  `${scope.connection}:${refKey(scope.tool)}`;
+
 export function MemoryLearning({
   thread,
   tenant,
@@ -172,6 +220,74 @@ export function MemoryLearning({
     retry: false,
   });
   const current = settings.data;
+  const connections = useQuery({
+    queryKey: ["memory", thread, "external-connections", tenant],
+    queryFn: () => connectionList(tenant),
+    retry: false,
+  });
+  const [scopeDraft, setScopeDraft] = useState<ExternalScope[]>();
+  const scopes = scopeDraft ?? current?.selection?.external_scopes ?? [];
+  const [versionDraft, setVersionDraft] = useState<string>();
+  const driveVersionHint = useId();
+  const versionText =
+    versionDraft ??
+    current?.selection?.historical_drive_versions.join(", ") ??
+    "";
+  const versions = versionText.trim()
+    ? versionText.split(",").map((part) => Number(part.trim()))
+    : [];
+  const validVersions =
+    versions.length <= 16 &&
+    new Set(versions).size === versions.length &&
+    versions.every((version) => Number.isSafeInteger(version) && version > 0);
+
+  const availableScopes = registry.flatMap((entry) => {
+    if (
+      entry.kind !== "tool" ||
+      !record(entry.config) ||
+      !record(entry.config.transport)
+    )
+      return [];
+    const transport = entry.config.transport;
+    if (
+      transport.transport !== "mcp" ||
+      transport.replay !== "read_only" ||
+      transport.secret
+    )
+      return [];
+    const endpoint =
+      typeof transport.endpoint === "string" ? transport.endpoint : undefined;
+    if (!endpoint) return [];
+    return (connections.data ?? []).flatMap((connection) =>
+      connection.state === "active" &&
+      matchesEndpoint(connection.resource, endpoint)
+        ? [
+            {
+              scope: {
+                tool: { id: entry.id, version: entry.version },
+                connection: connection.id,
+              },
+              resource: connection.resource,
+            },
+          ]
+        : [],
+    );
+  });
+
+  const options = [
+    ...availableScopes,
+    ...scopes
+      .filter(
+        (scope) =>
+          !availableScopes.some(
+            (option) => scopeKey(option.scope) === scopeKey(scope),
+          ),
+      )
+      .map((scope) => ({
+        scope,
+        resource: text("Connection unavailable", "接続を利用できません"),
+      })),
+  ];
   const [routeDraft, setRoute] = useState<Route>();
   const [extractionDraft, setExtraction] = useState<string>();
   const [consolidationDraft, setConsolidation] = useState<string>();
@@ -214,6 +330,8 @@ export function MemoryLearning({
       setRoute(undefined);
       setExtraction(undefined);
       setConsolidation(undefined);
+      setScopeDraft(undefined);
+      setVersionDraft(undefined);
     },
     onError: () => settings.refetch(),
   });
@@ -311,6 +429,57 @@ export function MemoryLearning({
               </NativeSelect>
             </Field>
           </div>
+          <div className="grid gap-1.5">
+            <Field
+              label={text("Earlier Drive versions", "過去のDriveバージョン")}
+            >
+              <Input
+                value={versionText}
+                disabled={busy}
+                aria-invalid={!validVersions}
+                aria-describedby={driveVersionHint}
+                onChange={(event) => setVersionDraft(event.target.value)}
+              />
+            </Field>
+            <Hint id={driveVersionHint}>
+              {text(
+                "Optional. Enter version numbers separated by commas.",
+                "任意。バージョン番号をカンマで区切って入力します。",
+              )}
+            </Hint>
+          </div>
+          {options.length > 0 && (
+            <fieldset className="grid gap-2">
+              <legend>{text("External sources", "外部の学習元")}</legend>
+              {options.map(({ scope, resource }) => {
+                const key = scopeKey(scope);
+                const checked = scopes.some(
+                  (selected) => scopeKey(selected) === key,
+                );
+                return (
+                  <label key={key} className="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={busy}
+                      onChange={(event) => {
+                        setScopeDraft(
+                          event.target.checked
+                            ? [...scopes, scope]
+                            : scopes.filter(
+                                (selected) => scopeKey(selected) !== key,
+                              ),
+                        );
+                      }}
+                    />
+                    <span>
+                      {refKey(scope.tool)} · {resource}
+                    </span>
+                  </label>
+                );
+              })}
+            </fieldset>
+          )}
           {current.awaiting.map((item) => {
             switch (item.kind) {
               case "catalog_approval":
@@ -330,6 +499,16 @@ export function MemoryLearning({
                     >
                       {text("Request approval", "承認を依頼")}
                     </Button>
+                  </Notice>
+                );
+              case "external_connection":
+                return (
+                  <Notice key={refKey(item.root)} tone="warning">
+                    {text(
+                      "Reconnect the selected external source",
+                      "選択した外部の学習元に再接続してください",
+                    )}{" "}
+                    · {refKey(item.root)}
                   </Notice>
                 );
               case "inference_route":
@@ -378,13 +557,15 @@ export function MemoryLearning({
           <div className="flex flex-wrap items-center gap-2">
             <Button
               type="button"
-              disabled={busy || !extract || !consolidate}
+              disabled={busy || !extract || !consolidate || !validVersions}
               onClick={() => {
                 if (extract && consolidate)
                   update.mutate({
                     extraction_agent: extract,
                     consolidation_agent: consolidate,
                     route: { kind: payer },
+                    external_scopes: scopes,
+                    historical_drive_versions: versions,
                   });
               }}
             >

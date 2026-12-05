@@ -537,6 +537,13 @@ pub(crate) fn sources_in_reader<'a>(
 							return Err(Error::Conflict("memory response source changed".into()));
 						}
 					}
+					ref proof @ Evidence::ExternalCall { ref key, .. } => {
+						let (current, _) =
+							Box::pin(super::external_memory::source(lease, thread, key)).await?;
+						if &current != proof {
+							return Err(Error::Conflict("memory external source changed".into()));
+						}
+					}
 					Evidence::DriveFile { file } => {
 						Box::pin(drive_file_origin(lease, thread, &file)).await?;
 					}
