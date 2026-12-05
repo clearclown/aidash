@@ -2053,7 +2053,7 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 				message["role"] == "tool"
 					&& message["content"]
 						.to_string()
-						.contains("unfinished work cannot be removed")
+						.contains("The new Topology leaves unfinished work without an Exit Point.")
 			})
 		})
 	};
