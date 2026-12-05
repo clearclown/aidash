@@ -170,10 +170,10 @@ impl super::StepAuthority {
 			return Err(Error::Forbidden);
 		}
 		// The harness opens the execution lease again before dispatching a tool.
-		aidash_application::authorization::tools::refresh(
-			&crate::bootstrap::agent_tool_repository(self.0.remote.as_ref(), &self.0.access, run),
-		)
-		.await?;
+		{
+			let mut access = self.0.access.write().await;
+			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+		}
 		let result = self.0.conduct(f, run, operation, input, key).await;
 		let mut access = self.0.access.write().await;
 		if access.tx.is_active() {

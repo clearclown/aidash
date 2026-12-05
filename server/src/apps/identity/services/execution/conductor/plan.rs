@@ -548,7 +548,8 @@ async fn result_visible(access: &mut Access, root: Uuid, message: &Message) -> R
 	let identity = access.identity.clone();
 	let subjects = access.subjects.clone();
 	let mut reader = access.publisher_view(identity, subjects).await?;
-	reader.context = json!({"thread_id":root,"subnode_read_threads":[message.thread_id]});
+	let threads = teams::delivery_proof_threads(&mut reader, message.thread_id).await?;
+	reader.context = json!({"thread_id":root,"subnode_read_threads":threads});
 	let thread = reader.thread(message.thread_id).await?;
 	Ok(reader.decide(&thread, "thread.read").await? && reader.message_visible(message).await?)
 }

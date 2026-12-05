@@ -110,6 +110,19 @@ pub(super) async fn parent_card(access: &mut Access, thread: Uuid) -> Result<Opt
 	.map(Option::flatten)
 }
 
+/// The recorded source and the Cards enclosing it. Use only during a proof
+/// of an explicitly selected record so the producer's journal can be checked.
+pub(crate) async fn delivery_proof_threads(access: &mut Access, source: Uuid) -> Result<Vec<Uuid>> {
+	let mut threads = vec![source];
+	if let Some(card) = parent_card(access, source).await? {
+		threads.push(card);
+		if let Some(root) = parent_card(access, card).await? {
+			threads.push(root);
+		}
+	}
+	Ok(threads)
+}
+
 /// Resolve the admitted Conductor for a local Entry Point to which the host
 /// handed confirmed inputs. A sibling, replacement or arbitrary Subnode Run
 /// never inherits this read path from the shared Node.
@@ -708,7 +721,8 @@ pub(super) async fn require_entry_inputs(
 		let mut reader = access.publisher_view(identity, chain).await?;
 		reader.context = json!({"thread_id":receiver.thread_id,"task_id":receiver.id});
 		for message in messages {
-			reader.context["subnode_read_threads"] = json!([message.thread_id]);
+			reader.context["subnode_read_threads"] =
+				json!(delivery_proof_threads(&mut reader, message.thread_id).await?);
 			let source = reader.thread(message.thread_id).await?;
 			if !reader.decide(&source, "thread.read").await?
 				|| !reader.message_visible(message).await?

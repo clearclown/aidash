@@ -1017,7 +1017,8 @@ impl WorkerAuthority {
 				.await?;
 				let source_thread = local_input.unwrap_or(run.thread_id);
 				if let Some(source) = local_input {
-					access.context["subnode_read_threads"] = json!([source]);
+					access.context["subnode_read_threads"] =
+						json!(conductor::teams::delivery_proof_threads(access, source).await?);
 				}
 				let record = match &remote_attachment {
 					Some((record, _)) => {
@@ -2608,7 +2609,8 @@ impl WorkerAuthority {
 		};
 		let context = access.context.clone();
 		if let Some(source) = source {
-			access.context["subnode_read_threads"] = json!([source]);
+			access.context["subnode_read_threads"] =
+				json!(conductor::teams::delivery_proof_threads(&mut access, source).await?);
 		}
 		let source = source.unwrap_or(thread);
 		let result = if tool {

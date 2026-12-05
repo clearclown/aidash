@@ -129,7 +129,8 @@ async fn check_handoff_visibility(
 	let mut view = access.publisher_view(identity, chain).await?;
 	// This read-only proof checks the sender's recorded sources under the
 	// recipient's chain. The sender's Thread is part of that walk only.
-	let threads: Vec<_> = std::iter::once(source.thread_id).chain(link).collect();
+	let mut threads = teams::delivery_proof_threads(&mut view, source.thread_id).await?;
+	threads.extend(link);
 	view.context = json!({
 		"thread_id":task.thread_id, "task_id":task.id, "subnode_read_threads":threads
 	});

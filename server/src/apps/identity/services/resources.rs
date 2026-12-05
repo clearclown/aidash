@@ -333,8 +333,17 @@ impl Access {
 		if threads.is_empty() {
 			return Ok(false);
 		}
-		self.recheck_threads
-			.push(threads.iter().map(|(id, _)| *id).collect());
+		let mut reachable = Vec::new();
+		for (id, delivered_input) in &threads {
+			if *delivered_input {
+				reachable.extend(
+					super::execution::conductor::teams::delivery_proof_threads(self, *id).await?,
+				);
+			} else {
+				reachable.push(*id);
+			}
+		}
+		self.recheck_threads.push(reachable);
 		let decision = async {
 			for (id, delivered_input) in threads {
 				if delivered_input {
