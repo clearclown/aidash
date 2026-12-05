@@ -567,10 +567,14 @@ impl RequestBudget<'_> {
 					.and_then(crate::tool::provider_tools::declaration)
 					&& let Some(parameters) = &binding.narrow.provider_tool
 				{
-					provider_tools.push(crate::tool::provider_tools::PinnedTool {
-						tool_type: tool.tool_type.into(),
-						binding: parameters.clone(),
-					});
+					// OpenRouter runs these calls inside inference and cannot
+					// pause for approval of a particular effect.
+					if tool.is_read_only() {
+						provider_tools.push(crate::tool::provider_tools::PinnedTool {
+							tool_type: tool.tool_type.into(),
+							binding: parameters.clone(),
+						});
+					}
 					tools.retain(|spec| Some(spec.name.as_str()) != binding.alias.as_deref());
 				}
 			}

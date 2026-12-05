@@ -241,6 +241,17 @@ impl AgentToolScope for Scope<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn require_effect_approval(&mut self, reference: &EntityRef) -> Result<()> {
+		let node = self.access.catalog_node().await?;
+		super::catalog_approvals::require_current(
+			&mut self.access.tx,
+			&self.access.identity.tenant,
+			&node,
+			reference,
+		)
+		.await
+		.map_err(Into::into)
+	}
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()> {
 		self.access
 			.require(resource, action)
