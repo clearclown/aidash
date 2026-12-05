@@ -1175,22 +1175,24 @@ impl WorkerAuthority {
 		if matches!(name, "skill_list" | "skill_load") {
 			let outer = self.access.write().await;
 			let mut access = Access::under_lease(&outer).await?;
-			let result = async {
-				crate::apps::execution::repositories::subnodes::require_writable(
-					access.tx.native_mut(),
-					run.thread_id,
-				)
-				.await?;
-				crate::capabilities::skills::release_tool(
-					store,
-					&mut access,
-					run,
-					name,
-					input.clone(),
-				)
-				.await
-			}
-			.await;
+			let result = match crate::apps::execution::repositories::subnodes::require_writable(
+				access.tx.native_mut(),
+				run.thread_id,
+			)
+			.await
+			{
+				Ok(()) => {
+					crate::capabilities::skills::release_tool(
+						store,
+						&mut access,
+						run,
+						name,
+						input.clone(),
+					)
+					.await
+				}
+				Err(error) => Err(error),
+			};
 			match access.finish(result).await {
 				Ok(Some(result)) => return Ok(json!({"status":"completed","result":result})),
 				Ok(None) => {}
@@ -1225,6 +1227,7 @@ impl WorkerAuthority {
 		input: Value,
 	) -> Result<Value> {
 		use crate::apps::execution::repositories::scope_egress::post_web_traffic;
+		use crate::apps::identity::repositories::{budgets, catalog_approvals};
 		use aidash_application::egress::Direction;
 		use aidash_application::ports::capabilities::files::FileScopePort as _;
 		use aidash_domain::tool::preinstalled::{WEB_REQUEST_OPERATION, web_request_effect};
@@ -1277,7 +1280,7 @@ impl WorkerAuthority {
 			if web_request_effect(&arguments.method) != aidash_domain::tool::ToolEffect::ReadOnly {
 				let binding = snapshot.operation(WEB_REQUEST_OPERATION)?;
 				let node = access.catalog_node().await?;
-				crate::apps::identity::repositories::catalog_approvals::require_current(
+				catalog_approvals::require_current(
 					&mut access.tx,
 					&access.identity.tenant,
 					&node,
@@ -1285,13 +1288,8 @@ impl WorkerAuthority {
 				)
 				.await?;
 			}
-			let (gate, _) = super::super::repositories::budgets::gate(
-				access.tx.as_mut(),
-				run.id,
-				chrono::Utc::now(),
-			)
-			.await?;
-			super::super::repositories::budgets::admit(gate)?;
+			let (gate, _) = budgets::gate(access.tx.as_mut(), run.id, chrono::Utc::now()).await?;
+			budgets::admit(gate)?;
 			let free_bytes = store.capabilities.free_bytes(&mut access).await?;
 			Ok((area, free_bytes))
 		}

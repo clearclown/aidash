@@ -1,5 +1,6 @@
 //! Native Skill contracts adapt to shared application workflows.
 use super::contracts::{Area, FileEntry};
+use crate::apps::execution::capabilities::serializers::skills::SkillMetadata;
 pub use crate::apps::execution::capabilities::serializers::skills::{
 	SkillAttachment, SkillList, SkillLoad, SkillRead,
 };
@@ -110,7 +111,7 @@ pub(crate) async fn mounted(access: &mut Access, run: Uuid) -> Result<Vec<FileEn
 #[cfg(test)]
 use super::contracts::FileScope;
 #[cfg(test)]
-use crate::apps::execution::capabilities::serializers::skills::{Pinned, SkillMetadata};
+use crate::apps::execution::capabilities::serializers::skills::Pinned;
 #[cfg(test)]
 use serde_json::json;
 #[cfg(test)]
@@ -176,14 +177,14 @@ pub(crate) async fn release_tool(
 	let Some(snapshot) = run.context.binding_snapshot.as_ref() else {
 		return Ok(None);
 	};
-	let mut release = snapshot
+	let release = snapshot
 		.bindings
 		.iter()
 		.filter(|binding| {
 			binding.excluded_reason.is_none() && is_release_skill(&binding.definition)
 		})
-		.peekable();
-	if release.peek().is_none() {
+		.collect::<Vec<_>>();
+	if release.is_empty() {
 		return Ok(None);
 	}
 	let metadata = |binding: &aidash_domain::registry::bindings::ResolvedBinding| {
@@ -203,15 +204,25 @@ pub(crate) async fn release_tool(
 	};
 	let selected = if name == "skill_load" {
 		let request: SkillLoad = serde_json::from_value(input.clone())?;
-		let Some(binding) = release.find(|binding| release_id(binding) == request.skill_id) else {
+		let Some(binding) = release
+			.iter()
+			.copied()
+			.find(|binding| release_id(binding) == request.skill_id)
+		else {
 			return Ok(None);
 		};
 		Some(binding)
 	} else {
 		None
 	};
-	let mut scope = crate::bootstrap::file_scope(Some(store), access, Some(run));
-	let input = admit_tool(&mut scope, &run.metadata(), name, input).await?;
+	let metadata_run = run.metadata();
+	let input = admit_tool(
+		&mut crate::bootstrap::file_scope(Some(store), access, Some(run)),
+		&metadata_run,
+		name,
+		input,
+	)
+	.await?;
 	if let Some(binding) = selected {
 		let request: SkillLoad = serde_json::from_value(input)?;
 		if release_id(binding) != request.skill_id || binding.digest != request.expected_digest {
@@ -220,7 +231,8 @@ pub(crate) async fn release_tool(
 		crate::authorization::catalog::entry(access, &binding.identity.local(), "skill.use")
 			.await?;
 		// Serialize a first load and its retry on the existing Run record.
-		crate::apps::execution::models::RunInput::locked_run(&mut **access.tx, run.id).await?;
+		crate::apps::execution::models::RunInput::locked_run(access.tx.native_mut(), run.id)
+			.await?;
 		if !release_loaded(access, run, binding).await? {
 			super::records::insert(
 				access,
@@ -241,10 +253,11 @@ pub(crate) async fn release_tool(
 			json!({"skill":metadata(binding),"files":files,"loaded":true}),
 		));
 	}
-	let mut listed = release.map(metadata).collect::<Vec<_>>();
+	let mut listed = release.into_iter().map(metadata).collect::<Vec<_>>();
 	let settings = AgentConfig::from_snapshot(snapshot)?;
 	if settings.core_capabilities.skills {
-		scope.context_authority(&run.metadata()).await?;
+		let mut scope = crate::bootstrap::file_scope(Some(store), access, Some(run));
+		scope.context_authority(&metadata_run).await?;
 		let record = scope.skill_record(run.id).await?;
 		let mounted: Vec<aidash_domain::capabilities::skills::Pinned> =
 			serde_json::from_value(record.data)?;

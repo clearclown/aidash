@@ -116,7 +116,9 @@ pub(crate) async fn require_current(
 	node: &aidash_domain::nodes::NodeName,
 	reference: &EntityRef,
 ) -> crate::Result<()> {
-	use reinhardt::query::{Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
 	let query = Query::select()
 		.column(Alias::new("entry_id"))
 		.from(Alias::new(AuthorizationCatalog::table_name()))

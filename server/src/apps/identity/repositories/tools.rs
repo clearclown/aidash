@@ -243,9 +243,10 @@ impl AgentToolScope for Scope<'_> {
 	}
 	async fn require_effect_approval(&mut self, reference: &EntityRef) -> Result<()> {
 		let node = self.access.catalog_node().await?;
+		let access = &mut *self.access;
 		super::catalog_approvals::require_current(
-			&mut self.access.tx,
-			&self.access.identity.tenant,
+			&mut access.tx,
+			&access.identity.tenant,
 			&node,
 			reference,
 		)
