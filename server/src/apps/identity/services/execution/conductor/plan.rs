@@ -3,7 +3,9 @@
 use super::*;
 use aidash_domain::{
 	Message, Task,
-	topology::task_plan::{ActivePlan, Change, Confirmation, Execution, PlannedTask},
+	topology::task_plan::{
+		ActivePlan, Change, Confirmation, Execution, Operation, PlannedTask, TaskDependency,
+	},
 };
 use reinhardt::db::backends::TransactionExecutor;
 use std::collections::BTreeSet;
@@ -43,6 +45,79 @@ struct Confirmed {
 	version: Uuid,
 	thread: Uuid,
 	by: Confirmation,
+}
+
+impl Confirmed {
+	fn matches(&self, dependency: &TaskDependency) -> bool {
+		self.task == dependency.producer
+			&& self.name == dependency.result
+			&& self.by == dependency.confirmed_by
+			&& dependency
+				.version
+				.is_none_or(|version| version == self.version)
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ResultWait {
+	AwaitingConfirmation,
+	ChooseVersion,
+	ProducerEnded,
+}
+
+#[derive(Serialize)]
+struct ProposalWait<'a> {
+	consumer: &'a str,
+	dependency: &'a TaskDependency,
+	status: ResultWait,
+}
+
+fn proposal_waits<'a>(state: &'a State, proposal: &'a Proposal) -> Vec<ProposalWait<'a>> {
+	if !matches!(
+		proposal.status,
+		ProposalStatus::Reviewing | ProposalStatus::Draft
+	) {
+		return vec![];
+	}
+	proposal
+		.change
+		.operations
+		.iter()
+		.filter_map(|operation| match operation {
+			Operation::Append { task } | Operation::Edit { task } => Some(task),
+			Operation::Replace { successor, .. } => successor.as_ref(),
+			Operation::Stop { .. } => None,
+		})
+		.flat_map(|task| {
+			task.dependencies.iter().filter_map(move |dependency| {
+				let producer = state.plan.entries.get(&dependency.producer)?;
+				let matching = state
+					.results
+					.iter()
+					.any(|result| result.matches(dependency));
+				let status = if matching {
+					if dependency.version.is_some() {
+						return None;
+					}
+					ResultWait::ChooseVersion
+				} else if producer.retired.is_some()
+					|| matches!(
+						producer.execution,
+						Execution::Finished | Execution::Stopped | Execution::Failed
+					) {
+					ResultWait::ProducerEnded
+				} else {
+					ResultWait::AwaitingConfirmation
+				};
+				Some(ProposalWait {
+					consumer: &task.id,
+					dependency,
+					status,
+				})
+			})
+		})
+		.collect()
 }
 
 #[derive(Deserialize)]
@@ -305,6 +380,7 @@ async fn project(access: &mut Access, thread: Uuid, mut state: State) -> Result<
 		.flatten()
 		.zip(&state.proposals)
 	{
+		value["waits"] = json!(proposal_waits(&state, proposal));
 		value["can_withdraw"] = json!(
 			proposal.author == access.identity.subject
 				&& matches!(
@@ -561,12 +637,7 @@ async fn evidence(access: &mut Access, state: &State, task: &PlannedTask) -> Res
 		let record = state
 			.results
 			.iter()
-			.find(|record| {
-				record.task == dependency.producer
-					&& record.name == dependency.result
-					&& Some(record.version) == dependency.version
-					&& record.by == dependency.confirmed_by
-			})
+			.find(|record| dependency.version.is_some() && record.matches(dependency))
 			.ok_or_else(|| {
 				Error::Refused(format!(
 					"Task {} requires a confirmed version of {} from {}.",
@@ -1099,4 +1170,63 @@ pub(crate) async fn release_waits(tx: &mut dyn TransactionExecutor, root: Uuid) 
 	.execute(tx)
 	.await?;
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_draft_identifies_the_result_missing_from_a_finished_producer() {
+		let mut state: State = serde_json::from_value(json!({
+			"plan": {"revision": 1, "entries": {
+				"ledger": {"task": {
+					"id": "ledger",
+					"deliverable": "Signed ledger",
+					"completion_criteria": "Every receipt signed"
+				}, "execution": "finished"}
+			}},
+			"cards": {},
+			"results": []
+		}))
+		.unwrap();
+		let mut proposal: Proposal = serde_json::from_value(json!({
+			"id": Uuid::from_u128(1),
+			"author": "alice",
+			"reason": "Verify the ledger",
+			"status": "draft",
+			"change": {"revision": 1, "operations": [{
+				"operation": "append",
+				"task": {
+					"id": "verify",
+					"deliverable": "Audit",
+					"completion_criteria": "Record any discrepancies",
+					"dependencies": [{"producer": "ledger", "result": "signed version", "confirmed_by": "conductor"}]
+				}
+			}]}
+		})).unwrap();
+		let waits = proposal_waits(&state, &proposal);
+		assert_eq!(waits.len(), 1);
+		assert_eq!(waits[0].consumer, "verify");
+		assert_eq!(waits[0].dependency.result, "signed version");
+		assert_eq!(waits[0].status, ResultWait::ProducerEnded);
+
+		let version = Uuid::from_u128(2);
+		state.results.push(Confirmed {
+			task: "ledger".into(),
+			name: "signed version".into(),
+			version,
+			thread: Uuid::from_u128(3),
+			by: Confirmation::Conductor,
+		});
+		assert_eq!(
+			proposal_waits(&state, &proposal)[0].status,
+			ResultWait::ChooseVersion
+		);
+		let Operation::Append { task } = &mut proposal.change.operations[0] else {
+			panic!("Expected appended Task");
+		};
+		task.dependencies[0].version = Some(version);
+		assert!(proposal_waits(&state, &proposal).is_empty());
+	}
 }

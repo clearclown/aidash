@@ -57,6 +57,11 @@ export type TaskPlanSnapshot = {
     reason: string;
     status: "reviewing" | "draft" | "adopted" | "rejected" | "withdrawn";
     can_withdraw: boolean;
+    waits?: {
+      consumer: string;
+      dependency: PlannedTask["dependencies"][number];
+      status: "awaiting_confirmation" | "choose_version" | "producer_ended";
+    }[];
     change: { revision: number; operations: unknown[] };
   }[];
   observations: {

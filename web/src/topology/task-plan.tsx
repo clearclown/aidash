@@ -460,6 +460,22 @@ export function TaskPlanGraph({
           <pre className="overflow-auto">
             {JSON.stringify(draft.change.operations, null, 2)}
           </pre>
+          {!!draft.waits?.length && (
+            <ul className="space-y-1">
+              {draft.waits.map(({ consumer, dependency, status }) => (
+                <li
+                  key={JSON.stringify([
+                    consumer,
+                    dependency.producer,
+                    dependency.result,
+                  ])}
+                >
+                  {dependency.producer} → {consumer} · {dependency.result} ·{" "}
+                  {t("planWait_" + status)}
+                </li>
+              ))}
+            </ul>
+          )}
           {draft.can_withdraw && (
             <button
               type="button"
