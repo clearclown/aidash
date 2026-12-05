@@ -397,6 +397,18 @@ pub struct ExecutionPodSettings {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub tenant_id: Option<String>,
 }
+
+impl ExecutionPodSettings {
+	pub fn use_task_capacity(
+		&mut self,
+		capacity: aidash_domain::scratch::execution_pod::PodCapacity,
+	) {
+		self.cpu = capacity.cpu_millis / 1000;
+		self.memory_bytes = capacity.memory_bytes;
+		self.capacity_bytes = capacity.storage_bytes;
+	}
+}
+
 /// Serializes to the Runner as is, and never appears in `Debug` output.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]

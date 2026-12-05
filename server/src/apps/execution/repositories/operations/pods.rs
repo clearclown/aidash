@@ -119,15 +119,8 @@ async fn context(
 		placement_tx.commit().await?;
 		return Err(NativeError::TaskPodCapacityPending);
 	};
-	settings.capacity_bytes = crate::apps::execution::repositories::task_pods::layer_bytes(
-		&mut *placement_tx,
-		binding.layer_id,
-	)
-	.await?;
+	settings.use_task_capacity(binding.capacity);
 	placement_tx.commit().await?;
-	let size = aidash_domain::scratch::execution_pod::PodCapacity::default();
-	settings.cpu = size.cpu_millis / 1000;
-	settings.memory_bytes = size.memory_bytes;
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
 	let credential = authority.credential(tenant, space.id, run)?;
 	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod

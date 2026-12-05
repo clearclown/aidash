@@ -166,10 +166,7 @@ async fn try_place(
 		tx.commit().await?;
 		return Ok(None);
 	};
-	let size = aidash_domain::scratch::execution_pod::PodCapacity::default();
-	settings.cpu = size.cpu_millis / 1000;
-	settings.memory_bytes = size.memory_bytes;
-	settings.capacity_bytes = task_pods::layer_bytes(&mut *tx, binding.layer_id).await?;
+	settings.use_task_capacity(binding.capacity);
 	tx.commit().await?;
 	let runner = task_pods::bound_runner(store, &tenant, binding).await?;
 	ensure_output(&runner, &settings).await.map(Some)

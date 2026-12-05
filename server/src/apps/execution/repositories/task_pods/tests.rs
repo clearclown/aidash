@@ -245,7 +245,11 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.await
 		.unwrap();
 	assert_eq!(
-		layer_bytes(&mut *tx, second.layer_id).await.unwrap(),
+		existing(&mut *tx, space, second_task)
+			.await
+			.unwrap()
+			.capacity
+			.storage_bytes,
 		21 << 30
 	);
 	tx.commit().await.unwrap();
@@ -285,6 +289,51 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	assert_eq!(claimed.fence.pod_id, spare);
 	assert_eq!(claimed.layer_id, spare);
 	assert_eq!(claimed.fence.task_id, third);
+
+	// Simulate a stopped allocation made under a previous larger Pod policy.
+	let mut retained = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(spare))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	end_incarnation(&mut *tx, &mut retained, "stopped")
+		.await
+		.unwrap();
+	retained.cpu_millis = 2000;
+	retained.memory_bytes = 3 << 30;
+	TaskPod::objects()
+		.save_with_executor(&mut *tx, &retained)
+		.await
+		.unwrap();
+	let too_small = ExecutionPodSettings {
+		cpu: 1,
+		memory_bytes: 2 << 30,
+		..third_settings.clone()
+	};
+	assert!(
+		matches!(place(&store, &mut tx, "acme", space, third, &too_small).await,
+		Err(Error::Invalid(ref message)) if message.contains("Required: 2000 mCPU"))
+	);
+	let sufficient = ExecutionPodSettings {
+		cpu: 4,
+		memory_bytes: 8 << 30,
+		..third_settings
+	};
+	let resumed = place(&store, &mut tx, "acme", space, third, &sufficient)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(resumed.fence.pod_id, spare);
+	assert_eq!(
+		resumed.capacity,
+		PodCapacity {
+			cpu_millis: 2000,
+			memory_bytes: 3 << 30,
+			storage_bytes: 20 << 30,
+		}
+	);
 	tx.commit().await.unwrap();
 	let other_scope = db.tenant("other").await;
 	let mut tx = store.control_pool.begin(&other_scope).await.unwrap();
