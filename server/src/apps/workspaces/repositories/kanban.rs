@@ -229,11 +229,12 @@ pub(crate) fn last_write(
 ) -> reinhardt::query::SimpleExpr {
 	Expr::subquery(
 		Query::select()
-			.expr(Expr::col("created_at").max())
+			.expr(reinhardt::query::Func::max(Expr::col("created_at").into()))
 			.from(Alias::new("events"))
 			.and_where(Expr::col("thread_id").in_subquery(card_threads(card)))
 			.to_owned(),
 	)
+	.into()
 }
 
 /// Whether an unanswered question or a pending approval anywhere in the Card
