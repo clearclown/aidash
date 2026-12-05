@@ -104,6 +104,10 @@ pub struct Exchange {
 	pub harness: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub status: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub history_recovery: Option<String>,
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub recovered: bool,
 }
 
 #[derive(Serialize, JsonSchema)]

@@ -18,8 +18,10 @@ use uuid::Uuid;
 
 pub(super) mod files;
 mod login;
+mod replay;
 pub use files::{ResolvedMaterial, TransferFile};
 pub use login::job as login_job;
+pub use replay::job as replay_job;
 
 /// A settled exchange from the current Run and external account.
 pub struct Continuation {
@@ -153,6 +155,10 @@ pub fn view(id: Uuid, state: &str, result: &Value) -> Value {
 	if let Some(object) = output.as_object_mut() {
 		object.remove("dispatch_pending");
 		if object.remove("login").is_some() && matches!(state, "running" | "cancelling") {
+			object.insert("status".into(), json!(state));
+		}
+		if object.remove(replay::CHECKPOINT).is_some() && matches!(state, "running" | "cancelling")
+		{
 			object.insert("status".into(), json!(state));
 		}
 		object.remove("runner_acknowledged");
@@ -307,12 +313,20 @@ pub(crate) async fn reconcile(
 	}
 	let health = scope.request("GET", "/v1/health", None).await?;
 	if operation.runner_instance.as_deref() != Some(instance(&health)?) {
-		settled(&mut operation, "uncertain", false);
+		if !replay::abandoned(&mut operation) {
+			settled(&mut operation, "uncertain", false);
+		}
 		return scope.persist(&operation).await;
 	}
 	if !operation.result["login"].is_null() {
 		let login = serde_json::from_value::<login::Login>(operation.result["login"].clone())?;
 		login.drive(scope, &mut operation, cancelling).await?;
+		return persist(scope, &operation, &before).await;
+	}
+	if let Some(recovery) = replay::load(&operation.result)? {
+		recovery
+			.drive(scope, run.id, &mut operation, cancelling)
+			.await?;
 		return persist(scope, &operation, &before).await;
 	}
 	let path = format!("{JOBS_PATH}/{id}");
@@ -385,6 +399,12 @@ pub(crate) async fn reconcile(
 					.record_external_agent_history(run.id, id, reply.records)
 					.await?;
 			}
+			let disconnected =
+				matches!(reply.reason.as_deref(), Some("disconnected" | "timed_out"));
+			let recovering = !cancelling
+				&& disconnected
+				&& result["status"] == "uncertain"
+				&& replay::start(&mut result, reply.session.as_deref())?;
 			operation.state = match result["status"].as_str() {
 				Some("authentication_required")
 					if !cancelling
@@ -394,6 +414,7 @@ pub(crate) async fn reconcile(
 					"running"
 				}
 				Some("authentication_required" | "allowance_exhausted") => "failed",
+				Some("uncertain") if recovering => "running",
 				Some(status) => status,
 				None => "failed",
 			}
@@ -402,7 +423,14 @@ pub(crate) async fn reconcile(
 		}
 		State::Cancelled => settled(&mut operation, "cancelled", true),
 		State::Failed => settled(&mut operation, "failed", true),
-		State::Uncertain => settled(&mut operation, "uncertain", true),
+		State::Uncertain => {
+			settled(&mut operation, "uncertain", true);
+			let known = operation.input["job"]["request"]["session"].as_str();
+			if !cancelling && replay::start(&mut operation.result, known)? {
+				operation.state = "running".into();
+				operation.result["status"] = json!("uncertain");
+			}
+		}
 		State::Absent => settled(&mut operation, "uncertain", false),
 		State::Accepted | State::Starting | State::Dispatching | State::Retiring => {
 			operation.state = if cancelling { "cancelling" } else { "running" }.into();
@@ -483,4 +511,16 @@ pub async fn cancel(
 
 pub(crate) fn runner_acknowledgement(id: Uuid) -> String {
 	format!("{JOBS_PATH}/{id}/ack")
+}
+
+async fn acknowledge(scope: &mut dyn OperationReconciliationScope, job: Uuid) -> Result<()> {
+	let reply = scope
+		.request("POST", &runner_acknowledgement(job), None)
+		.await?;
+	if reply["acknowledged"] != true {
+		return Err(Error::External(
+			"External Agent runner did not acknowledge".into(),
+		));
+	}
+	Ok(())
 }

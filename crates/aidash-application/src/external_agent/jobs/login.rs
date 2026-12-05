@@ -1,5 +1,5 @@
 //! Sign-in uses a second job with the same account profile and no Task prompt.
-use super::{State, runner_acknowledgement, verify_observation};
+use super::{State, acknowledge, verify_observation};
 use crate::{Error, Result, ports::capabilities::reconciliation::OperationReconciliationScope};
 use aidash_domain::{
 	browser::HANDOVER_SECONDS, capabilities::operations::reconciliation::Snapshot,
@@ -128,18 +128,6 @@ fn finish(
 		.as_object_mut()
 		.expect("operation result")
 		.remove("login");
-}
-
-async fn acknowledge(scope: &mut dyn OperationReconciliationScope, job: Uuid) -> Result<()> {
-	let reply = scope
-		.request("POST", &runner_acknowledgement(job), None)
-		.await?;
-	if reply["acknowledged"] != true {
-		return Err(Error::External(
-			"External Agent runner did not acknowledge".into(),
-		));
-	}
-	Ok(())
 }
 
 pub fn job(result: &Value) -> Option<Uuid> {

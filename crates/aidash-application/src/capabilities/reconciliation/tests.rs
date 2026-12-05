@@ -942,6 +942,100 @@ async fn external_agent_dispatch_is_committed_once_and_finishes_with_run_history
 
 #[rstest]
 #[tokio::test]
+async fn external_agent_disconnect_recovers_history_without_repeating_the_prompt(
+	repository: Repository,
+) {
+	use aidash_domain::external_agent::{JOBS_PATH, TOOL};
+
+	let id = Uuid::from_u128(1);
+	let run_id = Uuid::from_u128(3);
+	let original = json!({"source":"client","session_id":"slide-session","sequence":1,
+		"method":"session/prompt","payload":{"phase":"queued"}});
+	let replayed = json!({"source":"replayed","session_id":"slide-session","sequence":2,
+		"method":"session/update","payload":{"sessionUpdate":"agent_message_chunk"}});
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "running".into();
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code"}});
+		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
+			"status":"failed","reason":"disconnected","prompt_queued":true,
+			"session":"slide-session","history_truncated":false,"records":[original.clone()]}});
+	}
+	run(&repository).await.unwrap();
+	let replay_job = {
+		let mut trace = repository.0.lock().unwrap();
+		assert!(trace.bodies.is_empty());
+		assert_eq!(trace.external_history, [(run_id, id, vec![original])]);
+		trace.operation = trace.saved.pop().unwrap();
+		assert_eq!(trace.operation.state, "running");
+		assert_eq!(trace.operation.result["history_recovery"], "pending");
+		let job = crate::external_agent::replay_job(&trace.operation.result).unwrap();
+		trace.observed = json!({"operation_id":job,"status":"accepted"});
+		job
+	};
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		assert_eq!(trace.bodies.len(), 1);
+		assert_eq!(
+			trace.bodies[0],
+			json!({
+				"operation_id":replay_job,"profile_id":"person-hash",
+				"job":{"harness":"claude_code","timeout_seconds":45,
+					"request":{"operation":"recover_history","session":"slide-session"}}
+			})
+		);
+		assert!(
+			trace
+				.calls
+				.contains(&format!("request:POST:{JOBS_PATH}/{id}/ack"))
+		);
+		trace.operation = trace.saved.pop().unwrap();
+		trace.observed = json!({"operation_id":replay_job,"status":"completed","reply":{
+			"status":"history_replayed","prompt_queued":false,"session":"slide-session",
+			"history_truncated":false,"records":[{"source":"live","sequence":1}, replayed.clone()]}});
+	}
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.operation = trace.saved.pop().unwrap();
+		assert_eq!(trace.operation.state, "running");
+		assert_eq!(
+			trace.operation.result["recovered_exchange_id"],
+			json!(replay_job)
+		);
+		assert_eq!(trace.operation.result["history_recovery"], "replayed");
+		let mut expected = replayed;
+		expected["sequence"] = json!(1);
+		assert_eq!(
+			trace.external_history[1],
+			(run_id, replay_job, vec![expected])
+		);
+		assert!(
+			!trace
+				.calls
+				.contains(&format!("request:POST:{JOBS_PATH}/{replay_job}/ack"))
+		);
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	let settled = trace.saved.last().unwrap();
+	assert_eq!(settled.state, "uncertain");
+	assert_eq!(settled.result["effects_may_have_occurred"], true);
+	assert_eq!(settled.result["runner_acknowledged"], true);
+	assert_eq!(crate::external_agent::replay_job(&settled.result), None);
+	assert_eq!(trace.bodies.len(), 1);
+	assert!(
+		trace
+			.calls
+			.contains(&format!("request:POST:{JOBS_PATH}/{replay_job}/ack"))
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn external_agent_credential_withdrawal_never_replays_a_pending_submission(
 	repository: Repository,
 ) {

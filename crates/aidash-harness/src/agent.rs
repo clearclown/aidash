@@ -3809,10 +3809,15 @@ connection: None,
 				}
 				let mut output = output;
 				if external_job
-					&& let Some(exchange) = output["exchange_id"].as_str().and_then(|value| value.parse().ok())
+					&& let Some(exchange) = output["recovered_exchange_id"].as_str()
+						.or_else(|| output["exchange_id"].as_str())
+						.and_then(|value| value.parse().ok())
 				{
 					match Box::pin(self.extract_external_agent_findings(run, token, visibility, &agent, exchange)).await {
-						Ok(Some(findings)) => output["findings"] = serde_json::to_value(findings)?,
+						Ok(Some(findings)) => {
+							output["findings"] = serde_json::to_value(findings)?;
+							output["findings_exchange_id"] = json!(exchange);
+						}
 						Ok(None) => {}
 						Err(error @ (Error::Forbidden | Error::Unauthorized | Error::TransactionPending)) => return Err(error),
 						Err(_) => tracing::info!(run_id=%run.id, %exchange, "External Agent findings unavailable"),

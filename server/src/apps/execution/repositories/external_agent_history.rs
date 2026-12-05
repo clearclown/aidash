@@ -34,6 +34,8 @@ pub(crate) async fn page(
 			.collect();
 		SimpleExpr::FunctionCall("jsonb_extract_path_text".into_iden(), args)
 	};
+	let is_replay =
+		op_field("result", &["recovered_exchange_id"]).eq(column("exchange_id").cast_as_text());
 	let mut select = Query::select();
 	select
 		.expr(column("id"))
@@ -47,6 +49,12 @@ pub(crate) async fn page(
 		)
 		.expr_as(op_field("input", &["job", "harness"]), "harness")
 		.expr_as(op_field("result", &["status"]), "status")
+		.expr_as(
+			op_field("result", &["history_recovery"]),
+			"history_recovery",
+		)
+		.expr_as(op("id"), "operation_id")
+		.expr_as(is_replay.clone(), "recovered")
 		.from_as(
 			Alias::new(ExternalAgentExchange::table_name()),
 			history.clone(),
@@ -56,6 +64,7 @@ pub(crate) async fn page(
 			TableRef::table_alias(Alias::new("core_operations"), operation.clone()),
 			op("id")
 				.eq(column("exchange_id"))
+				.or(is_replay)
 				.and(op("run_id").eq(column("run_id")))
 				.and(op("tenant").eq(column("tenant")))
 				.and(op("kind").eq(aidash_domain::external_agent::TOOL)),
@@ -81,14 +90,26 @@ pub(crate) async fn page(
 		.map(|row| {
 			let delegation: Option<String> = row.try_get("delegation_id")?;
 			let previous: Option<String> = row.try_get("previous_exchange_id")?;
+			let operation_id: Option<Uuid> = row.try_get("operation_id")?;
+			let recovered = row
+				.try_get::<Option<bool>>("recovered")?
+				.unwrap_or_default();
 			Ok(Exchange {
 				exchange_id: row.try_get("exchange_id")?,
 				captured_at: row.try_get("captured_at")?,
 				record_count: row.try_get("record_count")?,
-				delegation_id: delegation.and_then(|value| Uuid::parse_str(&value).ok()),
-				previous_exchange_id: previous.and_then(|value| Uuid::parse_str(&value).ok()),
+				delegation_id: delegation
+					.and_then(|value| Uuid::parse_str(&value).ok())
+					.or(operation_id),
+				previous_exchange_id: if recovered {
+					operation_id
+				} else {
+					previous.and_then(|value| Uuid::parse_str(&value).ok())
+				},
 				harness: row.try_get("harness")?,
 				status: row.try_get("status")?,
+				history_recovery: row.try_get("history_recovery")?,
+				recovered,
 			})
 		})
 		.collect::<Result<_>>()?;

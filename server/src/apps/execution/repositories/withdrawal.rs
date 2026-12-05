@@ -130,16 +130,17 @@ impl OperationWithdrawalRepository for Repository<'_> {
 					aidash_application::Error::Conflict("External Agent job has no runner".into())
 				})?;
 				let runner = crate::bootstrap::operation_runner(self.store)?;
-				if let Some(job) = aidash_application::external_agent::login_job(&row.result) {
+				use aidash_application::external_agent::{login_job, replay_job};
+				if let Some(job) = login_job(&row.result).or_else(|| replay_job(&row.result)) {
 					use aidash_application::ports::capabilities::runner::RunnerTransport as _;
-					let (login, _) = aidash_application::external_agent::cancel(
+					let (follow_up, _) = aidash_application::external_agent::cancel(
 						&runner,
 						job,
 						&row.digest,
 						instance,
 					)
 					.await?;
-					if login["termination_confirmed"] != true {
+					if follow_up["termination_confirmed"] != true {
 						return Ok(
 							serde_json::json!({"operation_id": operation, "digest": row.digest, "termination_confirmed": false}),
 						);
@@ -147,7 +148,7 @@ impl OperationWithdrawalRepository for Repository<'_> {
 					let path = format!("{}/{job}/ack", aidash_domain::external_agent::JOBS_PATH);
 					if runner.request("POST", &path, None).await?["acknowledged"] != true {
 						return Err(aidash_application::Error::External(
-							"External Agent sign-in acknowledgement failed".into(),
+							"External Agent follow-up acknowledgement failed".into(),
 						));
 					}
 				}

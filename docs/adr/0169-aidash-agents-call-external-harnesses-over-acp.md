@@ -60,6 +60,11 @@ Agent selects the saved Scratch artifact by digest. A successful follow-up
 keeps the same delegation identifier, and its history appears together with
 the earlier exchanges in Execution Details.
 
+When the connection drops and the session is known, Aidash starts a separate
+history-only ACP job in the same requester profile. It saves returned replay
+records as another exchange under the original delegation and identifies partial
+or unavailable recovery. The original turn retains its unknown outcome.
+
 ### ACP process inside the isolated job
 
 The standalone `aidash-acp` executable accepts an ACP job on standard input.

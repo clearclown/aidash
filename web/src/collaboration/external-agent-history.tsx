@@ -15,6 +15,8 @@ type Exchange = {
   previous_exchange_id?: string;
   harness?: string;
   status?: string;
+  history_recovery?: string;
+  recovered?: boolean;
 };
 
 type HistoryPage = {
@@ -51,6 +53,9 @@ const copy = {
     count: (n: number) => (n === 1 ? "1 record" : `${n} records`),
     exchanges: (n: number) => `${n} exchanges`,
     continuation: "Follow-up",
+    recovered: "Recovered history",
+    partial: "Partial history",
+    unavailable: "History recovery unavailable",
     unknownHarness: "External Agent",
     status: {
       completed: "Completed",
@@ -77,6 +82,9 @@ const copy = {
     count: (n: number) => `${n} 件の記録`,
     exchanges: (n: number) => `${n} 件のやり取り`,
     continuation: "続きの依頼",
+    recovered: "再取得した履歴",
+    partial: "履歴の一部を再取得",
+    unavailable: "履歴を再取得できませんでした",
     unknownHarness: "External Agent",
     status: {
       completed: "完了",
@@ -239,12 +247,25 @@ function ExchangeHistory({
         <span className="ml-2 text-muted-foreground">
           {labels.count(exchange.record_count)}
         </span>
-        {exchange.previous_exchange_id && (
+        {exchange.recovered ? (
           <span className="ml-2 text-muted-foreground">
-            {labels.continuation}
+            {exchange.history_recovery === "partial"
+              ? labels.partial
+              : labels.recovered}
           </span>
+        ) : (
+          exchange.previous_exchange_id && (
+            <span className="ml-2 text-muted-foreground">
+              {labels.continuation}
+            </span>
+          )
         )}
         {status && <span className="ml-2 text-muted-foreground">{status}</span>}
+        {exchange.history_recovery === "unavailable" && (
+          <span className="ml-2 text-muted-foreground">
+            {labels.unavailable}
+          </span>
+        )}
       </summary>
       {open && (
         <div className="grid min-w-0 gap-2 border-t border-border p-3">
