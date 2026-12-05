@@ -2284,30 +2284,25 @@ impl Store {
 		.fetch_optional(&mut **tx)
 		.await?;
 		if let Some(existing) = existing {
-			let receipt = existing
-				.completion
-				.ok_or_else(|| Error::Conflict("Message is not a Completion Message".into()))?;
-			let crate::apps::workspaces::models::StoredCompletion {
-				details,
-				harness_failure,
-			} = serde_json::from_value(receipt.0)?;
-			if details.task_id != t.id {
-				return Err(Error::Conflict("Completion belongs to another Task".into()));
-			}
-			let mut replay = aidash_domain::deliverable::Completion {
-				message_id: existing.id,
-				text: existing.content,
-				verdict: details.verdict,
-				outcome: details.outcome,
-				outcome_reason: details.outcome_reason,
-				harness_failure,
-				attachments: details.attachments,
-				deliverable: details.deliverable,
-			};
-			// Receipts written before the failure reason was stored still have
-			// the Task status and the Run's saved finalization payload.
+			let mut replay = existing.into_completion(t.id)?;
 			if !replay.failed() && t.status == TaskStatus::Failed {
-				replay.harness_failure = completion.harness_failure.clone();
+				// Legacy messages omitted the failure reason. Use the Task status
+				// only when it belongs to this same completion attempt.
+				let terminal_key: Option<String> = crate::database::native::query_scalar(
+					&Query::select()
+						.column(Alias::new("completion_key"))
+						.from(Alias::new("tasks"))
+						.and_where(Expr::col("id").eq(Expr::value(t.id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_one(&mut **tx)
+				.await?;
+				if terminal_key.as_deref() == Some(key) {
+					replay.harness_failure =
+						Some(completion.harness_failure.clone().unwrap_or_else(|| {
+							"The Harness recorded this completion as failed.".into()
+						}));
+				}
 			}
 			return Ok((t, replay));
 		}

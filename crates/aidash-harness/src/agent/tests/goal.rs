@@ -133,7 +133,7 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 	let config = |window: usize| {
 		aidash_domain::model::ModelConfig::from_stored(json!({
 			"provider":"openrouter","model_id":"judge","endpoint":"http://fixture.invalid/v1",
-			"context_window":window,"max_output_tokens":2048,"modalities":["text"],"cost":{}
+			"context_window":window,"provider_max_output_tokens":2048,"modalities":["text"],"cost":{}
 		}))
 		.unwrap()
 	};
@@ -144,7 +144,6 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 		goal,
 		&transcript,
 		"done",
-		2048,
 		&config(1_000_000),
 		&Default::default(),
 	)
@@ -159,7 +158,6 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 		goal,
 		&transcript,
 		"done",
-		2048,
 		&config(64_000),
 		&Default::default(),
 	)
@@ -182,7 +180,7 @@ fn successful_required_commands_fit_a_small_judge_window() {
 
 	let config = aidash_domain::model::ModelConfig::from_stored(json!({
 		"provider":"openrouter","model_id":"judge","endpoint":"http://fixture.invalid/v1",
-		"context_window":8192,"max_output_tokens":2048,"modalities":["text"],"cost":{}
+		"context_window":8192,"provider_max_output_tokens":2048,"modalities":["text"],"cost":{}
 	}))
 	.unwrap();
 	let output = "日本語".repeat(4000);
@@ -208,7 +206,6 @@ fn successful_required_commands_fit_a_small_judge_window() {
 		&goal,
 		&ModelContext::native_data(&json!({})),
 		"All checks passed.",
-		2048,
 		&config,
 		&evidence,
 	)
@@ -227,6 +224,39 @@ fn successful_required_commands_fit_a_small_judge_window() {
 		assert!(result["output"].as_str().unwrap().len() < output.len());
 	}
 	assert_eq!(data["transcript"]["answer"], "All checks passed.");
+}
+
+#[test]
+fn goal_judge_uses_the_remaining_window_when_mandatory_input_needs_reply_room() {
+	let mut config = aidash_domain::model::ModelConfig::from_stored(json!({
+		"provider":"openrouter","model_id":"judge","endpoint":"http://fixture.invalid/v1",
+		"context_window":8192,"provider_max_output_tokens":8192,"modalities":["text"],"cost":{}
+	}))
+	.unwrap();
+	let transcript = ModelContext::native_data(&json!({}));
+	let answer = "Report verified.";
+	let evidence = aidash_domain::goal::evidence::Evidence::default();
+	let request = crate::agent::completion::judge_request(
+		"Check report",
+		&transcript,
+		answer,
+		&config,
+		&evidence,
+	)
+	.unwrap();
+	let estimated_input = request.estimated_total_tokens() - request.max_output_tokens as usize;
+	config.context_window = estimated_input + 32;
+	let request = crate::agent::completion::judge_request(
+		"Check report",
+		&transcript,
+		answer,
+		&config,
+		&evidence,
+	)
+	.unwrap();
+	assert!(config.reply_room(config.context_window) > 32);
+	assert_eq!(request.max_output_tokens, 32);
+	request.ensure_fits(config.context_window).unwrap();
 }
 
 #[tokio::test]

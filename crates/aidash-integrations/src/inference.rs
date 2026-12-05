@@ -365,7 +365,7 @@ fn discovery_context(context: &Context, config: &ModelConfig) -> Context {
 		provider_tools: vec![],
 		model: config.model_id.clone(),
 		operations: vec![Operation::Discovery],
-		max_output_tokens: config.output_token_limit(),
+		max_output_tokens: config.provider_max_output_tokens,
 		cache_breakpoints: false,
 		call: None,
 		hosts: vec![],
@@ -552,13 +552,7 @@ impl ModelProvider for OpenRouterProvider {
 					self.config.model_id
 				)));
 			}
-			if self.config.provider_credential.is_some()
-				&& request.max_output_tokens > self.config.output_token_limit()
-			{
-				return Err(Error::Invalid(
-					"BYOK inference exceeds the configured output limit".into(),
-				));
-			}
+
 			// Derive the salt before any provider traffic: a node without the
 			// requested key version sends nothing rather than an unsalted request.
 			let salt = request

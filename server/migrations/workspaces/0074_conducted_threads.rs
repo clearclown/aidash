@@ -3,7 +3,7 @@ use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0074_conducted_threads", "workspaces")
-		.add_dependency("workspaces", "0073_thread_scratch_wipes")
+		.add_dependency("workspaces", "0074_task_outcome")
 		.add_dependency("identity", "0131_thread_card_defaults")
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
