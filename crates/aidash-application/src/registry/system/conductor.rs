@@ -174,6 +174,30 @@ mod tests {
 	}
 
 	#[test]
+	fn a_get_does_not_make_the_mixed_effect_web_request_bindable() {
+		use aidash_domain::tool::{ToolEffect, providers::ToolDescriptor};
+
+		let node = "aidash://test";
+		let entry = crate::web_request::definition(node).unwrap();
+		let descriptor: ToolDescriptor = serde_json::from_value(entry.config).unwrap();
+		let contract = descriptor
+			.declared_contract(QualifiedRef {
+				registry_deployment: node.into(),
+				id: entry.id,
+				version: entry.version,
+			})
+			.unwrap();
+		let get = contract.for_call(&json!({"method":"GET"}));
+		assert_eq!(get.behavior.effect, ToolEffect::ReadOnly);
+		assert!(!aidash_domain::tool::conductor::permits_tool(
+			ID,
+			VERSION,
+			&descriptor,
+			&get
+		));
+	}
+
+	#[test]
 	fn the_conducting_guide_thread_example_validates() {
 		let example = include_str!("conducting-thread-example.md")
 			.split_once("```json\n")

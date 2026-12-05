@@ -119,12 +119,22 @@ pub fn permits_tool(
 	descriptor: &super::providers::ToolDescriptor,
 	contract: &super::ToolContract,
 ) -> bool {
-	if agent == ID && descriptor.is_preinstalled() {
-		return version == VERSION
-			&& descriptor.tier != super::providers::ToolTier::Provider
-			&& contract.behavior.effect == super::ToolEffect::ReadOnly;
+	if agent != ID {
+		return permits(agent, version, &descriptor.operation);
 	}
-	permits(agent, version, &descriptor.operation)
+	match descriptor.preinstalled_effect() {
+		Some(effect) => {
+			version == VERSION
+				&& descriptor.tier != super::providers::ToolTier::Provider
+				&& effect == super::ToolEffect::ReadOnly
+				&& contract.behavior.effect == super::ToolEffect::ReadOnly
+		}
+		None => {
+			super::providers::core_provider(&descriptor.operation)
+				== Some(descriptor.provider.as_str())
+				&& permits(agent, version, &descriptor.operation)
+		}
+	}
 }
 
 #[cfg(test)]
