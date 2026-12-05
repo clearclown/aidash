@@ -756,3 +756,27 @@ fn configurator_sandbox_metadata_is_limited_to_pinned_local_operations() {
 		assert!(sandbox_operation(&agent, &target).is_none());
 	}
 }
+
+#[test]
+fn a_pinned_team_tool_keeps_its_prior_declaration_when_the_exchange_schema_changes() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let current = entries(&validation, NODE).unwrap();
+	let previous = legacy_team_tool_entries(&validation, NODE).unwrap();
+	for operation in aidash_domain::topology::team::TOOLS {
+		let id = format!("aidash.{operation}");
+		let before = previous.iter().find(|entry| entry.id == id).unwrap();
+		let after = current.iter().find(|entry| entry.id == id).unwrap();
+		assert_eq!(before.version, "1.0.0");
+		assert_eq!(after.version, "1.1.0");
+		assert!(before.schema["properties"].get("files").is_none());
+		let introduced = if *operation == "topology_request" {
+			"task_plan"
+		} else {
+			"files"
+		};
+		assert!(
+			after.schema["properties"].get(introduced).is_some(),
+			"{after:?}"
+		);
+	}
+}

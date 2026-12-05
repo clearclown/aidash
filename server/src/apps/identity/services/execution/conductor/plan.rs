@@ -680,7 +680,18 @@ async fn stop_task(
 	Ok(())
 }
 
-pub(super) async fn apply(
+pub(super) fn apply<'a>(
+	access: &'a mut Access,
+	f: &'a Federation,
+	run: &'a Run,
+	input: Value,
+	key: &'a str,
+) -> futures_util::future::BoxFuture<'a, Result<Value>> {
+	// Keep per-team admission futures out of the enclosing worker coroutine.
+	Box::pin(apply_next_group(access, f, run, input, key))
+}
+
+async fn apply_next_group(
 	access: &mut Access,
 	f: &Federation,
 	run: &Run,
