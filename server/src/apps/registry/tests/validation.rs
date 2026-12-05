@@ -13,6 +13,65 @@ fn model_entry() -> Value {
 
 #[rstest]
 #[tokio::test]
+async fn keyless_models_use_compatible_registration_and_require_catalog_approval(
+	#[future] endpoint: EndpointFixture,
+	mut model_entry: Value,
+) {
+	let app = endpoint.await;
+	let registrar = crate::endpoint::tenant_subject(&app, "registrar").await;
+	let node = aidash_domain::nodes::NodeName::derived("endpoint");
+	let catalog = "/api/authorization/endpoint/catalog/review";
+	let review_path = format!("{catalog}?node={node}&entry=model/validation-model@1.0.0");
+	let mut mismatched = model_entry.clone();
+	mismatched["config"]["provider"] = json!("openrouter");
+	let refused = assert_json(
+		registrar
+			.post("/api/registry", &mismatched, "json")
+			.await
+			.unwrap(),
+		400,
+	);
+	assert!(
+		refused["error"].as_str().unwrap().contains(
+			"requires provider_credential; a Keyless endpoint names provider openai_compatible"
+		),
+		"{refused}"
+	);
+	assert_json(registrar.get(&review_path).await.unwrap(), 404);
+
+	model_entry["config"]["endpoint"] = json!("https://compatible.example/v1");
+	let entry = assert_json(
+		registrar
+			.post("/api/registry", &model_entry, "json")
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_eq!(entry["config"]["provider"], "openai_compatible");
+	assert!(entry["config"]["provider_credential"].is_null());
+	let before = assert_json(registrar.get(&review_path).await.unwrap(), 200);
+	assert_eq!(before["ready"], false);
+	let item = &before["items"][0];
+	assert_eq!(item["reference"]["id"], "validation-model");
+	assert_eq!(item["status"], "approvable");
+	assert_eq!(item["expected_revision"], 0);
+	let reviewed = json!({
+		"node":node,"root":item["reference"],"closure_digest":before["closure_digest"],
+		"items":[{"reference":item["reference"],"digest":item["digest"],"expected_revision":0}]
+	});
+	let decision = assert_json(
+		registrar.post(catalog, &reviewed, "json").await.unwrap(),
+		200,
+	);
+	assert_eq!(decision["bindings"][0]["entry_id"], "validation-model");
+	let after = assert_json(registrar.get(&review_path).await.unwrap(), 200);
+	assert_eq!(after["ready"], true);
+	assert_eq!(after["items"][0]["status"], "approved");
+	assert_eq!(after["items"][0]["expected_revision"], 1);
+}
+
+#[rstest]
+#[tokio::test]
 async fn malformed_registry_contracts_leave_no_definitions_or_events(
 	#[future] endpoint: EndpointFixture,
 	skill: Value,
@@ -194,4 +253,95 @@ async fn registry_nonblank_fields_follow_rust_unicode_whitespace(
 			);
 		}
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn model_registration_reports_the_incompatible_setting_and_allows_a_corrected_retry(
+	#[future] endpoint: EndpointFixture,
+	model_entry: Value,
+) {
+	let app = endpoint.await;
+	let registrar = crate::endpoint::tenant_subject(&app, "registrar").await;
+	for (fields, reason) in [
+		(
+			json!({"provider":"openrouter"}),
+			"requires provider_credential",
+		),
+		(
+			json!({"request_timeout_secs":0}),
+			"request_timeout_secs must be greater than zero",
+		),
+		(
+			json!({"stream_stall_timeout_secs":0}),
+			"stream_stall_timeout_secs must be greater than zero",
+		),
+		(
+			json!({"cache_mode":"explicit"}),
+			"cannot declare explicit prompt caching",
+		),
+		(
+			json!({"wire_api":"responses"}),
+			"declares wire_api without an OpenRouter Provider Credential",
+		),
+		(
+			json!({"provider":"chatgpt","plan_connection":"chatgpt","model_id":"gpt-fixture","streaming":false}),
+			"it must stream",
+		),
+		(
+			json!({"provider":"chatgpt","plan_connection":"chatgpt","model_id":"gpt-fixture","modalities":["text","audio"]}),
+			"it cannot accept audio input",
+		),
+		(
+			json!({"provider":"openrouter","provider_credential":"openrouter","request_timeout_secs":3601}),
+			"must be at most 3600",
+		),
+		(
+			json!({"provider":"openrouter","provider_credential":"openrouter","wire_api":"responses","modalities":["text","audio"]}),
+			"does not accept audio input",
+		),
+		(
+			json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"vendor/reasoner:nitro","endpoint":"https://openrouter.ai/api/v1"}),
+			"only :free is accepted",
+		),
+		(
+			json!({"estimate_diagnostics":{"calibrations":{"native":{"ratio_ppm":0,"samples":10}}}}),
+			"bounded implemented projection calibrations",
+		),
+		(
+			json!({"provider":"openrouter","provider_credential":"openrouter","provider_route":{"tag":"vendor/../route","source":"catalog","verified_at":"2020-01-01T00:00:00Z","expires_at":"2099-01-01T00:00:00Z"}}),
+			"exact leaf-tag approval evidence",
+		),
+		(
+			json!({"provider":"openrouter","provider_credential":"openrouter","provider_route":{"tag":"vendor/route","source":"catalog","verified_at":"2020-01-01T00:00:00Z","expires_at":"2021-01-01T00:00:00Z"}}),
+			"exact leaf-tag approval evidence",
+		),
+	] {
+		let mut entry = model_entry.clone();
+		entry["config"]
+			.as_object_mut()
+			.unwrap()
+			.extend(fields.as_object().unwrap().clone());
+		let refused = assert_json(
+			registrar
+				.post("/api/registry", &entry, "json")
+				.await
+				.unwrap(),
+			400,
+		);
+		assert!(
+			refused["error"].as_str().unwrap().contains(reason),
+			"{fields}: {refused}"
+		);
+	}
+	let accepted = assert_json(
+		registrar
+			.post("/api/registry", &model_entry, "json")
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_eq!(accepted["id"], model_entry["id"]);
+	assert_eq!(accepted["version"], model_entry["version"]);
+	assert_eq!(accepted["config"]["provider"], "openai_compatible");
 }

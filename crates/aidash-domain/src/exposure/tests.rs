@@ -212,7 +212,7 @@ fn over_budget_catalog_keeps_non_mandatory_definitions_out_of_the_request() {
 		run.tool(&format!("tool_{index:02}"), "Large tool", 2_000);
 	}
 	let catalog = run.catalog();
-	assert_eq!(catalog.len(), 37);
+	assert_eq!(catalog.len(), 38);
 	assert!(catalog.windows(2).all(|pair| pair[0].alias < pair[1].alias));
 	let selection = select(
 		&DeferredBudgets::default(),

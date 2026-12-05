@@ -260,7 +260,7 @@ impl DefinitionValidation {
 	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
 		let mut specifications = crate::tools::builtins()
 			.into_iter()
-			.map(|(name, tool)| (name, tool.specification()))
+			.map(|(name, tool)| (name, tool.declaration()))
 			.collect::<std::collections::BTreeMap<_, _>>();
 		specifications.extend(self.core_tools.specifications(
 			&aidash_domain::capabilities::CoreCapabilities {

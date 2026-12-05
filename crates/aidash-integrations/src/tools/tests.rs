@@ -152,7 +152,7 @@ mod destinations {
 			let result = transport.invoke(&config, json!({}), "key", None).await;
 			if retry {
 				assert!(
-					matches!(result, Err(Error::ToolNotDelivered { retry_after: Some(delay), .. }) if delay == Duration::from_secs(32)),
+					matches!(result, Err(Error::ToolNotDelivered { retry_after: Some(delay), .. }) if delay == Duration::from_secs(60)),
 					"{status} {replay}"
 				);
 			} else {
@@ -282,7 +282,7 @@ mod destinations {
 			.await
 			.unwrap_err();
 		assert!(
-			matches!(error, Error::ToolNotDelivered { retry_after: Some(delay), .. } if delay == Duration::from_secs(32))
+			matches!(error, Error::ToolNotDelivered { retry_after: Some(delay), .. } if delay == Duration::from_secs(u64::MAX))
 		);
 		let timeout = ToolConfig::Http {
 			oauth_connection: None,

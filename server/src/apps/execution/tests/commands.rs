@@ -362,6 +362,8 @@ async fn migration_seed_command_detects_drift_and_regenerates_only_owned_assets(
 	paths.extend([
 		"execution/sql/forward/0090_run_created_at.sql".to_owned(),
 		"execution/sql/backward/0090_run_created_at.sql".to_owned(),
+		"identity/sql/forward/0110_reply_thread_modes.sql".to_owned(),
+		"execution/sql/forward/0148_duplicate_areas.sql".to_owned(),
 	]);
 	for (app, migration) in [
 		("registry", "0083_keyless_openai_compatible"),

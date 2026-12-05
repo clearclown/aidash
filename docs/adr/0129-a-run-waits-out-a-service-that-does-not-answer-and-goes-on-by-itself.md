@@ -1,6 +1,6 @@
 # A Run waits out a service that does not answer and goes on by itself
 
-Decided on 2026-11-11 in #875 (theme C of #872), with bug #906. Amends ADR 0007, 0013, 0020, 0059, 0066 and 0117, and corrects ADR 0070 and ADR 0116.
+Decided on 2026-11-11 in #875 (theme C of #872), with bug #906. Amends ADR 0007, 0013, 0020, 0059, 0066 and 0117, and corrects ADR 0070 and ADR 0116. Amended by ADR 0184: each dependency has one Outage with a representative retry, while Budget and Sleep stays per Run.
 
 Many outages used to end in a pause that only a person could lift, even when the outage was short and had nothing to do with authority. Unattended and scheduled Runs then sat until someone noticed. This ADR replaces those pauses with one shared behavior, the **Outage Wait**, and lets advisory context go on degraded by default.
 

@@ -1,7 +1,6 @@
 -- JSONB data rewrite and Registry write-fence DDL have no typed Reinhardt
--- operation. Every pre-#1210 model carried its administrator cap in
--- config.max_output_tokens; the now-required provider_max_output_tokens
--- replaces it. A provider maximum that #1242 already added wins.
+-- operation. A non-null provider maximum already recorded by #1242 wins.
+-- Otherwise retain the old administrator cap or the pre-#1210 default.
 -- Registry rows store no digest over metadata (binding digests are computed
 -- on demand), so this rewrite needs no rehash.
 SET LOCAL aidash.scope = 'deployment';
@@ -10,11 +9,13 @@ UPDATE public.registry
    SET metadata = jsonb_set(
        metadata,
        '{config,provider_max_output_tokens}',
-       metadata #> '{config,max_output_tokens}',
+       COALESCE(
+           NULLIF(metadata #> '{config,max_output_tokens}', 'null'::jsonb),
+           to_jsonb(LEAST(4096, GREATEST(256, (metadata #>> '{config,context_window}')::bigint / 8)))
+       ),
        true)
  WHERE kind = 'model'
-   AND metadata -> 'config' ? 'max_output_tokens'
-   AND NOT (metadata -> 'config' ? 'provider_max_output_tokens');
+   AND metadata #>> '{config,provider_max_output_tokens}' IS NULL;
 UPDATE public.registry
    SET metadata = jsonb_set(
        metadata,

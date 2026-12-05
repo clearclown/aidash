@@ -5,8 +5,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0106_reply_room_state", "registry")
-		.add_dependency("registry", "0105_reply_room")
+	Migration::new("0107_reply_room_state", "registry")
+		.add_dependency("registry", "0106_reply_room")
 		.atomic(true)
 		.state_only(true)
 		.add_operation(Operation::DropColumn {

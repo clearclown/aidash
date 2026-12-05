@@ -39,6 +39,18 @@ pub struct Limits {
 	pub lifetime_seconds: Option<i64>,
 }
 
+// Saved policy revisions can still contain the retired reservation limits.
+fn deserialize_policy_limits<'de, D: serde::Deserializer<'de>>(
+	decoder: D,
+) -> Result<Limits, D::Error> {
+	let mut limits = Value::deserialize(decoder)?;
+	if let Some(fields) = limits.as_object_mut() {
+		fields.remove("token_budget");
+		fields.remove("tokens_per_agent");
+	}
+	serde_json::from_value(limits).map_err(serde::de::Error::custom)
+}
+
 /// The lifetime recorded for a generated agent whose policy names none: one
 /// hundred years, so it lasts as long as its Task.
 pub const UNBOUNDED_LIFETIME_SECONDS: i64 = 100 * 365 * 24 * 60 * 60;
@@ -106,6 +118,7 @@ pub struct Spec {
 	pub enabled: bool,
 	pub template: Entry,
 	pub permissions: Permissions,
+	#[serde(deserialize_with = "deserialize_policy_limits")]
 	pub limits: Limits,
 	pub approval_required: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]

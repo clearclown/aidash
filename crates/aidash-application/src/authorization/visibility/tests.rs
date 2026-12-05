@@ -143,6 +143,8 @@ impl LocalRunVisibilityScope for Scope {
 			description: String::new(),
 			status: TaskStatus::Open,
 			goal: None,
+			outcome: None,
+			outcome_reason: None,
 			requirements: json!({}),
 			owner: None,
 			created_by: "root".into(),

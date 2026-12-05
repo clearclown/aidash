@@ -28,7 +28,11 @@ pub enum ContextPolicy {
 		reread_immunity_steps: u32,
 		#[serde(default = "reread_summary_threshold")]
 		reread_summary_threshold: u32,
-		#[serde(default, skip_serializing_if = "Option::is_none")]
+		#[serde(
+			default,
+			skip_serializing_if = "Option::is_none",
+			deserialize_with = "deserialize_summary"
+		)]
 		summary: Option<SummaryPolicy>,
 	},
 }
@@ -40,6 +44,17 @@ pub struct SummaryPolicy {
 	/// Summary requests allowed per Run, including failed attempts.
 	#[serde(default = "summary_calls")]
 	pub call_budget: u32,
+}
+
+// The removed output cap may still occur in a stored Agent or its Binding.
+fn deserialize_summary<'de, D: serde::Deserializer<'de>>(
+	decoder: D,
+) -> std::result::Result<Option<SummaryPolicy>, D::Error> {
+	let mut summary = serde_json::Value::deserialize(decoder)?;
+	if let Some(fields) = summary.as_object_mut() {
+		fields.remove("max_tokens");
+	}
+	serde_json::from_value(summary).map_err(serde::de::Error::custom)
 }
 
 fn preserve_recent() -> usize {
@@ -193,6 +208,20 @@ mod tests {
 		] {
 			assert!(parse(invalid).is_err());
 		}
+	}
+
+	#[test]
+	fn stored_summary_keeps_its_call_budget_without_the_legacy_cap() {
+		let policy = parse(serde_json::json!({
+			"version": "context-recovery/1",
+			"summary": {"call_budget": 4, "max_tokens": 128}
+		}))
+		.unwrap();
+		assert_eq!(Effective::of(Some(&policy)).summary.unwrap().call_budget, 4);
+		assert_eq!(
+			serde_json::to_value(&policy).unwrap()["summary"],
+			serde_json::json!({"call_budget":4})
+		);
 	}
 
 	#[test]

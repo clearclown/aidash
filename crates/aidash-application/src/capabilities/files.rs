@@ -538,7 +538,7 @@ async fn dispatch(
 			}
 			if selection.scope != FileScope::References {
 				return Err(Error::Invalid(
-					"file_search addresses the Scratch Space, the Run's Reference set or its Reference Documents".into(),
+					"Unsupported search scope. Use scratch, references or reference_documents. For example, {\"scope\":\"scratch\",\"mode\":\"path\",\"query\":\"\"}.".into(),
 				));
 			}
 			let config = settings(scope, run).await?;
@@ -763,17 +763,20 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference files".into(),
 		));
 	}
-	let offset = input.offset.unwrap_or(0);
+	let requested = input.offset.unwrap_or(0);
+	let offset = requested.min(usize::try_from(file.size).unwrap_or(usize::MAX));
+	let read_start = offset.saturating_sub(3);
 	// A larger request reads the Run's most; `truncated` and `next_offset` say
 	// where the rest starts (#1168 decision 9).
 	let read_bytes = scope.limits()?.read_bytes;
 	let limit = input.max_bytes.unwrap_or(read_bytes).min(read_bytes);
-	if limit == 0 || offset as u64 > file.size {
+	if limit == 0 {
 		return Err(Error::Invalid("INVALID_READ_RANGE".into()));
 	}
+	let read_limit = limit.saturating_add(offset - read_start);
 	let bytes = if file.scope == FileScope::ReferenceDocuments {
 		scope
-			.reference_document_range(&file, offset as u64, limit as u64)
+			.reference_document_range(&file, read_start as u64, read_limit as u64)
 			.await?
 	} else {
 		let mut object = tokio::time::timeout(
@@ -782,9 +785,20 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 		)
 		.await
 		.map_err(|_| Error::Invalid("READ_TIME_LIMIT".into()))??;
-		object.read_range(offset as u64, limit as u64).await?
+		object
+			.read_range(read_start as u64, read_limit as u64)
+			.await?
 	};
-	let text = match std::str::from_utf8(&bytes) {
+	let mut start = offset - read_start;
+	if start > bytes.len() {
+		return Err(Error::Conflict("FILE_CHANGED".into()));
+	}
+	while !super::projection::boundary(&bytes, start) {
+		start -= 1;
+	}
+	let offset = read_start + start;
+	let bytes = &bytes[start..bytes.len().min(start.saturating_add(limit))];
+	let text = match std::str::from_utf8(bytes) {
 		Ok(text) => text,
 		Err(error) if error.error_len().is_none() => {
 			std::str::from_utf8(&bytes[..error.valid_up_to()]).map_err(|_| Error::Forbidden)?
@@ -801,9 +815,11 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 			"READ_BUDGET: max_bytes cannot contain the next UTF-8 character".into(),
 		));
 	}
-	Ok(
-		json!({"content":text,"metadata":file,"digest":file.digest,"encoding":"utf8","next_offset":((end as u64)<file.size).then_some(end),"truncated":(end as u64)<file.size}),
-	)
+	let mut result = json!({"content":text,"metadata":file,"digest":file.digest,"encoding":"utf8","next_offset":((end as u64)<file.size).then_some(end),"truncated":(end as u64)<file.size});
+	if offset != requested {
+		result["input_correction"] = json!({"field":"offset","requested":requested,"used":offset});
+	}
+	Ok(result)
 }
 pub async fn search(
 	scope: &mut dyn FileScopePort,
@@ -878,7 +894,10 @@ pub async fn search(
 	let started = std::time::Instant::now();
 	// Return what was found when the slice ends, with a cursor to continue.
 	// Always make some progress first.
-	let budget = std::time::Duration::from_secs(scope.limits()?.search_seconds);
+	let limits = scope.limits()?;
+	let budget = std::time::Duration::from_secs(limits.search_seconds);
+	let page_budget = limits.search_bytes.saturating_sub(2768);
+	let mut page_bytes = 0;
 	let mut scanned = false;
 	let mut matches = vec![];
 	let mut unavailable: Vec<Value> = vec![];
@@ -918,12 +937,16 @@ pub async fn search(
 				{
 					// A full page must not lose what it found: stop here with a cursor, and
 					// the next page, which starts empty, reports this file and moves on.
-					if matches.len() + unavailable.len() >= limit {
+					let item = json!({"file_id":file.file_id,"error":"SEARCH_LINE_LIMIT"});
+					let bytes = page_bytes + item.to_string().len() + 1;
+					if matches.len() + unavailable.len() >= limit || bytes > page_budget {
 						cursor.line = index;
 						exhausted = false;
 						break;
 					}
-					unavailable.push(json!({"file_id":file.file_id,"error":"SEARCH_LINE_LIMIT"}));
+					page_bytes = bytes;
+					unavailable.push(item);
+					scanned = true;
 					break;
 				}
 				Err(error) => return Err(error),
@@ -943,18 +966,14 @@ pub async fn search(
 					));
 				}
 				let item = json!({"file_id":file.file_id,"error":"REPRESENTATION_UNAVAILABLE"});
-				let bytes = matches
-					.iter()
-					.chain(&unavailable)
-					.map(|v: &Value| v.to_string().len())
-					.sum::<usize>() + item.to_string().len();
-				if matches.len() + unavailable.len() >= limit
-					|| bytes > scope.limits()?.search_bytes.saturating_sub(2768)
-				{
+				let bytes = page_bytes + item.to_string().len() + 1;
+				if matches.len() + unavailable.len() >= limit || bytes > page_budget {
 					cursor.line = index;
 					exhausted = false;
 					break;
 				}
+				page_bytes = bytes;
+				scanned = true;
 				unavailable.push(item);
 				break;
 			};
@@ -972,14 +991,8 @@ pub async fn search(
 					end -= 1;
 				}
 				let item = json!({"file_id":file.file_id,"path":file.path,"digest":file.digest,"location":{"line":index+1,"source":file.provenance},"snippet":&line[..end]});
-				let byte_count = matches
-					.iter()
-					.chain(&unavailable)
-					.map(|v: &Value| v.to_string().len())
-					.sum::<usize>() + item.to_string().len();
-				if matches.len() + unavailable.len() >= limit
-					|| byte_count > scope.limits()?.search_bytes.saturating_sub(2768)
-				{
+				let byte_count = page_bytes + item.to_string().len() + 1;
+				if matches.len() + unavailable.len() >= limit || byte_count > page_budget {
 					if matches.is_empty() && unavailable.is_empty() {
 						return Err(Error::Invalid(
 							"SEARCH_RESULT_LIMIT: one match exceeds the configured page budget"
@@ -990,6 +1003,7 @@ pub async fn search(
 					exhausted = false;
 					break;
 				}
+				page_bytes = byte_count;
 				matches.push(item);
 			}
 			cursor.line = index + 1;

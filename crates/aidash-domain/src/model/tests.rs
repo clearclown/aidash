@@ -509,3 +509,34 @@ fn stored_keyless_openrouter_models_read_as_openai_compatible() {
 	let granted = ModelConfig::from_stored(stored(Some(("provider_credential", "openrouter"))));
 	assert_eq!(granted.unwrap().provider, "openrouter");
 }
+
+#[test]
+fn stored_models_keep_the_best_known_provider_maximum() {
+	for (legacy, provider, expected) in [
+		(Some(1024), None, 1024),
+		(Some(1024), Some(8192), 8192),
+		(None, None, 2048),
+	] {
+		let mut config = json!({
+			"provider": "openai_compatible",
+			"model_id": "fixture",
+			"endpoint": "https://provider.invalid/v1",
+			"context_window": 16384,
+			"provider_max_output_tokens": provider,
+			"modalities": ["text"],
+			"cost": {}
+		});
+		if let Some(legacy) = legacy {
+			config["max_output_tokens"] = json!(legacy);
+		}
+		assert!(serde_json::from_value::<ModelConfig>(config.clone()).is_err());
+		let admitted = ModelConfig::from_stored(config).unwrap();
+		assert_eq!(admitted.provider_max_output_tokens, expected);
+		assert!(
+			serde_json::to_value(admitted)
+				.unwrap()
+				.get("max_output_tokens")
+				.is_none()
+		);
+	}
+}

@@ -21,8 +21,13 @@ fn policy_accepts_agent_roles_without_embedding() {
 		value[role] = serde_json::json!("agent_model");
 	}
 	value["embedding"] = serde_json::Value::Null;
+	value["bounds"]["max_model_tokens"] = serde_json::json!(2048);
+	value["bounds"]["max_cost_micros"] = serde_json::json!(100_000);
 	let policy: Policy = serde_json::from_value(value).unwrap();
 	assert!(policy.validate().is_ok());
+	let stored = serde_json::to_value(&policy).unwrap();
+	assert!(stored["bounds"].get("max_model_tokens").is_none());
+	assert!(stored["bounds"].get("max_cost_micros").is_none());
 }
 
 #[test]

@@ -5,8 +5,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0208_generation_actual_usage_state", "execution")
-		.add_dependency("execution", "0207_generation_actual_usage")
+	Migration::new("0241_generation_actual_usage_state", "execution")
+		.add_dependency("execution", "0240_generation_actual_usage")
 		.atomic(true)
 		.state_only(true)
 		.add_operation(Operation::DropColumn {

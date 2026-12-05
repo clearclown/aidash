@@ -133,6 +133,8 @@ fn world() -> World {
 			description: "Work".into(),
 			status: TaskStatus::Running,
 			goal: None,
+			outcome: None,
+			outcome_reason: None,
 			requirements: json!({}),
 			owner: None,
 			created_by: "creator".into(),

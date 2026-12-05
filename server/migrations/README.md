@@ -1269,4 +1269,15 @@ Issue #1181 adds `registry/0095_browser_tools`, which admits the Agent Browser's
 `execution/0187_plugin_data_file_count` (after
 `execution/0186_handover_previews_state`) removes the file count ceiling on saved plugin
 
-Issue #1210 adds `execution/0207_generation_actual_usage` and `0208_generation_actual_usage_state`, `knowledge/0069_actual_model_usage`, and `registry/0105_reply_room` and `0106_reply_room_state`. These migrations remove token reservation columns, require each registered model’s provider output maximum, and update the stored native memory policy validator. 0207/0208 and 0105/0106 split each physical change from its ORM state as 0185/0186 do for Browser Handover: the new `generation_budgets_used_tokens_check` and `registry_model_output_spec` checks stay database-only. `registry/0105_reply_room` rewrites each existing model’s `config.max_output_tokens` into `config.provider_max_output_tokens` before it adds `registry_model_output_spec`; Registry rows store no digest over `metadata`, so the rewrite needs no digest update.
+Issue #1239 adds `execution/0225_task_execution_pods` and `0226_task_execution_pod_state` for Task placements, generation leases, immutable Space Base versions, and Stint checkpoints. The PostgreSQL row-level policies and the trigger that records a checkpoint when a Stint ends require raw DDL. The migration declares the tables, indexes and foreign keys through Reinhardt.
+
+Issue #1240 adds `execution/0235_task_layer_fold` and `0236_task_layer_fold_state`. Each Task Layer pins its Space Base ancestor, inherited snapshot, pending child result and startup patch. These references and the cleanup receipts keep Fold, Stint reconciliation and offline pruning recoverable across server restarts.
+
+Issue #1240 adds `execution/0237_completion_fold_leftovers` and its model state in `0238_completion_fold_leftovers_state`. A parent Task Layer can retain an immutable manifest of child changes and conflict versions after completion. Child results record the completion event sequence and whether a failed or cancelled parent left them for manual cleanup.
+
+`workspaces/0074_task_outcome` records Agent-declared Task outcomes.
+`execution/0239_completion_attachment_limits` adds Deployment and Tenant attachment limits.
+`registry/0105_task_outcome_tool` adds the outcome operation to the descriptor validator.
+The PostgreSQL function update requires raw DDL.
+
+Issue #1210 adds `execution/0240_generation_actual_usage` and `0241_generation_actual_usage_state`, `knowledge/0069_actual_model_usage`, and `registry/0106_reply_room` and `0107_reply_room_state`. These migrations remove token reservation columns, require each registered model’s provider output maximum, and update the stored native memory policy validator. 0240/0241 and 0106/0107 split each physical change from its ORM state as 0185/0186 do for Browser Handover: the new `generation_budgets_used_tokens_check` and `registry_model_output_spec` checks stay database-only. `registry/0106_reply_room` rewrites each existing model’s `config.max_output_tokens` into `config.provider_max_output_tokens` before it adds `registry_model_output_spec`; Registry rows store no digest over `metadata`, so the rewrite needs no digest update.

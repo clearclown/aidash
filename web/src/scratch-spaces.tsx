@@ -1,11 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   bytesFromGiB,
   isScratchUnavailable,
   millisFromCores,
   loadScratchSpaces,
 } from "./scratch-settings";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { systemChangeRows } from "./system-changes";
+import {
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ApiError, dashboardContext, transportGeneration } from "./transport";
 import {
@@ -13,10 +18,15 @@ import {
   scratchCreate,
   scratchLimits,
   scratchRead,
+  scratchSystemChanges,
+  scratchAllocation,
   scratchSettings,
   scratchMemberAdd,
   scratchMemberRemove,
   scratchClear,
+  scratchLayers,
+  scratchLayerClear,
+  scratchLayerSystemChanges,
   scratchDelete,
   threadScratchClear,
 } from "./generated/aidash";
@@ -54,6 +64,198 @@ function serviceReasonKey(reason: string | null | undefined) {
   }
 }
 
+function TaskLayers({ space }: { space: string }) {
+  const { t } = useI18n();
+  const [task, setTask] = useState("");
+  const [clearing, setClearing] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const key = [space, dashboardContext(), transportGeneration()];
+  const layers = useQuery({
+    queryKey: ["scratch-layers", ...key],
+    queryFn: ({ signal }) => scratchLayers(space, { signal }),
+  });
+  const changes = useQuery({
+    queryKey: ["scratch-layer-system", ...key, task],
+    queryFn: ({ signal }) => scratchLayerSystemChanges(space, task, { signal }),
+    enabled: !!task,
+  });
+  async function clear(id: string) {
+    if (!window.confirm(t("scratchLayerClearConfirm").replace("{task}", id)))
+      return;
+    setClearing(true);
+    setFailed(false);
+    try {
+      await scratchLayerClear(space, id);
+      if (id === task) setTask("");
+      await layers.refetch();
+    } catch {
+      setFailed(true);
+    } finally {
+      setClearing(false);
+    }
+  }
+  return (
+    <section className="grid gap-2">
+      <strong>{t("scratchLayers")}</strong>
+      {layers.isSuccess && !layers.data.length && (
+        <Hint>{t("scratchLayersEmpty")}</Hint>
+      )}
+      {layers.data?.map((layer) => (
+        <div key={layer.task_id}>
+          <code>{layer.task_id}</code>
+          {" · "}
+          {layer.used_bytes == null
+            ? t("scratchLayerSizeUnknown")
+            : t("scratchLayerBytes").replace(
+                "{bytes}",
+                layer.used_bytes.toLocaleString(),
+              )}
+          <Button
+            onClick={() => setTask(task === layer.task_id ? "" : layer.task_id)}
+          >
+            {t("scratchLayerChanges")}
+          </Button>
+          {layer.may_clear && (
+            <Button
+              disabled={clearing}
+              onClick={() => void clear(layer.task_id)}
+            >
+              {t("scratchLayerClear")}
+            </Button>
+          )}
+          {layer.task_id === task && changes.isLoading && (
+            <Hint>{t("scratchLayerLoading")}</Hint>
+          )}
+          {layer.task_id === task &&
+            changes.data &&
+            (changes.data.length ? (
+              <ul>
+                {changes.data.map((change) => (
+                  <li key={change.path}>
+                    {change.removed ? "− " : ""}
+                    <code>{change.path}</code>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <Hint>{t("scratchLayerNoChanges")}</Hint>
+            ))}
+        </div>
+      ))}
+      {(layers.isError || (task && changes.isError) || failed) && (
+        <Notice role="alert">{t("scratchLayerError")}</Notice>
+      )}
+    </section>
+  );
+}
+
+function SystemChanges({ space }: { space: Space }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const [run, setRun] = useState("");
+  const log = useInfiniteQuery({
+    queryKey: [
+      "system-changes",
+      dashboardContext(),
+      transportGeneration(),
+      space.id,
+      space.wipe_generation,
+      run.trim(),
+    ],
+    enabled: open,
+    initialPageParam: 0,
+    queryFn: ({ pageParam, signal }) =>
+      scratchSystemChanges(
+        space.id,
+        {
+          generation: space.wipe_generation,
+          offset: pageParam,
+          run: run.trim() || undefined,
+          limit: 25,
+        },
+        { signal },
+      ),
+    getNextPageParam: (last) => (last.eof ? undefined : last.next_offset),
+    retry: false,
+  });
+  const rows = useMemo(
+    () => systemChangeRows(log.data?.pages ?? []),
+    [log.data],
+  );
+  return (
+    <details onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>{t("systemChanges")}</summary>
+      {open && (
+        <div className="grid gap-2 py-2">
+          <Field label={t("systemChangesRunFilter")}>
+            <Input
+              value={run}
+              placeholder={t("systemChangesRunFilterPlaceholder")}
+              onChange={(event) => setRun(event.target.value)}
+            />
+          </Field>
+          {log.isFetching && <Hint>{t("loading")}</Hint>}
+          {log.isError && (
+            <Notice role="alert">{t("systemChangesUnavailable")}</Notice>
+          )}
+          {log.isSuccess && !rows.length && (
+            <Hint>{t("systemChangesEmpty")}</Hint>
+          )}
+          {rows.map((row) => (
+            <details key={row.key}>
+              <summary className="break-words">
+                {row.time > 0 && new Date(row.time * 1000).toLocaleString()}
+                {" · "}
+                {row.gap
+                  ? t("systemChangesGap")
+                  : row.runs.length
+                    ? (row.ambiguous
+                        ? t("systemChangesCandidates") + " "
+                        : "") +
+                      row.runs.map((item) => item.name || item.id).join(", ")
+                    : t("systemChangesUnknown")}
+                {!row.gap &&
+                  ` · +${row.added.size} ~${row.modified.size} −${row.removed.size}`}
+              </summary>
+              <div className="break-all font-mono text-xs">
+                {row.operations.join(", ")}
+              </div>
+              {(["added", "modified", "removed"] as const).map((kind) =>
+                [...row[kind]].map((path) => (
+                  <div
+                    key={kind + path}
+                    className="break-all font-mono text-xs"
+                  >
+                    {{ added: "+", modified: "~", removed: "−" }[kind]} {path}
+                  </div>
+                )),
+              )}
+            </details>
+          ))}
+          <div className="flex flex-wrap gap-2">
+            {log.hasNextPage && (
+              <Button
+                type="button"
+                disabled={log.isFetching}
+                onClick={() => void log.fetchNextPage()}
+              >
+                {t("systemChangesLoad")}
+              </Button>
+            )}
+            <Button
+              type="button"
+              disabled={log.isFetching}
+              onClick={() => void log.refetch()}
+            >
+              {t("refresh")}
+            </Button>
+          </div>
+        </div>
+      )}
+    </details>
+  );
+}
+
 function Edit({
   space,
   limits,
@@ -64,6 +266,32 @@ function Edit({
   refresh: () => void;
 }) {
   const { t } = useI18n();
+  const allocation = useQuery({
+    queryKey: [
+      "scratch-allocation",
+      dashboardContext(),
+      transportGeneration(),
+      space.id,
+      space.wipe_generation,
+    ],
+    queryFn: ({ signal }) =>
+      scratchAllocation(
+        space.id,
+        { generation: space.wipe_generation },
+        { signal },
+      ),
+    refetchInterval: 15000,
+    retry: false,
+  });
+  const health = allocation.data;
+  const fields: Record<string, string> = {
+    image_missing: "scratchImage",
+    oom: "scratchMemory",
+    unschedulable: "scratchCpu",
+    disk_full: "scratchCapacity",
+  };
+  const fixField =
+    health?.asked === "manager" ? fields[health.cause ?? ""] : undefined;
   const [settings, setSettings] = useState(space.settings);
   const [revision, setRevision] = useState(space.revision);
   const [hosts, setHosts] = useState(
@@ -97,8 +325,30 @@ function Edit({
   };
   return (
     <div className="grid gap-3">
+      {health?.cause && (
+        <Notice role="status">
+          {[health.cause, health.detail, health.asked]
+            .filter(Boolean)
+            .join(" · ")}
+          {health.cause === "broken_system" && health.asked === "manager" && (
+            <p>{t("scratchTaskLayerResetRequired")}</p>
+          )}
+          {fixField && (
+            <Button
+              type="button"
+              onClick={() =>
+                document.getElementById(space.id + fixField)?.focus()
+              }
+            >
+              {t(fixField)}
+            </Button>
+          )}
+        </Notice>
+      )}
+      <SystemChanges key={space.wipe_generation} space={space} />
       <Field label={t("scratchCapacity")}>
         <Input
+          id={space.id + "scratchCapacity"}
           type="number"
           min={1}
           // No ceiling is unset (#1168): the cluster's storage bounds a volume.
@@ -142,6 +392,7 @@ function Edit({
       )}
       <Field label={t("scratchImage")}>
         <Input
+          id={space.id + "scratchImage"}
           value={settings.execution_image ?? ""}
           placeholder={t("scratchImageDefault")}
           onChange={(e) => change("execution_image", e.target.value || null)}
@@ -166,6 +417,7 @@ function Edit({
         ))}
       <Field label={t("scratchCpu")}>
         <Input
+          id={space.id + "scratchCpu"}
           type="number"
           min={0.001}
           max={limits.ceilings.cpu_millis / 1000}
@@ -178,6 +430,7 @@ function Edit({
       </Field>
       <Field label={t("scratchMemory")}>
         <Input
+          id={space.id + "scratchMemory"}
           type="number"
           min={1}
           max={limits.ceilings.memory_bytes / gib}
@@ -232,6 +485,20 @@ function Edit({
         />{" "}
         {t("scratchDocker")}
       </label>
+      <label>
+        <input type="checkbox" disabled checked={false} />{" "}
+        {t("scratchSharedPod")}
+      </label>
+      <Hint>
+        {t(
+          settings.docker_enabled
+            ? "scratchSharedPodDocker"
+            : limits.ceilings.shared_pod_refusal === "isolation_unverified"
+              ? "scratchSharedPodUnverified"
+              : "scratchSharedPodDisabled",
+        )}{" "}
+        {t("scratchSharedPodMemory")}
+      </Hint>
       {!limits.ceilings.docker_allowed && (
         <Hint>{t("scratchDockerUnavailable")}</Hint>
       )}
@@ -298,6 +565,7 @@ function Edit({
           </Button>
         </>
       )}
+      <TaskLayers key={space.id} space={space.id} />
       <Hint>{t("scratchClearExplanation")}</Hint>
       <Button
         disabled={saving}

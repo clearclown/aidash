@@ -8,12 +8,9 @@ use axum::{
 	body::{Body, to_bytes},
 	http::Request,
 };
+use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use std::collections::BTreeMap;
 use tower::ServiceExt;
-use wiremock::{
-	Mock, MockServer, ResponseTemplate,
-	matchers::{body_string_contains, header, method, path},
-};
 use zeroize::Zeroizing;
 #[derive(Default)]
 struct Store(Mutex<BTreeMap<(String, String), Vec<u8>>>);
@@ -172,22 +169,18 @@ impl Fixture {
 async fn json(response: Response) -> serde_json::Value {
 	serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap()
 }
-async fn metadata(server: &MockServer) {
-	Mock::given(method("GET"))
-		.and(path("/.well-known/oauth-authorization-server"))
-		.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"issuer":server.uri(),"authorization_endpoint":format!("{}/authorize",server.uri()),"token_endpoint":format!("{}/token",server.uri()),"revocation_endpoint":format!("{}/revoke",server.uri()),"code_challenge_methods_supported":["S256"]})))
-		.expect(1)
-		.mount(server)
-		.await;
+async fn metadata(server: &MockServiceWorker) {
+	server.handle(rest::get("/.well-known/oauth-authorization-server").expect(1).respond(MockResponse::json(serde_json::json!({"issuer":server.url(),"authorization_endpoint":format!("{}/authorize",server.url()),"token_endpoint":format!("{}/token",server.url()),"revocation_endpoint":format!("{}/revoke",server.url()),"code_challenge_methods_supported":["S256"]}))));
 }
 #[tokio::test]
 async fn exchange_refresh_pinned_forward_and_revoke_keep_all_tokens_inside_broker() {
-	let server = MockServer::start().await;
+	let server = MockServiceWorker::new();
+	server.start().await;
 	metadata(&server).await;
-	let f = Fixture::new(&server.uri());
+	let f = Fixture::new(&server.url());
 	let payload = sealed::seal(Payload::RegisteredClient {
 		configured_resource: None,
-		issuer: server.uri(),
+		issuer: server.url(),
 		client_id: "registered".into(),
 		client_secret: "client-canary".into(),
 	})
@@ -197,21 +190,11 @@ async fn exchange_refresh_pinned_forward_and_revoke_keep_all_tokens_inside_broke
 		.lock()
 		.unwrap()
 		.insert((f.resource(f.client), "1".into()), payload.to_vec());
-	Mock::given(method("POST"))
-		.and(path("/token"))
-		.and(body_string_contains("grant_type=authorization_code"))
-		.and(body_string_contains("client_secret=client-canary"))
-		.and(body_string_contains("client_id=registered"))
-		.and(body_string_contains("code=code-canary"))
-		.and(body_string_contains("code_verifier=verifier-canary"))
-		.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"access_token":"access-1-canary","token_type":"Bearer","refresh_token":"refresh-1-canary","expires_in":1,"scope":"read"})))
-		.expect(1)
-		.mount(&server)
-		.await;
+	server.handle(rest::post("/token").body_contains("grant_type=authorization_code").body_contains("client_secret=client-canary").body_contains("client_id=registered").body_contains("code=code-canary").body_contains("code_verifier=verifier-canary").expect(1).respond(MockResponse::json(serde_json::json!({"access_token":"access-1-canary","token_type":"Bearer","refresh_token":"refresh-1-canary","expires_in":1,"scope":"read"}))));
 	let response = f
 		.call(
 			"/v1/connections/exchange",
-			f.exchange(&server.uri()),
+			f.exchange(&server.url()),
 			r#"{"code":"code-canary","verifier":"verifier-canary"}"#,
 		)
 		.await;
@@ -225,7 +208,7 @@ async fn exchange_refresh_pinned_forward_and_revoke_keep_all_tokens_inside_broke
 	// service does. The existing connection must use the validated latest one.
 	let rotated = sealed::seal(Payload::RegisteredClient {
 		configured_resource: None,
-		issuer: server.uri(),
+		issuer: server.url(),
 		client_id: "registered".into(),
 		client_secret: "rotated-client-canary".into(),
 	})
@@ -235,15 +218,7 @@ async fn exchange_refresh_pinned_forward_and_revoke_keep_all_tokens_inside_broke
 		data.insert((f.resource(f.client), "2".into()), rotated.to_vec());
 		data.remove(&(f.resource(f.client), "1".into()));
 	}
-	Mock::given(method("POST"))
-		.and(path("/token"))
-		.and(body_string_contains("grant_type=refresh_token"))
-		.and(body_string_contains("refresh_token=refresh-1-canary"))
-		.and(body_string_contains("client_secret=rotated-client-canary"))
-		.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"access_token":"access-2-canary","token_type":"Bearer","refresh_token":"refresh-2-canary","expires_in":3600})))
-		.expect(1)
-		.mount(&server)
-		.await;
+	server.handle(rest::post("/token").body_contains("grant_type=refresh_token").body_contains("refresh_token=refresh-1-canary").body_contains("client_secret=rotated-client-canary").expect(1).respond(MockResponse::json(serde_json::json!({"access_token":"access-2-canary","token_type":"Bearer","refresh_token":"refresh-2-canary","expires_in":3600}))));
 	let response = f
 		.call(
 			"/v1/connections/refresh",
@@ -262,13 +237,12 @@ async fn exchange_refresh_pinned_forward_and_revoke_keep_all_tokens_inside_broke
 		("1", "Bearer access-1-canary"),
 		("2", "Bearer access-2-canary"),
 	] {
-		Mock::given(method("POST"))
-			.and(path("/mcp"))
-			.and(header("authorization", token))
-			.respond_with(ResponseTemplate::new(200).set_body_string("ok"))
-			.expect(1)
-			.mount(&server)
-			.await;
+		server.handle(
+			rest::post("/mcp")
+				.header("authorization", token)
+				.expect(1)
+				.respond(MockResponse::text("ok")),
+		);
 		let response = f
 			.call(
 				"/v1/forward/mcp",
@@ -283,7 +257,7 @@ async fn exchange_refresh_pinned_forward_and_revoke_keep_all_tokens_inside_broke
 		);
 	}
 	// Simulate a lost DB re-pin. Replaying V=1 must reuse version 2 without
-	// another token request (the wiremock refresh expectation remains exactly 1).
+	// another token request (the msw refresh expectation remains exactly 1).
 	let response = f
 		.call(
 			"/v1/connections/refresh",
@@ -296,14 +270,13 @@ async fn exchange_refresh_pinned_forward_and_revoke_keep_all_tokens_inside_broke
 		.await;
 	assert_eq!(response.status(), 200);
 	assert_eq!(json(response).await["version"], "2");
-	Mock::given(method("POST"))
-		.and(path("/revoke"))
-		.and(body_string_contains("token=refresh-2-canary"))
-		.and(body_string_contains("client_secret=rotated-client-canary"))
-		.respond_with(ResponseTemplate::new(200))
-		.expect(1)
-		.mount(&server)
-		.await;
+	server.handle(
+		rest::post("/revoke")
+			.body_contains("token=refresh-2-canary")
+			.body_contains("client_secret=rotated-client-canary")
+			.expect(1)
+			.respond(MockResponse::empty()),
+	);
 	assert_eq!(
 		f.call(
 			"/v1/connections/revoke",
@@ -329,10 +302,11 @@ async fn exchange_refresh_pinned_forward_and_revoke_keep_all_tokens_inside_broke
 }
 #[tokio::test]
 async fn sealed_bindings_refuse_a_forged_exchange_or_forward_destination() {
-	let server = MockServer::start().await;
-	let f = Fixture::new(&server.uri());
+	let server = MockServiceWorker::new();
+	server.start().await;
+	let f = Fixture::new(&server.url());
 	let payload = sealed::seal(Payload::DynamicClient {
-		issuer: server.uri(),
+		issuer: server.url(),
 		client_id: "registered".into(),
 		redirect_uri: "https://aidash.example/callback".into(),
 		client_secret: "canary".into(),
@@ -344,7 +318,7 @@ async fn sealed_bindings_refuse_a_forged_exchange_or_forward_destination() {
 		.unwrap()
 		.insert((f.resource(f.client), "1".into()), payload.to_vec());
 	for alteration in 0..3 {
-		let mut c = f.exchange(&server.uri());
+		let mut c = f.exchange(&server.url());
 		if let ConnectionOperation::Exchange {
 			issuer,
 			client_id,
@@ -372,7 +346,7 @@ async fn sealed_bindings_refuse_a_forged_exchange_or_forward_destination() {
 	}
 	let payload = sealed::seal(Payload::Connection {
 		configured: false,
-		issuer: server.uri(),
+		issuer: server.url(),
 		resource: "https://mcp.example/mcp".into(),
 		client_id: "public".into(),
 		client: None,
@@ -406,16 +380,17 @@ async fn sealed_bindings_refuse_a_forged_exchange_or_forward_destination() {
 			403
 		)
 	}
-	assert!(server.received_requests().await.unwrap().is_empty());
+	assert!(server.all_calls().is_empty());
 }
 #[tokio::test]
 async fn invalid_grant_requires_reconnection_and_public_clients_read_no_client_secret() {
-	let server = MockServer::start().await;
+	let server = MockServiceWorker::new();
+	server.start().await;
 	metadata(&server).await;
-	let f = Fixture::new(&server.uri());
+	let f = Fixture::new(&server.url());
 	let payload = sealed::seal(Payload::Connection {
 		configured: false,
-		issuer: server.uri(),
+		issuer: server.url(),
 		resource: "https://mcp.example/mcp".into(),
 		client_id: "public".into(),
 		client: None,
@@ -432,15 +407,14 @@ async fn invalid_grant_requires_reconnection_and_public_clients_read_no_client_s
 		.lock()
 		.unwrap()
 		.insert((f.resource(f.connection), "1".into()), payload.to_vec());
-	Mock::given(method("POST"))
-		.and(path("/token"))
-		.and(body_string_contains("client_id=public"))
-		.respond_with(
-			ResponseTemplate::new(400).set_body_json(serde_json::json!({"error":"invalid_grant"})),
-		)
-		.expect(1)
-		.mount(&server)
-		.await;
+	server.handle(
+		rest::post("/token")
+			.body_contains("client_id=public")
+			.expect(1)
+			.respond(
+				MockResponse::json(serde_json::json!({"error":"invalid_grant"})).with_status(400),
+			),
+	);
 	let response = f
 		.call(
 			"/v1/connections/refresh",
@@ -465,12 +439,13 @@ async fn invalid_grant_requires_reconnection_and_public_clients_read_no_client_s
 
 #[tokio::test]
 async fn refresh_refuses_a_pin_superseded_by_an_unrelated_exchange() {
-	let server = MockServer::start().await;
-	let f = Fixture::new(&server.uri());
+	let server = MockServiceWorker::new();
+	server.start().await;
+	let f = Fixture::new(&server.url());
 	for version in ["1", "2"] {
 		let payload = sealed::seal(Payload::Connection {
 			configured: false,
-			issuer: server.uri(),
+			issuer: server.url(),
 			resource: "https://mcp.example/mcp".into(),
 			client_id: "public".into(),
 			client: None,
@@ -500,16 +475,17 @@ async fn refresh_refuses_a_pin_superseded_by_an_unrelated_exchange() {
 		.await;
 	assert_eq!(response.status(), 401);
 	assert_eq!(json(response).await["error"], "connection_required");
-	assert!(server.received_requests().await.unwrap().is_empty());
+	assert!(server.all_calls().is_empty());
 }
 
 #[tokio::test]
 async fn a_replaced_client_bound_to_another_issuer_cannot_receive_existing_grant_tokens() {
-	let server = MockServer::start().await;
-	let f = Fixture::new(&server.uri());
+	let server = MockServiceWorker::new();
+	server.start().await;
+	let f = Fixture::new(&server.url());
 	let connection = sealed::seal(Payload::Connection {
 		configured: false,
-		issuer: server.uri(),
+		issuer: server.url(),
 		resource: "https://mcp.example/mcp".into(),
 		client_id: "registered".into(),
 		client: Some(ClientSecretRef {
@@ -565,7 +541,7 @@ async fn a_replaced_client_bound_to_another_issuer_cannot_receive_existing_grant
 		assert_eq!(response.status(), 403);
 		assert_eq!(json(response).await["error"], DESTINATION_REFUSED);
 	}
-	assert!(server.received_requests().await.unwrap().is_empty());
+	assert!(server.all_calls().is_empty());
 }
 
 #[rstest::rstest]
@@ -573,20 +549,20 @@ async fn a_replaced_client_bound_to_another_issuer_cannot_receive_existing_grant
 #[case::revocation_failure(true)]
 #[tokio::test]
 async fn revocation_reports_upstream_failure(#[case] discovery_succeeds: bool) {
-	let server = MockServer::start().await;
+	let server = MockServiceWorker::new();
+	server.start().await;
 	if discovery_succeeds {
 		metadata(&server).await;
-		Mock::given(method("POST"))
-			.and(path("/revoke"))
-			.respond_with(ResponseTemplate::new(500))
-			.expect(1)
-			.mount(&server)
-			.await;
+		server.handle(
+			rest::post("/revoke")
+				.expect(1)
+				.respond(MockResponse::empty().with_status(500)),
+		);
 	}
-	let f = Fixture::new(&server.uri());
+	let f = Fixture::new(&server.url());
 	let payload = sealed::seal(Payload::Connection {
 		configured: false,
-		issuer: server.uri(),
+		issuer: server.url(),
 		resource: "https://mcp.example/mcp".into(),
 		client_id: "public".into(),
 		client: None,
@@ -617,9 +593,10 @@ async fn revocation_reports_upstream_failure(#[case] discovery_succeeds: bool) {
 
 #[tokio::test]
 async fn configured_provider_refreshes_and_forwards_to_the_scratch_space_service() {
-	let server = MockServer::start().await;
-	let f = Fixture::new(&server.uri());
-	let endpoint = format!("{}/token", server.uri());
+	let server = MockServiceWorker::new();
+	server.start().await;
+	let f = Fixture::new(&server.url());
+	let endpoint = format!("{}/token", server.url());
 	let resource = "https://api.example.com/2";
 	let payload = sealed::seal(Payload::RegisteredClient {
 		configured_resource: Some(resource.into()),
@@ -634,10 +611,13 @@ async fn configured_provider_refreshes_and_forwards_to_the_scratch_space_service
 		.unwrap()
 		.insert((f.resource(f.client), "1".into()), payload.to_vec());
 	for (grant, access) in [("authorization_code", "first"), ("refresh_token", "fresh")] {
-		Mock::given(method("POST")).and(path("/token")).and(header("authorization","Basic cmVnaXN0ZXJlZDpzZWNyZXQ="))
-            .and(body_string_contains(format!("grant_type={grant}")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"access_token":access,"refresh_token":"rotating","token_type":"Bearer","expires_in":3600})))
-            .expect(1).mount(&server).await;
+		server.handle(
+			rest::post("/token")
+				.header("authorization", "Basic cmVnaXN0ZXJlZDpzZWNyZXQ=")
+				.body_contains(format!("grant_type={grant}"))
+				.expect(1)
+				.respond(MockResponse::json(serde_json::json!({"access_token":access,"refresh_token":"rotating","token_type":"Bearer","expires_in":3600}))),
+		);
 	}
 	let exchange = |target: &str| {
 		let mut op = f.exchange(&endpoint);
@@ -690,13 +670,12 @@ async fn configured_provider_refreshes_and_forwards_to_the_scratch_space_service
 			space: Uuid::new_v4(),
 		};
 	}
-	Mock::given(method("POST"))
-		.and(path("/2/items"))
-		.and(header("authorization", "Bearer fresh"))
-		.respond_with(ResponseTemplate::new(200).set_body_string("sent"))
-		.expect(1)
-		.mount(&server)
-		.await;
+	server.handle(
+		rest::post("/2/items")
+			.header("authorization", "Bearer fresh")
+			.expect(1)
+			.respond(MockResponse::text("sent")),
+	);
 	assert_eq!(
 		f.call("/v1/forward/items", call, "{}").await.status(),
 		StatusCode::OK

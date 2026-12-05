@@ -321,6 +321,23 @@ impl ModelConfig {
 					fields.remove("cache_mode");
 				}
 			}
+			let legacy_limit = fields.remove("max_output_tokens");
+			if fields
+				.get("provider_max_output_tokens")
+				.is_none_or(Value::is_null)
+			{
+				// Older snapshots may have neither limit. Retain the old safe
+				// fallback until the operator registers a known provider maximum.
+				let maximum = legacy_limit.filter(|limit| !limit.is_null()).or_else(|| {
+					fields
+						.get("context_window")
+						.and_then(Value::as_u64)
+						.map(|window| Value::from((window / 8).clamp(256, 4096)))
+				});
+				if let Some(maximum) = maximum {
+					fields.insert("provider_max_output_tokens".into(), maximum);
+				}
+			}
 			if let Some(calibrations) = fields
 				.get_mut("estimate_diagnostics")
 				.and_then(|diagnostics| diagnostics.get_mut("calibrations"))

@@ -535,6 +535,18 @@ pub struct Bounds {
 	pub max_retries: usize,
 	pub max_call_seconds: u32,
 }
+// Older Registry entries and pinned Bindings carry removed per-call caps.
+fn deserialize_policy_bounds<'de, D: serde::Deserializer<'de>>(
+	decoder: D,
+) -> std::result::Result<Bounds, D::Error> {
+	let mut bounds = serde_json::Value::deserialize(decoder)?;
+	if let Some(fields) = bounds.as_object_mut() {
+		fields.remove("max_model_tokens");
+		fields.remove("max_cost_micros");
+	}
+	serde_json::from_value(bounds).map_err(serde::de::Error::custom)
+}
+
 impl Bounds {
 	pub fn validate(&self) -> Result<()> {
 		let finite = [
@@ -587,6 +599,7 @@ pub struct Policy {
 	/// Unset keeps relevance-only recall; changing it is a new policy version.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub diversity_lambda_millionths: Option<u32>,
+	#[serde(deserialize_with = "deserialize_policy_bounds")]
 	pub bounds: Bounds,
 	pub learn_from_runs: bool,
 	/// Automatic work is explicit and pinned to this Registry policy version.

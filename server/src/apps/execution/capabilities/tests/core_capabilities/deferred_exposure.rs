@@ -7,10 +7,12 @@ use aidash_server::{
 	domain::{Run, RunControl, RunPhase},
 	harness::Harness,
 };
-use reinhardt::ServerRouter as Router;
+use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use std::collections::BTreeSet;
-use tokio::sync::Mutex;
-use upstream_fixtures::reply;
+use std::sync::{
+	Mutex,
+	atomic::{AtomicUsize, Ordering},
+};
 
 const DEFERRED: &str = "2.0.0";
 const LEGACY: &str = "2.0.1";
@@ -19,13 +21,14 @@ const METADATA_BYTES: usize = 16384;
 // that its discoverable tool schemas exceed the exposure budget.
 const SCHEMA_BYTES: usize = 6144;
 const SKILL_BYTES: usize = 2048;
-const MANDATORY: [&str; 7] = [
+const MANDATORY: [&str; 8] = [
 	"capability_describe",
 	"capability_load",
 	"capability_search",
 	"capability_unload",
 	"human_request",
 	"skill_asset_read",
+	"task_outcome",
 	"thread_read",
 ];
 const EAGER: &str = "plugin_0";
@@ -37,116 +40,107 @@ const INDEX_HEADER: &str = "Discoverable capabilities that are not loaded";
 const CATCH_UP: &str = "Run-message catch-up";
 
 pub(super) enum Reply {
+	ContextOverflow,
 	Call(&'static str, Value),
 	Text(&'static str),
 }
 type Script = Box<dyn FnMut(&Value, &Value) -> Reply + Send>;
+type ConfigEdit<'a> = Box<dyn Fn(&mut Value) + 'a>;
 
 pub(super) struct Deferred {
 	pub(super) c: CoreFixture,
-	_provider: Arc<reinhardt::test::fixtures::server::TestServerGuard>,
-	requests: Arc<Mutex<Vec<Value>>>,
+	provider: Arc<MockServiceWorker>,
 	script: Arc<Mutex<Script>>,
 	/// 1-based request numbers the provider rejects with a retryable 503.
 	unavailable: Arc<Mutex<BTreeSet<usize>>>,
 }
 
-#[rstest::fixture]
-fn deferred_requests() -> Arc<Mutex<Vec<Value>>> {
-	Arc::new(Mutex::new(Vec::new()))
+pub(super) const CHAT: &str = "/v1/chat/completions";
+
+pub(super) fn chat_response(count: usize, reply: Reply) -> MockResponse {
+	let (finish, message) = match reply {
+		Reply::ContextOverflow => {
+			return MockResponse::json(
+				json!({"error":{"code":"context_length_exceeded","message":"Input is too large"}}),
+			)
+			.with_status(400);
+		}
+		Reply::Call(name, arguments) => (
+			"tool_calls",
+			json!({
+				"role":"assistant","content":null,"tool_calls":[{"id":format!("call-{count}"),
+				"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]
+			}),
+		),
+		Reply::Text(text) => ("stop", json!({"role":"assistant","content":text})),
+	};
+	MockResponse::json(json!({
+		"choices":[{"index":0,"finish_reason":finish,"message":message}],
+		"usage":{"prompt_tokens":1,"completion_tokens":1}
+	}))
 }
+
 #[rstest::fixture]
 fn deferred_script() -> Arc<Mutex<Script>> {
 	Arc::new(Mutex::new(Box::new(|_: &Value, _: &Value| {
 		Reply::Text("No script.")
 	})))
 }
+
 #[rstest::fixture]
 fn deferred_unavailable() -> Arc<Mutex<BTreeSet<usize>>> {
 	Arc::new(Mutex::new(BTreeSet::new()))
 }
-/// Scripted provider: records every request, fails scheduled ones with a
-/// retryable 503 and otherwise answers with the current script's reply.
+
 #[rstest::fixture]
-fn deferred_router(
-	#[from(deferred_requests)] requests: Arc<Mutex<Vec<Value>>>,
+fn deferred_provider(
 	#[from(deferred_script)] script: Arc<Mutex<Script>>,
 	#[from(deferred_unavailable)] unavailable: Arc<Mutex<BTreeSet<usize>>>,
-) -> Arc<Router> {
-	let provider = reinhardt::test::stub::StubRouter::new()
-		.route(
-			"/v1/chat/completions",
-			http::Method::POST,
-			reply(move |request: reinhardt::Request| {
-				let body = request.json::<Value>().unwrap();
-				let (capture, scripted, failing) =
-					(requests.clone(), script.clone(), unavailable.clone());
-				async move {
-					let context: Value =
-						crate::common::captured_context(&body);
-					let count = {
-						let mut requests = capture.lock().await;
-						requests.push(body.clone());
-						requests.len()
-					};
-					if failing.lock().await.contains(&count) {
-						return reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE)
-							.with_json(
-								&json!({"error":{"message":"provider temporarily unavailable"}}),
-							)
-							.unwrap();
-					}
-					let reply = {
-						let mut script = scripted.lock().await;
-						(*script)(&body, &context)
-					};
-					let message = match reply {
-						Reply::Call(name, arguments) => {
-							json!({"role":"assistant","content":null,"tool_calls":[{"id":format!("deferred-{count}"),"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]})
-						}
-						Reply::Text(text) => json!({"role":"assistant","content":text}),
-					};
-					let finish = if message.get("tool_calls").is_some() {
-						"tool_calls"
-					} else {
-						"stop"
-					};
-					reinhardt::Response::ok()
-						.with_json(
-							&json!({"choices":[{"index":0,"finish_reason":finish,"message":message}],"usage":{"prompt_tokens":1,"completion_tokens":1}}),
-						)
-						.unwrap()
-				}
-			}),
-		)
-		.into_server_router();
-	Arc::new(provider)
+) -> Shared<BoxFuture<'static, Arc<MockServiceWorker>>> {
+	async move {
+		let provider = MockServiceWorker::new();
+		let count = AtomicUsize::new(0);
+		provider.handle(rest::post(CHAT).respond_with(move |request| {
+			let count = count.fetch_add(1, Ordering::Relaxed) + 1;
+			if unavailable.lock().unwrap().contains(&count) {
+				return MockResponse::json(
+					json!({"error":{"message":"provider temporarily unavailable"}}),
+				)
+				.with_status(503);
+			}
+			let body = request.body_json::<Value>().unwrap();
+			let context = crate::common::captured_context(&body);
+			let reply = (*script.lock().unwrap())(&body, &context);
+			chat_response(count, reply)
+		}));
+		provider.start().await;
+		Arc::new(provider)
+	}
+	.boxed()
+	.shared()
 }
 
-/// The scripted provider and a Core fixture whose Agents call it, with no Agent
-/// version registered yet.
+pub(super) fn msw_endpoint(
+	provider: Shared<BoxFuture<'static, Arc<MockServiceWorker>>>,
+) -> EndpointFuture {
+	async move { provider.await.url() }.boxed().shared()
+}
+
+/// A Core fixture with a scripted provider, before registering test Agent versions.
 #[rstest::fixture]
 pub(super) async fn scripted_core(
-	#[from(deferred_requests)] requests: Arc<Mutex<Vec<Value>>>,
 	#[from(deferred_script)] script: Arc<Mutex<Script>>,
 	#[from(deferred_unavailable)] unavailable: Arc<Mutex<BTreeSet<usize>>>,
-	#[from(deferred_router)]
-	#[with(requests.clone(),script.clone(),unavailable.clone())]
-	_router: Arc<Router>,
-	#[from(upstream_fixtures::provider_transport)]
-	#[with(_router.clone())]
-	provider: upstream_fixtures::UpstreamFuture,
-	#[from(provider_endpoint)]
-	#[with(provider.clone())]
-	_endpoint: EndpointFuture,
+	#[from(deferred_provider)]
+	#[with(script.clone(),unavailable.clone())]
+	provider: Shared<BoxFuture<'static, Arc<MockServiceWorker>>>,
 	#[from(capability_fixture)]
-	#[with("aidash://deferred",_endpoint.clone())]
+	#[with("aidash://deferred",msw_endpoint(provider.clone()))]
 	core: CoreFuture,
 ) -> Deferred {
 	Deferred {
 		c: core.await,
-		_provider: provider.await,
-		requests,
+		provider: provider.await,
 		script,
 		unavailable,
 	}
@@ -156,8 +150,7 @@ pub(super) async fn scripted_core(
 async fn deferred_fixture(#[future] scripted_core: Deferred) -> Deferred {
 	let Deferred {
 		mut c,
-		_provider,
-		requests,
+		provider,
 		script,
 		unavailable,
 	} = scripted_core.await;
@@ -195,22 +188,48 @@ async fn deferred_fixture(#[future] scripted_core: Deferred) -> Deferred {
 	crate::common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
 	Deferred {
 		c,
-		_provider,
-		requests,
+		provider,
 		script,
 		unavailable,
 	}
 }
 
+/// The revision the Catalog holds for `id`@`version`, or 0 when it holds none.
+async fn catalog_revision(c: &CoreFixture, id: &Value, version: &Value) -> i64 {
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, catalog) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/authorization/acme/catalog?node={node}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{catalog}");
+	catalog
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|row| {
+			row["entry_id"].as_str() == id.as_str()
+				&& row["entry_version"].as_str() == version.as_str()
+		})
+		.map_or(0, |row| row["revision"].as_i64().unwrap())
+}
+
 async fn register_approved(c: &CoreFixture, entry: Value) {
 	let (status, result) = request(&c.app, &c.token, "POST", "/api/registry", entry.clone()).await;
 	assert_eq!(status, 200, "{result}");
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	// Registration may already carry an Approval over to this version, so the
+	// write must fence the revision the Catalog currently holds (ADR 0029).
+	let revision = catalog_revision(c, &entry["id"], &entry["version"]).await;
 	let (status, result) = request(
 		&c.app,
 		&c.token,
 		"POST",
 		"/api/authorization/acme/catalog",
-		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":entry["id"],"version":entry["version"]},"expected_revision":0,"enabled":true}),
+		json!({"node":node,"entry":{"id":entry["id"],"version":entry["version"]},"expected_revision":revision,"enabled":true}),
 	)
 	.await;
 	assert_eq!(status, 200, "{result}");
@@ -253,13 +272,15 @@ async fn register_agent(c: &CoreFixture, version: &str, deferred: bool) {
 impl Deferred {
 	/// Scripts are set before delegation, while no provider request is in flight.
 	pub(super) fn script(&self, script: impl FnMut(&Value, &Value) -> Reply + Send + 'static) {
-		*self
-			.script
-			.try_lock()
-			.expect("no provider request is in flight") = Box::new(script);
+		*self.script.lock().unwrap() = Box::new(script);
 	}
-	async fn requests(&self) -> Vec<Value> {
-		self.requests.lock().await.clone()
+	pub(super) fn requests(&self) -> Vec<Value> {
+		self.provider
+			.calls_to(CHAT)
+			.all()
+			.iter()
+			.map(|request| request.body_json().unwrap())
+			.collect()
 	}
 	pub(super) async fn delegate(&self, task: Uuid, version: &str) -> Run {
 		let (status, result) = request(
@@ -306,7 +327,7 @@ impl Deferred {
 		self.c.f.store.run(&TEST_FIXTURE, id).await.unwrap()
 	}
 	/// Step until the Run completes, fails, is cancelled or is paused.
-	async fn drive(&self, id: Uuid) -> Run {
+	pub(super) async fn drive(&self, id: Uuid) -> Run {
 		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
 		loop {
 			self.step().await;
@@ -325,7 +346,7 @@ impl Deferred {
 		}
 	}
 	pub(super) async fn close(self) {
-		drop(self._provider);
+		self.provider.verify();
 		self.c.close().await;
 	}
 }
@@ -473,7 +494,7 @@ async fn deferred_first_request_exposes_only_mandatory_and_eager_capabilities(
 	let run = d.delegate(d.c.task, DEFERRED).await;
 	let finished = d.drive(run.id).await;
 	completed(&finished);
-	let requests = d.requests().await;
+	let requests = d.requests();
 	let first = &requests[0];
 	let initial = expected_initial();
 	assert_eq!(tool_names(first), initial);
@@ -562,7 +583,7 @@ async fn an_agent_without_a_memory_binding_gets_built_in_memory(
 	d.script(|_, _| Reply::Text("Done."));
 	let legacy = d.delegate(d.c.task, LEGACY).await;
 	completed(&d.drive(legacy.id).await);
-	let requests = d.requests().await;
+	let requests = d.requests();
 	let legacy = tool_names(&requests[0]);
 	for tool in aidash_domain::registry::bindings::MEMORY_TOOLS {
 		assert!(
@@ -598,7 +619,7 @@ async fn deferred_journey_searches_describes_loads_and_invokes_a_tool(
 	let run = d.delegate(d.c.task, DEFERRED).await;
 	let finished = d.drive(run.id).await;
 	completed(&finished);
-	let requests = d.requests().await;
+	let requests = d.requests();
 	assert_eq!(requests.len(), 5);
 	for (index, body) in requests.iter().enumerate() {
 		let names = tool_names(body);
@@ -695,7 +716,7 @@ async fn deferred_invocation_rejections_keep_unloaded_capabilities_unavailable(
 	assert_eq!(error(4), "MANDATORY_EXPOSURE");
 	assert!(error(5).contains("CAPABILITY_CHANGED"), "{outcomes:?}");
 	assert!(finished.context.exposure.is_empty());
-	for body in d.requests().await {
+	for body in d.requests() {
 		let names = tool_names(&body);
 		assert_eq!(names, expected_initial());
 	}
@@ -703,8 +724,13 @@ async fn deferred_invocation_rejections_keep_unloaded_capabilities_unavailable(
 }
 
 #[rstest::rstest]
+#[case::eager_tool("http")]
+#[case::unloaded_skill("guide-skill")]
 #[tokio::test]
-async fn deferred_revoked_binding_fails_the_step_like_legacy(#[future] deferred_fixture: Deferred) {
+async fn deferred_revoked_binding_pauses_the_step_like_legacy(
+	#[future] deferred_fixture: Deferred,
+	#[case] entry: &str,
+) {
 	let d = Box::pin(deferred_fixture).await;
 	d.script(|_, context| {
 		if events(context).is_empty() {
@@ -741,28 +767,32 @@ async fn deferred_revoked_binding_fails_the_step_like_legacy(#[future] deferred_
 		} else {
 			d.delegate(task, version).await
 		};
-		let sent = d.requests().await.len();
+		let sent = d.requests().len();
 		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 		// Run-start memory recall may add history before the first inference.
-		while d.requests().await.len() == sent {
+		while d.requests().len() == sent {
 			d.step().await;
 			assert!(tokio::time::Instant::now() < deadline);
 		}
-		assert_eq!(d.requests().await.len(), sent + 1);
-		// Withdraw the catalog approval of the bound external Tool. Under
-		// deferred@1 it is Eager here, and the step still fails before inference.
+		assert_eq!(d.requests().len(), sent + 1);
+		if version == DEFERRED {
+			assert!(d.run(run.id).await.context.exposure.is_empty());
+			assert!(!instructions(&d.requests()[sent]).contains(GUIDE_BODY));
+		}
+		// A Catalog withdrawal applies to the whole pinned Binding, even
+		// when its Skill body has never been loaded into the model context.
 		let (status, result) = request(
 			&d.c.app,
 			&d.c.token,
 			"POST",
 			"/api/authorization/acme/catalog",
-			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"http","version":"1.0.0"},"expected_revision":1 + 2 * revision,"enabled":false}),
+			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":entry,"version":"1.0.0"},"expected_revision":1 + 2 * revision,"enabled":false}),
 		)
 		.await;
 		assert_eq!(status, 200, "{result}");
 		let failed = d.drive(run.id).await;
 		assert_eq!(
-			d.requests().await.len(),
+			d.requests().len(),
 			sent + 1,
 			"no inference after revocation"
 		);
@@ -776,16 +806,13 @@ async fn deferred_revoked_binding_fails_the_step_like_legacy(#[future] deferred_
 			&d.c.token,
 			"POST",
 			"/api/authorization/acme/catalog",
-			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"http","version":"1.0.0"},"expected_revision":2 + 2 * revision,"enabled":true}),
+			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":entry,"version":"1.0.0"},"expected_revision":2 + 2 * revision,"enabled":true}),
 		)
 		.await;
 		assert_eq!(status, 200, "{result}");
 	}
-	assert_ne!(
-		outcomes[0].0,
-		RunPhase::Completed.to_string(),
-		"{outcomes:?}"
-	);
+	assert_eq!(outcomes[0].1, RunControl::Paused, "{outcomes:?}");
+	assert!(outcomes[0].2.is_some(), "{outcomes:?}");
 	assert_eq!(
 		outcomes[0], outcomes[1],
 		"deferred revocation matches legacy"
@@ -917,7 +944,7 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 		.unwrap()
 		.1;
 	assert_eq!(zebra_page["results"], json!([]), "{zebra_page}");
-	for body in d.requests().await {
+	for body in d.requests() {
 		let text = instructions(&body);
 		assert!(text.contains(INDEX_HEADER));
 		assert!(
@@ -1022,7 +1049,7 @@ async fn deferred_skills_load_once_and_read_assets_in_chunks(#[future] deferred_
 	assert_eq!(reads[2]["truncated"], true);
 	assert!(reads[3]["error"].is_string(), "path escape: {}", reads[3]);
 	let block = |alias: &Value| format!("\nSkill {} (", alias.as_str().unwrap());
-	for (index, body) in d.requests().await.iter().enumerate() {
+	for (index, body) in d.requests().iter().enumerate() {
 		let text = instructions(body);
 		// Request n follows n tool results: the guide is loaded by result 2 and
 		// the direct Skill by result 5.
@@ -1122,7 +1149,7 @@ async fn deferred_exposure_survives_fresh_harness_instances_without_duplication(
 			.collect::<Vec<_>>(),
 		["tool", "skill"]
 	);
-	let requests = d.requests().await;
+	let requests = d.requests();
 	assert_eq!(requests.len(), 6);
 	for (index, body) in requests.iter().enumerate() {
 		let text = instructions(body);
@@ -1177,7 +1204,10 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 				.find(|(call, _)| call["name"] == "thread_read" && call["arguments"]["id"] == id);
 			match last {
 				None => {
-					return Reply::Call("thread_read", json!({"kind":"message","id":id}));
+					return Reply::Call(
+						"thread_read",
+						json!({"kind":"message","id":id,"max_chars":40}),
+					);
 				}
 				Some((_, result)) if result["next_offset"].is_u64() => {
 					return Reply::Call(
@@ -1194,7 +1224,7 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 	let limit = d.c.f.run_message_limit(&run).await.unwrap();
 	for content in [
 		"Please include the rollback steps.",
-		"Also name the release owner.",
+		"担当者も教えてください。Also name the release owner.",
 	] {
 		let key = format!("human:{}:{}", run.id, Uuid::new_v4());
 		d.c.f
@@ -1223,13 +1253,32 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 		.unwrap();
 	let finished = d.drive(run.id).await;
 	completed(&finished);
-	let requests = d.requests().await;
+	let requests = d.requests();
 	let (catch_up, ordinary): (Vec<_>, Vec<_>) = requests.iter().partition(|body| {
 		common::captured_context(body)["snapshot"]["turn_instructions"]
 			.to_string()
 			.contains(CATCH_UP)
 	});
 	assert!(!catch_up.is_empty() && !ordinary.is_empty(), "{requests:?}");
+	let context = common::captured_context(catch_up.last().unwrap());
+	let reads = results(&context, "thread_read");
+	assert!(
+		reads.len() >= 2,
+		"the provider needs both parts of the record"
+	);
+	let mut record = String::new();
+	for page in reads {
+		assert_eq!(page["offset"], record.chars().count());
+		record.push_str(page["content"].as_str().unwrap());
+		if !page["next_offset"].is_null() {
+			assert_eq!(page["next_offset"], record.chars().count());
+		}
+	}
+	let message: Value = serde_json::from_str(&record).unwrap();
+	assert_eq!(
+		message["content"],
+		"担当者も教えてください。Also name the release owner."
+	);
 	for body in &catch_up {
 		assert_eq!(tool_names(body), BTreeSet::from(["thread_read".to_owned()]));
 	}
@@ -1296,7 +1345,7 @@ async fn legacy_registry_skill_binding_does_not_require_mounted_skills(
 	});
 	let run = d.delegate(d.c.task, LEGACY).await;
 	let finished = d.drive(run.id).await;
-	let requests = d.requests().await;
+	let requests = d.requests();
 	d.close().await;
 
 	completed(&finished);
@@ -1330,7 +1379,7 @@ async fn legacy_agent_beside_deferred_keeps_legacy_tools_and_skill_record(
 	let run = d.delegate(d.c.task, LEGACY).await;
 	let finished = d.drive(run.id).await;
 	completed(&finished);
-	let requests = d.requests().await;
+	let requests = d.requests();
 	assert_eq!(requests.len(), 3);
 	for body in &requests {
 		let names = tool_names(body);
@@ -1386,7 +1435,7 @@ async fn deferred_skill_source_reenters_thinking_after_a_retryable_provider_erro
 	let d = Box::pin(deferred_fixture).await;
 	// The first boundary and the boundary after the direct Skill load are each
 	// retried once; the retry reuses the boundary's Source observation.
-	d.unavailable.lock().await.extend([1, 4]);
+	d.unavailable.lock().unwrap().extend([1, 4]);
 	d.script(|_, context| {
 		let direct = skill_named(context, "analysis");
 		match events(context).len() {
@@ -1401,7 +1450,7 @@ async fn deferred_skill_source_reenters_thinking_after_a_retryable_provider_erro
 	let run = d.delegate(d.c.task, DEFERRED).await;
 	let finished = d.drive(run.id).await;
 	completed(&finished);
-	let requests = d.requests().await;
+	let requests = d.requests();
 	assert_eq!(requests.len(), 5, "two rejected requests were retried");
 	for (failed, retried) in [(0, 1), (3, 4)] {
 		assert_eq!(
@@ -1419,5 +1468,595 @@ async fn deferred_skill_source_reenters_thinking_after_a_retryable_provider_erro
 	let loaded = results(&durable(&finished), "capability_load")[0].clone();
 	assert_eq!(loaded["status"], "loaded", "{loaded}");
 	assert_eq!(finished.context.exposure.loaded.len(), 1);
+	d.close().await;
+}
+
+/// A provider-proven overflow reduces the Run's window. A successful retry
+/// clears the episode. Repeated rejection pauses the Run with a context reason.
+#[rstest::rstest]
+#[case::accepted(true)]
+#[case::repeated(false)]
+#[tokio::test]
+async fn provider_context_overflow_recovers_or_pauses_the_run(
+	#[case] accepts_retry: bool,
+	#[future] scripted_core: Deferred,
+) {
+	let d = Box::pin(scripted_core).await;
+	let mut attempted = false;
+	d.script(move |_, _| {
+		if attempted && accepts_retry {
+			return Reply::Text("Completed after the context overflow.");
+		}
+		attempted = true;
+		Reply::ContextOverflow
+	});
+	let run = d.delegate(d.c.task, "1.1.0").await;
+	let end = d.drive(run.id).await;
+	assert!(end.context.recovery.window_permille < 1000, "{end:?}");
+	let calls = d.requests().len();
+	if accepts_retry {
+		completed(&end);
+		assert_eq!(calls, 2);
+		assert_eq!(end.context.recovery.overflow_attempts, 0);
+	} else {
+		assert_eq!(end.control, RunControl::Paused, "{end:?}");
+		assert_eq!(
+			end.recovery.context_reason,
+			Some(aidash_domain::context::recovery::Failure::OverflowRetriesExhausted)
+		);
+		assert!((2..=3).contains(&calls), "{calls} provider requests");
+		d.step().await;
+		assert_eq!(d.requests().len(), calls, "a paused Run cannot retry");
+	}
+	d.close().await;
+}
+
+/// The first verdict sends the working model back with the judge's reason.
+/// Only the second answer is published, with the Task outcome the judge chose.
+#[rstest::rstest]
+#[case::met("met", RunPhase::Completed)]
+#[case::impossible("impossible", RunPhase::Failed)]
+#[tokio::test]
+async fn goal_feedback_precedes_the_single_judged_completion(
+	#[case] verdict: &'static str,
+	#[case] phase: RunPhase,
+	#[future] scripted_core: Deferred,
+) {
+	let d = Box::pin(scripted_core).await;
+	let task = d.c.f.store.task(&TEST_FIXTURE, d.c.task).await.unwrap();
+	let path = format!("/api/tasks/{}/goal", task.id);
+	let goal = "Explain whether the chart is ready.";
+	let (status, body) = request(
+		&d.c.app,
+		&d.c.token,
+		"PATCH",
+		&path,
+		json!({"expected_revision":task.revision,"goal":goal}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let mut judgments = 0;
+	d.script(move |request, _| {
+		if request["tools"]
+			.as_array()
+			.is_some_and(|tools| !tools.is_empty())
+		{
+			if judgments == 0 {
+				return Reply::Text("First draft.");
+			}
+			assert!(request.to_string().contains("Check the missing chart"));
+			return Reply::Text("Reviewed the chart status.");
+		}
+		judgments += 1;
+		let data = request.to_string();
+		assert!(data.contains(goal));
+		if judgments == 1 {
+			assert!(data.contains("First draft."));
+			Reply::Text(r#"{"verdict":"not_yet","reason":"Check the missing chart"}"#)
+		} else {
+			assert!(data.contains("Reviewed the chart status."));
+			match verdict {
+				"met" => Reply::Text(r#"{"verdict":"met","reason":"Chart verified"}"#),
+				_ => Reply::Text(r#"{"verdict":"impossible","reason":"Chart unavailable"}"#),
+			}
+		}
+	});
+	let run = d.delegate(task.id, "1.1.0").await;
+	let end = d.drive(run.id).await;
+	assert_eq!(end.phase(), phase, "{end:?}");
+	let (status, detail) = request(&d.c.app, &d.c.token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{detail}");
+	let judgments = detail["verdicts"].as_array().unwrap();
+	assert_eq!(judgments.len(), 2, "{detail}");
+	assert_eq!(judgments[0]["judgment"]["verdict"], "not_yet");
+	assert_eq!(judgments[1]["judgment"]["verdict"], verdict);
+	let snapshot =
+		d.c.f
+			.store
+			.snapshot(&TEST_FIXTURE, run.thread_id)
+			.await
+			.unwrap();
+	let messages: Vec<_> = snapshot
+		.messages
+		.iter()
+		.filter_map(|message| {
+			let details = message.completion.as_ref()?;
+			(details.task_id == task.id).then_some((message.content.as_str(), &details.verdict))
+		})
+		.collect();
+	assert_eq!(messages.len(), 1);
+	assert_eq!(messages[0].0, "Reviewed the chart status.");
+	assert_eq!(json!(messages[0].1), judgments[1]["judgment"]);
+	d.close().await;
+}
+
+/// A spent Budget fences the provider dispatch before it spends an attempt.
+#[rstest::rstest]
+#[case::stop("stop")]
+#[case::sleep("sleep")]
+#[tokio::test]
+async fn a_hard_budget_limit_fences_the_next_model_request(
+	#[future] scripted_core: Deferred,
+	#[case] policy: &str,
+) {
+	use aidash_domain::run_state::{RunState, WaitingState};
+
+	let d = Box::pin(scripted_core).await;
+	let run = d.delegate(d.c.task, "1.1.0").await;
+	let db = d.c.f.store.pool.fixture_driver();
+	let budget = Uuid::now_v7();
+	sqlx::query("INSERT INTO budgets (id, tenant, scope_kind, scope_key, period, hard_limit_nanocredits, on_hard_limit, recipients, revision, created_at, created_by, updated_at) VALUES ($1, 'acme', 'tenant', '', 'monthly', 10, $2, '{}', 1, now(), 'alice', now())")
+		.bind(budget)
+		.bind(policy)
+		.execute(db)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO budget_spend (tenant, day, node, root_subject, duty_id, spent_nanocredits, unpriced_calls) VALUES ('acme', date_trunc('day', now(), 'UTC'), $1, 'alice', $2, 10, 0)")
+		.bind(run.node.as_str())
+		.bind(Uuid::nil())
+		.execute(db)
+		.await
+		.unwrap();
+
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+	let stopped = loop {
+		d.step().await;
+		let current = d.run(run.id).await;
+		if settled(&current)
+			|| matches!(&current.state, RunState::Waiting(wait)
+				if matches!(wait.as_ref(), WaitingState::Outage { .. }))
+		{
+			break current;
+		}
+		assert!(tokio::time::Instant::now() < deadline, "{current:?}");
+	};
+	assert!(
+		stopped
+			.error
+			.as_deref()
+			.is_some_and(|message| message.contains(&budget.to_string())),
+		"{stopped:?}"
+	);
+	if policy == "stop" {
+		assert_eq!(stopped.control, RunControl::Paused);
+		let events =
+			d.c.f
+				.store
+				.events(&TEST_FIXTURE, 0, Some(run.thread_id), 100)
+				.await
+				.unwrap();
+		assert!(
+			events
+				.iter()
+				.any(|event| event.kind == "execution.budget_exhausted")
+		);
+	} else {
+		assert_eq!(stopped.control, run.control);
+		assert!(matches!(&stopped.state, RunState::Waiting(wait)
+			if matches!(wait.as_ref(), WaitingState::Outage { service, .. } if service == "Budget")));
+	}
+	assert_eq!(stopped.step, run.step);
+	assert!(stopped.recovery.retry.is_none());
+	assert!(d.requests().is_empty());
+	let dispatched: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM inference_usage WHERE run_id = $1")
+			.bind(run.id)
+			.fetch_one(db)
+			.await
+			.unwrap();
+	assert_eq!(dispatched, 0);
+	d.close().await;
+}
+
+/// Two individually valid Sources may not mount the same Skill identity into
+/// one Run. The registry refuses the aggregate when the Agent version is
+/// published, so no Run can be admitted with it and no model is called.
+#[rstest::rstest]
+#[tokio::test]
+async fn repeated_skill_identity_across_sources_is_refused_at_registration(
+	#[future] scripted_core: Deferred,
+) {
+	// Arrange: a second Source carrying the same Skills as `fixture-skills`.
+	let d = Box::pin(scripted_core).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut duplicate =
+		d.c.f
+			.registry
+			.get(&tenant, "fixture-skills", "1.0.0")
+			.await
+			.unwrap();
+	duplicate.id = "duplicate-fixture-skills".into();
+	register_approved(&d.c, json!(duplicate)).await;
+	let mut agent =
+		d.c.f
+			.registry
+			.get(&tenant, "research", "1.1.0")
+			.await
+			.unwrap();
+	let version = "2.1.0";
+	agent.version = version.into();
+	agent.binding_normalization = None;
+	// Version 1.1.0 already binds `fixture-skills`.
+	agent.config["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({
+			"kind":"source","target":{"registry_deployment":d.c.f.config.deployment,
+				"id":"duplicate-fixture-skills","version":"1.0.0"}
+		}));
+
+	// Act
+	let (status, response) =
+		request(&d.c.app, &d.c.token, "POST", "/api/registry", json!(agent)).await;
+
+	// Assert: refused with the aggregate reason; nothing was published, so a
+	// delegation to that version is refused too and reaches no model.
+	assert_eq!(status, 400, "{response}");
+	assert!(
+		response
+			.to_string()
+			.contains("ambiguous or excessive aggregate Skill Sources"),
+		"{response}"
+	);
+	assert!(
+		d.c.f
+			.registry
+			.get(&tenant, "research", version)
+			.await
+			.is_err()
+	);
+	let (status, response) = request(
+		&d.c.app,
+		&d.c.token,
+		"POST",
+		&format!("/api/tasks/{}/delegate", d.c.task),
+		json!({"node_id":d.c.f.config.deployment,"agent":{"id":"research","version":version}}),
+	)
+	.await;
+	assert_ne!(status, 200, "{response}");
+	assert!(d.c.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+	assert!(d.requests().is_empty());
+	d.close().await;
+}
+
+/// The registry refuses an Agent version whose Bindings
+/// break a definition rule, before anything is stored: each case names the
+/// reason the caller sees. One fixture serves the table, because every
+/// refusal leaves the registry unchanged.
+#[rstest::rstest]
+#[tokio::test]
+async fn agent_definitions_breaking_binding_rules_are_refused(#[future] scripted_core: Deferred) {
+	let d = Box::pin(scripted_core).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let base =
+		d.c.f
+			.registry
+			.get(&tenant, "research", "1.1.0")
+			.await
+			.unwrap();
+	let node = d.c.f.config.deployment.clone();
+	let target = |id: &str| json!({"registry_deployment":node,"id":id,"version":"1.0.0"});
+	let tool = |narrow: Value| json!({"kind":"tool","target":target("http"),"alias":"fetch","narrow":narrow});
+	// Any sandboxed bundle the fixture approved for the Node.
+	let bundle = d
+		.c
+		.f
+		.registry
+		.list(
+			&tenant,
+			&aidash_server::registry::Search {
+				kind: Some("bundle".into()),
+				..Default::default()
+			},
+		)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|bundle| bundle.tags.iter().any(|tag| tag == "sandboxed"))
+		.map(|bundle| json!({"registry_deployment":node,"id":bundle.id,"version":bundle.version}))
+		.unwrap();
+	let cases: Vec<(&str, ConfigEdit<'_>, &str)> = vec![
+		(
+			"exposure without the deferred policy",
+			Box::new(|config: &mut Value| {
+				let mut binding = tool(json!({}));
+				binding["exposure"] = json!("eager");
+				config["bindings"] = json!([binding]);
+			}),
+			"Binding exposure requires the deferred@1 policy",
+		),
+		(
+			"the same target twice",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([tool(json!({})), {"kind":"tool","target":target("http"),"alias":"fetch_again","narrow":{}}]);
+			}),
+			"duplicate Binding target",
+		),
+		(
+			"an alias on a Source",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([{"kind":"source","target":target("fixture-skills"),"alias":"named","narrow":{}}]);
+			}),
+			"Only Tool Bindings accept an alias. Only Bundle Bindings accept members, with at most 128 unique names",
+		),
+		(
+			"members on a Tool",
+			Box::new(|config: &mut Value| {
+				let mut binding = tool(json!({}));
+				binding["members"] = json!(["one"]);
+				config["bindings"] = json!([binding]);
+			}),
+			"Only Tool Bindings accept an alias. Only Bundle Bindings accept members, with at most 128 unique names",
+		),
+		(
+			"an alias with a space",
+			Box::new(|config: &mut Value| {
+				let mut binding = tool(json!({}));
+				binding["alias"] = json!("two words");
+				config["bindings"] = json!([binding]);
+			}),
+			"alias",
+		),
+		(
+			"decision restrictions on a Tool",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([tool(
+					json!({"decision":{"threshold":"3fd3333333333333","preserve_recent":6,"forbid_apply":false,"max_calls_per_run":null}})
+				)]);
+			}),
+			"decision restrictions require a Decider Binding",
+		),
+		(
+			"concurrency on a Source",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([{"kind":"source","target":target("fixture-skills"),"narrow":{"concurrency":"sequential"}}]);
+			}),
+			"concurrency restrictions require a Tool or Bundle Binding",
+		),
+		(
+			"no permitted host",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([tool(json!({"allowed_hosts":[]}))]);
+			}),
+			"capability restrictions have an empty intersection",
+		),
+		(
+			"a zero limit",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([tool(json!({"limits":{"max_bytes":0}}))]);
+			}),
+			"capability restrictions have an empty intersection",
+		),
+		(
+			"a host restriction on a Tool without URLs",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([tool(json!({"allowed_hosts":["example.com"]}))]);
+			}),
+			"provider does not support the submitted restriction",
+		),
+		(
+			"a Tool Binding to a Source",
+			Box::new(|config: &mut Value| {
+				config["bindings"] =
+					json!([{"kind":"tool","target":target("fixture-skills"),"narrow":{}}]);
+			}),
+			"Tool Binding requires a Tool descriptor",
+		),
+		(
+			"a bundle Binding to a Tool",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([{"kind":"bundle","target":target("http"),"narrow":{}}]);
+			}),
+			"invalid or recursive bundle expansion",
+		),
+		(
+			"a bundle member the bundle does not declare",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([{"kind":"bundle","target":bundle.clone(),"members":["no_such_operation"],"narrow":{}}]);
+			}),
+			"bundle member selection names an undeclared operation",
+		),
+		(
+			"an alias of a reserved operation",
+			Box::new(|config: &mut Value| {
+				let mut binding = tool(json!({}));
+				binding["alias"] = json!("shell");
+				config["bindings"] = json!([binding]);
+			}),
+			"tool alias impersonates a reserved operation",
+		),
+		(
+			"a model reference to a Tool",
+			Box::new(|config: &mut Value| {
+				config["model"] = json!({"id":"http","version":"1.0.0"});
+			}),
+			"http must reference a model",
+		),
+		(
+			"a Decider on another Node",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([{"kind":"decider","target":{"registry_deployment":"aidash://elsewhere","id":"decider","version":"1.0.0"},"narrow":{}}]);
+			}),
+			"Decider requires an execution-node Binding",
+		),
+	];
+	for (index, (case, mutate, reason)) in cases.into_iter().enumerate() {
+		let mut agent = base.clone();
+		agent.version = format!("9.0.{index}");
+		agent.binding_normalization = None;
+		mutate(&mut agent.config);
+		let (status, response) =
+			request(&d.c.app, &d.c.token, "POST", "/api/registry", json!(agent)).await;
+		assert_eq!(status, 400, "{case}: {response}");
+		assert!(
+			response.to_string().contains(reason),
+			"{case}: expected {reason:?} in {response}"
+		);
+		assert!(
+			d.c.f
+				.registry
+				.get(&tenant, "research", &agent.version)
+				.await
+				.is_err(),
+			"{case}: a refused version was stored"
+		);
+	}
+	// The same definition without the breaking field is accepted.
+	let mut agent = base.clone();
+	agent.version = "9.1.0".into();
+	agent.binding_normalization = None;
+	let (status, response) =
+		request(&d.c.app, &d.c.token, "POST", "/api/registry", json!(agent)).await;
+	assert_eq!(status, 200, "{response}");
+	assert!(d.requests().is_empty());
+	d.close().await;
+}
+
+/// A Run executes only the Binding closure its admission pinned. A retained
+/// snapshot that no longer matches what was admitted fails the Run closed with
+/// the reason, before any model request.
+#[rstest::rstest]
+#[case::schema("{binding_snapshot,schema_version}", json!(99), "invalid or oversized Run Binding snapshot")]
+#[case::agent("{binding_snapshot,agent,version}", json!("9.9.9"), "snapshot lacks its Agent definition")]
+#[case::digest("{binding_snapshot,bindings,0,digest}", json!("0000"), "Run Binding definition identity or digest changed")]
+#[tokio::test]
+async fn a_run_whose_pinned_bindings_changed_fails_before_any_model_request(
+	#[case] path: &str,
+	#[case] value: Value,
+	#[case] reason: &str,
+	#[future] deferred_fixture: Deferred,
+) {
+	let d = Box::pin(deferred_fixture).await;
+	let run = d.delegate(d.c.task, LEGACY).await;
+	assert!(run.context.binding_snapshot.is_some());
+	let changed = sqlx::query(
+		"UPDATE task_executions SET context = jsonb_set(context, $1::text[], $2::jsonb) WHERE id = $3",
+	)
+	.bind(path)
+	.bind(&value)
+	.bind(run.id)
+	.execute(d.c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(changed.rows_affected(), 1);
+
+	let failed = d.drive(run.id).await;
+
+	assert_eq!(failed.phase(), RunPhase::Failed, "{failed:?}");
+	let error = failed.error.as_deref().unwrap_or_default();
+	assert!(error.contains(reason), "{error}");
+	assert!(d.requests().is_empty(), "no model request was sent");
+	d.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdrawn(
+	#[future] deferred_fixture: Deferred,
+) {
+	let d = Box::pin(deferred_fixture).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let registry = &d.c.f.registry;
+	let mut source = registry
+		.get(&tenant, "fixture-skills", "1.0.0")
+		.await
+		.unwrap();
+	source.version = "1.1.0".into();
+	source.config["context_source"] = json!({
+		"provider":"aidash.native-context/1","operation":"skills","tools":{"read":[],"write":[],"detail":null},
+		"pin":{"policy":"always"},"volatility":"run"
+	});
+	let ids: BTreeSet<String> = source.config["source"]["attachments"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|item| item["skill_id"].as_str().unwrap().to_owned())
+		.collect();
+	register_approved(&d.c, json!(source)).await;
+
+	let mut agent = registry.get(&tenant, "research", LEGACY).await.unwrap();
+	agent.version = "2.1.0".into();
+	agent.binding_normalization = None;
+	let binding = agent.config["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.iter_mut()
+		.find(|binding| binding["target"]["id"] == "fixture-skills")
+		.unwrap();
+	binding["target"]["version"] = json!(source.version);
+	register_approved(&d.c, json!(agent)).await;
+	let mut policy = d.c.policy.clone();
+	let node = aidash_domain::nodes::NodeAddress::derived(d.c.f.config.deployment.as_str(), "acme");
+	policy["subjects"][aidash_server::domain::qualified_agent(&node, "research", &agent.version)] =
+		json!({"kind":"agent","node":node.node});
+	common::replace_policy(&d.c.f.store, "acme", policy).await;
+	d.script(|_, context| {
+		if events(context).is_empty() {
+			Reply::Call("skill_list", json!({}))
+		} else {
+			Reply::Text("Read the available Skills.")
+		}
+	});
+
+	let run = d.delegate(d.c.task, &agent.version).await;
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+	while d.requests().is_empty() {
+		d.step().await;
+		assert!(tokio::time::Instant::now() < deadline, "no first inference");
+	}
+	let requests = d.requests();
+	assert_eq!(requests.len(), 1);
+	let first = &requests[0];
+	let context = common::captured_context(first);
+	let sources = context["snapshot"]["context_sources"].as_array().unwrap();
+	let mut seen = BTreeSet::new();
+	for item in sources
+		.iter()
+		.filter(|item| item["provenance"]["identity"]["source"]["id"] == source.id)
+	{
+		assert_eq!(
+			item["provenance"]["identity"]["source"]["version"],
+			source.version
+		);
+		assert_eq!(item["trust"], "data");
+		let metadata: Value = serde_json::from_str(item["content"].as_str().unwrap()).unwrap();
+		let id = metadata["skill_id"].as_str().unwrap();
+		assert!(seen.insert(id.to_owned()), "duplicate Skill {id}");
+		assert!(!instructions(first).contains(id));
+	}
+	assert_eq!(seen, ids);
+	assert!(instructions(first).contains(GUIDE_BODY));
+
+	let revision = catalog_revision(&d.c, &json!(source.id), &json!(source.version)).await;
+	let (status, revoked) = common::post(&d.c.app, &d.c.token, "/api/authorization/acme/catalog",
+		json!({"node":node.node,"entry":{"id":source.id,"version":source.version},"expected_revision":revision,"enabled":false})).await;
+	assert_eq!(status, 200, "{revoked}");
+	let ended = d.drive(run.id).await;
+	assert_ne!(ended.phase(), RunPhase::Completed);
+	assert_eq!(
+		d.requests().len(),
+		1,
+		"no inference with withdrawn Skill data"
+	);
 	d.close().await;
 }

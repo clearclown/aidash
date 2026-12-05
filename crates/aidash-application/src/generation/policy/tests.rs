@@ -32,6 +32,19 @@ fn spec() -> Spec {
         "approval_required":true
     })).unwrap()
 }
+#[rstest]
+fn a_saved_spec_keeps_generation_limits_without_legacy_reservations(spec: Spec) {
+	let mut saved = serde_json::to_value(&spec).unwrap();
+	saved["limits"]["token_budget"] = json!(16_384);
+	saved["limits"]["tokens_per_agent"] = json!(4_096);
+	let loaded: Spec = serde_json::from_value(saved).unwrap();
+	assert_eq!(loaded.limits.max_agents, Some(5));
+	assert_eq!(loaded.limits.max_concurrent, Some(2));
+	assert_eq!(
+		serde_json::to_value(loaded).unwrap(),
+		serde_json::to_value(spec).unwrap()
+	);
+}
 fn bundle() -> Value {
 	json!({"tenant":"tenant", "roles":{"role":{}}, "groups":{"group":{}}, "subjects":{}, "policies":[]})
 }

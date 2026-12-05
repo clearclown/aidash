@@ -19,8 +19,10 @@ import tokens  # noqa: E402
 import ctl  # noqa: E402
 import session  # noqa: E402
 
-from execution_pod import (ExecutionPodController, ExecutionPodError, execution_manifests,  # noqa: E402
+from execution_pod import (ExecutionPodController, ExecutionPodError,  # noqa: E402
                            preview_ingress_from_legacy, v2_preview_ingress)
+
+from task_pod_fixtures import execution_manifests  # noqa: E402
 
 AUTH = proxy.basic_credential('secret-cred')
 RUN = 'a1b2c3d4-0000-4000-8000-000000000001'

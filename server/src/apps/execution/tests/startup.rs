@@ -5,13 +5,41 @@ use rstest::rstest;
 use serde_json::json;
 use uuid::Uuid;
 
+/// Removes the SGR escapes a framework-owned subscriber colours the captured
+/// `manage.log` with, so assertions read the plain text.
+fn plain_log(line: &str) -> String {
+	let mut plain = String::with_capacity(line.len());
+	let mut characters = line.chars();
+	while let Some(character) = characters.next() {
+		if character != '\u{1b}' {
+			plain.push(character);
+			continue;
+		}
+		// A CSI sequence ends at the first byte in '@'..='~'.
+		if characters.next() == Some('[') {
+			for final_byte in characters.by_ref() {
+				if ('@'..='~').contains(&final_byte) {
+					break;
+				}
+			}
+		}
+	}
+	plain
+}
+
 #[rstest]
+#[case::reinhardt_runserver(false)]
+#[case::standalone_api_server(true)]
 #[tokio::test]
-async fn manage_runserver_initializes_routes_authentication_and_persistence(
-	#[future] native_server: ManageFixture,
+async fn native_http_server_initializes_routes_authentication_and_persistence(
+	#[case] _standalone: bool,
+	#[future]
+	#[from(native_server)]
+	#[with("container", _standalone)]
+	server: ManageFixture,
 ) {
 	// Arrange
-	let mut app = native_server.await;
+	let mut app = server.await;
 	let store = aidash_server::store::Store::from_pool(
 		app.database.connection.clone().into_postgres().unwrap(),
 		aidash_domain::nodes::DeploymentId::parse("aidash://manage-fixture").unwrap(),
@@ -103,6 +131,7 @@ async fn manage_runserver_initializes_routes_authentication_and_persistence(
 	let log = app.log();
 	let response_logs: Vec<_> = log
 		.lines()
+		.map(plain_log)
 		.filter(|line| line.contains("HTTP response"))
 		.collect();
 	assert!(

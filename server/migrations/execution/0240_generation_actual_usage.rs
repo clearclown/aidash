@@ -1,13 +1,13 @@
 // reinhardt-migration-source: 1
 // Actual usage replaces token reservations (#1210). The physical migration drops
-// the reservation columns and adds the database-only `used_tokens` check; 0208
+// the reservation columns and adds the database-only `used_tokens` check; 0241
 // records the matching ORM state. The check belongs to the database alone, so
 // `makemigrations` must not replay it as model state (see 0185/0186).
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0207_generation_actual_usage", "execution")
-		.add_dependency("execution", "0206_capacity_limits_state")
+	Migration::new("0240_generation_actual_usage", "execution")
+		.add_dependency("execution", "0239_completion_attachment_limits")
 		.database_only(true)
 		.add_operation(Operation::DropConstraintDefinition {
 			table: "generation_budgets".into(),

@@ -1,3 +1,4 @@
+from task_pod_fixtures import runner_for_controller, task_body, task_route
 import json
 import tempfile
 from pathlib import Path
@@ -183,13 +184,13 @@ def test_background_log_route_reads_tail_and_preserves_finished_output(tmp_path)
     controller._finish_command(record, {'status': 'completed', 'exit_code': 0},
                                {'stdout': '', 'stderr': '', 'truncated': False})
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    server.runner = SimpleNamespace(token='x' * 32, execution_pods=controller)
+    server.runner = runner_for_controller(controller)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         conn = http.client.HTTPConnection('127.0.0.1', server.server_port)
-        conn.request('POST', '/v2/background/log', json.dumps({'operation_id': operation,
-                     'stream': 'stdout', 'limit': 4}), {'Authorization': 'Bearer ' + 'x' * 32})
+        conn.request('POST', task_route('background/log'), json.dumps(task_body({'operation_id': operation,
+                     'stream': 'stdout', 'limit': 4})), {'Authorization': 'Bearer ' + 'x' * 32})
         response = conn.getresponse()
         body = json.loads(response.read())
         assert response.status == 200
@@ -222,13 +223,13 @@ def test_file_read_http_route_returns_bounded_bytes(tmp_path):
     controller._get = Mock(return_value={'metadata': {'uid': 'uid'}, 'status': {'phase': 'Running'}})
     controller._admitted_uid = Mock(return_value='uid')
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    server.runner = SimpleNamespace(token='x' * 32, execution_pods=controller)
+    server.runner = runner_for_controller(controller)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         conn = http.client.HTTPConnection('127.0.0.1', server.server_port)
-        conn.request('POST', '/v2/files/read', json.dumps({'scratch_space_id': 's', 'path': 'file',
-                     'offset': 2, 'limit': 3}), {'Authorization': 'Bearer ' + 'x' * 32})
+        conn.request('POST', task_route('files/read'), json.dumps(task_body({'scratch_space_id': 's', 'path': 'file',
+                     'offset': 2, 'limit': 3})), {'Authorization': 'Bearer ' + 'x' * 32})
         response = conn.getresponse()
         body = json.loads(response.read())
         assert response.status == 200
@@ -404,13 +405,13 @@ def test_left_running_record_is_listed_and_its_log_is_readable(tmp_path):
     chunk = controller.background_log({'operation_id': operation, 'stream': 'stdout', 'limit': 6})
     assert base64.b64decode(chunk['data']) == b'output'
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    server.runner = SimpleNamespace(token='x' * 32, execution_pods=controller)
+    server.runner = runner_for_controller(controller)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         connection = http.client.HTTPConnection('127.0.0.1', server.server_port)
-        connection.request('POST', '/v2/background/log', json.dumps({'operation_id': operation,
-                           'stream': 'stdout', 'limit': 6}), {'Authorization': 'Bearer ' + 'x' * 32})
+        connection.request('POST', task_route('background/log'), json.dumps(task_body({'operation_id': operation,
+                           'stream': 'stdout', 'limit': 6})), {'Authorization': 'Bearer ' + 'x' * 32})
         response = connection.getresponse()
         assert response.status == 200
         assert base64.b64decode(json.loads(response.read())['data']) == b'output'
@@ -468,12 +469,12 @@ def test_file_routes_write_search_patch_and_manifest(tmp_path):
     controller._get = Mock(return_value={'metadata': {'uid': 'uid'}, 'status': {'phase': 'Running'}})
     controller._admitted_uid = Mock(return_value='uid')
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    server.runner = SimpleNamespace(token='x' * 32, execution_pods=controller)
+    server.runner = runner_for_controller(controller)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     def post(path, body):
         connection = http.client.HTTPConnection('127.0.0.1', server.server_port)
-        connection.request('POST', '/v2/files/' + path, json.dumps(dict(body, scratch_space_id='s')),
+        connection.request('POST', task_route('files/' + path), json.dumps(task_body(dict(body, scratch_space_id='s'))),
                            {'Authorization': 'Bearer ' + 'x' * 32})
         response = connection.getresponse()
         result = json.loads(response.read())
@@ -542,12 +543,12 @@ def test_preview_and_mcp_http_routes(tmp_path):
         'kind': 'mcp_session' if op == mcp else 'preview'}
     controller._stop_command = lambda op, *, reason: {'operation_id': op, 'status': 'stopping'}
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    server.runner = SimpleNamespace(token='x' * 32, execution_pods=controller)
+    server.runner = runner_for_controller(controller)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     def post(path, body):
         connection = http.client.HTTPConnection('127.0.0.1', server.server_port)
-        connection.request('POST', '/v2/' + path, json.dumps(body), {'Authorization': 'Bearer ' + 'x' * 32})
+        connection.request('POST', task_route('' + path), json.dumps(task_body(body)), {'Authorization': 'Bearer ' + 'x' * 32})
         response = connection.getresponse()
         result = json.loads(response.read())
         assert response.status == 200, result
@@ -583,12 +584,12 @@ def test_run_stop_route_is_scoped_and_idempotent(tmp_path):
         'run_id': 'r', 'status': 'running', 'background': True}))
     controller._stop_command = lambda op, *, reason: controller._update_command(op, status='stopped', stop_reason=reason)
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    server.runner = SimpleNamespace(token='x' * 32, execution_pods=controller)
+    server.runner = runner_for_controller(controller)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     def stop(run):
         connection = http.client.HTTPConnection('127.0.0.1', server.server_port)
-        connection.request('POST', '/v2/runs/stop', json.dumps({'scratch_space_id': 's', 'run_id': run, 'reason': 'run_cancelled'}),
+        connection.request('POST', task_route('runs/stop'), json.dumps(task_body({'scratch_space_id': 's', 'run_id': run, 'reason': 'run_cancelled'})),
                            {'Authorization': 'Bearer ' + 'x' * 32})
         response = connection.getresponse()
         result = json.loads(response.read())
@@ -629,12 +630,12 @@ def test_mcp_run_stop_route_stops_only_the_runs_stdio_sessions(tmp_path):
         return {'operation_id': op, 'status': 'stopping'}
     controller._stop_command = stop_command
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    server.runner = SimpleNamespace(token='x' * 32, execution_pods=controller)
+    server.runner = runner_for_controller(controller)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     def stop(run):
         connection = http.client.HTTPConnection('127.0.0.1', server.server_port)
-        connection.request('POST', '/v2/mcp/stop_run', json.dumps({'scratch_space_id': 's', 'run_id': run}),
+        connection.request('POST', task_route('mcp/stop_run'), json.dumps(task_body({'scratch_space_id': 's', 'run_id': run})),
                            {'Authorization': 'Bearer ' + 'x' * 32})
         response = connection.getresponse()
         result = json.loads(response.read())
@@ -668,13 +669,13 @@ def test_python_start_http_route_passes_credential_without_persisting_it(tmp_pat
         'spec': {'containers': [{'name': 'execution', 'securityContext': {}}]}})
     controller.submit_command = Mock(return_value={'status': 'queued'})
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    server.runner = SimpleNamespace(token='x' * 32, execution_pods=controller)
+    server.runner = runner_for_controller(controller)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         connection = http.client.HTTPConnection('127.0.0.1', server.server_port)
-        connection.request('POST', '/v2/python/start', json.dumps({'scratch_space_id': 's', 'run_id': 'r',
-                           'proxy_credential': 'canary-token'}), {'Authorization': 'Bearer ' + 'x' * 32})
+        connection.request('POST', task_route('python/start'), json.dumps(task_body({'scratch_space_id': 's', 'run_id': 'r',
+                           'proxy_credential': 'canary-token'})), {'Authorization': 'Bearer ' + 'x' * 32})
         response = connection.getresponse()
         result = json.loads(response.read())
         assert response.status == 200
@@ -704,14 +705,14 @@ def test_command_submit_http_keeps_proxy_credential_out_of_journal(tmp_path):
     controller._admitted_uid = Mock(return_value='uid')
     controller.queues['s'] = SimpleNamespace(submit=Mock(return_value=Future()))
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    server.runner = SimpleNamespace(token='x' * 32, execution_pods=controller)
+    server.runner = runner_for_controller(controller)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         connection = http.client.HTTPConnection('127.0.0.1', server.server_port)
         request = {'operation_id': operation, 'scratch_space_id': 's', 'run_id': 'r', 'code': 'true',
                    'proxy_credential': 'canary-token'}
-        connection.request('POST', '/v2/commands/submit', json.dumps(request),
+        connection.request('POST', task_route('commands/submit'), json.dumps(task_body(request)),
                            {'Authorization': 'Bearer ' + 'x' * 32})
         response = connection.getresponse()
         assert response.status == 200

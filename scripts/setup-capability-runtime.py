@@ -118,7 +118,6 @@ nodes:
   kubeadmConfigPatches:
   - |
     kind: KubeletConfiguration
-    podPidsLimit: 1024
     containerLogMaxSize: 10Mi
     containerLogMaxFiles: 2
 """)
@@ -173,11 +172,21 @@ Path('/opt/aidash').mkdir(exist_ok=True)
     run(docker + ["python3", "-c", "from pathlib import Path; import sys; Path('/opt/aidash/node_guard.py').write_bytes(sys.stdin.buffer.read())"],
         data=(ROOT / "runner" / "node_guard.py").read_bytes())
 
+    if args.execution_pods:
+        for module in ('node_cache', 'base_transfer', 'runner_journal'):
+            run(docker + ['python3', '-c',
+                          "from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())",
+                          '/opt/aidash/' + module + '.py'],
+                data=(ROOT / 'runner' / (module + '.py')).read_bytes())
+
+    cache_environment = ('Environment=AIDASH_NODE_CACHE=/var/lib/aidash-node-cache AIDASH_NODE_CACHE_BYTES='
+                         + str(200 << 30)) if args.execution_pods else ''
     service = f"""[Unit]
 Description=Aidash isolated runtime writer guardian
 After=containerd.service
 [Service]
 Environment=AIDASH_CTR_BINARY={ctr}
+{cache_environment}
 
 ExecStart=/usr/bin/python3 /opt/aidash/node_guard.py watch
 Restart=always
@@ -211,7 +220,10 @@ WantedBy=multi-user.target
     profile = {
         "admission": True, "storage": str(directory / "objects"), "outbound_origins": [],
         "working_bytes": 1073741824, "temporary_bytes": 268435456,
-        "cpu": 2, "memory_bytes": 2147483648, "processes": 128,
+        # A CI kind node cannot place a 2 CPU Pod beside its system Pods; keep
+        # the test installation at one CPU so the admission and runtime Pods
+        # fit. Production profiles are separate and keep their own sizes.
+        "cpu": 1, "memory_bytes": 2147483648, "processes": 128,
         "operation_seconds": 120, "maximum_seconds": 600,
         "idle_seconds": args.idle_seconds, "recovery_seconds": 604800, "grant_seconds": 3600,
         "approval_seconds": 86400, "output_bytes": 8388608, "staging_seconds": 86400,
@@ -225,7 +237,12 @@ WantedBy=multi-user.target
     }
     write_private(directory / "profile.json", json.dumps(profile, indent=2) + "\n")
     if args.execution_pods:
-        execution_pods = {'enabled': True, 'helper_image': args.helper_image, 'storage_class': args.storage_class,
+        execution_pods = {'enabled': True, 'cache_node': node,
+                          'cache_command': docker + ['env', 'AIDASH_CTR_BINARY=' + ctr,
+                                                     'AIDASH_NODE_CACHE=/var/lib/aidash-node-cache',
+                                                     'AIDASH_NODE_CACHE_BYTES=' + str(200 << 30),
+                                                     'python3', '-I', '/opt/aidash/node_cache.py'],
+                          'helper_image': args.helper_image, 'storage_class': args.storage_class,
                           'base_apply_immediately': args.base_apply_immediately,
                           'proxy_endpoint': args.proxy_endpoint, 'proxy_namespace': args.proxy_namespace,
                           'proxy_selector': selector, 'docker_runtime_class': 'aidash-gvisor-docker',

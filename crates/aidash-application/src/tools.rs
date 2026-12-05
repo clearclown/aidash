@@ -506,11 +506,23 @@ pub struct Builtin {
 	pub schema: Value,
 }
 impl Builtin {
-	pub fn specification(&self) -> ToolSpec {
+	/// The immutable Registry declaration: its hand-written schema bytes never
+	/// change because the model now accepts null for an omitted option.
+	pub fn declaration(&self) -> ToolSpec {
 		ToolSpec {
 			name: self.name.into(),
 			description: self.description.into(),
 			parameters: self.schema.clone(),
+		}
+	}
+	/// What the model is offered: optional properties also accept null.
+	pub fn specification(&self) -> ToolSpec {
+		let mut parameters = self.schema.clone();
+		arguments::nullable_optional_properties(&mut parameters);
+		ToolSpec {
+			name: self.name.into(),
+			description: self.description.into(),
+			parameters,
 		}
 	}
 	pub fn contract(&self) -> aidash_domain::tool::ToolContract {
@@ -520,7 +532,13 @@ impl Builtin {
 		self.contract().replay_safe()
 	}
 
-	pub async fn invoke(&self, ctx: &ToolContext<'_>, input: Value, key: &str) -> Result<Value> {
+	pub async fn invoke(
+		&self,
+		ctx: &ToolContext<'_>,
+		mut input: Value,
+		key: &str,
+	) -> Result<Value> {
+		arguments::omit_optional_placeholders(&self.schema, &mut input);
 		validate_arguments(&self.schema, &input)?;
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
 		// replaced it (#1008, ADR 0140).
@@ -911,6 +929,12 @@ impl Builtin {
 				ctx.operations.thread_search(input).await
 			}
 			"attachment_copy" => ctx.operations.attachment_copy(input).await,
+			"task_outcome" => {
+				let declaration: aidash_domain::goal::OutcomeDeclaration =
+					serde_json::from_value(input)?;
+				declaration.validate()?;
+				Ok(json!(declaration))
+			}
 			"task_wait" => {
 				if let Some(trigger) = input.get("on_trigger") {
 					let trigger: uuid::Uuid = serde_json::from_value(trigger.clone())
@@ -1054,7 +1078,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			contract: aidash_domain::tool::builtin_contract("subnode_task")
 				.expect("declared builtin"),
 			description: "Give a task to a Subnode's leader.",
-			schema: json!({"type":"object","required":["subnode_id","title","request"],"properties":{"model":entity_ref,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"subnode_id":string,"title":string,"request":string,"goal":{"type":"string","maxLength":4000},"journal_range":{"type":"object","required":["from_seq","through_seq"],"properties":{"from_seq":{"type":"integer","minimum":0},"through_seq":{"type":"integer","minimum":0}},"additionalProperties":false}},"additionalProperties":false}),
+			schema: json!({"type":"object","required":["subnode_id","title","request"],"properties":{"model":entity_ref,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"subnode_id":string,"title":string,"request":string,"goal":{"type":"string","description":"Write required commands as inline code spans in backticks."},"journal_range":{"type":"object","required":["from_seq","through_seq"],"properties":{"from_seq":{"type":"integer","minimum":0},"through_seq":{"type":"integer","minimum":0}},"additionalProperties":false}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "subnode_add_member",
@@ -1117,7 +1141,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			contract: aidash_domain::tool::builtin_contract("task_create")
 				.expect("declared builtin"),
 			description: "Decompose a goal or task. Create a subtask in this workspace; optionally give it to an assignee by node_id and exact agent version. A subtask nobody is given is abandoned when this Run finishes.",
-			schema: json!({"type":"object","required":["title","description"],"properties":{"assignee":{"type":"object","required":["node_id","agent"],"properties":{"node_id":string,"agent":entity_ref},"additionalProperties":false},"model":entity_ref,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"title":string,"description":string,"goal":{"type":"string","maxLength":4000},"requirements":{"type":"object"},"dependencies":{"type":"array","items":string},"parent_id":string},"additionalProperties":false}),
+			schema: json!({"type":"object","required":["title","description"],"properties":{"assignee":{"type":"object","required":["node_id","agent"],"properties":{"node_id":string,"agent":entity_ref},"additionalProperties":false},"model":entity_ref,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"title":string,"description":string,"goal":{"type":"string","description":"Write required commands as inline code spans in backticks."},"requirements":{"type":"object"},"dependencies":{"type":"array","items":string},"parent_id":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "task_assign",
@@ -1131,7 +1155,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			contract: aidash_domain::tool::builtin_contract("task_delegate")
 				.expect("declared builtin"),
 			description: "Offer an existing task to a local or remote Agent by providing node_id and agent. You may set the Goal of a child Task you wrote. To edit its Goal alone, provide task_id and goal.",
-			schema: json!({"type":"object","required":["task_id"],"properties":{"model":entity_ref,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"task_id":string,"node_id":string,"agent":entity_ref,"goal":{"type":"string","maxLength":4000}},"additionalProperties":false,"anyOf":[{"required":["node_id","agent"]},{"required":["goal"],"not":{"anyOf":[{"required":["node_id"]},{"required":["agent"]}]}}]}),
+			schema: json!({"type":"object","required":["task_id"],"properties":{"model":entity_ref,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"task_id":string,"node_id":string,"agent":entity_ref,"goal":{"type":"string","description":"Write required commands as inline code spans in backticks."}},"additionalProperties":false,"anyOf":[{"required":["node_id","agent"]},{"required":["goal"],"not":{"anyOf":[{"required":["node_id"]},{"required":["agent"]}]}}]}),
 		},
 		Builtin {
 			name: "deliverable_note",
@@ -1211,6 +1235,15 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 				.expect("declared builtin"),
 			description: "Search the Thread index by text, or by an image from a Thread Attachment you selected with thread_read (pass the selection it returned). An image match names its message and attachment and includes the message text and Image Description. Open a match with thread_read.",
 			schema: json!({"type":"object","properties":{"query":{"type":"string"},"image":{"type":"object","required":["expected_digest"],"properties":{"attachment_id":{"type":"string"},"message_id":{"type":"string"},"wav":{"type":"boolean"},"expected_digest":{"type":"string"}},"additionalProperties":false},"limit":{"type":"integer","minimum":1,"maximum":20},"max_tokens":{"type":"integer","minimum":1,"maximum":32768}},"additionalProperties":false}),
+		},
+		Builtin {
+			name: "task_outcome",
+			contract: aidash_domain::tool::builtin_contract("task_outcome")
+				.expect("declared builtin"),
+			description: "Declare your own Task's outcome. Call with could_not and a reason if you did not do or decline the work. Ask a person if you need a decision or permission. Your last declaration takes effect when you give your final answer.",
+			schema: json!(schemars::schema_for!(
+				aidash_domain::goal::OutcomeDeclaration
+			)),
 		},
 		Builtin {
 			name: "task_wait",

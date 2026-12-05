@@ -274,28 +274,31 @@ impl Executor<'_> {
 						message,
 						retry_after,
 					}) => {
-						let failure = ToolRound::Complete(
-							json!({"error":{"kind":"not_delivered","message":message}}),
-						);
 						let count = store
-							.invocation_not_delivered(
-								run,
-								token,
-								&round_key,
-								&serde_json::to_value(&failure)?,
-							)
+							.invocation_not_delivered(run, token, &round_key)
 							.await?;
-						if count > aidash_domain::semantic::OUTAGE_RETRIES {
-							failure
-						} else {
-							return Err(Error::ToolRetry {
-								message,
-								count,
-								retry_after,
-							});
-						}
+						return Err(Error::ToolRetry {
+							message,
+							count,
+							retry_after,
+						});
 					}
-					Err(error @ Error::External(_)) => {
+					Err(Error::Port(source))
+						if source.is::<aidash_application::recovery::DependencyWait>()
+							|| source
+								.downcast_ref::<aidash_application::ports::capabilities::execution_pod::PodOutage>(
+								)
+								.is_some_and(|outage| !outage.may_have_run) =>
+					{
+						// The dependency refused before the MCP endpoint received the
+						// call, so the same call is retried and never reconciled as
+						// UNCERTAIN.
+						store
+							.invocation_not_delivered(run, token, &round_key)
+							.await?;
+						return Err(Error::Port(source));
+					}
+					Err(error) if error.answer_may_be_lost() => {
 						store.invocation_answer_lost(run, token, &round_key).await?;
 						return Err(error);
 					}
