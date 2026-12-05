@@ -1,0 +1,15 @@
+---
+status: proposed
+---
+
+# Exchange files in Threads and retain copies in Node Drive
+
+For [#1341](https://github.com/kent8192/aidash/issues/1341), Participants on the same Node exchange files directly through the Threads declared in their Topology while work is underway. The sender attaches the selected bytes to a message for the intended recipient. The host checks the sender and recipient under the existing authorization rules. The recipient identifies the exact file by its Thread Attachment and SHA-256 digest and can import it into its own Task Layer.
+
+Node Drive holds a copy of the exact bytes exchanged, as well as other work by-products. By default they go in a Root Task folder under the requester's private folder. Drive copies follow the Node Drive publication, visibility and Read dependency rules in [ADR 0160](0160-deliverables-live-in-node-drives.md) and [ADR 0182](0182-drive-publication-checks-what-was-read-and-merges-by-file-kind.md). Sharing with a wider audience is an explicit Drive publication. [ADR 0177](0177-tasks-choose-their-own-topologies-and-declare-dependencies.md) governs Tasks that wait for a confirmed version of a result.
+
+The host checks permission for both the Thread exchange and the Drive copy before dispatch. A recipient can use the Thread Attachment while the Drive copy is pending. A temporary Drive failure leaves the copy pending for retry against the same attachment and digest. The host reports copy status and notifies the Conductor when a failure such as revoked authority requires intervention.
+
+The Participant chooses which other by-products to publish, such as a source ledger, a validation log or a reusable script. A Task can require named by-products in its completion criteria. Temporary files and regenerable caches follow normal Task Layer handling.
+
+Successful Root Task completion requires the exchanged file copies and required by-products to be recorded in Node Drive. If the original destination becomes unavailable, the publisher can use another authorized destination under the existing Drive rules.
