@@ -213,6 +213,51 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<Value> {
 	let mut state = read(&mut **access.tx, thread).await?;
 	refresh(&mut **access.tx, &mut state).await?;
+	let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
+	if !owner {
+		let mut visible = BTreeSet::new();
+		for (id, card) in &state.cards {
+			match access.allowed(*card, "thread.read").await {
+				Ok(true) => {
+					visible.insert(id.clone());
+				}
+				Ok(false) | Err(Error::Forbidden | Error::NotFound(_)) => {}
+				Err(error) => return Err(error),
+			}
+		}
+		state.cards.retain(|id, _| visible.contains(id));
+		state.plan.entries.retain(|id, _| visible.contains(id));
+		for entry in state.plan.entries.values_mut() {
+			if entry
+				.task
+				.parent
+				.as_ref()
+				.is_some_and(|parent| !visible.contains(parent))
+			{
+				entry.task.parent = None;
+			}
+			entry
+				.task
+				.dependencies
+				.retain(|dependency| visible.contains(&dependency.producer));
+		}
+		let mut visible_results = Vec::new();
+		for result in state.results {
+			if visible.contains(&result.task) {
+				match source(access, result.version).await {
+					Ok(message) if message.thread_id == result.thread => {
+						visible_results.push(result)
+					}
+					Ok(_) | Err(Error::Forbidden | Error::NotFound(_)) => {}
+					Err(error) => return Err(error),
+				}
+			}
+		}
+		state.results = visible_results;
+		state
+			.proposals
+			.retain(|proposal| proposal.author == access.identity.subject);
+	}
 	let mut projection = serde_json::to_value(state)?;
 	projection["observations"] = json!(observations(access, thread).await?);
 	Ok(projection)

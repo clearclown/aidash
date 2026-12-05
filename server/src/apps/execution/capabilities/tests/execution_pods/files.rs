@@ -123,6 +123,7 @@ async fn a_patch_changes_the_scratch_space_through_the_runner(#[future] pod: Pod
 #[tokio::test]
 async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	let p = pod.await;
+	let _capabilities = CapabilityWorker::start(&p);
 	let address =
 		aidash_domain::nodes::NodeAddress::derived(p.f.config.deployment.as_str(), "acme");
 	let mut policy = serde_json::from_value(p.policy.clone()).unwrap();
@@ -152,6 +153,7 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	assert_eq!(status, 200, "{opened}");
 	let root: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
 	p.runner.script([
+		call("agent_discover", json!({})),
 		call(
 			"goal_propose",
 			json!({"goal":"Collect both original files."}),
@@ -207,16 +209,27 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			.lock()
 			.files
 			.insert(filename.into(), bytes.to_vec());
-		p.runner.script([
+		let ask = call(
+			"ask",
+			json!({"to":seat,"thread":format!("{seat}-file"),"content":"Return your original file."}),
+		);
+		let shell = (seat == "first").then(|| {
 			call(
-				"ask",
-				json!({"to":seat,"thread":format!("{seat}-file"),"content":"Return your original file."}),
-			),
-			call(
-				"work_return",
-				json!({"content":format!("Here is {filename}."),"files":[filename]}),
-			),
-		]);
+				"shell",
+				json!({
+					"idempotency_key":Uuid::new_v4(),
+					"command":"echo compatible read provenance",
+					"expected_revision":1,
+					"timeout_seconds":30
+				}),
+			)
+		});
+		let response = call(
+			"work_return",
+			json!({"content":format!("Here is {filename}."),"files":[filename]}),
+		);
+		p.runner
+			.script(std::iter::once(ask).chain(shell).chain([response]));
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 		let (attachment, sha256): (Uuid, String) = loop {
 			let found = sqlx::query_as("SELECT id,sha256 FROM channel_attachments WHERE thread_id=$1 AND filename=$2 AND message_id IS NOT NULL")
@@ -251,6 +264,15 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		}
 		assert_eq!(p.runner.lock().files[&path], bytes);
 	}
+	let commands = p.runner.bodies("/v2/commands/submit");
+	let [command] = commands.as_slice() else {
+		panic!("Expected one Shell submission from the compatible Participant: {commands:?}");
+	};
+	assert_eq!(command["code"], "echo compatible read provenance");
+	let result = p
+		.operation_until(&command["operation_id"], "completed")
+		.await;
+	assert_eq!(result["exit_code"], 0, "{result}");
 	let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
 	assert!(
 		runs.iter()

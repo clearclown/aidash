@@ -412,6 +412,12 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		false,
 		vec![
 			call("agent_discover", json!({})),
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call(
+				"topology_apply",
+				json!({"document":document(&[]).to_string()}),
+			),
+			call("work_handoff", json!({"instruction":"Check the report."})),
 			call(
 				"human_request",
 				json!({"kind":"QUESTION","prompt":"Which report?"}),
@@ -455,6 +461,24 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		}),
 		"{visible}"
 	);
+	let (status, current) = common::get(
+		&scenario.app,
+		&scenario.runtime.config.api_token,
+		"/api/authorization/acme",
+	)
+	.await;
+	assert_eq!(status, 200, "{current}");
+	let mut policy = current["bundle"].clone();
+	let local = NodeAddress::derived(scenario.runtime.config.deployment.as_str(), "acme");
+	let worker = aidash_server::domain::qualified_agent(&local, "research", "1.0.0");
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"worker-cannot-discover-sibling",
+		"effect":"deny",
+		"subjects":{"ids":[worker]},
+		"actions":["federation.discover"],
+		"resources":{"kinds":["node"],"ids":[sibling["address"]]}
+	}));
+	common::replace_policy(&scenario.runtime.store, "acme", policy).await;
 	scenario.responses.lock().unwrap().insert(
 		1,
 		call("agent_discover", json!({"node":sibling["address"]})),
@@ -492,6 +516,26 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 			"{discovery}"
 		);
 	}
+	assert!(
+		run.context.events().any(|event| matches!(event,
+			aidash_domain::context::ContextEvent::Tool { call, result }
+				if call.name == "topology_apply"
+					&& result.to_string().contains("Cannot hand work to research@1.0.0")
+		)),
+		"The Conductor must explain the incompatible read before handoff."
+	);
+	assert!(scenario.card().await["topology"].is_null());
+	assert!(
+		scenario
+			.runtime
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.iter()
+			.all(|run| run.agent_id != "research"),
+		"The incompatible handoff started a worker."
+	);
 }
 
 #[rstest::rstest]
