@@ -1307,17 +1307,26 @@ async fn offloaded_result_enqueues_while_the_next_worker_step_runs(
 								.fetch_all(&pool)
 								.await
 								.unwrap();
-								let part = |part: Option<u64>| {
-									jobs.iter().any(|job| {
+								let mut range_parts: Vec<_> = jobs
+									.iter()
+									.filter(|job| {
 										job["kind"] == "offloaded_range"
 											&& job["run"] == run.id.to_string()
 											&& job["from"] == from && job["through"] == from
-											&& job["part"].as_u64() == part
 									})
-								};
-								// #852 decision 3: the result exceeds one extraction
-								// input, so its range is extracted in several parts.
-								if part(None) && part(Some(1)) {
+									.collect();
+								if !range_parts.is_empty() {
+									// The range and its parts are enqueued in one transaction.
+									assert!(range_parts.len() > 1, "{range_parts:?}");
+									range_parts
+										.sort_by_key(|job| job["part"].as_u64().unwrap_or(0));
+									let version = &range_parts[0]["version"];
+									assert_eq!(version["part_count"], range_parts.len());
+									assert!(version["digest"].as_str().is_some());
+									for (index, job) in range_parts.iter().enumerate() {
+										assert_eq!(job["part"].as_u64().unwrap_or(0), index as u64);
+										assert_eq!(&job["version"], version);
+									}
 									break;
 								}
 								tokio::time::sleep(Duration::from_millis(50)).await;

@@ -21,6 +21,7 @@ const MAINTENANCE: TenancyScope =
 #[cfg(test)]
 mod tests;
 pub(crate) use completion::completion_ready;
+use offloads::OffloadVersion;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -36,6 +37,8 @@ pub(crate) enum Input {
 		/// Which `learning::offload_parts` part of the range this job extracts.
 		#[serde(default, skip_serializing_if = "is_first_part")]
 		part: usize,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		version: Option<OffloadVersion>,
 	},
 	Observation {
 		source: Evidence,
@@ -76,7 +79,7 @@ async fn enqueue(
 	provider: &EntityRef,
 	policy: &Policy,
 	id: Uuid,
-	input: Input,
+	mut input: Input,
 	state: &str,
 	error: Option<&str>,
 ) -> Result<()> {
@@ -101,6 +104,16 @@ async fn enqueue(
 			return Err(Error::Conflict("engine job scope changed".into()));
 		}
 		let previous: Input = serde_json::from_value(existing.try_get("input")?)?;
+		if let Input::OffloadedRange { version, .. } = &mut input {
+			if matches!(&previous, Input::OffloadedRange { version: None, .. }) {
+				// Versions were absent in legacy rows. Keep their operation digest
+				// stable so an existing charge/result can be reused on retry.
+				*version = None;
+			}
+			if previous != input {
+				return Err(Error::Conflict("offloaded range job changed".into()));
+			}
+		}
 		if matches!(input, Input::MentalModel { .. })
 			&& previous != input
 			&& existing.try_get::<String>("state")? != "complete"
@@ -719,6 +732,7 @@ async fn execute(
 				from,
 				through,
 				part,
+				version,
 			} => {
 				if provider.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
 					|| provider.version
@@ -735,8 +749,10 @@ async fn execute(
 				let text =
 					super::learning::offloaded_range(scope.lease, bank, &proof, &policy.bounds)
 						.await?;
-				let parts = super::learning::offload_parts(&text, &policy.bounds);
-				// The Journal range is immutable, so its split is the one enqueued.
+				let parts = match version {
+					Some(version) => version.parts(&text)?,
+					None => super::learning::offload_parts(&text, policy.bounds.max_input_bytes),
+				};
 				let text = parts
 					.get(*part)
 					.ok_or_else(|| Error::Conflict("offloaded range part changed".into()))?;

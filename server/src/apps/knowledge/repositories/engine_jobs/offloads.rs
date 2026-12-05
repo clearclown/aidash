@@ -1,6 +1,7 @@
 //! Durable background extraction adapter for compaction's offloaded ranges.
 use super::*;
 use aidash_application::ports::memory::offloads::{BackgroundExtraction, JournalRange};
+use aidash_domain::semantic::indexing::content_digest;
 use async_trait::async_trait;
 use std::sync::Arc;
 
@@ -22,6 +23,30 @@ pub(crate) fn schedule(
 			}
 		}
 	})
+}
+
+/// Pins the source payload and partition for each part of a queued range.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OffloadVersion {
+	digest: String,
+	max_part_bytes: usize,
+	part_count: usize,
+}
+
+impl OffloadVersion {
+	pub(super) fn parts<'a>(&self, text: &'a str) -> Result<Vec<&'a str>> {
+		if content_digest(text) != self.digest {
+			return Err(Error::Conflict("offloaded Journal source changed".into()));
+		}
+		let parts = super::super::learning::offload_parts(text, self.max_part_bytes);
+		if parts.len() != self.part_count {
+			return Err(Error::Conflict(
+				"offloaded Journal partition changed".into(),
+			));
+		}
+		Ok(parts)
+	}
 }
 
 pub(crate) struct OffloadQueue {
@@ -81,9 +106,16 @@ impl BackgroundExtraction for OffloadQueue {
 					&policy.bounds,
 				)
 				.await?;
-				let parts = super::super::learning::offload_parts(&text, &policy.bounds).len();
-				// One job per part, so each extraction has its own model allowance.
-				for part in 0..parts {
+				let max_part_bytes = policy.bounds.max_input_bytes;
+				let part_count = super::super::learning::offload_parts(&text, max_part_bytes).len();
+				let version = OffloadVersion {
+					digest: content_digest(&text),
+					max_part_bytes,
+					part_count,
+				};
+				// Each part uses the same Run's existing allowance. The bank's
+				// job capacity bounds enqueueing the range in this transaction.
+				for part in 0..part_count {
 					let key = if part == 0 {
 						format!("offloaded:{}:{}", range.from, range.through)
 					} else {
@@ -100,6 +132,7 @@ impl BackgroundExtraction for OffloadQueue {
 							from: range.from,
 							through: range.through,
 							part,
+							version: Some(version.clone()),
 						},
 						"pending",
 						None,

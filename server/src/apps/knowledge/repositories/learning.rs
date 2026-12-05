@@ -80,12 +80,12 @@ pub(crate) async fn offloaded_range(
 	Ok(serde_json::to_string(&values)?)
 }
 
-/// Split offloaded text at UTF-8 boundaries within the input-byte and call limits.
-pub(crate) fn offload_parts<'a>(text: &'a str, bounds: &Bounds) -> Vec<&'a str> {
+/// Split offloaded text at UTF-8 boundaries within one extraction's input-byte limit.
+pub(crate) fn offload_parts(text: &str, max_part_bytes: usize) -> Vec<&str> {
 	let mut parts = Vec::new();
 	let (mut start, mut raw) = (0, 0);
 	for (index, c) in text.char_indices() {
-		if index > start && raw + c.len_utf8() > bounds.max_input_bytes {
+		if index > start && raw + c.len_utf8() > max_part_bytes {
 			parts.push(&text[start..index]);
 			(start, raw) = (index, 0);
 		}
@@ -93,7 +93,6 @@ pub(crate) fn offload_parts<'a>(text: &'a str, bounds: &Bounds) -> Vec<&'a str> 
 	}
 	parts.push(&text[start..]);
 	parts.retain(|part| !part.trim().is_empty());
-	parts.truncate(bounds.max_model_calls);
 	parts
 }
 
@@ -299,6 +298,7 @@ mod offload_part_tests {
 	#[rstest::rstest]
 	#[case::ascii(serde_json::to_string(&serde_json::json!([{"result": "row ".repeat(12_000)}])).unwrap())]
 	#[case::escaped(serde_json::to_string(&serde_json::json!([{"result": "\u{1}\"".repeat(9_000)}])).unwrap())]
+	#[case::longer_than_one_job_allowance(serde_json::to_string(&serde_json::json!([{"result": "末尾の情報".repeat(6_000)}])).unwrap())]
 	#[case::multibyte(serde_json::to_string(&serde_json::json!([{"result": "記録".repeat(8_000)}])).unwrap())]
 	fn intake_offload_splits_into_parts_that_each_fit_one_extraction(#[case] text: String) {
 		// Arrange
@@ -306,11 +306,10 @@ mod offload_part_tests {
 		assert!(text.len() > bounds.max_input_bytes);
 
 		// Act
-		let parts = offload_parts(&text, &bounds);
+		let parts = offload_parts(&text, bounds.max_input_bytes);
 
 		// Assert
 		assert!(parts.len() > 1, "{} parts", parts.len());
-		assert!(parts.len() <= bounds.max_model_calls);
 		let mut offset = 0;
 		for part in &parts {
 			assert!(part.len() <= bounds.max_input_bytes);
@@ -318,11 +317,15 @@ mod offload_part_tests {
 			assert_eq!(&text[offset..offset + part.len()], *part);
 			offset += part.len();
 		}
+		assert_eq!(offset, text.len());
 	}
 
 	#[test]
 	fn a_range_within_one_extraction_stays_whole() {
 		let text = serde_json::to_string(&serde_json::json!([{"result": "short"}])).unwrap();
-		assert_eq!(offload_parts(&text, &builtin_bounds()), vec![text.as_str()]);
+		assert_eq!(
+			offload_parts(&text, builtin_bounds().max_input_bytes),
+			vec![text.as_str()]
+		);
 	}
 }
