@@ -5,6 +5,7 @@ use reinhardt::db::associations::ForeignKeyField;
 use crate::apps::execution::models::event_records;
 use crate::apps::workspaces::serializers::entities::Message as MessageContract;
 use crate::{Error, Result};
+use aidash_domain::deliverable::CompletionDetails;
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
@@ -48,6 +49,15 @@ pub struct Message {
 	pub reopen_status: Option<String>,
 }
 
+/// The durable receipt also retains internal failure data used to settle the Run.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct StoredCompletion {
+	#[serde(flatten)]
+	pub details: CompletionDetails,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub harness_failure: Option<String>,
+}
+
 impl Message {
 	pub(crate) async fn append_completion(
 		tx: &mut dyn TransactionExecutor,
@@ -58,13 +68,17 @@ impl Message {
 		completion: &aidash_domain::deliverable::Completion,
 		file: &aidash_domain::capacity::DeploymentCapacity,
 	) -> Result<MessageContract> {
-		let details = aidash_domain::deliverable::CompletionDetails {
+		let details = CompletionDetails {
 			task_id: task.id,
 			verdict: completion.verdict.clone(),
 			outcome: completion.outcome,
 			outcome_reason: completion.outcome_reason.clone(),
 			attachments: completion.attachments.clone(),
 			deliverable: completion.deliverable.clone(),
+		};
+		let receipt = StoredCompletion {
+			details,
+			harness_failure: completion.harness_failure.clone(),
 		};
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("messages"))
@@ -89,7 +103,7 @@ impl Message {
 				Expr::value(key).into(),
 				Expr::value(run).into(),
 				crate::database::scope::tenant_of("threads", "id", task.thread_id),
-				Expr::value(serde_json::to_value(details)?).into(),
+				Expr::value(serde_json::to_value(receipt)?).into(),
 			])
 			.expect("one value per column")
 			.returning_all()

@@ -710,6 +710,91 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn the_conducted_goal_uses_the_delegated_runs_shell_result(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = document(&[]);
+	let scenario = Scenario::open(
+		&fixture,
+		true,
+		vec![
+			call(
+				"goal_propose",
+				json!({"goal":"Check the report with `verify-report`."}),
+			),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call(
+				"work_handoff",
+				json!({"instruction":"Run the verification."}),
+			),
+			say("Report verified."),
+			say("The participant verified the report."),
+			say(r#"{"verdict":"met","reason":"The recorded verification succeeded."}"#),
+		],
+	)
+	.await;
+	let root = scenario
+		.advance_until(|run| run.recovery.handoff_task.is_some())
+		.await;
+	let child = root.recovery.handoff_task.unwrap();
+	let store = &scenario.runtime.store;
+	let credential = common::issued_credential(store, "acme", "alice").await;
+	let credential_id: Uuid =
+		serde_json::from_value(credential["credential"]["id"].clone()).unwrap();
+	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	// Substitute a durable runner result so the worker and judge run without a Pod.
+	let area = Uuid::new_v4();
+	let area_inserted = sqlx::query(
+		"INSERT INTO core_execution_scopes (id,tenant,home_node,agent_id,owner,thread_id,state)
+		 SELECT $1,tenant,home_node,agent_id,'alice',thread_id,'running'
+		 FROM task_executions WHERE task_id = $2",
+	)
+	.bind(area)
+	.bind(child)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(area_inserted.rows_affected(), 1);
+	let operation = sqlx::query(
+		"INSERT INTO core_operations
+		 (id,area_id,run_id,tenant,principal,credential_id,subjects,request_key,digest,kind,state,
+		  epoch,generation,revision,policy_revision,input,result)
+		 SELECT $1,$2,id,tenant,'alice',$3,'[]',$1::text,'fixture','shell','completed',1,1,1,1,$4,$5
+		 FROM task_executions WHERE task_id = $6",
+	)
+	.bind(Uuid::new_v4())
+	.bind(area)
+	.bind(credential_id)
+	.bind(json!({"command":"verify-report"}))
+	.bind(json!({"exit_code":0,"preview":"verified 12 report entries"}))
+	.bind(child)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(operation.rows_affected(), 1);
+	tx.commit().await.unwrap();
+
+	scenario.until(RunPhase::Completed).await;
+	assert_eq!(
+		scenario.card().await["conductor"]["goal"]["verdicts"][0]["judgment"]["verdict"],
+		"met"
+	);
+	let requests = scenario.requests.lock().unwrap();
+	assert!(requests.iter().any(|request| {
+		let messages = request["messages"].to_string();
+		messages.contains("aidash_captured_shell_results")
+			&& messages.contains("verified 12 report entries")
+	}));
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn an_archived_card_refuses_a_message_before_the_judge(
 	#[future(awt)]
 	#[from(common::native_application)]

@@ -1092,11 +1092,15 @@ async fn the_commit_fence_persists_the_completion_basis(
 /// (#772): without the saved list the completion would fail on the unresolved
 /// child and the cancel would retry forever.
 #[rstest::rstest]
+#[case::before_task_commit(false, "COMPLETED")]
+#[case::after_failed_task_commit(true, "FAILED")]
 #[tokio::test]
 async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
+	#[case] task_already_failed: bool,
+	#[case] terminal_status: &str,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1157,12 +1161,19 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		.unwrap();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
 	leased.state.tool_mut().unwrap().abandoning = abandoning.clone();
-	leased.context.final_completion = Some(Box::new(aidash_domain::deliverable::Completion::new(
-		run.task_id,
-		&leased.completion_key(),
-		aidash_domain::unassigned::answer_with_abandoned("Done.", &abandoning),
-		None,
-	)));
+	let answer = aidash_domain::unassigned::answer_with_abandoned("Done.", &abandoning);
+	let key = leased.completion_key();
+	let mut completion =
+		aidash_domain::deliverable::Completion::new(run.task_id, &key, answer, None);
+	if task_already_failed {
+		let reason = "Report publication failed.";
+		completion.harness_failure = Some(reason.into());
+		completion.text = format!(
+			"Aidash ended the Task as failed: {reason}\n\n{}",
+			completion.text
+		);
+	}
+	leased.context.final_completion = Some(Box::new(completion.clone()));
 	assert!(
 		f.store
 			.begin_final_completion(&TEST_FIXTURE, &leased, worker)
@@ -1171,6 +1182,23 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	);
 	let saved = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(saved.state.tool().unwrap().abandoning, abandoning);
+	if task_already_failed {
+		// Simulate the worker stopping after committing the Task's message.
+		let result = Home::new(f.clone(), leased)
+			.complete(&key, &completion, &[child.id])
+			.await
+			.unwrap();
+		assert!(result.failed());
+		assert_eq!(
+			f.store
+				.task(&TEST_FIXTURE, run.task_id)
+				.await
+				.unwrap()
+				.status
+				.as_str(),
+			"FAILED"
+		);
+	}
 
 	// The Node is deleted and restored: its Runs are cancelled and the saved
 	// completion is settled.
@@ -1218,7 +1246,7 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.unwrap()
 			.phase()
 			.as_str(),
-		"COMPLETED"
+		terminal_status
 	);
 	assert_eq!(
 		f.store
@@ -1227,7 +1255,7 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.unwrap()
 			.status
 			.as_str(),
-		"COMPLETED"
+		terminal_status
 	);
 	assert_eq!(
 		f.store
@@ -1238,7 +1266,6 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.as_str(),
 		"ABANDONED"
 	);
-	let sentence = aidash_domain::unassigned::answer_with_abandoned("Done.", &abandoning);
 	let snapshot = f
 		.store
 		.snapshot(&TEST_FIXTURE, run.thread_id)
@@ -1251,10 +1278,20 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.filter(|message| message.completion.is_some())
 			.collect::<Vec<_>>()
 			.iter()
-			.filter(|artifact| artifact.content == sentence)
+			.filter(|artifact| artifact.content == completion.text)
 			.count(),
 		1
 	);
+	if task_already_failed {
+		let mut retry = completion.clone();
+		retry.harness_failure = None;
+		let settled = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let replay = Home::new(f.clone(), settled)
+			.complete(&key, &retry, &[])
+			.await
+			.unwrap();
+		assert_eq!(replay.harness_failure, completion.harness_failure);
+	}
 	cleanup(f, &url, &schema).await;
 }
 
