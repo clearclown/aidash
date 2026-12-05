@@ -80,6 +80,12 @@ mounts a single-Pod CSI volume for the person's chosen harness. An operation
 ID binds one request. If the Runner stops after dispatch, recovery retires the
 Pod and records an unknown outcome when no reply was secured.
 
+The Aidash Run commits a delegation as an Operation before sending it to the
+Runner. The Run waits for that operation and resumes with a bounded response
+and the exchange ID. Aidash stores the ACP records in the Run's history
+before acknowledging the Runner reply. A cancellation received before
+dispatch fences later submissions of the same operation ID.
+
 Deployments configure a digest-pinned worker image, a `ReadWriteOncePod` CSI
 storage class, and the address of a dedicated CONNECT proxy that allows the
 approved vendor hosts. Kubernetes policy confines worker egress to that proxy.

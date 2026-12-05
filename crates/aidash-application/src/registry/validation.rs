@@ -270,6 +270,7 @@ impl DefinitionValidation {
 				patch: true,
 				skills: true,
 				sharing: true,
+				external_agent: true,
 			},
 		));
 		let external_agent = crate::external_agent::specification();

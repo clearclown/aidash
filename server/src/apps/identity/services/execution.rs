@@ -1115,6 +1115,80 @@ impl WorkerAuthority {
 		}
 	}
 
+	pub(crate) async fn external_agent(
+		&self,
+		store: &Store,
+		run: &Run,
+		name: &str,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
+		use aidash_domain::external_agent::{POLL, TOOL};
+		if !run.is_local(store.deployment.as_str()) || !matches!(name, TOOL | POLL) {
+			return Err(Error::Forbidden);
+		}
+		let outer = self.access.read().await;
+		let mut access = Access::under_lease(&outer).await?;
+		let result = async {
+			crate::apps::execution::repositories::subnodes::require_writable(
+				access.tx.native_mut(),
+				run.thread_id,
+			)
+			.await?;
+			let mut area = crate::capabilities::sessions::for_run(&mut access, run).await?;
+			use crate::apps::execution::repositories::operations;
+			if name == POLL {
+				let id = serde_json::from_value(input["operation_id"].clone())?;
+				let operation = operations::get(&mut access, id).await?;
+				if operation.run_id != run.id
+					|| operation.area_id != area.id
+					|| operation.kind != TOOL
+					|| operation.principal != access.identity.subject
+				{
+					return Err(Error::Forbidden);
+				}
+				return Ok(aidash_application::external_agent::view(
+					id,
+					&operation.state,
+					&operation.result,
+				));
+			}
+			if !store
+				.capabilities
+				.0
+				.runner
+				.as_ref()
+				.is_some_and(|runner| runner.external_agent_jobs)
+			{
+				return Err(Error::Conflict(
+					"External Agent Runner jobs are unavailable".into(),
+				));
+			}
+			let profile = aidash_domain::registry::rules::digest(&json!([
+				"external-agent-profile",
+				store.deployment.as_str(),
+				access.identity.tenant,
+				access.identity.subject,
+			]));
+			Ok(aidash_application::external_agent::admit(
+				&mut crate::bootstrap::operation_admission_scope(
+					store,
+					&mut access,
+					run,
+					&mut area,
+				),
+				&run.metadata(),
+				profile.strip_prefix("sha256:").expect("sha256 digest"),
+				key,
+				store.capabilities.0.operation_seconds,
+				input,
+			)
+			.await?)
+		}
+		.await;
+		access.finish(result).await
+	}
+
 	pub(crate) fn drive_tool<'a>(
 		&'a self,
 		store: &'a Store,

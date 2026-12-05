@@ -124,10 +124,35 @@ impl OperationWithdrawalRepository for Repository<'_> {
 		)
 		.fetch_optional(self.store.pool.in_scope(&self.scope))
 		.await?;
-		if let Some(row) =
-			row.filter(|row| aidash_domain::capabilities::operations::runs_in_pod(&row.input))
-		{
-			return pod_cancel(self.store, &row).await;
+		if let Some(row) = row {
+			if row.kind == aidash_domain::external_agent::TOOL {
+				let instance = row.runner_instance.as_deref().ok_or_else(|| {
+					aidash_application::Error::Conflict("External Agent job has no runner".into())
+				})?;
+				let (reply, records) = aidash_application::external_agent::cancel(
+					&crate::bootstrap::operation_runner(self.store)?,
+					operation,
+					&row.digest,
+					instance,
+				)
+				.await?;
+				if !records.is_empty() {
+					let mut tx = self.store.pool.begin(&self.scope).await?;
+					super::external_agent_history::capture(
+						&mut tx,
+						&row.tenant,
+						row.run_id,
+						operation,
+						records,
+					)
+					.await?;
+					tx.commit().await.map_err(crate::Error::from)?;
+				}
+				return Ok(reply);
+			}
+			if aidash_domain::capabilities::operations::runs_in_pod(&row.input) {
+				return pod_cancel(self.store, &row).await;
+			}
 		}
 		operations::remote(
 			self.store,
@@ -196,7 +221,9 @@ impl OperationWithdrawalScope for Scope {
 			.execute(&mut *tx)
 			.await?
 		};
-		if let Some(area_state) = change.area_state {
+		if operation.kind != aidash_domain::external_agent::TOOL
+			&& let Some(area_state) = change.area_state
+		{
 			{
 				let query_bind_1 = operation.area_id;
 				crate::database::native::query(

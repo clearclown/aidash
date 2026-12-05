@@ -131,6 +131,7 @@ pub enum CorePermission {
 	Skills,
 	Sharing,
 	Outbound,
+	ExternalAgent,
 }
 impl CorePermission {
 	pub fn permitted(self, config: &CoreCapabilities) -> bool {
@@ -142,6 +143,7 @@ impl CorePermission {
 			Self::Skills => config.skills,
 			Self::Sharing => config.sharing,
 			Self::Outbound => config.outbound || config.shell || config.python,
+			Self::ExternalAgent => config.external_agent,
 		}
 	}
 }
@@ -856,8 +858,10 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		crate::external_agent::TOOL => {
+			auth.core = Some(CorePermission::ExternalAgent);
 			auth.requirements.push(ExternalAgentDirection);
-			behavior.effect = ToolEffect::Unsafe;
+			behavior.continuation = Continuation::Operation;
+			behavior.effect = ToolEffect::Idempotent;
 			behavior.tool_call_approval = true;
 			contract.disclosure = DisclosureBoundary::External;
 		}

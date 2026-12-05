@@ -189,3 +189,12 @@ def test_restart_retires_dispatched_pod_without_delivering_again(tmp_path: Path)
     assert result['status'] == 'uncertain'
     assert not kube.executions and not kube.pods
     assert 'job' not in jobs.read(operation)
+
+
+def test_stop_before_delivery_fences_a_delayed_dispatch(runner_endpoint):
+    kube, request = runner_endpoint
+    item = job()
+    path = '/' + item['operation_id']
+    assert request('POST', path + '/cancel')[1]['status'] == 'cancelled'
+    assert request('POST', '', item)[1]['status'] == 'cancelled'
+    assert not kube.claims and not kube.executions

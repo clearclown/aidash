@@ -1,0 +1,317 @@
+//! Admit and reconcile a single external exchange through the Runner journal.
+use crate::{
+	Error, Result,
+	ports::capabilities::{
+		AcceptedOperation, OperationAdmissionScope, reconciliation::OperationReconciliationScope,
+		runner::RunnerTransport,
+	},
+};
+use aidash_domain::{
+	RunControl, RunMetadata,
+	capabilities::operations::reconciliation::Snapshot,
+	external_agent::{Delegation, JOBS_PATH, TOOL},
+	registry::rules::digest,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+pub async fn admit<O: Send>(
+	scope: &mut dyn OperationAdmissionScope<O>,
+	run: &RunMetadata,
+	profile: &str,
+	key: &str,
+	seconds: u64,
+	input: Value,
+) -> Result<Value> {
+	let delegation: Delegation = serde_json::from_value(input.clone())
+		.map_err(|_| Error::Invalid("invalid External Agent delegation arguments".into()))?;
+	if !delegation.materials.is_empty() {
+		return Err(Error::Invalid(
+			"External Agent material transfer is unavailable".into(),
+		));
+	}
+	if delegation.prompt.trim().is_empty() {
+		return Err(Error::Invalid(
+			"External Agent delegation requires a prompt".into(),
+		));
+	}
+	let job = json!({"harness": delegation.harness, "timeout_seconds": seconds.clamp(1, 3600),
+		"request": {"operation": "prompt", "text": delegation.prompt, "model": delegation.model}});
+	if serde_json::to_vec(&job)?.len() > 1024 * 1024 {
+		return Err(Error::Invalid(
+			"External Agent job exceeds the Runner limit".into(),
+		));
+	}
+	let fingerprint = digest(&json!([TOOL, run.id, profile, input]));
+	if let Some((previous, expected)) = scope.previous(key).await? {
+		if expected != fingerprint {
+			return Err(Error::Conflict("IDEMPOTENCY_CONFLICT".into()));
+		}
+		return scope.result(&previous, 0).await;
+	}
+	if !scope.limits().admission || run.phase.is_terminal() || run.control != RunControl::Active {
+		return Err(Error::Conflict(
+			"External Agent delegation requires an active Run".into(),
+		));
+	}
+	scope.admit_sandboxed_tool().await?;
+	let id = scope.operation_id();
+	let epoch = scope.area().epoch;
+	let operation = scope
+		.accept(AcceptedOperation {
+			id,
+			key: key.to_owned(),
+			digest: fingerprint,
+			kind: TOOL.into(),
+			epoch,
+			input: json!({"profile_id":profile, "job":job, "delegation":input}),
+		})
+		.await?;
+	scope.result(&operation, 0).await
+}
+
+pub fn view(id: Uuid, state: &str, result: &Value) -> Value {
+	let mut output = result.clone();
+	if let Some(object) = output.as_object_mut() {
+		object.remove("dispatch_pending");
+		object.remove("runner_acknowledged");
+		object.insert("operation_id".into(), json!(id));
+		object.entry("status").or_insert_with(|| json!(state));
+	}
+	output
+}
+
+#[derive(Deserialize)]
+struct Observation {
+	#[serde(default)]
+	operation_id: Option<Uuid>,
+	status: State,
+	#[serde(default)]
+	reply: Option<Reply>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum State {
+	Accepted,
+	Starting,
+	Dispatching,
+	Retiring,
+	Completed,
+	Cancelled,
+	Failed,
+	Uncertain,
+	Absent,
+}
+impl State {
+	fn settled(self) -> bool {
+		matches!(
+			self,
+			Self::Completed | Self::Cancelled | Self::Failed | Self::Uncertain
+		)
+	}
+}
+
+#[derive(Deserialize)]
+struct Reply {
+	status: String,
+	reason: Option<String>,
+	prompt_queued: bool,
+	agent_name: Option<String>,
+	agent_version: Option<String>,
+	model: Option<String>,
+	session: Option<String>,
+	history_truncated: bool,
+	records: Vec<Value>,
+}
+
+impl Reply {
+	fn result(&self, operation: &Snapshot) -> Value {
+		let mut response = String::new();
+		let mut response_truncated = false;
+		for record in &self.records {
+			if record["method"] == "session/update"
+				&& record["source"] == "live"
+				&& self
+					.session
+					.as_deref()
+					.is_some_and(|id| record["session_id"] == id)
+				&& record["payload"]["sessionUpdate"] == "agent_message_chunk"
+				&& let Some(text) = record["payload"]["content"]["text"].as_str()
+			{
+				let mut end = text.len().min(16_384usize.saturating_sub(response.len()));
+				while !text.is_char_boundary(end) {
+					end -= 1;
+				}
+				response.push_str(&text[..end]);
+				if end < text.len() {
+					response_truncated = true;
+					break;
+				}
+			}
+		}
+		let status = match (
+			self.status.as_str(),
+			self.reason.as_deref(),
+			self.prompt_queued,
+		) {
+			("stopped", Some("cancelled"), _)
+			| ("failed", Some("cancelled_before_prompt"), false) => "cancelled",
+			("stopped", _, _) => "completed",
+			("failed", Some("authentication_required"), false) => "authentication_required",
+			("failed", _, true) => "uncertain",
+			_ => "failed",
+		};
+		json!({"status": status, "harness": operation.input["job"]["harness"], "session": self.session,
+			"external_agent": self.agent_name, "agent_version": self.agent_version, "model": self.model,
+			"stop_reason": self.reason, "response": response, "response_truncated": response_truncated,
+			"history_truncated": self.history_truncated,
+			"exchange_id": (!self.records.is_empty()).then_some(operation.id),
+			"termination_confirmed": true, "runner_acknowledged": false})
+	}
+}
+
+pub(crate) async fn reconcile(
+	scope: &mut dyn OperationReconciliationScope,
+	run: &RunMetadata,
+	mut operation: Snapshot,
+) -> Result<()> {
+	let id = operation.id;
+	let before = operation.state.clone();
+	let cancelling = operation.cancelling(scope.limits(), run);
+	if !cancelling {
+		if !scope.configuration().await?.permits(TOOL) {
+			return Err(Error::Forbidden);
+		}
+		scope.require_builtin(TOOL).await?;
+	}
+	if operation.state == "prepared" {
+		if cancelling {
+			settled(&mut operation, "cancelled", true);
+		} else {
+			let health = scope.request("GET", JOBS_PATH, None).await?;
+			if health["protocol"] != "aidash-external-agent-jobs/1" || health["verified"] != true {
+				return Err(Error::External("External Agent runner is not ready".into()));
+			}
+			let identity = scope.request("GET", "/v1/health", None).await?;
+			operation.runner_instance = Some(instance(&identity)?.to_owned());
+			operation.state = "submitted".into();
+			operation.result = json!({"dispatch_pending": true});
+		}
+		return scope.persist(&operation).await;
+	}
+	let health = scope.request("GET", "/v1/health", None).await?;
+	if operation.runner_instance.as_deref() != Some(instance(&health)?) {
+		settled(&mut operation, "uncertain", false);
+		return scope.persist(&operation).await;
+	}
+	let path = format!("{JOBS_PATH}/{id}");
+	let observed = if cancelling {
+		scope
+			.request("POST", &format!("{path}/cancel"), None)
+			.await?
+	} else {
+		if operation.result["dispatch_pending"] == true {
+			let body = json!({"operation_id":id,"profile_id":operation.input["profile_id"],"job":operation.input["job"]});
+			scope.request("POST", JOBS_PATH, Some(body)).await?
+		} else {
+			scope.request("GET", &path, None).await?
+		}
+	};
+	let observation = verify_observation(id, observed)?;
+	match observation.state {
+		State::Completed => {
+			let reply = observation
+				.reply
+				.ok_or_else(|| Error::External("missing ACP reply".into()))?;
+			let result = reply.result(&operation);
+			if !reply.records.is_empty() {
+				scope
+					.record_external_agent_history(run.id, id, reply.records)
+					.await?;
+			}
+			operation.state = match result["status"].as_str() {
+				Some("authentication_required") => "failed",
+				Some(status) => status,
+				None => "failed",
+			}
+			.into();
+			operation.result = result;
+		}
+		State::Cancelled => settled(&mut operation, "cancelled", true),
+		State::Failed => settled(&mut operation, "failed", true),
+		State::Uncertain => settled(&mut operation, "uncertain", true),
+		State::Absent => settled(&mut operation, "uncertain", false),
+		State::Accepted | State::Starting | State::Dispatching | State::Retiring => {
+			operation.state = if cancelling { "cancelling" } else { "running" }.into();
+			operation.result = json!({});
+		}
+	}
+	scope.persist(&operation).await?;
+	if before != operation.state {
+		scope
+			.event(json!({"operation_id": id, "status": operation.state, "kind": TOOL}))
+			.await?;
+	}
+	Ok(())
+}
+
+fn instance(health: &Value) -> Result<&str> {
+	health["instance"]
+		.as_str()
+		.filter(|value| !value.is_empty())
+		.ok_or_else(|| Error::External("invalid External Agent runner identity".into()))
+}
+
+fn verify_observation(id: Uuid, value: Value) -> Result<Observation> {
+	let observed: Observation = serde_json::from_value(value)
+		.map_err(|_| Error::External("invalid External Agent runner response".into()))?;
+	if !matches!(observed.state, State::Absent) && observed.operation_id != Some(id) {
+		return Err(Error::External(
+			"External Agent runner operation changed".into(),
+		));
+	}
+	Ok(observed)
+}
+
+fn settled(operation: &mut Snapshot, status: &str, confirmed: bool) {
+	operation.state = status.into();
+	operation.result = json!({"termination_confirmed": confirmed, "runner_acknowledged": !confirmed || operation.runner_instance.is_none(),
+		"effects_may_have_occurred": status == "uncertain"});
+}
+
+pub async fn cancel(
+	transport: &dyn RunnerTransport,
+	id: Uuid,
+	digest: &str,
+	runner_instance: &str,
+) -> Result<(Value, Vec<Value>)> {
+	let before = transport.request("GET", "/v1/health", None).await?;
+	if instance(&before)? != runner_instance {
+		return Err(Error::Conflict("External Agent runner changed".into()));
+	}
+	let reply = transport
+		.request("POST", &format!("{JOBS_PATH}/{id}/cancel"), None)
+		.await?;
+	let after = transport.request("GET", "/v1/health", None).await?;
+	if instance(&after)? != runner_instance {
+		return Err(Error::Conflict("External Agent runner changed".into()));
+	}
+	let observed = verify_observation(id, reply)?;
+	let status = match observed.state {
+		State::Cancelled => "cancelled",
+		State::Failed => "failed",
+		_ => "uncertain",
+	};
+	Ok((
+		json!({"operation_id":id,"digest":digest,"status":status,
+			"termination_confirmed":observed.state.settled(),
+			"executed":!matches!(observed.state, State::Cancelled | State::Failed)}),
+		observed.reply.map_or_else(Vec::new, |reply| reply.records),
+	))
+}
+
+pub(crate) fn runner_acknowledgement(id: Uuid) -> String {
+	format!("{JOBS_PATH}/{id}/ack")
+}

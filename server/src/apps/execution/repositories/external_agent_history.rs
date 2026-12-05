@@ -83,6 +83,18 @@ pub(crate) async fn get(
 	})
 }
 
+pub(crate) async fn capture(
+	tx: &mut native::Transaction,
+	tenant: &str,
+	run: Uuid,
+	exchange: Uuid,
+	records: Vec<serde_json::Value>,
+) -> Result<()> {
+	let report: Report = serde_json::from_value(serde_json::json!({"records": records}))?;
+	report.validate()?;
+	insert(tx, tenant, run, exchange, &report).await
+}
+
 pub(crate) async fn insert(
 	tx: &mut native::Transaction,
 	tenant: &str,

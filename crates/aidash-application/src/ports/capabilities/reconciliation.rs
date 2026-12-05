@@ -42,5 +42,13 @@ pub trait OperationReconciliationScope: Send {
 	async fn upload_files(&mut self, operation: &Snapshot) -> Result<Vec<MountedFile>>;
 	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>>;
 	async fn event(&mut self, data: Value) -> Result<()>;
+	async fn record_external_agent_history(
+		&mut self,
+		_run: Uuid,
+		_exchange: Uuid,
+		_records: Vec<Value>,
+	) -> Result<()> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
 }

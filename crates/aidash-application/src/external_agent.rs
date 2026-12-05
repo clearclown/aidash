@@ -7,7 +7,7 @@ use aidash_domain::{
 	provider::ToolSpec,
 };
 
-pub(crate) fn specification() -> ToolSpec {
+pub fn specification() -> ToolSpec {
 	let settings = schemars::generate::SchemaSettings::draft07()
 		.with(|settings| settings.inline_subschemas = true);
 	let parameters = settings
@@ -37,3 +37,7 @@ pub(crate) async fn authorize_direction(
 		"External Agent delegation requires an explicit direction from the requester or Agent Instruction for the selected harness".into(),
 	))
 }
+
+mod jobs;
+pub use jobs::{admit, cancel, view};
+pub(crate) use jobs::{reconcile, runner_acknowledgement};

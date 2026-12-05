@@ -284,6 +284,18 @@ impl OperationReconciliationScope for Scope<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn record_external_agent_history(
+		&mut self,
+		run: Uuid,
+		exchange: Uuid,
+		records: Vec<Value>,
+	) -> Result<()> {
+		use crate::apps::execution::repositories::external_agent_history;
+		let tenant = self.access.identity.tenant.clone();
+		external_agent_history::capture(&mut self.access.tx, &tenant, run, exchange, records)
+			.await
+			.map_err(Into::into)
+	}
 	async fn event(&mut self, data: Value) -> Result<()> {
 		self.store
 			.event(

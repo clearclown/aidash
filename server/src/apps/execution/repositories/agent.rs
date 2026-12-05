@@ -1502,7 +1502,11 @@ impl ExecutionEnvironment for Environment<'_> {
 		}))
 	}
 	async fn poll_operation(&self, run: &Run, operation: &str, input: Value) -> Result<Value> {
-		if run.id != self.step_run.id || !matches!(operation, "shell_poll" | "python_poll") {
+		if run.id != self.step_run.id
+			|| !matches!(
+				operation,
+				"shell_poll" | "python_poll" | aidash_domain::external_agent::POLL
+			) {
 			return Err(aidash_application::Error::Forbidden);
 		}
 		let home = self.native_home();
@@ -1510,6 +1514,12 @@ impl ExecutionEnvironment for Environment<'_> {
 			.authority
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
+		if operation == aidash_domain::external_agent::POLL {
+			return authority
+				.external_agent(&self.federation.store, run, operation, input, "")
+				.await
+				.map_err(Into::into);
+		}
 		authority
 			.core_tool(&self.federation.store, run, operation, input, "", false)
 			.await

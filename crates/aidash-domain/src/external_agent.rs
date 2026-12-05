@@ -6,6 +6,8 @@ use uuid::Uuid;
 
 pub mod direction;
 
+pub const POLL: &str = "external_agent_poll";
+pub const JOBS_PATH: &str = "/v3/external-agent-jobs";
 pub const TOOL: &str = "external_agent_delegate";
 pub const PROVIDER: &str = "core.external_agent@1";
 pub const GROUP: &str = "external_agent";

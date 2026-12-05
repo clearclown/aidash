@@ -27,6 +27,7 @@ struct Trace {
 	saved: Vec<Snapshot>,
 	events: Vec<Value>,
 	published: Vec<MountedFile>,
+	external_history: Vec<(Uuid, Uuid, Vec<Value>)>,
 	commit: bool,
 	failure: Option<(String, bool)>,
 	/// Request bodies sent to the runner.
@@ -108,6 +109,7 @@ fn repository() -> Repository {
 		saved: vec![],
 		events: vec![],
 		published: vec![],
+		external_history: vec![],
 		commit: false,
 		failure: None,
 		bodies: vec![],
@@ -205,6 +207,12 @@ impl OperationReconciliationScope for Scope {
 		}
 		let mut trace = self.0.0.lock().unwrap();
 		trace.bodies.extend(body);
+		if path == "/v1/health" {
+			return Ok(trace.health.clone());
+		}
+		if method == "GET" && path == aidash_domain::external_agent::JOBS_PATH {
+			return Ok(json!({"protocol":"aidash-external-agent-jobs/1","verified":true}));
+		}
 		if path.contains("/files/") {
 			return Ok(trace.download.clone());
 		}
@@ -226,6 +234,21 @@ impl OperationReconciliationScope for Scope {
 		} else {
 			trace.chunks.remove(0)
 		})
+	}
+	async fn record_external_agent_history(
+		&mut self,
+		run: Uuid,
+		exchange: Uuid,
+		records: Vec<Value>,
+	) -> Result<()> {
+		self.0.call("external_history")?;
+		self.0
+			.0
+			.lock()
+			.unwrap()
+			.external_history
+			.push((run, exchange, records));
+		Ok(())
 	}
 	async fn event(&mut self, data: Value) -> Result<()> {
 		self.0.call("event")?;
@@ -820,4 +843,90 @@ async fn a_finished_shell_row_publishes_nothing(repository: Repository) {
 	);
 	assert!(trace.published.is_empty());
 	assert!(trace.calls.contains(&"area:active".to_owned()));
+}
+
+#[rstest]
+#[tokio::test]
+async fn external_agent_dispatch_is_committed_once_and_finishes_with_run_history(
+	repository: Repository,
+) {
+	use aidash_domain::external_agent::{JOBS_PATH, TOOL};
+	let id = Uuid::from_u128(1);
+	let run_id = Uuid::from_u128(3);
+	let records = vec![
+		json!({"session_id":"delegated", "source":"live", "method":"session/update",
+			"payload":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Slide outline ready"}}}),
+		json!({"session_id":"delegated", "source":"replayed", "method":"session/update",
+			"payload":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Older answer"}}}),
+	];
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "prepared".into();
+		trace.operation.runner_instance = None;
+		trace.operation.input = json!({"profile_id":"person-hash", "job":{"harness":"claude_code",
+			"request":{"operation":"prompt","text":"Make an outline"}}});
+		// The isolated job is independent of a mutable Area revision.
+		trace.area.revision += 1;
+	}
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		assert!(trace.commit && trace.bodies.is_empty());
+		let saved = trace.saved.pop().unwrap();
+		assert_eq!(saved.state, "submitted");
+		assert_eq!(saved.result["dispatch_pending"], true);
+		trace.operation = saved;
+		trace.observed = json!({"operation_id":id,"status":"accepted"});
+	}
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		assert_eq!(trace.bodies.len(), 1);
+		assert!(trace.calls.contains(&format!("request:POST:{JOBS_PATH}")));
+		let saved = trace.saved.pop().unwrap();
+		assert_eq!(saved.state, "running");
+		trace.operation = saved;
+		trace.observed = json!({"operation_id":id,"status":"completed","reply": {
+			"status":"stopped","reason":"end_turn","prompt_queued":true,"session":"delegated",
+			"history_truncated":false,"records":records}});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert!(trace.commit);
+	assert_eq!(trace.bodies.len(), 1);
+	assert_eq!(trace.external_history, vec![(run_id, id, records)]);
+	let saved = trace.saved.last().unwrap();
+	assert_eq!(saved.state, "completed");
+	assert_eq!(saved.result["response"], "Slide outline ready");
+	assert_eq!(saved.result["exchange_id"], json!(id));
+	assert_eq!(saved.result["runner_acknowledged"], false);
+	assert!(!trace.calls.iter().any(|call| call.starts_with("area:")));
+}
+
+#[rstest]
+#[tokio::test]
+async fn external_agent_credential_withdrawal_never_replays_a_pending_submission(
+	repository: Repository,
+) {
+	use aidash_domain::external_agent::{JOBS_PATH, TOOL};
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.operation.kind = TOOL.into();
+		trace.run.control = RunControl::Cancelled;
+		trace.operation.result = json!({"dispatch_pending":true});
+		trace.observed = json!({"operation_id":id,"status":"cancelled"});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert!(
+		trace
+			.calls
+			.contains(&format!("request:POST:{JOBS_PATH}/{id}/cancel"))
+	);
+	assert!(!trace.calls.contains(&format!("request:POST:{JOBS_PATH}")));
+	assert_eq!(trace.saved[0].state, "cancelled");
+	assert_eq!(trace.saved[0].result["termination_confirmed"], true);
 }

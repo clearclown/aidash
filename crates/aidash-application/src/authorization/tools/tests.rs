@@ -161,9 +161,10 @@ async fn descriptor_authorization_accepts_only_lowered_concurrency(
 async fn external_agent_alias_checks_its_admitted_source_before_dispatch(
 	mut repository: Repository,
 	run: RunMetadata,
-	agent: AgentConfig,
+	mut agent: AgentConfig,
 ) {
 	use aidash_domain::{external_agent::TOOL, tool::providers::core_descriptor};
+	agent.core_capabilities.external_agent = true;
 	let descriptor = core_descriptor("aidash://local", TOOL).unwrap();
 	let contract = descriptor
 		.declared_contract(QualifiedRef {

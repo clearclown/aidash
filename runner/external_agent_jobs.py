@@ -49,7 +49,7 @@ def validate_request(request):
             or call['operation'] == 'recover_history' and not isinstance(call.get('session'), str)
             or any(call.get(field) is not None and not isinstance(call[field], str) for field in ('model', 'session'))):
         raise Rejected(400, 'invalid ACP operation parameters')
-    if len(canonical(job)) > MAX_REQUEST:
+    if len(json.dumps(job, separators=(',', ':'), ensure_ascii=False).encode()) > MAX_REQUEST:
         raise Rejected(413, 'ACP job size limit')
     # The trusted server supplies a person identifier. The caller has no say in
     # the claim name or which provider profile a job can mount.
@@ -114,7 +114,7 @@ class ExternalAgentJobs:
         with self.lock:
             if (self.root / (operation + '.json')).exists():
                 record = self.read(operation)
-                if record['digest'] != digest:
+                if record['digest'] is not None and record['digest'] != digest:
                     raise Rejected(409, 'External Agent job already names a different request')
                 if record['status'] not in TERMINAL:
                     self.start(operation)
@@ -134,7 +134,14 @@ class ExternalAgentJobs:
 
     def cancel(self, operation):
         with self.lock:
-            record = self.read(identity(operation))
+            operation = identity(operation)
+            if not (self.root / (operation + '.json')).exists():
+                # Fence a delayed submission before reporting that it never ran.
+                record = {'operation_id': operation, 'digest': None, 'status': 'cancelled',
+                          'cancel': True, 'finished_at': time.time()}
+                self.write(record)
+                return self.public(record)
+            record = self.read(operation)
             if record['status'] not in TERMINAL:
                 already_cancelled = record['cancel']
                 record['cancel'] = True

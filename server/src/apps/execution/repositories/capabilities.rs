@@ -162,6 +162,13 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 		}))
 	}
 	async fn result(&mut self, operation: &Operation, offset: usize) -> Result<Value> {
+		if operation.kind == aidash_domain::external_agent::TOOL {
+			return Ok(aidash_application::external_agent::view(
+				operation.id,
+				&operation.state,
+				&operation.result,
+			));
+		}
 		operations::result(self.store, self.access, operation, offset)
 			.await
 			.map(|result| json!(result))

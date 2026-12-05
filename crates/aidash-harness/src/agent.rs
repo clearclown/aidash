@@ -3728,7 +3728,8 @@ connection: None,
 				)) else { return Ok(()) };
 				// What a Tenant's HTTP or MCP tool returns is external data and never
 				// raises an approval, which would repeat the external call.
-				let framework = if contract.behavior.tenant_tool_call() || resumed_operation {
+				let external_job = contract.authorization.requirements.contains(&aidash_domain::tool::AuthorizationRequirement::ExternalAgentDirection);
+				let framework = if (contract.behavior.tenant_tool_call() && !external_job) || resumed_operation {
 					FrameworkResult::Ordinary
 				} else {
 					FrameworkResult::decode(&contract, &output, &call.arguments)?
@@ -4051,6 +4052,7 @@ connection: None,
 						let poll_name = match operation.as_str() {
 							"shell" | "shell_poll" => "shell_poll",
 							"code_interpreter" | "python_poll" => "python_poll",
+							aidash_domain::external_agent::TOOL => aidash_domain::external_agent::POLL,
 							_ => return Err(Error::Invalid("unsupported operation wait".into())),
 						};
 						let poll = tools.iter().find(|(_, tool)| match &tool.contract().identity {
@@ -4071,7 +4073,17 @@ connection: None,
 							if let Some(guard) = guard { guard.tool(call, &original.contract()).await?; }
 							self.environment.poll_operation(run, poll_name, arguments).await?
 						});
-						RunState::ToolCall(resume)
+						if operation == aidash_domain::external_agent::TOOL
+							&& resume.wait_result.as_ref().is_some_and(|value| matches!(value["status"].as_str(), Some("prepared" | "submitted" | "running" | "cancelling"))) {
+							resume.wait_result = None;
+							RunState::Waiting(Box::new(WaitingState::Operation {
+								operation_id,
+								wake_at: chrono::Utc::now() + chrono::Duration::seconds(5),
+								resume,
+							}))
+						} else {
+							RunState::ToolCall(resume)
+						}
 					}
 					WaitingState::Approval { approval: ApprovalRef::Capability { .. }, resume } => {
 						if !home.local() {
