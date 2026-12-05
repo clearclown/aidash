@@ -22,6 +22,11 @@ The external harness can edit the files provided for its work and produce new fi
 
 When the external harness reports that the person's subscription allowance is exhausted, Aidash puts the request on hold. It can continue once the allowance resets, using the time reported by the product when available. The person may choose a different product and authorize sending it the materials. Exhausting the allowance does not authorize metered billing.
 
+The pinned Codex and Claude ACP adapters report structured errors for these
+limits. Aidash records the allowance and the reset time when the adapter
+supplies it. A reported reset or newer Task input wakes the Run with the saved
+receipt. The existing exchange can be inspected before any further attempt.
+
 The Thread shows one expandable card for each piece of work delegated to an external harness. It shows the current status and links to the result. The Aidash harness receives a result summary and references to the output and the detailed history. Readers and Agents can consult those references under the original access rules.
 
 Aidash keeps the work history of the session it opened for the request. It records the exchange and tool activity reported over ACP as the work happens. If the connection drops, it fills gaps from that session's history where the product supports it and shows which parts it could not recover. Aidash also extracts information needed for follow-up work, such as a decision, a source used for a figure, or a question still open at delivery. Each extracted item points to the supporting message, reported action or version of the material so a reader can check it.

@@ -3818,6 +3818,18 @@ connection: None,
 						Err(_) => tracing::info!(run_id=%run.id, %exchange, "External Agent findings unavailable"),
 					}
 				}
+				if external_job && resumed_operation && output["status"] == "allowance_exhausted"
+					&& output.get("allowance_resume_reason").is_none()
+				{
+					let resets_at = serde_json::from_value::<Option<chrono::DateTime<chrono::Utc>>>(
+						output["allowance_resets_at"].clone(),
+					)?;
+					let mut resume = Box::new(run.state.tool()?.clone());
+					resume.wait_result = Some(output);
+					run.state = RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance { resets_at, resume }));
+					store.save_run(run, token, "execution.waiting_for_external_agent_allowance").await?;
+					return Ok(());
+				}
 				let window = run.state.tool()?.request_window;
 				let first = context.journal.head.saturating_add(1);
 				completion::record_completion_tool(&mut context, &contract, call, &output);
@@ -4049,6 +4061,16 @@ connection: None,
 					}
 					WaitingState::Timer { resume, .. } | WaitingState::Human { resume, .. } => {
 						resume.into_state()
+					}
+					WaitingState::ExternalAgentAllowance { resets_at, mut resume } => {
+						let reason = if resets_at.is_some_and(|at| at <= chrono::Utc::now()) {
+							"reported_reset"
+						} else {
+							"new_input"
+						};
+						let receipt = resume.wait_result.as_mut().ok_or_else(|| Error::Invalid("external allowance wait has no receipt".into()))?;
+						receipt["allowance_resume_reason"] = json!(reason);
+						RunState::ToolCall(resume)
 					}
 					WaitingState::Operation { operation_id, mut resume, .. } => {
 						let call = resume.response.tool_calls.get(resume.cursor)

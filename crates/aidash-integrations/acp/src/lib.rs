@@ -186,6 +186,8 @@ pub enum TurnError {
 	ModelUnconfirmed,
 	#[error("the person must sign in to the ACP agent")]
 	AuthenticationRequired,
+	#[error("the ACP agent reported an exhausted subscription allowance")]
+	AllowanceExhausted { resets_at_unix: Option<i64> },
 	#[error("the ACP agent does not advertise the requested sign-in method")]
 	AuthenticationUnavailable,
 	#[error("the requested sign-in requires an interactive terminal")]
@@ -206,6 +208,25 @@ impl From<agent_client_protocol::Error> for TurnError {
 			Self::Disconnected
 		} else if error.code == ErrorCode::AUTH_REQUIRED {
 			Self::AuthenticationRequired
+		} else if error.code == ErrorCode::INTERNAL_ERROR
+			&& let Some(data) = &error.data
+		{
+			// Codex ACP v1 returns this stable discriminator for the account limit.
+			if data["codexErrorInfo"] == "usageLimitExceeded" {
+				Self::AllowanceExhausted {
+					resets_at_unix: None,
+				}
+			// Claude's ordinary rate-limit errors do not establish subscription exhaustion.
+			} else if data["errorKind"] == "rate_limit" && data["rateLimit"]["status"] == "rejected"
+			{
+				Self::AllowanceExhausted {
+					resets_at_unix: data["rateLimit"]["resetsAt"]
+						.as_i64()
+						.filter(|&time| time > 0),
+				}
+			} else {
+				Self::Protocol(error.code)
+			}
 		} else {
 			Self::Protocol(error.code)
 		}
@@ -387,12 +408,28 @@ pub async fn exchange(
 		(observations.observe)(TurnEvent::PromptQueued);
 		let response = tokio::select! {
 			biased;
-			response = &mut response => response?,
+			response = &mut response => response,
 			_ = cancel.cancelled() => {
 				connection.send_notification(CancelNotification::new(id.clone()))?;
 				(observations.observe)(TurnEvent::CancellationRequested);
-				response.await?
+				response.await
 			},
+		};
+		let response = match response {
+			Ok(response) => response,
+			Err(error) => {
+				let error = TurnError::from(error);
+				if let TurnError::AllowanceExhausted { resets_at_unix } = error {
+					observations.sequence.emit(
+						&observations.observe,
+						&id,
+						RecordSource::Live,
+						"session/prompt",
+						json!({"phase": "response", "error": "allowance_exhausted", "resetsAtUnix": resets_at_unix}),
+					);
+				}
+				return Ok(Err(error));
+			}
 		};
 		observations.sequence.emit(
 			&observations.observe,

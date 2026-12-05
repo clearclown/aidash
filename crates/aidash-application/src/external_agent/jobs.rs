@@ -157,6 +157,7 @@ impl State {
 struct Reply {
 	status: String,
 	reason: Option<String>,
+	resets_at_unix: Option<i64>,
 	prompt_queued: bool,
 	agent_name: Option<String>,
 	agent_version: Option<String>,
@@ -200,16 +201,25 @@ impl Reply {
 			| ("failed", Some("cancelled_before_prompt"), false) => "cancelled",
 			("stopped", _, _) => "completed",
 			("failed", Some("authentication_required"), _) => "authentication_required",
+			("failed", Some("allowance_exhausted"), _) => "allowance_exhausted",
 			("failed", _, true) => "uncertain",
 			_ => "failed",
 		};
-		json!({"status": status, "harness": operation.input["job"]["harness"], "session": self.session,
+		let mut result = json!({"status": status, "harness": operation.input["job"]["harness"], "session": self.session,
 			"external_agent": self.agent_name, "agent_version": self.agent_version, "model": self.model,
 			"stop_reason": self.reason, "response": response, "response_truncated": response_truncated,
 			"history_truncated": self.history_truncated, "prompt_queued": self.prompt_queued,
-			"effects_may_have_occurred": status == "uncertain" || status == "authentication_required" && self.prompt_queued,
+			"effects_may_have_occurred": status == "uncertain" ||
+				matches!(status, "authentication_required" | "allowance_exhausted") && self.prompt_queued,
 			"exchange_id": (!self.records.is_empty()).then_some(operation.id),
-			"termination_confirmed": true, "runner_acknowledged": false})
+			"termination_confirmed": true, "runner_acknowledged": false});
+		if status == "allowance_exhausted" {
+			result["allowance_resets_at"] = json!(
+				self.resets_at_unix
+					.and_then(|unix| chrono::DateTime::from_timestamp(unix, 0))
+			);
+		}
+		result
 	}
 }
 
@@ -330,7 +340,7 @@ pub(crate) async fn reconcile(
 					result["login"] = serde_json::to_value(login::Login::new())?;
 					"running"
 				}
-				Some("authentication_required") => "failed",
+				Some("authentication_required" | "allowance_exhausted") => "failed",
 				Some(status) => status,
 				None => "failed",
 			}

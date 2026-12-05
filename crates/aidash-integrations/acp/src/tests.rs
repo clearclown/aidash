@@ -188,6 +188,67 @@ async fn streams_only_the_requested_session_and_declines_permission() {
 }
 
 #[tokio::test]
+async fn prompt_records_structured_allowance_evidence_without_provider_error_text() {
+	for (data, expected) in [
+		(json!({"codexErrorInfo": "usageLimitExceeded"}), Some(None)),
+		(
+			json!({"errorKind": "rate_limit", "rateLimit": {"status": "rejected", "resetsAt": 1_800_000_000}}),
+			Some(Some(1_800_000_000)),
+		),
+		(json!({"errorKind": "rate_limit"}), None),
+		(json!({"codexErrorInfo": "rateLimitExceeded"}), None),
+	] {
+		let (client, agent) = tokio::io::duplex(8192);
+		let (stdout, stdin) = split(client);
+		let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+		let (result, ()) = tokio::join!(
+			exchange(
+				stdin,
+				stdout,
+				PathBuf::from("/work"),
+				new_prompt(),
+				Duration::from_secs(5),
+				CancellationToken::new(),
+				move |event| {
+					if let TurnEvent::ExternalAgent(record) = event {
+						events.send(record).unwrap();
+					}
+				},
+			),
+			async {
+				let mut agent = Agent::new(agent);
+				let prompt = agent.receive_prompt().await;
+				agent
+					.send(json!({"jsonrpc": "2.0", "id": prompt["id"], "error": {
+						"code": -32603, "message": "Provider error text", "data": data
+					}}))
+					.await;
+				// Keep the stream open until the client's request finishes.
+				agent.requests.next_line().await.unwrap();
+			}
+		);
+		assert_eq!(
+			result,
+			Err(expected.map_or(
+				TurnError::Protocol(super::ErrorCode::INTERNAL_ERROR),
+				|resets_at_unix| TurnError::AllowanceExhausted { resets_at_unix }
+			))
+		);
+		let queued = observed.try_recv().unwrap();
+		assert_eq!(queued.payload["phase"], "queued");
+		if let Some(reset) = expected {
+			let evidence = observed.try_recv().unwrap();
+			assert_eq!(evidence.method, "session/prompt");
+			assert_eq!(
+				evidence.payload,
+				json!({"phase": "response", "error": "allowance_exhausted", "resetsAtUnix": reset})
+			);
+		}
+		assert!(observed.try_recv().is_err());
+	}
+}
+
+#[tokio::test]
 async fn peer_disconnect_during_prompt_has_no_confirmed_outcome() {
 	let (client, agent) = tokio::io::duplex(8192);
 	let (stdout, stdin) = split(client);

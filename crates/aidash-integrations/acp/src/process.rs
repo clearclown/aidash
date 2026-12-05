@@ -110,11 +110,17 @@ pub struct Reply {
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum JobOutcome {
-	Stopped { reason: StopReason },
+	Stopped {
+		reason: StopReason,
+	},
 	HistoryReplayed,
 	AuthenticationInspected,
 	Authenticated,
-	Failed { reason: &'static str },
+	Failed {
+		reason: &'static str,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		resets_at_unix: Option<i64>,
+	},
 }
 
 impl From<Result<Outcome, TurnError>> for JobOutcome {
@@ -124,24 +130,31 @@ impl From<Result<Outcome, TurnError>> for JobOutcome {
 			Ok(Outcome::HistoryReplayed) => Self::HistoryReplayed,
 			Ok(Outcome::AuthenticationInspected) => Self::AuthenticationInspected,
 			Ok(Outcome::Authenticated) => Self::Authenticated,
-			Err(error) => Self::Failed {
-				reason: match error {
-					TurnError::UnsupportedVersion(_) => "unsupported_protocol",
-					TurnError::RestorationUnsupported => "restoration_unsupported",
-					TurnError::HistoryUnsupported => "history_unsupported",
-					TurnError::ModelUnavailable => "model_unavailable",
-					TurnError::ModelUnconfirmed => "model_unconfirmed",
-					TurnError::AuthenticationRequired => "authentication_required",
-					TurnError::AuthenticationUnavailable => "authentication_unavailable",
-					TurnError::InteractiveAuthenticationRequired => {
-						"interactive_authentication_required"
+			Err(error) => {
+				let (reason, resets_at_unix) = match error {
+					TurnError::UnsupportedVersion(_) => ("unsupported_protocol", None),
+					TurnError::RestorationUnsupported => ("restoration_unsupported", None),
+					TurnError::HistoryUnsupported => ("history_unsupported", None),
+					TurnError::ModelUnavailable => ("model_unavailable", None),
+					TurnError::ModelUnconfirmed => ("model_unconfirmed", None),
+					TurnError::AuthenticationRequired => ("authentication_required", None),
+					TurnError::AllowanceExhausted { resets_at_unix } => {
+						("allowance_exhausted", resets_at_unix)
 					}
-					TurnError::CancelledBeforePrompt => "cancelled_before_prompt",
-					TurnError::Disconnected => "disconnected",
-					TurnError::TimedOut => "timed_out",
-					TurnError::Protocol(_) => "protocol_error",
-				},
-			},
+					TurnError::AuthenticationUnavailable => ("authentication_unavailable", None),
+					TurnError::InteractiveAuthenticationRequired => {
+						("interactive_authentication_required", None)
+					}
+					TurnError::CancelledBeforePrompt => ("cancelled_before_prompt", None),
+					TurnError::Disconnected => ("disconnected", None),
+					TurnError::TimedOut => ("timed_out", None),
+					TurnError::Protocol(_) => ("protocol_error", None),
+				};
+				Self::Failed {
+					reason,
+					resets_at_unix,
+				}
+			}
 		}
 	}
 }
