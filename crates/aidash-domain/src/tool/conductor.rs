@@ -1,6 +1,7 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = "0.1.3";
+pub const VERSION: &str = "0.1.4";
+pub const TOPOLOGY_VERSION: &str = "0.1.3";
 pub const TASK_PLAN_TOOLS: &[&str] = &[
 	"task_plan_read",
 	"task_plan_apply",
@@ -11,8 +12,13 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 4] =
-	[VERSION, HANDOFF_VERSION, PLANNING_VERSION, PREVIOUS_VERSION];
+pub const SUPPORTED_VERSIONS: [&str; 5] = [
+	VERSION,
+	TOPOLOGY_VERSION,
+	HANDOFF_VERSION,
+	PLANNING_VERSION,
+	PREVIOUS_VERSION,
+];
 
 pub fn supports_version(version: &str) -> bool {
 	SUPPORTED_VERSIONS.contains(&version)

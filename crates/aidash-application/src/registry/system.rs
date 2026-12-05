@@ -24,24 +24,23 @@ pub fn install_subjects(
 	bundle: &mut aidash_domain::policy::PolicyBundle,
 	node: &aidash_domain::nodes::NodeAddress,
 ) -> bool {
-	let changed = configurator::install_subject(bundle, node);
-	let id = aidash_domain::qualified_agent(node, conductor::ID, conductor::VERSION);
-	if bundle.subjects.contains_key(&id) {
-		return changed;
+	let mut changed = configurator::install_subject(bundle, node);
+	for version in [conductor::VERSION, conductor::TOPOLOGY_VERSION] {
+		let id = aidash_domain::qualified_agent(node, conductor::ID, version);
+		if let std::collections::btree_map::Entry::Vacant(entry) = bundle.subjects.entry(id) {
+			entry.insert(aidash_domain::policy::Subject {
+				kind: aidash_domain::policy::SubjectKind::Agent,
+				node: Some(node.node.clone()),
+				groups: Default::default(),
+				roles: Default::default(),
+				enabled: true,
+				delegated_by: None,
+				attributes: json!({}),
+			});
+			changed = true;
+		}
 	}
-	bundle.subjects.insert(
-		id,
-		aidash_domain::policy::Subject {
-			kind: aidash_domain::policy::SubjectKind::Agent,
-			node: Some(node.node.clone()),
-			groups: Default::default(),
-			roles: Default::default(),
-			enabled: true,
-			delegated_by: None,
-			attributes: json!({}),
-		},
-	);
-	true
+	changed
 }
 
 /// The Decider that judges pending Tool calls in the Auto Approval Mode (ADR 0077).
@@ -527,6 +526,10 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	let mut declared = entries(validation, node)?;
 	declared.extend(configurator::definitions(node)?);
 	declared.extend(conductor::definitions(node)?);
+	declared.extend(conductor::definitions_for_version(
+		node,
+		conductor::TOPOLOGY_VERSION,
+	)?);
 	declared.push(tenant_default_embedding()?);
 	declared.push(aidash_domain::registry::bindings::source_defaults::workspace_observation()?);
 	declared.extend(aidash_domain::registry::bindings::memory_defaults::definitions()?);
@@ -679,6 +682,10 @@ pub async fn seed(
 		.chain([tenant_default_embedding()?])
 		.chain(configurator::definitions(node)?)
 		.chain(conductor::definitions(node)?)
+		.chain(conductor::definitions_for_version(
+			node,
+			conductor::TOPOLOGY_VERSION,
+		)?)
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
 		.collect();
 	for entry in dependencies_first(entries, node) {

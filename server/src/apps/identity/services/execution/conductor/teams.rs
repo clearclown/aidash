@@ -95,6 +95,18 @@ async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
 	.is_some())
 }
 
+pub(super) async fn parent_card(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
+	native::query_scalar(
+		&Query::select()
+			.column(Alias::new("card_thread_id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await
+}
+
 pub(crate) async fn lock_root(access: &mut Access, root: Uuid) -> Result<()> {
 	if !lock_open_root(access, root).await? {
 		return Err(Error::Conflict("The Card is closed or unavailable.".into()));
@@ -807,25 +819,10 @@ pub(super) async fn participate(
 	input: Value,
 	key: &str,
 ) -> Result<Value> {
-	let root: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **access.tx)
-	.await?;
-	let root = root.ok_or(Error::Forbidden)?;
-	let plan_root: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(root)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **access.tx)
-	.await?;
+	let root = parent_card(access, run.thread_id)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	let plan_root = parent_card(access, root).await?;
 	if let Some(plan_root) = plan_root {
 		lock_root(access, plan_root).await?;
 	}
@@ -1658,16 +1655,22 @@ pub(crate) async fn returned(
 	else {
 		return Ok(());
 	};
-	let parent: Option<Uuid> = native::query_scalar(
+	let associated: Option<Uuid> = native::query_scalar(
 		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(child.thread_id)))
+			.column(Alias::new("node_handoff_card_id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(child.id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_one(&mut **access.tx)
 	.await?;
-	let root = parent.unwrap_or(child.thread_id);
+	let root = if let Some(card) = associated {
+		card
+	} else {
+		parent_card(access, child.thread_id)
+			.await?
+			.unwrap_or(child.thread_id)
+	};
 	if !lock_open_root(access, root).await? {
 		return Ok(());
 	}

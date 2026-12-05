@@ -1432,7 +1432,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	let credential = common::issued_credential(&b.store, "acme", "alice").await;
 	let (status,body)=common::set_peer_mapping(&b,"acme","alice",json!({"node":bn.node,"source_node":an,"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await;
 	assert_eq!(status, 200, "{body}");
-	let inspect = json!({"agent":{"id":conductor::ID,"version":conductor::VERSION},"requirements":{},"tool_request":["*"]});
+	let inspect = json!({"agent":{"id":conductor::ID,"version":conductor::TOPOLOGY_VERSION},"requirements":{},"tool_request":["*"]});
 	let (status, refused) = common::peer_request(
 		&ba,
 		(&a, "acme"),
@@ -1513,6 +1513,20 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	} else {
 		scenario.run
 	};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let source_card: Uuid = aidash_server::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("node_handoff_card_id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(child)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(a.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	assert_eq!(source_card, scenario.thread);
 	assert_eq!(received.agent_id, conductor::ID);
 	let history_path = format!(
 		"/api/threads/{}/topology/history?limit=100",
@@ -2466,6 +2480,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 				"goal_propose",
 				json!({"goal":"Verify the balances from authoritative sources."}),
 			),
+			call("task_plan_read", json!({})),
 			call(
 				"human_request",
 				json!({"kind":"QUESTION","prompt":"Which edition will be published?"}),
@@ -2474,6 +2489,12 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 	)
 	.await;
 	let root = scenario.until(RunPhase::Waiting).await;
+	assert_eq!(root.agent_version, aidash_domain::tool::conductor::VERSION);
+	assert!(root.context.events().any(|event| matches!(
+		event,
+		aidash_domain::context::ContextEvent::Tool { call, result }
+			if call.name == "task_plan_read" && result["plan"]["revision"] == 0
+	)));
 	let authority = StepAuthority::begin(&scenario.runtime, &root)
 		.await
 		.unwrap();

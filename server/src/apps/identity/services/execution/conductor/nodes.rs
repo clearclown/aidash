@@ -18,7 +18,8 @@ use uuid::Uuid;
 pub(super) fn executor() -> EntityRef {
 	EntityRef {
 		id: conductor::ID.into(),
-		version: conductor::VERSION.into(),
+		// Peer admission grants the receiving team Topology tools.
+		version: conductor::TOPOLOGY_VERSION.into(),
 	}
 }
 
@@ -156,8 +157,20 @@ pub(super) async fn handoff(
 	revision: i64,
 ) -> Result<(Task, TaskModel)> {
 	let model = inspect(access, f, run, target).await?;
-	let prior = arrival(access, root.thread_id).await?;
-	let goal = root.goal.as_deref().ok_or(Error::Forbidden)?;
+	let plan_root;
+	let goal_task = if root.goal.is_some() {
+		root
+	} else {
+		let planner = super::teams::parent_card(access, root.thread_id)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		plan_root = crate::apps::workspaces::repositories::conducted::latest_root(access, planner)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		&plan_root
+	};
+	let prior = arrival(access, goal_task.thread_id).await?;
+	let goal = goal_task.goal.as_deref().ok_or(Error::Forbidden)?;
 	let route = NodeHandoff::to_node(
 		prior.as_ref(),
 		f.config.deployment.node(run.node.clone()),
@@ -186,7 +199,13 @@ pub(super) async fn handoff(
 		&Query::update()
 			.table(Alias::new("tasks"))
 			.value(Alias::new("node_handoff"), value.clone())
+			.value(Alias::new("node_handoff_card_id"), root.thread_id)
 			.and_where(Expr::col("id").eq(Expr::value(task.id)))
+			.and_where(
+				Expr::col("node_handoff_card_id")
+					.is_null()
+					.or(Expr::col("node_handoff_card_id").eq(Expr::value(root.thread_id))),
+			)
 			.and_where(
 				Expr::col("node_handoff")
 					.is_null()

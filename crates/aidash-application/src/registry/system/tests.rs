@@ -288,7 +288,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 
 	let declared = declarations(&validation, NODE).unwrap();
 
-	assert_eq!(declared.len(), builtins.len() + 9);
+	assert_eq!(declared.len(), builtins.len() + 11);
 	assert_eq!(declared[..builtins.len()], builtins);
 	assert_eq!(
 		&declared[builtins.len()..builtins.len() + 2],
@@ -299,15 +299,19 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		&conductor::definitions(NODE).unwrap()
 	);
 	assert_eq!(
-		declared[builtins.len() + 4],
+		&declared[builtins.len() + 4..builtins.len() + 6],
+		&conductor::definitions_for_version(NODE, conductor::TOPOLOGY_VERSION).unwrap()
+	);
+	assert_eq!(
+		declared[builtins.len() + 6],
 		tenant_default_embedding().unwrap()
 	);
 	assert_eq!(
-		declared[builtins.len() + 5],
+		declared[builtins.len() + 7],
 		aidash_domain::registry::bindings::source_defaults::workspace_observation().unwrap()
 	);
 	assert_eq!(
-		&declared[builtins.len() + 6..],
+		&declared[builtins.len() + 8..],
 		aidash_domain::registry::bindings::memory_defaults::definitions().unwrap()
 	);
 	assert!(
@@ -758,21 +762,33 @@ fn configurator_sandbox_metadata_is_limited_to_pinned_local_operations() {
 }
 
 #[test]
-fn task_plan_calls_are_registered_without_committing_a_new_conductor_guide() {
+fn only_the_incremental_conductor_binds_task_plan_calls() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let current = entries(&validation, NODE).unwrap();
-	let [_, conductor] = conductor::definitions(NODE).unwrap();
+	let [_, current_conductor] = conductor::definitions(NODE).unwrap();
+	let [_, topology_conductor] =
+		conductor::definitions_for_version(NODE, aidash_domain::tool::conductor::TOPOLOGY_VERSION)
+			.unwrap();
 	for operation in aidash_domain::tool::conductor::TASK_PLAN_TOOLS {
 		let id = format!("aidash.{operation}");
 		let entry = current.iter().find(|entry| entry.id == id).unwrap();
 		assert_eq!(entry.config["provider"], "core.conductor@1");
 		assert_eq!(entry.config["operation"], *operation);
 		assert!(
-			conductor.config["bindings"]
+			topology_conductor.config["bindings"]
 				.as_array()
 				.unwrap()
 				.iter()
 				.all(|binding| binding["target"]["id"] != id)
+		);
+		assert_eq!(
+			current_conductor.config["bindings"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.find(|binding| binding["alias"] == *operation)
+				.unwrap()["target"],
+			serde_json::json!(QualifiedRef::builtin(NODE, operation))
 		);
 	}
 }
