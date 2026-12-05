@@ -82,8 +82,8 @@ class NativeMemory(RemoteMemory):
             body["spec"].setdefault("remote", {})["memory"] = [self.descriptor(0, "home-embedding")]
         return super().user(node, path, body, method)
 
-    def generated_task(self, thread):
-        return super().generated_task(thread, policy_suffix="-" + self.language.lower())
+    def generated_task(self, opened):
+        return super().generated_task(opened, policy_suffix="-" + self.language.lower())
 
     def configure(self):
         zero = {"input_per_million": 0, "output_per_million": 0}
@@ -100,7 +100,7 @@ class NativeMemory(RemoteMemory):
                 "model_result_days": 7, "backup_days": 7, "purge_after_seconds": 60, "purge_batch": 32, "max_unit_records": 128, "max_model_operations": 1024},
             "bounds": {"max_unit_bytes": 8192, "max_input_bytes": 32768, "max_units": 16, "max_candidates": 8, "max_entities": 8,
                 "max_evidence": 8, "max_links": 8, "max_graph_hops": 3, "max_graph_visits": 32, "max_results": 4, "max_context_tokens": 16384,
-                "max_model_calls": 4, "max_model_tokens": 32768, "max_cost_micros": 10000, "max_retries": 2, "max_call_seconds": 30},
+                "max_model_calls": 4, "max_retries": 2, "max_call_seconds": 30},
             "semantic_link_min_similarity_millionths": 700000, "learn_from_runs": False, "maintain_observations": False, "refresh_mental_models": False}}
         # Aidash assigns Tenant names, so each Deployment's Tenant is created first.
         self.tenants = [self.nodes[node]["tenant"] for node in range(2)]
@@ -123,7 +123,7 @@ class NativeMemory(RemoteMemory):
             peer = self.issue_credential(node, self.tenants[node], PEER_SUBJECT)
             self.ok(self.administer(node, f"/api/authorization/{self.tenants[node]}/peer-mappings", {"node": self.nodes[node]["node"], "source_node": self.nodes[1 - node]["address"], "source_subject": "alice", "credential_id": peer["credential"]["id"], "enabled": True, "expected_revision": 0}))
             for kind, name, config in [
-                ("model", "model", {"provider": "openai_compatible", "model_id": "fixture", "endpoint": "http://provider:8080/v1", "context_window": 128000, "max_output_tokens": 4096, "modalities": ["text"], "cost": {}}),
+                ("model", "model", {"provider": "openai_compatible", "model_id": "fixture", "endpoint": "http://provider:8080/v1", "context_window": 128000, "provider_max_output_tokens": 4096, "modalities": ["text"], "cost": {}}),
                 ("embedding", "home-embedding", self.embedding), ("reranker", "native-reranker", {"provider": "rrf"}),
                 ("tokenizer", "native-tokenizer", {"provider": "utf8_upper_bound"}), ("memory", "native-memory", policy),
                 ("source", "native-shared", {"memory": self.memory, "scope": "workspace", "max_tokens": 16384}),
@@ -134,7 +134,7 @@ class NativeMemory(RemoteMemory):
             learning["policy"]["learn_from_runs"] = True
             # Learning reads the whole Run row, whose binding snapshot alone is
             # about 60 KB, and counts every input byte as a model token (#832).
-            learning["policy"]["bounds"].update({"max_input_bytes": 262144, "max_model_tokens": 524288})
+            learning["policy"]["bounds"].update({"max_input_bytes": 262144})
             self.register(node, "memory", "native-learning-memory", learning)
             self.register(node, "agent", "learning", {"model": reference("model"), "instructions": "Report fixture failures with their actual verification status / 検証状態を保持する",
                 "bindings": [binding("memory", self.learning_memory)], "remove_default": ["file_search", "file_read", "memory_mutate"]}, ["native-learning-ordinary"])
@@ -144,7 +144,8 @@ class NativeMemory(RemoteMemory):
             "operation_id": str(uuid.uuid4()), "provider": self.memory, "bank": bank, "changes": changes}))
 
     def thread(self):
-        thread = self.ok(self.user(0, "/api/threads", {"title": f"Native memory {self.language}"}))["id"]
+        opened = self.open_node_thread(f"Native memory {self.language}", "Find attributed knowledge / 出典付き知識を探す")
+        thread = opened["id"]
         self.ok(self.user(0, f"/api/threads/{thread}/semantic/index", {"expected_revision": 0, "spec": {
             "embedding": self.embedding, "vector": {"provider": "postgres", "endpoint": "local", "credential_env": None}, "enabled": True,
             "auto_context": False, "max_sources": 100, "max_results": 4, "max_result_tokens": 32768, "max_input_bytes": 32768}}))
@@ -168,7 +169,7 @@ class NativeMemory(RemoteMemory):
         self.scale(0, "worker", 1)
         self.until(lambda: len([entry for entry in self.ok(self.user(0, f"/api/threads/{thread}/semantic/entries"))["entries"] if entry["state"] == "READY"]) == 3, "native index ready")
         self.scale(0, "worker", 0)
-        return thread, source
+        return opened, source
 
     def activate(self, task, agent):
         grant = str(uuid.uuid4())
@@ -182,13 +183,14 @@ class NativeMemory(RemoteMemory):
         self.language = language
         record = {"name": "generated" if generated else "ordinary", "language": language, "started_at": now(), "result": "failed"}
         self.evidence["cases"].append(record)
-        thread, source = self.thread()
+        opened, source = self.thread()
+        thread = opened["id"]
         if generated:
-            child, agent, parent = self.generated_task(thread)
+            child, agent, parent = self.generated_task(opened)
             task = child["id"]
             record["parent"] = parent
         else:
-            task = self.ok(self.user(0, f"/api/threads/{thread}/tasks", {"title": "Remote research", "description": "Find attributed knowledge / 出典付き知識を探す"}))["id"]
+            task = opened["task"]["id"]
             agent = ref(self.entries[1]["research"])
         grant, run = self.activate(task, agent)
         record.update(task=task, run=run, grant=grant)
@@ -237,7 +239,8 @@ class NativeMemory(RemoteMemory):
         record["result"] = "passed"
 
     def evaluation(self):
-        thread, _ = self.thread()
+        opened, _ = self.thread()
+        thread = opened["id"]
         self.scale(0, "worker", 1)
         specification = importlib.util.spec_from_file_location("native_evaluation", ROOT / "scripts/evaluate-native-memory.py")
         module = importlib.util.module_from_spec(specification)
@@ -259,19 +262,22 @@ class NativeMemory(RemoteMemory):
         """Registry, real inference/journal, opted-in extraction and human CAS review."""
         record = {"language": language, "generated": generated, "home": "aidash://tx-00", "started_at": now()}
         self.evidence.setdefault("run_learning", []).append(record)
-        thread = self.ok(self.user(0, "/api/threads", {"title": f"Learning {language}"}))["id"]
+        title = f"Learning {'generated' if generated else 'ordinary'} {language}"
+        description = "Synthetic rollback check failed / 合成データのロールバック検証は失敗"
+        opened = self.open_node_thread(title, description)
+        thread = opened["id"]
         self.ok(self.user(0, f"/api/threads/{thread}/semantic/index", {"expected_revision": 0, "spec": {
             "embedding": self.embedding, "vector": {"provider": "postgres", "endpoint": "local", "credential_env": None}, "enabled": True,
             "auto_context": False, "max_sources": 100, "max_results": 4, "max_result_tokens": 32768, "max_input_bytes": 32768}}))
         capability = "native-learning-generated-" + language.lower() if generated else "native-learning-ordinary"
-        task = self.ok(self.user(0, f"/api/threads/{thread}/tasks", {"title": f"Learning {'generated' if generated else 'ordinary'} {language}",
-            "description": "Synthetic rollback check failed / 合成データのロールバック検証は失敗", "requirements": {"capability": capability}}))
+        task = self.ok(self.user(0, f"/api/threads/{thread}/tasks", {"title": title, "description": description, "parent_id": opened["task"]["id"],
+            "requirements": {"capability": capability}}))
         if generated:
             name = "native-learning-" + language.lower()
             template = copy.deepcopy(self.entries[0]["learning"])
             template["capabilities"] = [capability]
             spec = {"enabled": True, "template": template, "approval_required": False, "permissions": {"roles": [], "groups": [], "attributes": {}},
-                "limits": {"max_agents": 4, "max_concurrent": 4, "max_depth": 4, "token_budget": 4000000, "tokens_per_agent": 800000, "lifetime_seconds": 3600},
+                "limits": {"max_agents": 4, "max_concurrent": 4, "max_depth": 4, "lifetime_seconds": 3600},
                 "embedding": {"provider": ref(self.entries[0]["home-embedding"]), "calls_per_agent": 10, "call_budget": 40}}
             # Agent Generation is Tenant content (#484). The base `user` sends the spec unchanged.
             self.ok(super().user(0, f"/api/generation/{self.tenants[0]}/policies/{name}", {"expected_revision": 0, "spec": spec}))

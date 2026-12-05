@@ -241,15 +241,12 @@ impl Executor<'_> {
 	) -> Result<(Judgment, EntityRef, Option<i64>)> {
 		let guard = self.environment.authority();
 		let store = self.environment.store();
-		let (reference, mut config) = self.judge_model(run, agent, goal).await?;
-		let model_output = config.output_token_limit();
-		let output = model_output.min(2048);
-		config.max_output_tokens = Some(output);
+		let (reference, config) = self.judge_model(run, agent, goal).await?;
 		let transcript =
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
 			})?;
-		let request = judge_request(goal, transcript, answer, output, &config, evidence)?;
+		let request = judge_request(goal, transcript, answer, &config, evidence)?;
 		let provider = self.environment.provider(config.clone())?;
 		if let Some(guard) = guard {
 			guard.inference().await?;
@@ -257,23 +254,7 @@ impl Executor<'_> {
 		let attempt = Uuid::new_v4();
 		let dispatch = Dispatch::new(Purpose::GoalJudge, &request)?;
 		let reservation = match guard {
-			Some(guard) => {
-				// The Home verifies the full allowance of the pinned model.
-				// The judge request still uses its smaller output cap.
-				let (window, reserved_output) = if guard.is_remote() {
-					(config.context_window, model_output)
-				} else {
-					(
-						request
-							.estimated_total_tokens()
-							.saturating_sub(output as usize),
-						output,
-					)
-				};
-				guard
-					.reserve_inference(attempt, window, reserved_output, &request)
-					.await?
-			}
+			Some(guard) => guard.admit_inference(attempt, &request).await?,
 			None => None,
 		};
 		let dispatched = store
@@ -379,13 +360,12 @@ pub(super) fn judge_request(
 	goal: &str,
 	transcript: &ModelContext,
 	answer: &str,
-	output: u32,
 	config: &ModelConfig,
 	evidence: &Evidence,
 ) -> Result<ModelRequest> {
 	let deliverable = evidence.deliverable_block()?;
 	let commands = evidence.command_block();
-	let build = |omitted: usize, attachments: bool, commands: &[Value]| {
+	let build = |omitted: usize, attachments: bool, output: u32, commands: &[Value]| {
 		let mut transcript = transcript.clone();
 		let mut omitted_attachments = 0;
 		if let ModelContext::Native(native) = &mut transcript {
@@ -415,15 +395,11 @@ pub(super) fn judge_request(
 		}
 	};
 	let window = config.context_window;
-	let full_commands = judge_commands(&commands, usize::MAX);
-	let full = build(0, true, &full_commands);
-	if full.ensure_fits(window).is_ok() {
-		return Ok(full);
-	}
-	let history = match transcript {
-		ModelContext::Native(native) => native.history.len(),
-		ModelContext::Sampling(_) => 0,
+	let fit_output = |mut request: ModelRequest| {
+		request.fit_output(window, config.provider_max_output_tokens as usize)?;
+		Ok(request)
 	};
+	let full_commands = judge_commands(&commands, usize::MAX);
 	let longest_output = commands
 		.iter()
 		.map(|command| command.output.len())
@@ -434,41 +410,49 @@ pub(super) fn judge_request(
 			.into_iter()
 			.filter(|&limit| limit < longest_output),
 	);
-	for limit in limits {
-		let shortened;
-		let commands = if limit == usize::MAX {
-			&full_commands
-		} else {
-			shortened = judge_commands(&commands, limit);
-			&shortened
-		};
-		// Leaving out more messages never makes the request larger, so search for the fewest.
-		for attachments in [true, false] {
-			if build(history, attachments, commands)
-				.ensure_fits(window)
-				.is_err()
-			{
-				continue;
-			}
-			let (mut fits, mut low) = (history, 0);
-			while low < fits {
-				let middle = low + (fits - low) / 2;
-				if build(middle, attachments, commands)
+	let history = match transcript {
+		ModelContext::Native(native) => native.history.len(),
+		ModelContext::Sampling(_) => 0,
+	};
+	// Preserve command evidence and prefer the configured Reply Room when it fits.
+	for reserve in [config.reply_room(window).max(1), 1] {
+		let full = build(0, true, reserve, &full_commands);
+		if full.ensure_fits(window).is_ok() {
+			return fit_output(full);
+		}
+		for limit in limits.clone() {
+			let shortened;
+			let commands = if limit == usize::MAX {
+				&full_commands
+			} else {
+				shortened = judge_commands(&commands, limit);
+				&shortened
+			};
+			// Leaving out more messages never makes the request larger, so search for the fewest.
+			for attachments in [true, false] {
+				if build(history, attachments, reserve, commands)
 					.ensure_fits(window)
-					.is_ok()
+					.is_err()
 				{
-					fits = middle;
-				} else {
-					low = middle + 1;
+					continue;
 				}
+				let (mut fits, mut low) = (history, 0);
+				while low < fits {
+					let middle = low + (fits - low) / 2;
+					if build(middle, attachments, reserve, commands)
+						.ensure_fits(window)
+						.is_ok()
+					{
+						fits = middle;
+					} else {
+						low = middle + 1;
+					}
+				}
+				return fit_output(build(fits, attachments, reserve, commands));
 			}
-			return Ok(build(fits, attachments, commands));
 		}
 	}
-	// Report the request's own error when the remaining inputs are still too large.
-	let smallest = build(history, false, &judge_commands(&commands, 0));
-	smallest.ensure_fits(window)?;
-	Ok(smallest)
+	fit_output(build(history, false, 1, &judge_commands(&commands, 0)))
 }
 
 fn judge_commands(

@@ -263,8 +263,6 @@ enabled = false
 # largest values allowed at all; lowering one also lowers values Tenants set.
 # [workbench_test_limits]
 # max_input_bytes = 1000000
-# max_output_tokens = 8192
-# max_total_tokens = 1000000
 # max_steps = 64
 # max_duration_secs = 900
 # max_concurrent = 32

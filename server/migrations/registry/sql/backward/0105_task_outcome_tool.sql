@@ -3,7 +3,7 @@ DO $$
 DECLARE original text; restored text;
 BEGIN
  IF EXISTS(SELECT 1 FROM registry WHERE kind = 'tool' AND metadata #>> '{config,operation}' = 'task_outcome') THEN
-  RAISE EXCEPTION 'registry 0109_task_outcome_tool cannot be reversed: definitions declare task_outcome'
+  RAISE EXCEPTION 'registry 0105_task_outcome_tool cannot be reversed: definitions declare task_outcome'
    USING ERRCODE = '55000';
  END IF;
  original := pg_get_functiondef('public.aidash_descriptor_before_outcome_0105(jsonb)'::regprocedure);

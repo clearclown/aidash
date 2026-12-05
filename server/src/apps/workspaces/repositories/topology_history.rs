@@ -1,10 +1,10 @@
 //! Replay pages use the event sequence as their cursor. Every Frame is
 //! projected under the current reader's lease, including historical members.
 use super::topology::{
-	CardTopology, Conductor, Participant, ParticipantActivity, State, TeamDocument,
+	CardTopology, Conductor, NodeActivity, Participant, ParticipantActivity, State, TeamDocument,
 };
 use crate::{Error, Result, authorization::access::Access};
-use aidash_domain::{Event, RunMetadata};
+use aidash_domain::{Event, Message, RunMetadata, Task, topology::Participant as Seat};
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -12,6 +12,20 @@ use reinhardt::query::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+const NODE_TASK_EVENTS: [&str; 7] = [
+	"task.created",
+	"task.claimed",
+	"task.delegated",
+	"task.updated",
+	"task.completed",
+	"task.failed",
+	"task.abandoned",
+];
+
+fn event_task_id() -> Expr {
+	Expr::cust("COALESCE(data #>> '{task,id}', data ->> 'task_id', data ->> 'id')")
+}
 
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct HistoryQuery {
@@ -76,6 +90,133 @@ fn member_state(phase: &str, kind: &str) -> State {
 		"WAITING" | "COMPLETED" => State::Asleep,
 		_ => State::Awake,
 	}
+}
+
+async fn node_at(
+	access: &mut Access,
+	card: Uuid,
+	topology: &Event,
+	position: (i64, DateTime<Utc>),
+	seat: &str,
+	node: &str,
+	unique_target: bool,
+) -> Result<NodeActivity> {
+	let (sequence, at) = position;
+	let inactive = NodeActivity {
+		state: State::Asleep,
+		result: None,
+	};
+	let scoped_threads = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(
+			Expr::col("id")
+				.eq(Expr::value(card))
+				.or(Expr::col("card_thread_id").eq(Expr::value(card))),
+		)
+		.to_owned();
+	let handoff: Option<Event> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("events"))
+			.and_where(Expr::col("thread_id").in_subquery(scoped_threads.clone()))
+			.and_where(Expr::col("kind").eq("topology.node_handoff"))
+			.and_where(Expr::cust("data ->> 'revision'").eq(topology.data["revision"].to_string()))
+			.and_where(Expr::cust("data ->> 'seat'").eq(seat))
+			.and_where(Expr::col("sequence").lte(sequence))
+			.order_by(Alias::new("sequence"), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **access.tx)
+	.await?;
+	let mut query = Query::select();
+	query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("thread_id").in_subquery(scoped_threads))
+		.and_where(Expr::cust("node_handoff -> 'path' ->> -1").eq(node))
+		.and_where(Expr::col("created_at").lte(Expr::value(at)));
+	if let Some(handoff) = handoff {
+		if !access.event_visible(&handoff).await? {
+			return Ok(inactive);
+		}
+		let task_id: Uuid = serde_json::from_value(handoff.data["task_id"].clone())?;
+		query.and_where(Expr::col("id").eq(Expr::value(task_id)));
+	} else if unique_target {
+		// Older handoffs recorded the target on the Task. Attribute them only
+		// when the historical Topology names a single seat for that target.
+		query.and_where(Expr::col("created_at").gte(Expr::value(topology.created_at)));
+	} else {
+		return Ok(inactive);
+	}
+	let task: Option<Task> = crate::database::query_as(
+		&query
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.order_by(Alias::new("id"), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **access.tx)
+	.await?;
+	let Some(task) = task else {
+		return Ok(inactive);
+	};
+	if !access.task_visible(&task).await? {
+		return Ok(inactive);
+	}
+	let event: Option<Event> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("events"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)))
+			.and_where(Expr::col("kind").is_in(NODE_TASK_EVENTS))
+			.and_where(event_task_id().eq(task.id.to_string()))
+			.and_where(Expr::col("sequence").lte(sequence))
+			.order_by(Alias::new("sequence"), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **access.tx)
+	.await?;
+	let Some(event) = event else {
+		return Ok(inactive);
+	};
+	if !access.event_visible(&event).await? {
+		return Ok(inactive);
+	}
+	let state = match event.kind.as_str() {
+		"task.failed" | "task.abandoned" => State::Failed,
+		"task.claimed" | "task.delegated" => State::Awake,
+		_ => match event.data["status"].as_str() {
+			Some("CLAIMED" | "RUNNING") => State::Awake,
+			Some("FAILED" | "CANCELLED" | "ABANDONED") => State::Failed,
+			_ => State::Asleep,
+		},
+	};
+	let mut result = None;
+	if let Some(message_id) = event.data["message_id"]
+		.as_str()
+		.and_then(|id| id.parse::<Uuid>().ok())
+	{
+		let message: Option<Message> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("messages"))
+				.and_where(Expr::col("id").eq(Expr::value(message_id)))
+				.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)))
+				.and_where(Expr::cust("completion ->> 'task_id'").eq(task.id.to_string()))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **access.tx)
+		.await?;
+		if let Some(message) = message
+			&& access.message_visible(&message).await?
+		{
+			result = Some(message.content);
+		}
+	}
+	Ok(NodeActivity { state, result })
 }
 
 async fn frame(
@@ -159,13 +300,13 @@ async fn frame(
 	)
 	.fetch_optional(&mut **access.tx)
 	.await?;
-	let Some(update) = update else {
+	let Some(topology) = update else {
 		return Ok(frame);
 	};
-	if !access.event_visible(&update).await? {
+	if !access.event_visible(&topology).await? {
 		return Ok(frame);
 	}
-	let update = update.data;
+	let update = &topology.data;
 	frame.thread_ids = Some(Default::default());
 	if let Some(links) = update["links"].as_object() {
 		for (name, value) in links {
@@ -212,6 +353,29 @@ async fn frame(
 		Vec::new()
 	};
 	for person in &doc.participants {
+		if let Seat::Node { id: seat, node, .. } = person {
+			let unique_target = doc
+				.participants
+				.iter()
+				.filter(
+					|participant| matches!(participant, Seat::Node { node: target, .. } if target == node),
+				)
+				.count() == 1;
+			frame.participants.push(ParticipantActivity::Remote {
+				id: seat.clone(),
+				activity: node_at(
+					access,
+					id,
+					&topology,
+					(sequence, at),
+					seat,
+					node,
+					unique_target,
+				)
+				.await?,
+			});
+			continue;
+		}
 		let mut state = State::Asleep;
 		let mut current_work = None;
 		let mut cost = None;
@@ -385,6 +549,11 @@ pub(crate) async fn history(
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("card_thread_id").eq(Expr::value(id)))
 		.to_owned();
+	let node_tasks = Query::select()
+		.expr(Expr::cust("id::text"))
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("node_handoff").is_not_null())
+		.to_owned();
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("events"))
@@ -400,9 +569,13 @@ pub(crate) async fn history(
 					"topology.requested",
 					"topology.verdict",
 					"topology.work",
+					"topology.node_handoff",
 					"human.requested",
 					"human.answered",
 				])
+				.or(Expr::col("kind")
+					.is_in(NODE_TASK_EVENTS)
+					.and(event_task_id().in_subquery(node_tasks)))
 				.or(Expr::col("kind")
 					.like("execution.%")
 					.and(Expr::cust("data ->> 'phase'").is_not_null())),
@@ -462,6 +635,7 @@ pub(crate) async fn history(
 			"topology.requested" => "topology_request",
 			"human.requested" => "question",
 			"topology.verdict" => "verdict",
+			"task.failed" | "task.abandoned" => "failure",
 			_ if event.data["phase"] == "FAILED" => "failure",
 			_ => "participant_state",
 		};

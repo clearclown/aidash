@@ -2,8 +2,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0083_task_outcome", "workspaces")
-		.add_dependency("workspaces", "0082_nested_threads_state")
+	Migration::new("0074_task_outcome", "workspaces")
+		.add_dependency("workspaces", "0073_thread_scratch_wipes")
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
 			table: "tasks".into(),

@@ -141,11 +141,13 @@ async fn shell_result(
 		BinOper::PgOperator(PgBinOper::JsonGetAsText),
 		Expr::value("command"),
 	);
-	let contains = SimpleExpr::FunctionCall(
-		"strpos".into_iden(),
-		vec![command_text, Expr::value(span).into()],
+	// A shell call stores one exit status for its entire command string.
+	// Only use that status for a Goal that names the whole command.
+	let matches_command = SimpleExpr::FunctionCall(
+		"btrim".into_iden(),
+		vec![command_text, Expr::value(" \t\r\n").into()],
 	)
-	.gt(0);
+	.eq(span.trim_matches([' ', '\t', '\r', '\n']));
 	let operation: Option<Operation> = crate::database::native::query_as(
 		&Query::select()
 			.expr(Expr::col(ColumnRef::Asterisk))
@@ -153,7 +155,7 @@ async fn shell_result(
 			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
 			.and_where(Expr::col("run_id").is_in(evidence_runs.keys().copied().map(Expr::value)))
 			.and_where(Expr::col("kind").eq(aidash_application::capabilities::pod::SHELL))
-			.and_where(contains)
+			.and_where(matches_command)
 			.order_by(Alias::new("created_at"), Order::Desc)
 			.order_by(Alias::new("id"), Order::Desc)
 			.limit(1)

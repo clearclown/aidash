@@ -970,11 +970,6 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "max_model_tokens": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
               "provider": {
                 "$ref": "#/components/schemas/RemoteSemanticProvider"
               },
@@ -989,7 +984,6 @@
               "bank",
               "provider",
               "roles",
-              "max_model_tokens",
               "max_context_tokens",
               "cache_max_age_seconds",
               "cache_max_attempts"
@@ -1137,10 +1131,6 @@
                 "format": "uuid",
                 "type": "string"
               },
-              "token_limit": {
-                "format": "int64",
-                "type": "integer"
-              },
               "used_tokens": {
                 "format": "int64",
                 "type": "integer"
@@ -1148,7 +1138,6 @@
             },
             "required": [
               "request_id",
-              "token_limit",
               "used_tokens",
               "embedding_call_limit",
               "embedding_calls"
@@ -2669,11 +2658,6 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "max_model_tokens": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
               "provider": {
                 "$ref": "#/components/schemas/RemoteSemanticProvider"
               },
@@ -2688,7 +2672,6 @@
               "bank",
               "provider",
               "roles",
-              "max_model_tokens",
               "max_context_tokens",
               "cache_max_age_seconds",
               "cache_max_attempts"
@@ -6033,11 +6016,6 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "max_model_tokens": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
               "provider": {
                 "$ref": "#/components/schemas/RemoteSemanticProvider"
               },
@@ -6052,7 +6030,6 @@
               "bank",
               "provider",
               "roles",
-              "max_model_tokens",
               "max_context_tokens",
               "cache_max_age_seconds",
               "cache_max_attempts"
@@ -6395,11 +6372,6 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "max_model_tokens": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
               "provider": {
                 "$ref": "#/components/schemas/RemoteSemanticProvider"
               },
@@ -6414,7 +6386,6 @@
               "bank",
               "provider",
               "roles",
-              "max_model_tokens",
               "max_context_tokens",
               "cache_max_age_seconds",
               "cache_max_attempts"
@@ -12479,16 +12450,6 @@
                 "description": "How deeply generated agents may generate in turn; absent means no cap.",
                 "format": "int32",
                 "type": ["integer", "null"]
-              },
-              "token_budget": {
-                "description": "How many tokens the policy's generated agents may use in all; absent\nmeans no token limit. Money Budgets are the limit then (#1012\ndecision 41, ADR 0143).",
-                "format": "int64",
-                "type": ["integer", "null"]
-              },
-              "tokens_per_agent": {
-                "description": "How many tokens one generated agent may use; absent means no token\nlimit. Required with `token_budget`, which it is reserved against.",
-                "format": "int64",
-                "type": ["integer", "null"]
               }
             },
             "type": "object"
@@ -12525,10 +12486,6 @@
                 "format": "int64",
                 "type": "integer"
               },
-              "allocated_tokens": {
-                "format": "int64",
-                "type": "integer"
-              },
               "generated_count": {
                 "format": "int64",
                 "type": "integer"
@@ -12553,7 +12510,6 @@
               "revision",
               "spec",
               "generated_count",
-              "allocated_tokens",
               "allocated_embedding_calls"
             ],
             "type": "object"
@@ -13129,16 +13085,6 @@
                 "description": "How deeply generated agents may generate in turn; absent means no cap.",
                 "format": "int32",
                 "type": ["integer", "null"]
-              },
-              "token_budget": {
-                "description": "How many tokens the policy's generated agents may use in all; absent\nmeans no token limit. Money Budgets are the limit then (#1012\ndecision 41, ADR 0143).",
-                "format": "int64",
-                "type": ["integer", "null"]
-              },
-              "tokens_per_agent": {
-                "description": "How many tokens one generated agent may use; absent means no token\nlimit. Required with `token_budget`, which it is reserved against.",
-                "format": "int64",
-                "type": ["integer", "null"]
               }
             },
             "type": "object"
@@ -13175,10 +13121,6 @@
                 "format": "int64",
                 "type": "integer"
               },
-              "allocated_tokens": {
-                "format": "int64",
-                "type": "integer"
-              },
               "generated_count": {
                 "format": "int64",
                 "type": "integer"
@@ -13203,7 +13145,6 @@
               "revision",
               "spec",
               "generated_count",
-              "allocated_tokens",
               "allocated_embedding_calls"
             ],
             "type": "object"
@@ -13839,10 +13780,6 @@
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
-              },
-              "token_limit": {
-                "format": "int64",
-                "type": "integer"
               }
             },
             "required": [
@@ -13865,7 +13802,6 @@
               "status",
               "reason",
               "depth",
-              "token_limit",
               "quota_released",
               "expires_at",
               "created_at"
@@ -14330,10 +14266,6 @@
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
-              },
-              "token_limit": {
-                "format": "int64",
-                "type": "integer"
               }
             },
             "required": [
@@ -14356,7 +14288,6 @@
               "status",
               "reason",
               "depth",
-              "token_limit",
               "quota_released",
               "expires_at",
               "created_at"
@@ -14824,10 +14755,6 @@
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
-              },
-              "token_limit": {
-                "format": "int64",
-                "type": "integer"
               }
             },
             "required": [
@@ -14850,7 +14777,6 @@
               "status",
               "reason",
               "depth",
-              "token_limit",
               "quota_released",
               "expires_at",
               "created_at"
@@ -15112,17 +15038,12 @@
                 "format": "int64",
                 "type": "integer"
               },
-              "token_limit": {
-                "format": "int64",
-                "type": "integer"
-              },
               "used_tokens": {
                 "format": "int64",
                 "type": "integer"
               }
             },
             "required": [
-              "token_limit",
               "used_tokens",
               "inference_attempts",
               "embedding_calls",
@@ -15411,16 +15332,6 @@
               "max_depth": {
                 "description": "How deeply generated agents may generate in turn; absent means no cap.",
                 "format": "int32",
-                "type": ["integer", "null"]
-              },
-              "token_budget": {
-                "description": "How many tokens the policy's generated agents may use in all; absent\nmeans no token limit. Money Budgets are the limit then (#1012\ndecision 41, ADR 0143).",
-                "format": "int64",
-                "type": ["integer", "null"]
-              },
-              "tokens_per_agent": {
-                "description": "How many tokens one generated agent may use; absent means no token\nlimit. Required with `token_budget`, which it is reserved against.",
-                "format": "int64",
                 "type": ["integer", "null"]
               }
             },
@@ -23078,11 +22989,6 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "max_model_tokens": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
               "provider": {
                 "$ref": "#/components/schemas/RemoteSemanticProvider"
               },
@@ -23097,7 +23003,6 @@
               "bank",
               "provider",
               "roles",
-              "max_model_tokens",
               "max_context_tokens",
               "cache_max_age_seconds",
               "cache_max_attempts"
@@ -23245,10 +23150,6 @@
                 "format": "uuid",
                 "type": "string"
               },
-              "token_limit": {
-                "format": "int64",
-                "type": "integer"
-              },
               "used_tokens": {
                 "format": "int64",
                 "type": "integer"
@@ -23256,7 +23157,6 @@
             },
             "required": [
               "request_id",
-              "token_limit",
               "used_tokens",
               "embedding_call_limit",
               "embedding_calls"

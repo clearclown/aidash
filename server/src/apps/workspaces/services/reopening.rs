@@ -264,9 +264,9 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 			disable_provider_transforms: false,
 			estimate: Default::default(),
 		};
-		let output = request.fit_output(
+		request.fit_output(
 			config.context_window,
-			config.output_token_limit().min(1024) as usize,
+			config.provider_max_output_tokens as usize,
 		)?;
 		budgets::admit(budgets::gate(&mut **access.tx, run.id, Utc::now()).await?.0)?;
 		let provider = crate::bootstrap::admitted_model_provider(
@@ -294,15 +294,8 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 			stint: Some(stint),
 		};
 		let timeout = std::time::Duration::from_secs(120);
-		let reservation = crate::generation::budget::reserve(
-			&mut access,
-			&f.store,
-			run.id,
-			attempt,
-			request.estimated_total_tokens().saturating_sub(output),
-			output as u32,
-		)
-		.await?;
+		let attribution =
+			crate::generation::budget::capture(&mut access, &f.store, run.id, attempt).await?;
 		let prior = if index == 0 {
 			vec![]
 		} else {
@@ -371,8 +364,8 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 				Ok(())
 			})
 			.await?;
-		if let (Some(reservation), Some(observed)) = (reservation, observed) {
-			reservation.settle(observed).await?;
+		if let (Some(attribution), Some(observed)) = (attribution, observed) {
+			attribution.settle(observed).await?;
 		}
 	}
 	Ok(())

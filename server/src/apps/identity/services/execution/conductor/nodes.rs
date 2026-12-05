@@ -152,6 +152,8 @@ pub(super) async fn handoff(
 	key: &str,
 	instruction: &str,
 	role: &str,
+	seat: &str,
+	revision: i64,
 ) -> Result<(Task, TaskModel)> {
 	let model = inspect(access, f, run, target).await?;
 	let prior = arrival(access, root.thread_id).await?;
@@ -201,6 +203,14 @@ pub(super) async fn handoff(
 	{
 		return Err(Error::Conflict("A retried Node handoff changed.".into()));
 	}
+	f.store
+		.event(
+			&mut access.tx,
+			Some(run.thread_id),
+			"topology.node_handoff",
+			json!({"run_id":run.id,"task_id":task.id,"seat":seat,"revision":revision}),
+		)
+		.await?;
 	Ok((task, model))
 }
 

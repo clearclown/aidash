@@ -60,9 +60,10 @@ and 12-character digest prefixes, failed publishes with their destinations,
 codes and messages of up to 300 characters, Completion attachment names and
 byte counts, and Outside Versions. Each list holds up to 100 entries, newest
 first. The whole record fits in 16 KiB and counts omitted entries. A Goal names
-required commands in inline code spans. Aidash captures the most recent
-matching shell call and presents up to eight commands with exit codes and
-verbatim output. If output exceeds 16 KiB, Aidash keeps 8 KiB from each end
+required commands in inline code spans. Run each named command in its own shell
+call with the full command written in the Goal. Aidash uses the newest shell call
+whose entire command matches the span, ignoring surrounding whitespace. It
+presents up to eight commands with exit codes and verbatim output. If output exceeds 16 KiB, Aidash keeps 8 KiB from each end
 and marks the cut. These facts take precedence over claims in the transcript.
 
 A publish failure without a later success at the same destination, a required

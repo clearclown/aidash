@@ -704,7 +704,7 @@ Optional Workspace semantic context that a local Run step went without, wholly o
 _Avoid_: Fallback, skipped context, partial context
 
 **Retry Cycle**:
-The span of one semantic operation between authorized manual retries of its Run. Its retry ledger bounds automatic retries only within the current Retry Cycle; memoized results and the operation's durable call, token and cost budgets span every cycle.
+The span of one semantic operation between authorized manual retries of its Run. Its retry ledger bounds automatic retries only within the current Retry Cycle; memoized results and the operation's durable call budget span every cycle.
 _Avoid_: resume count, retry round, cycle (unqualified)
 
 **Cache Mode**:
@@ -730,7 +730,7 @@ _Avoid_: usage (unqualified), billing record
 ### Inference
 
 **Inference Attempt**:
-One provider call, owned by exactly one Stint (for a step of its Run) or one Model Call. It has a public identifier that is separate from the worker's lease token, owns one usage reservation, and is settled at most once. A retry or a re-execution under a new lease is a new Inference Attempt of the same owner.
+One provider call, owned by exactly one Stint (for a step of its Run) or one Model Call. It has a public identifier that is separate from the worker's lease token, has one Usage Record, and is settled at most once. A retry or a re-execution under a new lease is a new Inference Attempt of the same owner.
 _Avoid_: attempt (unqualified), request, claim
 
 **Model Call**:
@@ -792,6 +792,9 @@ _Avoid_: Context (unqualified), saved context, prompt history
 **Context Policy**:
 The versioned rule, fixed with a Run's Binding snapshot, that decides how an oversized Context Projection is reduced: first by Offloaded Results, then by the Summary Stage, and the Run pauses only when neither makes the request fit. No model decides what is kept.
 _Avoid_: Compaction settings, compactor config
+
+**Reply Room**:
+The part of the context window compaction keeps free for the model’s reply. It is a quarter of the window, up to the model’s maximum output. The reply can use all the space the input leaves.
 
 **Summary Stage**:
 The pipeline step that folds older Context Journal events into the Execution Summary with the Agent's own model, once Offloaded Results are not enough. Goal, people's words and tool outcomes are copied from the Context Journal rather than written by the model; an item without support is dropped, and an item of the previous summary is never dropped.
