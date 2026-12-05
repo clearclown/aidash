@@ -1368,8 +1368,8 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	let mut script = vec![call("goal_propose", json!({"goal":goal}))];
 	if with_input {
 		let local = json!({"revision":0,"operations":[{"operation":"append","task":{
-			"id":"intake","deliverable":"Prepare the receipts.","completion_criteria":"Return the signed receipt.",
-			"topology":document(&["thread_message"])
+			"id":"intake","deliverable":"The unshared receipt version records 900 yen.","completion_criteria":"Return the signed receipt.",
+			"topology":document(&[])
 		}}]});
 		script.extend([
 			call("task_plan_apply", json!({"document":local.to_string()})),
@@ -1377,14 +1377,6 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				"work_return",
 				json!({
 					"content":"The signed receipt version records 120 yen.",
-					"result":"signed receipt",
-					"continue_work":true
-				}),
-			),
-			call(
-				"work_return",
-				json!({
-					"content":"The unshared receipt version records 900 yen.",
 					"result":"signed receipt"
 				}),
 			),
@@ -1552,10 +1544,10 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		let unshared: Uuid =
 			sqlx::query_scalar("SELECT id FROM messages WHERE thread_id=$1 AND content=$2")
 				.bind(producer)
-				.bind("The unshared receipt version records 900 yen.")
+				.bind("%The unshared receipt version records 900 yen.%")
 				.fetch_one(a.store.pool.fixture_driver())
 				.await
-				.expect("the worker published an unrelated message in the same Thread");
+				.expect("the worker received an unrelated message in the same Thread");
 		let change = json!({"revision":1,"operations":[{"operation":"append","task":{
 			"id":"audit","deliverable":"Check the twelve receipts.","completion_criteria":"Report discrepancies with evidence.",
 			"topology":team,"dependencies":[{
