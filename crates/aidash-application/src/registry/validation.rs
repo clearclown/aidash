@@ -14,7 +14,10 @@ use aidash_domain::{
 	keyless::Destination,
 	model::ModelConfig,
 	nodes::DeploymentId,
-	registry::{AgentConfig, Entry},
+	registry::{
+		AgentConfig, Entry,
+		bindings::{BindingOrigin, builtin_skills},
+	},
 	tool::ToolConfig,
 };
 use serde_json::Value;
@@ -731,6 +734,16 @@ impl DefinitionValidation {
 				CapabilityKind::Skill => ("skill_bytes", budgets.skill_bytes),
 			};
 			if capability.definition_bytes > budget {
+				if capability.kind == CapabilityKind::Skill
+					&& !capability.eager
+					&& let CapabilityIdentity::Registry(identity) = &capability.identity
+					&& builtin_skills::contains(&identity.id, &identity.version)
+					&& snapshot.bindings.iter().any(|binding| {
+						binding.identity == *identity && binding.origin == BindingOrigin::Default
+					}) {
+					// Release Skills remain discoverable. Loading charges the Agent's Skill budget.
+					continue;
+				}
 				return Err(Error::Invalid(format!(
 					"{} {} needs {} bytes, over the deferred@1 {name} budget of {budget} bytes",
 					capability.kind.as_str(),
