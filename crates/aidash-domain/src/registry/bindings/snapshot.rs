@@ -107,6 +107,10 @@ impl BindingSnapshot {
 				&self.agent.registry_deployment,
 			));
 		}
+		normalized.extend(
+			super::builtin_skills::bindings(config, &self.agent.registry_deployment)
+				.filter(|binding| definitions.contains_key(&binding.binding.target)),
+		);
 		let overrides = NormalizedBinding::member_overrides(&normalized);
 		let mut pending = normalized
 			.into_iter()
@@ -241,11 +245,7 @@ impl BindingSnapshot {
 					{
 						let operation = format!(
 							"{}_{suffix}",
-							if descriptor.operation == "shell" {
-								"shell"
-							} else {
-								"python"
-							}
+							crate::tool::providers::lifecycle_stem(&descriptor.operation)
 						);
 						pending.push((
 							NormalizedBinding {

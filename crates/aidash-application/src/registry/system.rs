@@ -19,6 +19,7 @@ pub mod agents;
 pub mod conductor;
 pub mod configurator;
 mod preinstalled;
+mod skills;
 
 /// Install each release-owned Agent as a Run-only subject. Built-in workers use
 /// the ordinary Agent groups. The Conductor borrows the requester's subject chain.
@@ -520,6 +521,7 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	declared.extend(configurator::definitions(node)?);
 	declared.extend(agents::definitions(node)?);
 	declared.extend(conductor::definitions(node)?);
+	declared.extend(skills::definitions()?);
 	declared.push(tenant_default_embedding()?);
 	declared.push(aidash_domain::registry::bindings::source_defaults::workspace_observation()?);
 	declared.extend(aidash_domain::registry::bindings::memory_defaults::definitions()?);
@@ -677,6 +679,7 @@ pub async fn seed(
 		.chain(configurator::definitions(node)?)
 		.chain(agents::definitions(node)?)
 		.chain(conductor::definitions(node)?)
+		.chain(skills::definitions()?)
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
 		.collect();
 	for entry in dependencies_first(entries, node) {
@@ -728,6 +731,9 @@ fn dependencies_first(entries: Vec<Entry>, node: &str) -> Vec<Entry> {
 }
 
 pub fn is_builtin(entry: &Entry) -> bool {
+	if aidash_domain::registry::bindings::builtin_skills::contains(&entry.id, &entry.version) {
+		return skills::definitions().is_ok_and(|canonical| canonical.contains(entry));
+	}
 	let node = entry
 		.config
 		.pointer("/bindings/0/target/registry_deployment")
@@ -767,8 +773,10 @@ pub fn is_builtin(entry: &Entry) -> bool {
 }
 
 pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool {
-	use aidash_domain::registry::bindings::memory_defaults;
-	if reference.version == agents::VERSION && agents::IDS.contains(&reference.id.as_str()) {
+	use aidash_domain::registry::bindings::{builtin_skills, memory_defaults};
+	if (reference.version == agents::VERSION && agents::IDS.contains(&reference.id.as_str()))
+		|| builtin_skills::contains(&reference.id, &reference.version)
+	{
 		return true;
 	}
 	if (matches!(
