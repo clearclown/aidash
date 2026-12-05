@@ -147,7 +147,15 @@ impl ExecutionTool for BoundTool {
 		self.contract.clone()
 	}
 	fn external_target(&self) -> Option<String> {
-		match serde_json::from_value::<ToolConfig>(self.binding.definition.config.clone()).ok()? {
+		let config = &self.binding.definition.config;
+		let transport = aidash_domain::tool::legacy_config(config)
+			.ok()?
+			.or_else(|| {
+				serde_json::from_value::<ToolDescriptor>(config.clone())
+					.ok()?
+					.transport
+			})?;
+		match transport {
 			ToolConfig::Http { endpoint, .. } | ToolConfig::Mcp { endpoint, .. } => Some(endpoint),
 			ToolConfig::Native { .. } | ToolConfig::Agent { .. } => None,
 		}

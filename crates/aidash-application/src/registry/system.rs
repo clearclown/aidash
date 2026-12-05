@@ -507,6 +507,7 @@ pub fn legacy_fixed_goal_entries(
 /// Binding snapshots for built-in Memory.
 pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
 	let mut declared = entries(validation, node)?;
+	declared.extend(preinstalled::entries(node)?);
 	declared.extend(configurator::definitions(node)?);
 	declared.extend(conductor::definitions(node)?);
 	declared.push(tenant_default_embedding()?);
