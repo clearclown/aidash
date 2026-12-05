@@ -6247,6 +6247,58 @@ async fn catalog_request_creation_needs_read_is_idempotent_and_refuses_a_ready_r
 	cleanup(f, &url, &schema).await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn memory_learning_roles_enter_catalog_approval_without_a_grant(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let tenant = aidash_domain::tenancy::TenantName::parse("acme").unwrap();
+	for role in aidash_domain::memory::learning_roles::openrouter_roles() {
+		let body = json!({
+			"node": node,
+			"root": {"id": role.agent.id, "version": role.agent.version},
+			"reason": "Enable background memory learning"
+		});
+		let (status, first) = request_create(&app, &alice, &body).await;
+		assert_eq!(status, 200, "{first}");
+		assert_eq!(first["state"], "open");
+		assert_eq!(first["next_action"], "waiting_for_approver");
+		let (status, retry) = request_create(&app, &alice, &body).await;
+		assert_eq!(status, 200, "{retry}");
+		assert_eq!(retry["id"], first["id"]);
+		assert_eq!(retry["closure_digest"], first["closure_digest"]);
+
+		let model = f
+			.registry
+			.get(&tenant, &role.model.id, &role.model.version)
+			.await
+			.unwrap();
+		assert_eq!(model.config["model_id"], role.model.config["model_id"]);
+		let path = format!(
+			"/api/authorization/acme/catalog/review?node={node}&entry=agent/{}@{}",
+			role.agent.id, role.agent.version,
+		);
+		let (status, review) = request(&app, &alice, "GET", &path, Value::Null).await;
+		assert_eq!(status, 200, "{review}");
+		assert_eq!(review["ready"], false, "a request does not grant access");
+		assert!(
+			review["items"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|item| { item["reference"]["id"] == role.model.id }),
+			"the pinned Model is in the approval closure: {review}"
+		);
+	}
+	cleanup(f, &url, &schema).await;
+}
+
 async fn request_create(app: &common::TestApplication, token: &str, body: &Value) -> (u16, Value) {
 	request(
 		app,
