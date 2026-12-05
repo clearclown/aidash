@@ -1,15 +1,18 @@
 //! Credential-free Web requests with destination admission on every hop.
 use crate::{Error, Result, keyless::PublicDns, research::admit_public_http_url};
 use reqwest::{Client, Method, Response, StatusCode, Url, header};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, future::Future, sync::Arc};
 
 /// The caller streams the final body under the Run's storage and usage policy.
-pub async fn send(
+pub async fn send<F>(
 	method: &str,
 	url: &str,
 	body: Option<String>,
-	mut sent: impl AsyncFnMut(usize) -> Result<()>,
-) -> Result<Response> {
+	mut record_sent: impl FnMut(u64, u64) -> F,
+) -> Result<Response>
+where
+	F: Future<Output = Result<()>>,
+{
 	let mut method = Method::from_bytes(method.as_bytes())
 		.map_err(|_| Error::Invalid("invalid Web request method".into()))?;
 	let mut url = Url::parse(url).map_err(|_| Error::Invalid("invalid Web request URL".into()))?;
@@ -23,6 +26,7 @@ pub async fn send(
 		.build()
 		.map_err(crate::http_error)?;
 	let mut visited = BTreeSet::new();
+	let mut sent = 0u64;
 	loop {
 		admit_public_http_url(&url, false).map_err(|_| Error::Forbidden)?;
 		url.set_fragment(None);
@@ -35,7 +39,11 @@ pub async fn send(
 		}
 		let response = request.send().await.map_err(crate::keyless::send_error)?;
 		if let Some(body) = &body {
-			sent(body.len()).await?;
+			let total = sent
+				.checked_add(body.len() as u64)
+				.ok_or(Error::Forbidden)?;
+			record_sent(sent, total).await?;
+			sent = total;
 		}
 		let status = response.status();
 		if !matches!(

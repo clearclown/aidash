@@ -1221,6 +1221,27 @@ impl WorkerAuthority {
 		})
 	}
 
+	async fn admit_web_request(
+		store: &Store,
+		access: &mut Access,
+		run: &Run,
+		input: Value,
+	) -> Result<aidash_domain::capabilities::sessions::Area> {
+		use aidash_application::ports::capabilities::files::FileScopePort as _;
+		use aidash_domain::tool::preinstalled::WEB_REQUEST_OPERATION;
+
+		let metadata = run.metadata();
+		let mut scope = crate::bootstrap::file_scope(Some(store), access, Some(run));
+		aidash_application::capabilities::files::admit_tool(
+			&mut scope,
+			&metadata,
+			WEB_REQUEST_OPERATION,
+			input,
+		)
+		.await?;
+		Ok(scope.for_run(&metadata).await?)
+	}
+
 	pub(crate) async fn web_request(
 		&self,
 		store: &Store,
@@ -1230,26 +1251,14 @@ impl WorkerAuthority {
 		use crate::apps::execution::repositories::scope_egress::post_web_traffic;
 		use crate::apps::identity::repositories::{budgets, catalog_approvals};
 		use aidash_application::egress::Direction;
-		use aidash_application::ports::capabilities::files::FileScopePort as _;
 		use aidash_domain::tool::preinstalled::{WEB_REQUEST_OPERATION, web_request_effect};
+		use futures_util::TryFutureExt as _;
 		use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 		if !run.is_local(store.deployment.as_str()) {
 			return Err(Error::Forbidden);
 		}
 		let arguments: aidash_application::web_request::Input =
 			serde_json::from_value(input.clone())?;
-		let ref_check = async |access: &mut Access| -> Result<_> {
-			let metadata = run.metadata();
-			let mut scope = crate::bootstrap::file_scope(Some(store), access, Some(run));
-			aidash_application::capabilities::files::admit_tool(
-				&mut scope,
-				&metadata,
-				WEB_REQUEST_OPERATION,
-				input.clone(),
-			)
-			.await?;
-			Ok(scope.for_run(&metadata).await?)
-		};
 		let mut outer = self.access.write().await;
 		let tenant = outer.identity.tenant.clone();
 		outer.suspend().await?;
@@ -1272,7 +1281,7 @@ impl WorkerAuthority {
 		Self::remember_file_catalog(&mut outer, run, Some(WEB_REQUEST_OPERATION)).await?;
 		let mut access = Access::under_lease(&outer).await?;
 		let admitted = async {
-			let area = ref_check(&mut access).await?;
+			let area = Self::admit_web_request(store, &mut access, run, input.clone()).await?;
 			let snapshot = run
 				.context
 				.binding_snapshot
@@ -1298,18 +1307,15 @@ impl WorkerAuthority {
 		let (area, free_bytes) = access.finish(admitted).await?;
 		outer.suspend().await?;
 		drop(outer);
-		let mut sent = 0u64;
+		let tenant_name = tenant.as_str();
+		let run_id = run.id;
 		let mut response = aidash_integrations::web_request::send(
 			&arguments.method,
 			&arguments.url,
 			arguments.body,
-			async |size| {
-				let total = sent
-					.checked_add(size as u64)
-					.ok_or(aidash_application::Error::Forbidden)?;
-				post_web_traffic(store, &tenant, run.id, Direction::Sent, sent, total).await?;
-				sent = total;
-				Ok(())
+			|previous, total| {
+				post_web_traffic(store, tenant_name, run_id, Direction::Sent, previous, total)
+					.err_into()
 			},
 		)
 		.await?;
@@ -1374,7 +1380,7 @@ impl WorkerAuthority {
 		Self::remember_file_catalog(&mut outer, run, Some(WEB_REQUEST_OPERATION)).await?;
 		let mut access = Access::under_lease(&outer).await?;
 		let published = async {
-			let current = ref_check(&mut access).await?;
+			let current = Self::admit_web_request(store, &mut access, run, input).await?;
 			if current.id != area.id {
 				return Err(Error::Conflict("Web request output area changed".into()));
 			}

@@ -553,7 +553,8 @@ async fn web_request_rechecks_the_destination_before_a_redirect_connection() {
 	first.start().await;
 	let url = format!("{}/redirect", first.url());
 	let _public_fixture = test_support::permit_origin_of(&first.url());
-	let result = aidash_integrations::web_request::send("GET", &url, None, async |_| Ok(())).await;
+	let result =
+		aidash_integrations::web_request::send("GET", &url, None, |_, _| async { Ok(()) }).await;
 	assert!(
 		matches!(result, Err(aidash_application::Error::Forbidden)),
 		"{result:?}"
