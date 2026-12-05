@@ -18,6 +18,7 @@ use serde_json::json;
 pub mod agents;
 pub mod conductor;
 pub mod configurator;
+mod preinstalled;
 
 /// Install each release-owned Agent as a Run-only subject. Built-in workers use
 /// the ordinary Agent groups. The Conductor borrows the requester's subject chain.
@@ -515,6 +516,7 @@ pub fn legacy_fixed_goal_entries(
 /// Binding snapshots for built-in Memory.
 pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
 	let mut declared = entries(validation, node)?;
+	declared.extend(preinstalled::entries(node)?);
 	declared.extend(configurator::definitions(node)?);
 	declared.extend(agents::definitions(node)?);
 	declared.extend(conductor::definitions(node)?);
@@ -670,6 +672,7 @@ pub async fn seed(
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?)
 		.chain(offered)
+		.chain(preinstalled::entries(node)?)
 		.chain([tenant_default_embedding()?])
 		.chain(configurator::definitions(node)?)
 		.chain(agents::definitions(node)?)
