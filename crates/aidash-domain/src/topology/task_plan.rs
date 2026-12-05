@@ -484,7 +484,10 @@ pub fn validate(plan: &TaskPlan) -> Vec<Violation> {
 				continue;
 			};
 			waits[index].push(target);
+			// The host checks exact confirmed versions against historical result
+			// records. Only an open wait depends on the producer's current team.
 			if let Confirmation::ExitPoint(point) = &dependency.confirmed_by
+				&& dependency.version.is_none()
 				&& !plan.tasks[target]
 					.topology
 					.as_ref()

@@ -274,9 +274,31 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		.await;
 	assert_eq!(result["exit_code"], 0, "{result}");
 	let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
-	assert!(
-		runs.iter()
-			.any(|run| run.thread_id == root && !run.phase().is_terminal())
-	);
+	let root = runs
+		.iter()
+		.find(|run| run.thread_id == root)
+		.expect("root Conductor");
+	assert!(!root.phase().is_terminal());
+	let archives: Vec<Value> = sqlx::query_scalar(
+		"SELECT plan FROM drive_jobs WHERE plan->'exchange'->>'root' = $1 ORDER BY created_at",
+	)
+	.bind(root.task_id.to_string())
+	.fetch_all(p.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(archives.len(), 2, "{archives:?}");
+	for (archive, bytes) in archives
+		.iter()
+		.zip([b"first\0\xff".as_slice(), b"second\0\xfe".as_slice()])
+	{
+		assert_eq!(
+			archive["destination"],
+			format!("private/alice/tasks/{}/exchanges", root.task_id)
+		);
+		assert_eq!(
+			archive["changes"][0]["digest"],
+			aidash_server::capabilities::objects::digest(bytes)
+		);
+	}
 	p.close().await;
 }

@@ -97,6 +97,11 @@ fn dependencies_need_a_result_and_a_confirmer_in_the_producing_team() {
 	dependency.result = "archive".into();
 	dependency.confirmed_by = Confirmation::ExitPoint("author".into());
 	assert!(validate(&plan).is_empty());
+
+	let dependency = &mut plan.tasks[1].dependencies[0];
+	dependency.confirmed_by = Confirmation::ExitPoint("outgoing-reviewer".into());
+	dependency.version = Some(Uuid::from_u128(1));
+	assert!(validate(&plan).is_empty());
 }
 
 fn one_worker() -> Option<Topology> {

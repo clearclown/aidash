@@ -376,11 +376,9 @@ pub(super) async fn confirm(access: &mut Access, run: &Run, input: Value) -> Res
 		.entries
 		.get(&input.task)
 		.ok_or(Error::Forbidden)?;
-	if entry.retired.is_some()
-		|| !matches!(entry.execution, Execution::Running | Execution::Finished)
-	{
+	if entry.execution == Execution::Ready {
 		return Err(Error::Refused(
-			"Choose a result from an active producing Task.".into(),
+			"Choose a result from a Task that has started.".into(),
 		));
 	}
 	let message = source(access, input.message).await?;
