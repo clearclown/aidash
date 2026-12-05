@@ -932,12 +932,32 @@ impl SourceFilter {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceQuery {
+	/// The current Node when omitted. A named Node requires current access.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub node: Option<crate::nodes::NodeName>,
 	/// Omit for listing or inspecting an exact Unit.
 	pub text: Option<String>,
 	pub id: Option<Uuid>,
 	#[serde(default)]
 	pub source: SourceFilter,
 	pub max_tokens: usize,
+}
+
+impl SourceQuery {
+	pub fn validate(&self, bounds: &Bounds, semantic: bool) -> Result<()> {
+		self.source.validate()?;
+		if self.max_tokens > bounds.max_context_tokens
+			|| self.id.is_some_and(|id| id.is_nil())
+			|| self
+				.text
+				.as_ref()
+				.is_some_and(|text| text.trim().is_empty() || text.len() > bounds.max_input_bytes)
+			|| (semantic && self.text.is_none())
+		{
+			return Err(Error::Invalid("invalid bounded memory source query".into()));
+		}
+		Ok(())
+	}
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

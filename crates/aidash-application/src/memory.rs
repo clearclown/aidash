@@ -604,18 +604,8 @@ impl Engine<'_> {
 		mode: SourceQueryMode,
 	) -> Result<Recall> {
 		self.validate()?;
-		query.source.validate()?;
 		let bounds = &self.policy.bounds;
-		if query.max_tokens > bounds.max_context_tokens
-			|| query.id.is_some_and(|id| id.is_nil())
-			|| query
-				.text
-				.as_ref()
-				.is_some_and(|text| text.trim().is_empty() || text.len() > bounds.max_input_bytes)
-			|| (mode == SourceQueryMode::Semantic && query.text.is_none())
-		{
-			return Err(Error::Invalid("invalid bounded memory source query".into()));
-		}
+		query.validate(bounds, mode == SourceQueryMode::Semantic)?;
 		scope.authorize(bank, self.provider, "memory.read").await?;
 		if query.max_tokens == 0 {
 			return Ok(Recall::NoSpace);

@@ -41,6 +41,8 @@ pub struct ToolContext<'a> {
 #[serde(deny_unknown_fields)]
 struct MemoryReplInput {
 	code: String,
+	node: Option<aidash_domain::nodes::NodeName>,
+
 	#[serde(default)]
 	source: aidash_domain::memory::SourceFilter,
 	max_tokens: usize,
@@ -72,6 +74,7 @@ impl MemoryReplInput {
 		};
 		self.source.validate()?;
 		Ok(aidash_domain::memory::SourceQuery {
+			node: self.node,
 			text,
 			id,
 			source: self.source,
@@ -1333,14 +1336,14 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "memory_repl",
 			contract: aidash_domain::tool::builtin_contract("memory_repl")
 				.expect("declared builtin"),
-			description: r#"List or inspect authorized Built-in Memory. Evaluate one read-only expression: list(), keyword("words"), or inspect("unit UUID"). Source filters apply to each expression."#,
+			description: r#"List or inspect authorized Built-in Memory. Evaluate one read-only expression: list(), keyword("words"), or inspect("unit UUID"). Source filters apply to each expression. Defaults to your current Node. You can name another Node you are authorized to use in the same Tenant."#,
 			schema: json!(schemars::schema_for!(MemoryReplInput)),
 		},
 		Builtin {
 			name: "memory_semantic_search",
 			contract: aidash_domain::tool::builtin_contract("memory_semantic_search")
 				.expect("declared builtin"),
-			description: "Find authorized Built-in Memory facts by meaning. Supply text and optional source filters. This tool requires an available semantic index.",
+			description: "Find authorized Built-in Memory facts by meaning. Supply text and optional source filters. Defaults to your current Node. You can name another Node you are authorized to use in the same Tenant. This tool requires an available semantic index.",
 			schema: json!(schemars::schema_for!(aidash_domain::memory::SourceQuery)),
 		},
 		Builtin {

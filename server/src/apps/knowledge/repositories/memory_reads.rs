@@ -397,12 +397,20 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 }
 
 async fn check_retained_bank(lease: &mut Lease<'_>, bound: &Bank, source: &Bank) -> Result<()> {
-	if bound.tenant != source.tenant
-		|| (source.thread != bound.thread
-			&& !super::sharing::node_published(source, &bound.home, &bound.tenant)
-			&& super::sharing::get(&mut **lease.tx(), &source.tenant)
-				.await?
-				.0 != aidash_domain::memory::SharingScope::TenantAgent)
+	if bound.tenant != source.tenant {
+		return Err(Error::Forbidden);
+	}
+	if source.home != bound.home {
+		if !super::sharing::can_read_published_node(lease, source, &bound.home, &bound.tenant)
+			.await?
+		{
+			return Err(Error::Forbidden);
+		}
+	} else if source.thread != bound.thread
+		&& source.participant.is_some()
+		&& super::sharing::get(&mut **lease.tx(), &source.tenant)
+			.await?
+			.0 != aidash_domain::memory::SharingScope::TenantAgent
 	{
 		return Err(Error::Forbidden);
 	}
@@ -418,8 +426,9 @@ async fn foreign_read_allowed(
 	tenant: &str,
 	max_visits: usize,
 ) -> Result<bool> {
-	if super::sharing::node_published(&unit.bank, &run.home_node, tenant) {
-		return Ok(true);
+	if unit.bank.home != run.home_node || unit.bank.participant.is_none() {
+		return super::sharing::can_read_published_node(lease, &unit.bank, &run.home_node, tenant)
+			.await;
 	}
 	Ok(unit.bank.tenant == tenant
 		&& super::sharing::get(&mut **lease.tx(), &unit.bank.tenant)

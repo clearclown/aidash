@@ -632,6 +632,7 @@ async fn explicit_semantic_search_needs_an_index_while_lookup_can_return_the_sam
 	};
 	let initial = unit();
 	let mut query = SourceQuery {
+		node: None,
 		text: Some("Tokyo".into()),
 		id: None,
 		source: SourceFilter {

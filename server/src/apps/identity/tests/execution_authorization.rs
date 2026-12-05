@@ -6258,7 +6258,7 @@ async fn memory_learning_roles_enter_catalog_approval_without_a_grant(
 	let app = fixture.application;
 	let (_, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
-	let tenant = aidash_domain::tenancy::TenantName::parse("acme").unwrap();
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	for role in aidash_domain::memory::learning_roles::openrouter_roles() {
 		let body = json!({
 			"node": node,

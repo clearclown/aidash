@@ -47,6 +47,7 @@ pub(crate) struct Models {
 	/// for work outside a Run, such as engine jobs.
 	pub(crate) cycle: i32,
 	indexing: bool,
+	pub(crate) node_query: bool,
 	inference: tokio::sync::Mutex<Authorities>,
 	bank_id: Uuid,
 	roles: Vec<Entry>,
@@ -145,7 +146,7 @@ impl Models {
 		run: Option<Uuid>,
 	) -> Result<Self> {
 		Self::resolve_inner(
-			store, lease, provider, bank, policy, operation, digest, run, false,
+			store, lease, provider, bank, policy, operation, digest, run, false, false,
 		)
 		.await
 	}
@@ -159,7 +160,7 @@ impl Models {
 		digest: String,
 	) -> Result<Self> {
 		Self::resolve_inner(
-			store, lease, provider, bank, policy, operation, digest, None, true,
+			store, lease, provider, bank, policy, operation, digest, None, true, false,
 		)
 		.await
 	}
@@ -184,10 +185,36 @@ impl Models {
 			digest,
 			runs.first().copied(),
 			true,
+			false,
 		)
 		.await?;
 		models.add_origins(runs.iter().copied().collect()).await?;
 		Ok(models)
+	}
+	#[allow(clippy::too_many_arguments)] // Preserve the query's bank, origin and receipt bindings.
+	pub(crate) async fn resolve_node_query(
+		store: &Store,
+		lease: &mut Lease<'_>,
+		provider: EntityRef,
+		bank: Bank,
+		policy: Policy,
+		operation: Uuid,
+		digest: String,
+		run: Uuid,
+	) -> Result<Self> {
+		Self::resolve_inner(
+			store,
+			lease,
+			provider,
+			bank,
+			policy,
+			operation,
+			digest,
+			Some(run),
+			false,
+			true,
+		)
+		.await
 	}
 	#[allow(clippy::too_many_arguments)] // Shared admission checks receive every authority boundary explicitly.
 	async fn resolve_inner(
@@ -200,6 +227,7 @@ impl Models {
 		digest: String,
 		run: Option<Uuid>,
 		indexing: bool,
+		node_query: bool,
 	) -> Result<Self> {
 		if operation.is_nil() {
 			return Err(Error::Invalid("memory operation ID is required".into()));
@@ -261,11 +289,22 @@ impl Models {
 			)
 			.fetch_one(&mut **lease.tx())
 			.await?;
-			if record.home_node != bank.home
-				|| (record.thread_id != bank.thread
-					&& !shared_bank_reader(lease, &provider, &bank, &record).await?)
-			{
-				return Err(Error::Forbidden);
+			if record.home_node != bank.home || record.thread_id != bank.thread {
+				let authorized = if node_query {
+					crate::apps::knowledge::repositories::sharing::can_read_published_node(
+						lease,
+						&bank,
+						&record.home_node,
+						&bank.tenant,
+					)
+					.await?
+				} else {
+					record.home_node == bank.home
+						&& shared_bank_reader(lease, &provider, &bank, &record).await?
+				};
+				if !authorized {
+					return Err(Error::Forbidden);
+				}
 			}
 			if [&policy.extraction, &policy.derivation, &policy.reflection]
 				.contains(&&RoleModel::AgentModel)
@@ -359,6 +398,7 @@ impl Models {
 			work_run: None,
 			cycle: 0,
 			indexing,
+			node_query,
 			inference: tokio::sync::Mutex::new(Authorities {
 				runs: run.into_iter().collect(),
 				leases: inference

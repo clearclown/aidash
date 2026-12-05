@@ -1,0 +1,261 @@
+//! Explicit Built-in Memory queries use the same Node and source gates.
+use super::{Lease, Outcome, bank_provider, policy, repository, request_id, retry_cycle, scope};
+use crate::{Error, Result, database::native, store::Store};
+use aidash_application::memory::{Engine, SourceQueryMode};
+use aidash_domain::{
+	Run,
+	memory::{Bank, Binding, Policy, Recall, SourceQuery, Unit},
+	nodes::NodeAddress,
+	registry::bindings::memory_defaults,
+	semantic::indexing::content_digest,
+};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use uuid::Uuid;
+
+use crate::apps::knowledge::repositories::{bindings, memory_reads, memory_scope::Scope};
+use crate::apps::knowledge::services::memory_models::Models;
+
+const MAX_NODE_BANKS: usize = 256;
+
+pub(crate) async fn run_source_query(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	run: &Run,
+	key: &str,
+	query: SourceQuery,
+	mode: SourceQueryMode,
+) -> Result<Outcome> {
+	if !run.is_local(store.deployment.as_str()) {
+		return Err(Error::Forbidden);
+	}
+	let binding = bindings::for_run(store, lease, run)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	if binding.provider.id != memory_defaults::MEMORY_ID
+		|| binding.provider.version != memory_defaults::VERSION
+	{
+		return Err(Error::Forbidden);
+	}
+	let policy = policy(lease, &binding.bank.tenant, &binding.provider).await?;
+	query.validate(&policy.bounds, mode == SourceQueryMode::Semantic)?;
+	if query.max_tokens == 0 {
+		return Ok(Outcome::Recall(Recall::NoSpace));
+	}
+
+	let origin = NodeAddress::parse(&binding.bank.home)?;
+	let target = query.node.as_ref().unwrap_or(&origin.node);
+	let access = lease.access().ok_or(Error::Forbidden)?;
+	if access.identity.tenant != binding.bank.tenant {
+		return Err(Error::Forbidden);
+	}
+	access.use_node(target.clone()).await?;
+	let home = store.deployment.node(target.clone()).to_string();
+	let mut banks = node_banks(lease, &binding.bank.tenant, &home, &query).await?;
+	if origin.node == *target
+		&& query
+			.source
+			.thread
+			.is_none_or(|thread| thread == binding.bank.thread)
+	{
+		banks.insert(0, binding.bank.clone());
+	}
+	let mut readable = Vec::new();
+	for bank in banks {
+		let result = async {
+			repository::lock_thread(lease, bank.thread, false).await?;
+			scope(store, lease, &bank, "memory.read").await?;
+			bank_provider(lease, &bank, &binding.provider).await
+		}
+		.await;
+		match result {
+			Ok(()) => readable.push(bank),
+			Err(Error::Forbidden | Error::NotFound(_) | Error::Conflict(_)) => {}
+			Err(error) => return Err(error),
+		}
+	}
+
+	if mode == SourceQueryMode::Semantic && readable.len() > policy.bounds.max_model_calls {
+		return Err(Error::Invalid(
+			"Memory Semantic Search exceeds its Node query allowance. Supply a Thread or Unit selector.".into(),
+		));
+	}
+	let mut ranked = Vec::new();
+	let mut no_space = false;
+	let mut unavailable = false;
+	let cycle = retry_cycle(lease, Some(run.id)).await?;
+	for (order, bank) in readable.iter().enumerate() {
+		let operation = request_id(
+			run.id,
+			&format!("source-query:{key}:{}:{:?}", bank.thread, bank.participant),
+		)?;
+		let selected = query_bank(
+			store, lease, &binding, bank, &policy, run.id, cycle, operation, &query, mode,
+		)
+		.await;
+		match selected {
+			Ok(Recall::Ready { units }) => {
+				ranked.extend(
+					units
+						.into_iter()
+						.enumerate()
+						.map(|(rank, unit)| (rank, order, unit)),
+				);
+			}
+			Ok(Recall::NoSpace) => no_space = true,
+			Ok(Recall::Empty | Recall::Disabled) => {}
+			Err(Error::SemanticUnavailable | Error::RemoteSemantic(_))
+				if mode == SourceQueryMode::Semantic =>
+			{
+				unavailable = true;
+			}
+			Err(Error::Forbidden | Error::Conflict(_)) if bank != &binding.bank => {}
+			Err(error) => return Err(error),
+		}
+	}
+
+	ranked.sort_by_key(|(rank, order, unit)| (!unit.deletion_marks.is_empty(), *rank, *order));
+	let mut selected: Vec<Unit> = Vec::new();
+	for (_, _, unit) in ranked {
+		if selected.len() == policy.bounds.max_results {
+			break;
+		}
+		selected.push(unit);
+		if serde_json::to_vec(&Outcome::Recall(Recall::Ready {
+			units: selected.clone(),
+		}))?
+		.len() > query.max_tokens
+		{
+			selected.pop();
+			no_space = true;
+		}
+	}
+	if !selected.is_empty() {
+		memory_reads::record(lease, run.id, &selected).await?;
+		return Ok(Outcome::Recall(Recall::Ready { units: selected }));
+	}
+	if unavailable {
+		return Err(Error::SemanticUnavailable);
+	}
+	Ok(Outcome::Recall(if no_space {
+		Recall::NoSpace
+	} else {
+		Recall::Empty
+	}))
+}
+
+async fn node_banks(
+	lease: &mut Lease<'_>,
+	tenant: &str,
+	home: &str,
+	input: &SourceQuery,
+) -> Result<Vec<Bank>> {
+	let mut select = Query::select();
+	select
+		.columns(
+			[("b", "home"), ("b", "tenant"), ("b", "thread_id")]
+				.map(|(table, column)| (Alias::new(table), Alias::new(column))),
+		)
+		.from_as(Alias::new("memory_banks"), Alias::new("b"))
+		.inner_join(
+			Alias::new("memory_bank_settings"),
+			Expr::col(("memory_bank_settings", "bank_id")).equals(("b", "id")),
+		)
+		.and_where(Expr::col(("b", "tenant")).eq(tenant))
+		.and_where(Expr::col(("b", "home")).eq(home))
+		.and_where(Expr::col(("b", "participant_id")).is_null())
+		.and_where(
+			Expr::col(("memory_bank_settings", "provider_id")).eq(memory_defaults::MEMORY_ID),
+		)
+		.and_where(
+			Expr::col(("memory_bank_settings", "provider_version")).eq(memory_defaults::VERSION),
+		)
+		.order_by((Alias::new("b"), Alias::new("id")), Order::Asc)
+		.limit(MAX_NODE_BANKS as u64 + 1);
+	if let Some(thread) = input.source.thread {
+		select.and_where(Expr::col(("b", "thread_id")).eq(Expr::value(thread)));
+	}
+	if let Some(id) = input.id {
+		select.and_where(
+			Expr::col(("b", "id")).in_subquery(
+				Query::select()
+					.column(Alias::new("bank_id"))
+					.from(Alias::new("memory_units"))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_owned(),
+			),
+		);
+	}
+	let rows = native::query(&select.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut **lease.tx())
+		.await?;
+	if rows.len() > MAX_NODE_BANKS {
+		return Err(Error::Invalid(
+			"Memory Node query exceeds its bank limit. Supply a Thread or Unit selector.".into(),
+		));
+	}
+	rows.into_iter()
+		.map(|row| {
+			Ok(Bank {
+				home: row.try_get("home")?,
+				tenant: row.try_get("tenant")?,
+				thread: row.try_get("thread_id")?,
+				participant: None,
+			})
+		})
+		.collect()
+}
+
+#[allow(clippy::too_many_arguments)] // Keep origin accounting and per-bank authority explicit.
+async fn query_bank(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	binding: &Binding,
+	bank: &Bank,
+	policy: &Policy,
+	run: Uuid,
+	cycle: i32,
+	operation: Uuid,
+	query: &SourceQuery,
+	mode: SourceQueryMode,
+) -> Result<Recall> {
+	let digest = content_digest(&serde_json::to_string(&(
+		mode == SourceQueryMode::Semantic,
+		bank,
+		query,
+	))?);
+	let mut models = Models::resolve_node_query(
+		store,
+		lease,
+		binding.provider.clone(),
+		bank.clone(),
+		policy.clone(),
+		operation,
+		digest,
+		run,
+	)
+	.await?;
+	models.work_run = Some(run);
+	models.cycle = cycle;
+	let engine = Engine {
+		provider: &binding.provider,
+		policy,
+		models: &models,
+	};
+	engine
+		.query_sources(
+			&mut Scope {
+				store,
+				lease,
+				models: &models,
+				delivered: &mut Vec::new(),
+				start_keyword_scores: None,
+			},
+			bank,
+			query,
+			mode,
+		)
+		.await
+		.map_err(Into::into)
+}

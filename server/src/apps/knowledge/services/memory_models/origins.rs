@@ -106,7 +106,8 @@ impl Models {
 				.in_scope(&self.store.run_tenancy(run).await?),
 		)
 		.await?;
-		if record.home_node != self.bank.home || record.thread_id != self.bank.thread {
+		let foreign = record.home_node != self.bank.home || record.thread_id != self.bank.thread;
+		if foreign && !self.node_query {
 			return Err(Error::Forbidden);
 		}
 		if let Some(mut parent) =
@@ -114,6 +115,17 @@ impl Models {
 				.await?
 		{
 			let result = async {
+				if foreign
+					&& !crate::apps::knowledge::repositories::sharing::can_read_published_node(
+						&mut Lease::Inherited(&mut parent),
+						&self.bank,
+						&record.home_node,
+						&self.bank.tenant,
+					)
+					.await?
+				{
+					return Err(Error::Forbidden);
+				}
 				let mut dependencies = Vec::with_capacity(self.roles.len() + 1);
 				for role in &self.roles {
 					dependencies.push(

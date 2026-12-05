@@ -5,7 +5,7 @@ use crate::{
 	Error, Result, authorization::identity::Actor, database::native, federation::Federation,
 	store::Store,
 };
-use aidash_application::memory::{SourceQueryMode, start_recall_content};
+use aidash_application::memory::start_recall_content;
 use aidash_domain::{memory::*, registry::EntityRef};
 use icu_segmenter::WordSegmenter;
 use reinhardt::{
@@ -744,74 +744,8 @@ pub(crate) async fn run_recall(
 	.await
 }
 
-pub(crate) async fn run_source_query(
-	store: &Store,
-	lease: &mut Lease<'_>,
-	run: &aidash_domain::Run,
-	key: &str,
-	query: SourceQuery,
-	mode: SourceQueryMode,
-) -> Result<Outcome> {
-	if !run.is_local(store.deployment.as_str()) {
-		return Err(Error::Forbidden);
-	}
-	let binding = super::super::repositories::bindings::for_run(store, lease, run)
-		.await?
-		.ok_or(Error::Forbidden)?;
-	let builtin = binding.provider.id
-		== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-		&& binding.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION;
-	if !builtin {
-		return Err(Error::Forbidden);
-	}
-	repository::lock_thread(lease, binding.bank.thread, false).await?;
-	scope(store, lease, &binding.bank, "memory.read").await?;
-	bank_provider(lease, &binding.bank, &binding.provider).await?;
-	let policy = policy(lease, &binding.bank.tenant, &binding.provider).await?;
-	let digest = aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(&(
-		mode == SourceQueryMode::Semantic,
-		&binding.bank,
-		&query,
-	))?);
-	let cycle = retry_cycle(lease, Some(run.id)).await?;
-	let mut models = super::memory_models::Models::resolve(
-		store,
-		lease,
-		binding.provider.clone(),
-		binding.bank.clone(),
-		policy.clone(),
-		request_id(run.id, key)?,
-		digest,
-		Some(run.id),
-	)
-	.await?;
-	models.work_run = Some(run.id);
-	models.cycle = cycle;
-	let engine = aidash_application::memory::Engine {
-		provider: &binding.provider,
-		policy: &policy,
-		models: &models,
-	};
-	let mut delivered = Vec::new();
-	let recall = engine
-		.query_sources(
-			&mut super::super::repositories::memory_scope::Scope {
-				store,
-				lease,
-				models: &models,
-				delivered: &mut delivered,
-				start_keyword_scores: None,
-			},
-			&binding.bank,
-			&query,
-			mode,
-		)
-		.await?;
-	if !delivered.is_empty() {
-		super::super::repositories::memory_reads::record(lease, run.id, &delivered).await?;
-	}
-	Ok(Outcome::Recall(recall))
-}
+mod source_queries;
+pub(crate) use source_queries::run_source_query;
 
 const START_RECALL_MAX_TERMS: usize = 16;
 const START_RECALL_MIN_TERM_CHARS: usize = 2;

@@ -135,6 +135,7 @@ impl Scope<'_, '_> {
 			.fetch_one(&mut **self.lease.tx())
 			.await?;
 			if reader.thread_id != bank.thread
+				&& !self.models.node_query
 				&& !super::sharing::node_published(
 					bank,
 					&reader.home_node,
