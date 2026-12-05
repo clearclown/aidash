@@ -77,6 +77,14 @@ impl Report {
 	}
 }
 
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[schemars(rename = "ExternalAgentExchangeDetail")]
+pub struct ExchangeDetail {
+	pub records: Vec<Record>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub findings: Option<aidash_application::external_agent::findings::Findings>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct HistoryQuery {
 	pub before: Option<Uuid>,

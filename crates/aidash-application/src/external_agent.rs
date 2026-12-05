@@ -38,6 +38,7 @@ pub(crate) async fn authorize_direction(
 	))
 }
 
+pub mod findings;
 mod jobs;
 pub use jobs::files::{read_part as read_material_part, resolve as resolve_material};
 pub use jobs::{ResolvedMaterial, TransferFile, admit, cancel, login_job, view};

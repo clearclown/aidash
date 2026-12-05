@@ -29,6 +29,15 @@ test("a Task execution shows its saved External Agent exchange on demand", async
       reads += 1;
       return route.fulfill({
         json: {
+          findings: {
+            items: [
+              {
+                kind: "decision",
+                text: "Use the completed slides.",
+                records: [1],
+              },
+            ],
+          },
           records: [
             {
               actor: "external_agent",
@@ -61,7 +70,11 @@ test("a Task execution shows its saved External Agent exchange on demand", async
   await expect(exchange).toBeVisible();
   expect(reads).toBe(0);
   await exchange.click();
-  await dialog.getByText("agent_message_chunk", { exact: true }).click();
+  await expect(dialog.getByText("Use the completed slides.")).toBeVisible();
+  await dialog.getByRole("link", { name: "Record 1", exact: true }).click();
+  await expect(
+    dialog.getByText("agent_message_chunk", { exact: true }),
+  ).toBeVisible();
   await expect(dialog.getByText(/Slides ready/)).toBeVisible();
   expect(reads).toBe(1);
   expect(errors).toEqual([]);

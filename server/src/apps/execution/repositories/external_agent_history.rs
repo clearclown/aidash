@@ -5,14 +5,14 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, OnConflict, Order, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, IntoValue, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 use uuid::Uuid;
 
 use super::super::{
 	models::external_agent_history::ExternalAgentExchange,
-	serializers::external_agent_history::{Exchange, Page, Report},
+	serializers::external_agent_history::{Exchange, ExchangeDetail, Page, Record, Report},
 };
 use crate::{Error, Result, database::native};
 
@@ -60,27 +60,95 @@ pub(crate) async fn page(
 	})
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StoredReport {
+	Detailed(ExchangeDetail),
+	Original(Vec<Record>),
+}
+
 pub(crate) async fn get(
 	tx: &mut native::Transaction,
 	tenant: &str,
 	run: Uuid,
 	exchange: Uuid,
-) -> Result<Report> {
-	let payload = native::query_scalar::<String>(
-		&Query::select()
-			.column(Alias::new("records"))
-			.from(Alias::new(ExternalAgentExchange::table_name()))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("exchange_id").eq(Expr::value(exchange)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?
-	.ok_or_else(|| Error::NotFound("ACP history report".into()))?;
-	Ok(Report {
-		records: serde_json::from_str(&payload)?,
+) -> Result<ExchangeDetail> {
+	load(tx, tenant, run, exchange, false).await
+}
+
+async fn load(
+	tx: &mut native::Transaction,
+	tenant: &str,
+	run: Uuid,
+	exchange: Uuid,
+	lock: bool,
+) -> Result<ExchangeDetail> {
+	let mut query = Query::select();
+	query
+		.column(Alias::new("records"))
+		.from(Alias::new(ExternalAgentExchange::table_name()))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.and_where(Expr::col("exchange_id").eq(Expr::value(exchange)));
+	if lock {
+		query.lock(LockType::Update);
+	}
+	let payload = native::query_scalar::<String>(&query.to_string(PostgresQueryBuilder))
+		.scalar_optional(&mut **tx)
+		.await?
+		.ok_or_else(|| Error::NotFound("ACP history report".into()))?;
+	Ok(match serde_json::from_str(&payload)? {
+		StoredReport::Detailed(report) => report,
+		StoredReport::Original(records) => ExchangeDetail {
+			records,
+			findings: None,
+		},
 	})
+}
+
+pub(crate) fn findings_input(
+	report: ExchangeDetail,
+) -> aidash_application::ports::execution::ExternalAgentFindingsInput {
+	aidash_application::ports::execution::ExternalAgentFindingsInput {
+		saved: report.findings,
+		evidence: aidash_application::external_agent::findings::evidence(
+			report
+				.records
+				.iter()
+				.map(|record| (record.sequence, record.method.as_str(), &record.payload)),
+		),
+	}
+}
+
+pub(crate) async fn save_findings(
+	tx: &mut native::Transaction,
+	tenant: &str,
+	run: Uuid,
+	exchange: Uuid,
+	findings: aidash_application::external_agent::findings::Findings,
+) -> Result<aidash_application::external_agent::findings::Findings> {
+	let mut report = load(tx, tenant, run, exchange, true).await?;
+	if let Some(saved) = report.findings {
+		return Ok(saved);
+	}
+	let evidence = aidash_application::external_agent::findings::evidence(
+		report
+			.records
+			.iter()
+			.map(|record| (record.sequence, record.method.as_str(), &record.payload)),
+	);
+	let checked = findings.checked(&evidence)?;
+	report.findings = Some(checked.clone());
+	let payload = serde_json::to_string(&report)?;
+	let (sql, values) = Query::update()
+		.table(Alias::new(ExternalAgentExchange::table_name()))
+		.value(Alias::new("records"), payload)
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.and_where(Expr::col("exchange_id").eq(Expr::value(exchange)))
+		.build(PostgresQueryBuilder);
+	TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
+	Ok(checked)
 }
 
 pub(crate) async fn capture(

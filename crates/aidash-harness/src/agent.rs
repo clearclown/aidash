@@ -3807,6 +3807,17 @@ connection: None,
 						.exposure
 						.stage(serde_json::from_value::<exposure::ExposureUpdate>(update.clone())?);
 				}
+				let mut output = output;
+				if external_job
+					&& let Some(exchange) = output["exchange_id"].as_str().and_then(|value| value.parse().ok())
+				{
+					match Box::pin(self.extract_external_agent_findings(run, token, visibility, &agent, exchange)).await {
+						Ok(Some(findings)) => output["findings"] = serde_json::to_value(findings)?,
+						Ok(None) => {}
+						Err(error @ (Error::Forbidden | Error::Unauthorized | Error::TransactionPending)) => return Err(error),
+						Err(_) => tracing::info!(run_id=%run.id, %exchange, "External Agent findings unavailable"),
+					}
+				}
 				let window = run.state.tool()?.request_window;
 				let first = context.journal.head.saturating_add(1);
 				completion::record_completion_tool(&mut context, &contract, call, &output);
@@ -5070,8 +5081,10 @@ fn summary_dependencies(
 }
 
 mod approval;
+mod auxiliary;
 mod completion;
 mod duty_script;
+mod external_agent;
 mod mcp;
 mod progress;
 

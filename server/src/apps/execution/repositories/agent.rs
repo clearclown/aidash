@@ -1525,6 +1525,63 @@ impl ExecutionEnvironment for Environment<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn external_agent_findings_input(
+		&self,
+		run: &Run,
+		exchange: Uuid,
+	) -> Result<Option<ExternalAgentFindingsInput>> {
+		let Some(authority) = self
+			.authority
+			.as_ref()
+			.filter(|_| run.id == self.step_run.id)
+		else {
+			return Err(aidash_application::Error::Forbidden);
+		};
+		let tenant = authority.guard.tenant().await;
+		let mut tx = self
+			.federation
+			.store
+			.pool
+			.begin(&self.run_store.scope)
+			.await?;
+		let report =
+			match super::external_agent_history::get(&mut tx, &tenant, run.id, exchange).await {
+				Ok(report) => report,
+				Err(crate::Error::NotFound(_)) => return Ok(None),
+				Err(error) => return Err(error.into()),
+			};
+		tx.commit().await?;
+		Ok(Some(super::external_agent_history::findings_input(report)))
+	}
+	async fn save_external_agent_findings(
+		&self,
+		run: &Run,
+		exchange: Uuid,
+		findings: aidash_application::external_agent::findings::Findings,
+	) -> Result<aidash_application::external_agent::findings::Findings> {
+		let Some(authority) = self
+			.authority
+			.as_ref()
+			.filter(|_| run.id == self.step_run.id)
+		else {
+			return Err(aidash_application::Error::Forbidden);
+		};
+		let tenant = authority.guard.tenant().await;
+		let mut tx = self
+			.federation
+			.store
+			.pool
+			.begin(&self.run_store.scope)
+			.await?;
+		crate::apps::execution::models::HumanRequest::require_active_run(tx.as_mut(), run.id)
+			.await?;
+		let saved = super::external_agent_history::save_findings(
+			&mut tx, &tenant, run.id, exchange, findings,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(saved)
+	}
 	fn binding_resolver(&self) -> &dyn aidash_application::ports::bindings::BindingResolver {
 		self
 	}

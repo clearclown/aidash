@@ -15,7 +15,7 @@ use crate::{
 
 use super::super::{
 	repositories::external_agent_history as repository,
-	serializers::external_agent_history::{HistoryQuery, Page, Report},
+	serializers::external_agent_history::{ExchangeDetail, HistoryQuery, Page, Report},
 };
 
 async fn visible(runtime: &Federation, actor: Actor, run: Uuid) -> Result<Access> {
@@ -46,7 +46,7 @@ pub(crate) async fn get(
 	actor: Actor,
 	run: Uuid,
 	exchange: Uuid,
-) -> Result<Report> {
+) -> Result<ExchangeDetail> {
 	let mut access = visible(runtime, actor, run).await?;
 	let result = repository::get(&mut access.tx, &access.identity.tenant, run, exchange).await;
 	access.finish(result).await

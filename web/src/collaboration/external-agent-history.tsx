@@ -27,6 +27,17 @@ type RecordEntry = {
   payload: Record<string, unknown>;
 };
 
+type Finding = {
+  kind: "decision" | "source" | "open_question";
+  text: string;
+  records: number[];
+};
+
+type ExchangeDetail = {
+  records: RecordEntry[];
+  findings?: { items: Finding[] };
+};
+
 const copy = {
   "en-US": {
     title: "External Agent history",
@@ -35,6 +46,13 @@ const copy = {
     more: "Load earlier exchanges",
     count: (n: number) => (n === 1 ? "1 record" : `${n} records`),
     source: { client: "Aidash request", live: "Live", replayed: "Replayed" },
+    findings: "Findings",
+    finding: {
+      decision: "Decision",
+      source: "Source",
+      open_question: "Open question",
+    },
+    record: (n: number) => `Record ${n}`,
   },
   "ja-JP": {
     title: "External Agent の履歴",
@@ -43,6 +61,9 @@ const copy = {
     more: "以前の記録を読み込む",
     count: (n: number) => `${n} 件の記録`,
     source: { client: "Aidash からの依頼", live: "ライブ", replayed: "再取得" },
+    findings: "履歴から抽出した項目",
+    finding: { decision: "判断", source: "出典", open_question: "未解決事項" },
+    record: (n: number) => `記録 ${n}`,
   },
 } as const;
 
@@ -113,10 +134,11 @@ function ExchangeHistory({
   const labels = copy[locale];
   const [open, setOpen] = useState(false);
   const url = `${path}/${encodeURIComponent(exchange.exchange_id)}`;
+  const recordId = (sequence: number) =>
+    `external-agent-${exchange.exchange_id}-${sequence}`;
   const report = useQuery({
     queryKey: ["external-agent-exchange", node, url],
-    queryFn: ({ signal }) =>
-      apiFetch<{ records: RecordEntry[] }>(url, { signal }),
+    queryFn: ({ signal }) => apiFetch<ExchangeDetail>(url, { signal }),
     enabled: open,
     retry: false,
   });
@@ -135,6 +157,37 @@ function ExchangeHistory({
       </summary>
       {open && (
         <div className="grid min-w-0 gap-2 border-t border-border p-3">
+          {!!report.data?.findings?.items.length && (
+            <section>
+              <h4 className="mb-2 text-sm font-medium">{labels.findings}</h4>
+              <ul className="grid gap-2 text-sm">
+                {report.data.findings.items.map((finding, index) => (
+                  <li key={index}>
+                    <span className="mr-2 font-medium">
+                      {labels.finding[finding.kind]}
+                    </span>
+                    {finding.text}
+                    <span className="ml-2 inline-flex gap-2">
+                      {finding.records.map((sequence) => (
+                        <a
+                          className="text-xs underline"
+                          href={`#${recordId(sequence)}`}
+                          key={sequence}
+                          onClick={() => {
+                            document
+                              .getElementById(recordId(sequence))
+                              ?.setAttribute("open", "");
+                          }}
+                        >
+                          {labels.record(sequence)}
+                        </a>
+                      ))}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
           {report.isError ? (
             <Hint>{labels.failure}</Hint>
           ) : report.isPending ? (
@@ -142,6 +195,7 @@ function ExchangeHistory({
           ) : (
             report.data?.records.map((record) => (
               <details
+                id={recordId(record.sequence)}
                 key={record.sequence}
                 className="rounded border border-border"
               >

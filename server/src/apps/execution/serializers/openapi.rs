@@ -2,7 +2,7 @@
 use super::{
 	super::views,
 	external_agent_history::{
-		HistoryQuery, Page as ExternalAgentPage, Report as ExternalAgentReport,
+		ExchangeDetail, HistoryQuery, Page as ExternalAgentPage, Report as ExternalAgentReport,
 	},
 };
 use crate::apps::execution::serializers::human_requests::HumanRequest;
@@ -115,7 +115,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	contracts.path(document, history, &["Uuid"])?;
 
 	let exchange = views::external_agent_history::get;
-	contracts.response::<_, ExternalAgentReport>(document, exchange, 200, "application/json")?;
+	contracts.response::<_, ExchangeDetail>(document, exchange, 200, "application/json")?;
 	contracts.path(document, exchange, &["Uuid", "Uuid"])?;
 	contracts.empty(document, exchange, 404)?;
 

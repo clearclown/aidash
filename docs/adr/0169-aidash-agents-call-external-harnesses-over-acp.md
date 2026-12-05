@@ -36,6 +36,11 @@ The standalone adapter can submit a captured exchange to its Aidash Run using
 the requester's credential. A retry uses the same exchange ID. Task readers
 can open **External Agent history** in the Run details to inspect the saved
 records. The reporter accepts up to 4 MiB and 4,096 records per exchange.
+When the Run receives an exchange result, its pinned Aidash model can extract
+decisions, sources, and open questions from a bounded selection of the saved
+records. Each finding links to the original records by sequence number.
+Findings are stored with the exchange and shown above those records. The
+records and the delegation result remain available if extraction fails.
 
 Additional observations include explicitly streamed thought chunks, tool names, kinds, arguments, results, states, diffs and file locations, plans and their updates, permission requests and decisions, context usage and cumulative cost in the reported unit, compaction, subagent updates and session messages. A terminal record identifies the request and the reply that was observed. Commands run privately by the external harness are visible to Aidash only through the tool data it reports. Missing fields remain unknown. The ACP adapter omits authentication exchanges and terminal environment variables from these records.
 
