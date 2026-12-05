@@ -482,6 +482,24 @@ fn legacy_conducted_tool_entries(
 	Ok(entries)
 }
 
+fn legacy_agent_discovery_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let mut old = entries(validation, node)?;
+	old.retain_mut(|entry| {
+		if entry.id != "aidash.agent_discover" {
+			return false;
+		}
+		entry.version = "1.1.0".into();
+		if let Some(properties) = entry.schema["properties"].as_object_mut() {
+			properties.remove("node");
+		}
+		true
+	});
+	Ok(old)
+}
+
 /// Keep the original fixed-length Goal tool schemas available to pinned
 /// Bindings: historical Task tools whose Goal field had a 4,000-character limit.
 pub fn legacy_fixed_goal_entries(
@@ -528,6 +546,7 @@ pub fn pinned_declarations(
 		.chain(legacy_task_model_entries(validation, node)?)
 		.chain(legacy_memory_and_skill_entries(validation, node)?)
 		.chain(legacy_conducted_tool_entries(validation, node)?)
+		.chain(legacy_agent_discovery_entries(validation, node)?)
 		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?))

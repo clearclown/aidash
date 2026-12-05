@@ -572,9 +572,28 @@ impl Home {
 		&self,
 		search: &Search,
 	) -> Result<aidash_domain::federation::DiscoveryCards> {
-		if let Some((authority, _)) = self.receiving_card().await? {
+		self.discover_cards_on(search, None).await
+	}
+
+	pub(crate) async fn discover_cards_on(
+		&self,
+		search: &Search,
+		target: Option<&aidash_domain::nodes::NodeAddress>,
+	) -> Result<aidash_domain::federation::DiscoveryCards> {
+		if self.run.agent_id == aidash_domain::tool::conductor::ID {
+			let authority = match self.receiving_card().await? {
+				Some((authority, _)) => authority,
+				None => self.authority.as_ref().ok_or(Error::Forbidden)?,
+			};
 			return Ok(aidash_domain::federation::DiscoveryCards::from(
-				&authority.discover(&self.federation, search).await?,
+				&authority
+					.discover_for_conductor(&self.federation, search, target)
+					.await?,
+			));
+		}
+		if target.is_some() {
+			return Err(Error::Invalid(
+				"Node-scoped discovery is available to a Conductor.".into(),
 			));
 		}
 		if crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)

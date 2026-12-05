@@ -2663,6 +2663,20 @@ impl WorkerAuthority {
 		let node = access.node.clone();
 		super::peer::discovery::discover_in(f, &mut access, node, search).await
 	}
+	pub(crate) async fn discover_for_conductor(
+		&self,
+		f: &Federation,
+		search: &Search,
+		target: Option<&aidash_domain::nodes::NodeAddress>,
+	) -> Result<Discovery> {
+		let mut access = self.access.write().await;
+		let node = access.node.clone();
+		if let Some(target) = target {
+			super::peer::discovery::discover_from(f, &mut access, node, search, Some(target)).await
+		} else {
+			super::peer::discovery::discover_local(f, &mut access, node, search).await
+		}
+	}
 }
 
 pub(crate) use aidash_application::ports::execution::HumanMediaBatch;

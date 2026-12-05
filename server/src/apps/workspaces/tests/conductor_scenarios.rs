@@ -402,6 +402,100 @@ async fn words_only_closes_without_team_and_reopening_uses_the_same_run(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn conductor_discovery_stays_local_until_it_names_a_node(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("agent_discover", json!({})),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which report?"}),
+			),
+		],
+	)
+	.await;
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let (status, sibling) = admin
+		.send(
+			"POST",
+			"/api/tenants/acme/nodes",
+			json!({"label":"Sibling"}),
+		)
+		.await;
+	assert_eq!(status, 201, "{sibling}");
+	let sibling_name =
+		aidash_domain::nodes::NodeName::parse(sibling["name"].as_str().unwrap()).unwrap();
+	aidash_server::authorization::Authorization {
+		pool: scenario.runtime.store.pool.clone(),
+	}
+	.set_catalog(
+		"acme",
+		&sibling_name,
+		&aidash_domain::registry::EntityRef {
+			id: "research".into(),
+			version: "1.0.0".into(),
+		},
+		0,
+		true,
+		"fixture",
+	)
+	.await
+	.unwrap();
+	let (status, visible) =
+		common::post(&scenario.app, &scenario.token, "/api/discover", json!({})).await;
+	assert_eq!(status, 200, "{visible}");
+	assert!(
+		visible["agents"].as_array().unwrap().iter().any(|agent| {
+			agent["node_id"] == sibling["address"] && agent["entity"]["id"] == "research"
+		}),
+		"{visible}"
+	);
+	scenario.responses.lock().unwrap().insert(
+		1,
+		call("agent_discover", json!({"node":sibling["address"]})),
+	);
+
+	let run = scenario.until(RunPhase::Waiting).await;
+	let discoveries = run
+		.context
+		.events()
+		.filter_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result }
+				if call.name == "agent_discover" =>
+			{
+				Some(result)
+			}
+			_ => None,
+		})
+		.collect::<Vec<_>>();
+	let home =
+		NodeAddress::derived(scenario.runtime.config.deployment.as_str(), "acme").to_string();
+	let [local, targeted] = discoveries.as_slice() else {
+		panic!("Expected two discovery results, got {discoveries:?}");
+	};
+	for (discovery, expected_node) in [(local, json!(home)), (targeted, sibling["address"].clone())]
+	{
+		let agents = discovery["agents"].as_array().expect("Agent cards");
+		assert!(
+			agents
+				.iter()
+				.any(|agent| agent["entity"]["id"] == "research"),
+			"{discovery}"
+		);
+		assert!(
+			agents.iter().all(|agent| agent["node_id"] == expected_node),
+			"{discovery}"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn no_handoff_before_goal_and_question_goes_to_the_requester(
 	#[future(awt)]
 	#[from(common::native_application)]
