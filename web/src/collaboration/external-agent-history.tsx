@@ -11,6 +11,10 @@ type Exchange = {
   exchange_id: string;
   captured_at: string;
   record_count: number;
+  delegation_id?: string;
+  previous_exchange_id?: string;
+  harness?: string;
+  status?: string;
 };
 
 type HistoryPage = {
@@ -45,6 +49,17 @@ const copy = {
     loading: "Loading records…",
     more: "Load earlier exchanges",
     count: (n: number) => (n === 1 ? "1 record" : `${n} records`),
+    exchanges: (n: number) => `${n} exchanges`,
+    continuation: "Follow-up",
+    unknownHarness: "External Agent",
+    status: {
+      completed: "Completed",
+      failed: "Failed",
+      cancelled: "Cancelled",
+      uncertain: "Outcome unknown",
+      authentication_required: "Sign-in required",
+      allowance_exhausted: "Allowance exhausted",
+    },
     source: { client: "Aidash request", live: "Live", replayed: "Replayed" },
     findings: "Findings",
     finding: {
@@ -60,12 +75,29 @@ const copy = {
     loading: "記録を読み込み中…",
     more: "以前の記録を読み込む",
     count: (n: number) => `${n} 件の記録`,
+    exchanges: (n: number) => `${n} 件のやり取り`,
+    continuation: "続きの依頼",
+    unknownHarness: "External Agent",
+    status: {
+      completed: "完了",
+      failed: "失敗",
+      cancelled: "キャンセル",
+      uncertain: "結果不明",
+      authentication_required: "サインインが必要",
+      allowance_exhausted: "利用枠切れ",
+    },
     source: { client: "Aidash からの依頼", live: "ライブ", replayed: "再取得" },
     findings: "履歴から抽出した項目",
     finding: { decision: "判断", source: "出典", open_question: "未解決事項" },
     record: (n: number) => `記録 ${n}`,
   },
 } as const;
+
+const harnessLabels: Readonly<Record<string, string>> = {
+  claude_code: "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+};
 
 export function ExternalAgentHistory({
   run,
@@ -97,16 +129,55 @@ export function ExternalAgentHistory({
   }
   const exchanges = history.data?.pages.flatMap((page) => page.exchanges) ?? [];
   if (exchanges.length === 0) return null;
+  const delegations = new Map<string, Exchange[]>();
+  for (const exchange of exchanges) {
+    const id = exchange.delegation_id ?? exchange.exchange_id;
+    const group = delegations.get(id);
+    if (group) group.push(exchange);
+    else delegations.set(id, [exchange]);
+  }
   return (
     <Panel title={labels.title}>
-      {exchanges.map((exchange) => (
-        <ExchangeHistory
-          key={exchange.exchange_id}
-          exchange={exchange}
-          path={path}
-          node={node}
-        />
-      ))}
+      {Array.from(delegations, ([id, group]) => {
+        const latest = group[0];
+        if (group.length === 1) {
+          return (
+            <ExchangeHistory
+              key={id}
+              exchange={latest}
+              path={path}
+              node={node}
+            />
+          );
+        }
+        const harness =
+          harnessLabels[latest.harness ?? ""] ?? labels.unknownHarness;
+        const status = historyStatus(labels, latest.status);
+        return (
+          <details key={id} className="rounded-md border border-border">
+            <summary className="cursor-pointer px-3 py-2 text-sm">
+              {harness}
+              <span className="ml-2 text-muted-foreground">
+                {labels.exchanges(group.length)}
+              </span>
+              {status && (
+                <span className="ml-2 text-muted-foreground">{status}</span>
+              )}
+            </summary>
+            <div className="grid gap-2 border-t border-border p-3">
+              {group.map((exchange) => (
+                <ExchangeHistory
+                  key={exchange.exchange_id}
+                  exchange={exchange}
+                  path={path}
+                  node={node}
+                  grouped
+                />
+              ))}
+            </div>
+          </details>
+        );
+      })}
       {history.hasNextPage && (
         <Button
           type="button"
@@ -121,17 +192,28 @@ export function ExternalAgentHistory({
   );
 }
 
+function historyStatus(
+  labels: (typeof copy)[keyof typeof copy],
+  status: string | undefined,
+) {
+  if (!status || !Object.hasOwn(labels.status, status)) return undefined;
+  return labels.status[status as keyof typeof labels.status];
+}
+
 function ExchangeHistory({
   exchange,
   path,
   node,
+  grouped = false,
 }: {
   exchange: Exchange;
   path: string;
   node: string;
+  grouped?: boolean;
 }) {
   const { locale } = useI18n();
   const labels = copy[locale];
+  const status = historyStatus(labels, exchange.status);
   const [open, setOpen] = useState(false);
   const url = `${path}/${encodeURIComponent(exchange.exchange_id)}`;
   const recordId = (sequence: number) =>
@@ -148,12 +230,21 @@ function ExchangeHistory({
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
       <summary className="cursor-pointer px-3 py-2 text-sm">
+        {!grouped && exchange.harness && (
+          <span className="mr-2">{harnessLabels[exchange.harness]}</span>
+        )}
         <time dateTime={exchange.captured_at}>
           {new Date(exchange.captured_at).toLocaleString(locale)}
         </time>
         <span className="ml-2 text-muted-foreground">
           {labels.count(exchange.record_count)}
         </span>
+        {exchange.previous_exchange_id && (
+          <span className="ml-2 text-muted-foreground">
+            {labels.continuation}
+          </span>
+        )}
+        {status && <span className="ml-2 text-muted-foreground">{status}</span>}
       </summary>
       {open && (
         <div className="grid min-w-0 gap-2 border-t border-border p-3">

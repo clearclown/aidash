@@ -14,7 +14,19 @@ test("a Task execution shows its saved External Agent exchange on demand", async
         json: {
           exchanges: [
             {
+              exchange_id: "slide-revision",
+              delegation_id: "slide-exchange",
+              previous_exchange_id: "slide-exchange",
+              harness: "claude_code",
+              status: "completed",
+              captured_at: "2026-11-30T00:05:00Z",
+              record_count: 4,
+            },
+            {
               exchange_id: "slide-exchange",
+              delegation_id: "slide-exchange",
+              harness: "claude_code",
+              status: "completed",
               captured_at: "2026-11-30T00:00:00Z",
               record_count: 1,
             },
@@ -66,6 +78,12 @@ test("a Task execution shows its saved External Agent exchange on demand", async
   await expect(
     dialog.getByText("External Agent history", { exact: true }),
   ).toBeVisible();
+  const delegation = dialog
+    .locator("summary")
+    .filter({ hasText: "2 exchanges" });
+  await expect(delegation).toContainText("Claude Code");
+  await delegation.click();
+  await expect(dialog.getByText("Follow-up", { exact: true })).toBeVisible();
   const exchange = dialog.locator("summary").filter({ hasText: "1 record" });
   await expect(exchange).toBeVisible();
   expect(reads).toBe(0);

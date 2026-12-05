@@ -21,6 +21,14 @@ mod login;
 pub use files::{ResolvedMaterial, TransferFile};
 pub use login::job as login_job;
 
+/// A settled exchange from the current Run and external account.
+pub struct Continuation {
+	pub delegation_id: Uuid,
+	pub session: String,
+	pub model: Option<String>,
+	pub materials: Vec<ResolvedMaterial>,
+}
+
 pub async fn admit<O: Send>(
 	scope: &mut dyn OperationAdmissionScope<O>,
 	run: &RunMetadata,
@@ -48,9 +56,42 @@ pub async fn admit<O: Send>(
 			"External Agent delegation requires an active Run".into(),
 		));
 	}
+	let continuation = match delegation.continue_from_exchange {
+		Some(exchange) => Some(
+			scope
+				.external_agent_continuation(exchange, profile, &delegation.harness)
+				.await?,
+		),
+		None => None,
+	};
 	let mut materials = Vec::new();
+	let (delegation_id, session, model) = if let Some(prior) = continuation {
+		for prior in prior.materials {
+			let current = scope.resolve_external_material(prior.source).await?;
+			if current.file.digest != prior.file.digest || current.file.size != prior.file.size {
+				return Err(Error::Conflict("FILE_CHANGED".into()));
+			}
+			materials.push(ResolvedMaterial {
+				source: current.source,
+				file: prior.file,
+			});
+		}
+		(
+			Some(prior.delegation_id),
+			Some(prior.session),
+			delegation.model.or(prior.model),
+		)
+	} else {
+		(None, None, delegation.model)
+	};
+	let inherited_count = materials.len();
 	for source in delegation.materials {
-		materials.push(scope.resolve_external_material(source).await?);
+		if materials[..inherited_count]
+			.iter()
+			.all(|previous| previous.source != source)
+		{
+			materials.push(scope.resolve_external_material(source).await?);
+		}
 	}
 	let mut paths = std::collections::BTreeSet::new();
 	let limits = scope.limits();
@@ -80,8 +121,11 @@ pub async fn admit<O: Send>(
 			prompt.push_str(&material.file.path);
 		}
 	}
-	let job = json!({"harness": delegation.harness, "timeout_seconds": seconds.clamp(1, 3600),
-		"request": {"operation": "prompt", "text": prompt, "model": delegation.model}});
+	let mut job = json!({"harness": delegation.harness, "timeout_seconds": seconds.clamp(1, 3600),
+		"request": {"operation": "prompt", "text": prompt, "model": model}});
+	if let Some(session) = session {
+		job["request"]["session"] = json!(session);
+	}
 	if serde_json::to_vec(&job)?.len() > 1024 * 1024 {
 		return Err(Error::Invalid(
 			"External Agent job exceeds the Runner limit".into(),
@@ -97,7 +141,8 @@ pub async fn admit<O: Send>(
 			digest: fingerprint,
 			kind: TOOL.into(),
 			epoch,
-			input: json!({"profile_id":profile, "job":job, "delegation":input, "materials":materials}),
+			input: json!({"profile_id":profile, "job":job, "delegation":input, "materials":materials,
+				"delegation_id":delegation_id.unwrap_or(id), "continuation_of":delegation.continue_from_exchange}),
 		})
 		.await?;
 	scope.result(&operation, 0).await
@@ -213,6 +258,14 @@ impl Reply {
 				matches!(status, "authentication_required" | "allowance_exhausted") && self.prompt_queued,
 			"exchange_id": (!self.records.is_empty()).then_some(operation.id),
 			"termination_confirmed": true, "runner_acknowledged": false});
+		result["delegation_id"] = if operation.input["delegation_id"].is_null() {
+			json!(operation.id)
+		} else {
+			operation.input["delegation_id"].clone()
+		};
+		if let Some(previous) = operation.input["continuation_of"].as_str() {
+			result["previous_exchange_id"] = json!(previous);
+		}
 		if status == "allowance_exhausted" {
 			result["allowance_resets_at"] = json!(
 				self.resets_at_unix

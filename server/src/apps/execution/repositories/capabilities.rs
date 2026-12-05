@@ -19,8 +19,8 @@ use aidash_domain::capabilities::operations::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	SimpleExpr,
+	Alias, Expr, ExprTrait as _, IntoIden as _, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -201,6 +201,87 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			source,
 		)
 		.await
+	}
+	async fn external_agent_continuation(
+		&mut self,
+		exchange: Uuid,
+		profile: &str,
+		harness: &aidash_domain::external_agent::Harness,
+	) -> Result<aidash_application::external_agent::Continuation> {
+		use aidash_domain::external_agent::TOOL;
+		// Hold the predecessor's lock until the new Operation is admitted. A
+		// competing continuation cannot leave two prompts on the same session.
+		let operation = operations::get(self.access, exchange).await?;
+		if operation.run_id != self.run.id
+			|| operation.area_id != self.area.id
+			|| operation.principal != self.access.identity.subject
+			|| operation.kind != TOOL
+			|| operation.input["profile_id"] != profile
+			|| operation.input["job"]["harness"] != json!(harness)
+		{
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let conflict = || {
+			aidash_application::Error::Conflict(
+				"External Agent continuation requires the latest confirmed exchange".into(),
+			)
+		};
+		if operation.state != "completed"
+			|| operation.result["termination_confirmed"] != true
+			|| operation.result["prompt_queued"] != true
+			|| operation.result["exchange_id"] != json!(exchange)
+		{
+			return Err(conflict());
+		}
+		let session = operation.result["session"]
+			.as_str()
+			.filter(|value| !value.is_empty())
+			.ok_or_else(conflict)?
+			.to_owned();
+		let json_field = |column, key: &str| {
+			SimpleExpr::FunctionCall(
+				"jsonb_extract_path_text".into_iden(),
+				vec![
+					Expr::col(Alias::new(column)).into(),
+					Expr::value(key.to_owned()).into(),
+				],
+			)
+		};
+		let mut successor = Query::select();
+		successor
+			.column("id")
+			.from("core_operations")
+			.and_where(Expr::col("tenant").eq(Expr::value(&self.access.identity.tenant)))
+			.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
+			.and_where(Expr::col("kind").eq(TOOL))
+			.and_where(json_field("input", "continuation_of").eq(exchange.to_string()))
+			.and_where(
+				Expr::col("state")
+					.is_not_in(["failed", "cancelled"])
+					.or(json_field("result", "prompt_queued")
+						.is_null()
+						.or(json_field("result", "prompt_queued").ne("false"))),
+			)
+			.limit(1);
+		if crate::database::native::query_scalar::<Uuid>(&successor.to_string(PostgresQueryBuilder))
+			.scalar_optional(&mut **self.access.tx)
+			.await?
+			.is_some()
+		{
+			return Err(conflict());
+		}
+		let saved = &operation.input;
+		let delegation_id: Option<Uuid> = serde_json::from_value(saved["delegation_id"].clone())?;
+		let materials = match &saved["materials"] {
+			Value::Null => Vec::new(),
+			value => serde_json::from_value(value.clone())?,
+		};
+		Ok(aidash_application::external_agent::Continuation {
+			delegation_id: delegation_id.unwrap_or(exchange),
+			session,
+			model: operation.result["model"].as_str().map(str::to_owned),
+			materials,
+		})
 	}
 	async fn verified_health(&mut self, python: bool) -> Result<()> {
 		operations::verified_health(self.store, python)

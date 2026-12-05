@@ -31,7 +31,7 @@ pub enum DirectionSource {
 }
 
 /// An exact version of a file the Run asks to send with the work.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Material {
 	File {
@@ -55,6 +55,10 @@ pub struct Delegation {
 	/// model. Omission uses the signed-in harness's current model.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub model: Option<String>,
+	/// The latest recorded exchange of this delegation, for further work in
+	/// this Task before delivery. A Correction Request starts a fresh session.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub continue_from_exchange: Option<Uuid>,
 	/// Explain your choice of harness and model for this delegation.
 	pub selection_reason: String,
 	/// State the subtask, requested result, and checks to run.

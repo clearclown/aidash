@@ -96,6 +96,14 @@ pub struct Exchange {
 	pub exchange_id: Uuid,
 	pub captured_at: DateTime<Utc>,
 	pub record_count: i32,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub delegation_id: Option<Uuid>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub previous_exchange_id: Option<Uuid>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub harness: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub status: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]

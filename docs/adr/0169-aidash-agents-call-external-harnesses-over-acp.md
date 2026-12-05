@@ -53,6 +53,13 @@ Operators can trace a delegation by identifier, product and adapter version, tim
 
 Before delivery, revisions within the scope of the same delegated work continue in its ACP session when the external harness can restore it. After delivery, a Correction Request starts a new Task. If the tool is enabled and an explicit direction covers the correction, the Agent opens a fresh session with the specified Deliverable version and the requested change. The Task's recorded history remains readable if the ACP session is lost. An operation whose outcome is unknown requires reconciliation before retry.
 
+A follow-up names the latest confirmed exchange in the active Run. Aidash verifies
+the requester profile and harness, rechecks the earlier materials, and stages
+those versions at their original working paths. To revise a generated file, the
+Agent selects the saved Scratch artifact by digest. A successful follow-up
+keeps the same delegation identifier, and its history appears together with
+the earlier exchanges in Execution Details.
+
 ### ACP process inside the isolated job
 
 The standalone `aidash-acp` executable accepts an ACP job on standard input.

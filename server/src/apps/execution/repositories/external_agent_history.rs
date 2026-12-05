@@ -5,8 +5,8 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, IntoIden, IntoValue, JoinType, LockType, OnConflict, Order,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, TableRef,
 };
 use uuid::Uuid;
 
@@ -24,16 +24,48 @@ pub(crate) async fn page(
 	run: Uuid,
 	before: Option<Uuid>,
 ) -> Result<Page> {
+	let history = Alias::new("history");
+	let operation = Alias::new("operation");
+	let column = |name: &str| Expr::col((history.clone(), Alias::new(name)));
+	let op = |name: &str| Expr::col((operation.clone(), Alias::new(name)));
+	let op_field = |column: &str, path: &[&str]| {
+		let args = std::iter::once(op(column).into())
+			.chain(path.iter().map(|key| Expr::value((*key).to_owned()).into()))
+			.collect();
+		SimpleExpr::FunctionCall("jsonb_extract_path_text".into_iden(), args)
+	};
 	let mut select = Query::select();
 	select
-		.columns(["id", "exchange_id", "captured_at", "record_count"].map(Alias::new))
-		.from(Alias::new(ExternalAgentExchange::table_name()))
-		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-		.and_where(Expr::col("run_id").eq(Expr::value(run)))
-		.order_by(Alias::new("id"), Order::Desc)
+		.expr(column("id"))
+		.expr(column("exchange_id"))
+		.expr(column("captured_at"))
+		.expr(column("record_count"))
+		.expr_as(op_field("input", &["delegation_id"]), "delegation_id")
+		.expr_as(
+			op_field("input", &["continuation_of"]),
+			"previous_exchange_id",
+		)
+		.expr_as(op_field("input", &["job", "harness"]), "harness")
+		.expr_as(op_field("result", &["status"]), "status")
+		.from_as(
+			Alias::new(ExternalAgentExchange::table_name()),
+			history.clone(),
+		)
+		.join(
+			JoinType::LeftJoin,
+			TableRef::table_alias(Alias::new("core_operations"), operation.clone()),
+			op("id")
+				.eq(column("exchange_id"))
+				.and(op("run_id").eq(column("run_id")))
+				.and(op("tenant").eq(column("tenant")))
+				.and(op("kind").eq(aidash_domain::external_agent::TOOL)),
+		)
+		.and_where(column("tenant").eq(Expr::value(tenant)))
+		.and_where(column("run_id").eq(Expr::value(run)))
+		.order_by_expr(column("id"), Order::Desc)
 		.limit(PAGE_SIZE + 1);
 	if let Some(before) = before {
-		select.and_where(Expr::col("id").lt(Expr::value(before)));
+		select.and_where(column("id").lt(Expr::value(before)));
 	}
 	let mut rows = native::query(&select.to_string(PostgresQueryBuilder))
 		.fetch_all(&mut **tx)
@@ -47,10 +79,16 @@ pub(crate) async fn page(
 	let exchanges = rows
 		.into_iter()
 		.map(|row| {
+			let delegation: Option<String> = row.try_get("delegation_id")?;
+			let previous: Option<String> = row.try_get("previous_exchange_id")?;
 			Ok(Exchange {
 				exchange_id: row.try_get("exchange_id")?,
 				captured_at: row.try_get("captured_at")?,
 				record_count: row.try_get("record_count")?,
+				delegation_id: delegation.and_then(|value| Uuid::parse_str(&value).ok()),
+				previous_exchange_id: previous.and_then(|value| Uuid::parse_str(&value).ok()),
+				harness: row.try_get("harness")?,
+				status: row.try_get("status")?,
 			})
 		})
 		.collect::<Result<_>>()?;
