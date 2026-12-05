@@ -248,7 +248,7 @@ async fn scripted_model(
 struct Batching {
 	files: Vec<Value>,
 	_runtime: RuntimeFixture,
-	_provider: TestServerGuard,
+	provider: TestServerGuard,
 	f: Federation,
 	app: TestApplication,
 	token: String,
@@ -351,7 +351,7 @@ impl Batching {
 		Self {
 			files,
 			_runtime: runtime,
-			_provider: provider,
+			provider,
 			f,
 			app,
 			token,
@@ -417,6 +417,36 @@ impl Batching {
 			.lock()
 			.unwrap()
 			.push_back(json!({"role":"assistant","content":null,"tool_calls":tool_calls}));
+	}
+	async fn enable_hosted_memory(&self, thread: Uuid) -> Uuid {
+		self.f
+			.store
+			.keyless
+			.declare_hosted_origin_of(&self.provider.url)
+			.unwrap();
+		let path = format!("/api/threads/{thread}/memory/learning");
+		let (status, initial) = common::get(&self.app, &self.token, &path).await;
+		assert_eq!(status, 200, "{initial}");
+		assert!(initial["selection"].is_null(), "{initial}");
+		let root = json!({"id":"research","version":AGENT_VERSION});
+		let (status, active) = common::request(
+			&self.app,
+			&self.token,
+			"PUT",
+			&path,
+			json!({
+				"expected_revision":initial["revision"],
+				"selection":{
+					"extraction_agent":root,
+					"consolidation_agent":root,
+					"route":{"kind":"deployment_hosted"}
+				}
+			}),
+		)
+		.await;
+		assert_eq!(status, 200, "{active}");
+		assert_eq!(active["awaiting"], json!([]), "{active}");
+		serde_json::from_value(active["duty_id"].clone()).unwrap()
 	}
 }
 
@@ -1344,6 +1374,202 @@ async fn offloaded_result_enqueues_while_the_next_worker_step_runs(
 		.unwrap()
 		.join()
 		.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	let fact = "The calibration threshold for Kestrel is 37 millivolts.";
+	let b = Batching::with_files(runtime, scripted_model, 1, &[fact.to_owned()]).await;
+	let task = b.f.store.task(&TEST_FIXTURE, b.task).await.unwrap();
+	let duty = b.enable_hosted_memory(task.thread_id).await;
+
+	let run = b.delegate(b.task).await;
+	b.script(&[(
+		"small-read",
+		"file_read",
+		json!({"file_id":b.files[0]["file_id"],"representation":"text","max_bytes":512}),
+	)]);
+	complete(&b.f, run.id).await;
+	let finished = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let (_, _, read) = tool_events(&finished)
+		.into_iter()
+		.find(|(id, _, _)| id == "small-read")
+		.expect("the Run retained the read result");
+	assert_eq!(read["content"], fact, "{read}");
+
+	let pool = b.f.store.pool.fixture_driver();
+	let read_seq: i64 = sqlx::query_scalar(
+		"SELECT seq FROM run_context_events WHERE run_id = $1 AND event->'call'->>'id' = 'small-read'",
+	)
+	.bind(run.id)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	let closing = tokio::time::timeout(Duration::from_secs(15), async {
+		loop {
+			let jobs: Vec<Value> =
+				sqlx::query_scalar("SELECT input FROM memory_engine_jobs WHERE input->>'run' = $1")
+					.bind(run.id.to_string())
+					.fetch_all(pool)
+					.await
+					.unwrap();
+			assert!(
+				!jobs.iter().any(|job| job["kind"] == "offloaded_range"),
+				"{jobs:?}"
+			);
+			if let Some(job) = jobs.into_iter().find(|job| job["kind"] == "closing_run") {
+				break job;
+			}
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("normal Run completion must enqueue extraction");
+	assert_eq!(closing["duty"]["duty"], json!(duty));
+	assert!(
+		closing["ranges"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|range| (range["from_seq"].as_i64().unwrap()
+				..=range["through_seq"].as_i64().unwrap())
+				.contains(&read_seq)),
+		"{closing}"
+	);
+	let citation = json!({"from_seq":read_seq,"through_seq":read_seq});
+	let extraction = json!({
+		"facts":[{
+			"text":fact,"kind":"world","learning":"fact","occurred":null,
+			"entities":[],"evidence":[citation]
+		}],
+		"more":false
+	});
+	b.responses.lock().unwrap().push_back(json!({
+		"role":"assistant",
+		"content":extraction.to_string()
+	}));
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+	let (status, listed) = common::post(
+		&b.app,
+		&b.token,
+		&format!("/api/threads/{}/memory/units/query", task.thread_id),
+		json!({
+			"provider":{"id":"aidash.memory","version":"1.0.0"},
+			"bank":{"home":finished.home_node,"tenant":"acme","workspace":task.thread_id}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{listed}");
+	let learned = listed["units"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|unit| unit["content"]["text"] == fact)
+		.expect("the extracted fact is available in the Built-in Memory bank");
+	assert_eq!(
+		learned["content"]["evidence"],
+		json!([{"kind":"journal_range","run_id":run.id,"from_seq":read_seq,"through_seq":read_seq}])
+	);
+	b.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deletion(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	let b = Batching::new(runtime, scripted_model, 1).await;
+	let task = b.f.store.task(&TEST_FIXTURE, b.task).await.unwrap();
+	let duty = b.enable_hosted_memory(task.thread_id).await;
+	let (status, body) = common::get(&b.app, &b.token, &format!("/api/duties/{duty}")).await;
+	assert_eq!(status, 200, "{body}");
+	let thread: Uuid = serde_json::from_value(body["duty"]["thread_id"].clone()).unwrap();
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let drive_path = format!("/api/nodes/{node}/drive");
+	let fact = "The standby duration for Sandpiper is 23 minutes.";
+	let upload = common::tus_upload(
+		&b.app,
+		&b.token,
+		"timing.txt",
+		"text/plain",
+		fact.as_bytes(),
+	)
+	.await;
+	let (status, published) = common::post(
+		&b.app,
+		&b.token,
+		&format!("{drive_path}/uploads"),
+		json!({"upload_id":upload,"path":"timing.txt","base_version":"new","index":false}),
+	)
+	.await;
+	assert_eq!(status, 200, "{published}");
+	assert_eq!(published["status"], "published", "{published}");
+	assert!(b.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+
+	let extraction = json!({
+		"facts":[{
+			"text":fact,"kind":"world","learning":"fact","occurred":null,
+			"entities":[],"evidence":[0]
+		}],
+		"causal":[]
+	});
+	b.responses.lock().unwrap().push_back(json!({
+		"role":"assistant",
+		"content":extraction.to_string()
+	}));
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+	let list_path = format!("/api/threads/{thread}/memory/units/query");
+	let bank = json!({
+		"provider":{"id":"aidash.memory","version":"1.0.0"},
+		"bank":{"home":b.f.config.deployment.node(node).to_string(),"tenant":"acme","workspace":thread}
+	});
+	let (status, listed) = common::post(&b.app, &b.token, &list_path, bank.clone()).await;
+	assert_eq!(status, 200, "{listed}");
+	let fact_unit = listed["units"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|unit| unit["content"]["text"] == fact)
+		.expect("the Drive fact is available without any originating Run");
+	let source = &fact_unit["content"]["evidence"][0];
+	assert_eq!(source["kind"], "drive_file", "{source}");
+	assert_eq!(source["file"]["drive_id"], published["version"]["drive_id"]);
+	assert_eq!(source["file"]["version"], published["version"]["version"]);
+	assert!(b.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+
+	let (status, trashed) = common::post(
+		&b.app,
+		&b.token,
+		&drive_path,
+		json!({"action":"trash","path":"timing.txt","base_version":published["version"]["version"]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{trashed}");
+	assert_eq!(trashed["status"], "published", "{trashed}");
+	let (status, after) = common::post(&b.app, &b.token, &list_path, bank).await;
+	assert_eq!(status, 200, "{after}");
+	assert!(
+		after["units"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|unit| unit["id"] != fact_unit["id"]),
+		"{after}"
+	);
+	b.close().await;
 }
 
 /// Create a task in a fresh Thread and return its id.

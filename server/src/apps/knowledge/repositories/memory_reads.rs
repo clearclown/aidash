@@ -197,10 +197,8 @@ pub(super) async fn matches_filter(
 	limit: usize,
 ) -> Result<bool> {
 	use aidash_application::ports::semantic::visibility::SemanticDisclosureScope;
-	if filter.thread.is_some_and(|id| id != unit.bank.thread) {
-		return Ok(false);
-	}
-	if filter.run.is_none() && filter.user.is_none() {
+	let source_thread = filter.thread.filter(|id| *id != unit.bank.thread);
+	if source_thread.is_none() && filter.run.is_none() && filter.user.is_none() {
 		return Ok(true);
 	}
 	if let Some(user) = &filter.user {
@@ -270,7 +268,23 @@ pub(super) async fn matches_filter(
 			}
 			Evidence::DriveFile { file } => {
 				let origin = units::drive_file_origin(lease, unit.bank.thread, &file).await?;
-				runs.extend(origin.run_id);
+				if let Some(run) = origin.run_id {
+					let metadata: Option<RunMetadata> = crate::database::query_as(
+						&Query::select()
+							.column(ColumnRef::Asterisk)
+							.from(Alias::new("task_executions"))
+							.and_where(Expr::col("id").eq(run))
+							.to_string(PostgresQueryBuilder),
+					)
+					.fetch_optional(&mut **lease.tx())
+					.await?;
+					let access = lease.access().ok_or(Error::Forbidden)?;
+					if let Some(metadata) = metadata
+						&& Box::pin(access.run_visible(metadata)).await?
+					{
+						runs.insert(run);
+					}
+				}
 				if filter.role.is_none_or(|role| role == UserRole::Author)
 					&& filter.user.as_deref() == Some(origin.author.as_str())
 				{
@@ -283,6 +297,23 @@ pub(super) async fn matches_filter(
 		}
 	}
 	if filter.run.is_some_and(|id| !runs.contains(&id)) {
+		return Ok(false);
+	}
+	if let Some(thread) = source_thread
+		&& (runs.is_empty()
+			|| native::query(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("thread_id").eq(thread))
+					.and_where(Expr::col("id").is_in(runs.iter().copied()))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut **lease.tx())
+			.await?
+			.is_none())
+	{
 		return Ok(false);
 	}
 	if !user_matches

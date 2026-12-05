@@ -458,8 +458,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 						)
 						.eq("true"),
 					Expr::value(false).into(),
-				])
-				.into(),
+				]),
 				Order::Desc,
 			)
 			.order_by(Alias::new("next_attempt"), Order::Asc)

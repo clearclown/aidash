@@ -803,15 +803,9 @@ async fn run_shared_recall(
 	let scope = super::super::repositories::sharing::get(&mut **lease.tx(), &binding.bank.tenant)
 		.await?
 		.0;
-	let start_result_limit = if start_keywords.is_some() {
-		policy(lease, &binding.bank.tenant, &binding.provider)
-			.await?
-			.bounds
-			.max_results
-			.min(SHARED_RECALL_MAX_RESULTS)
-	} else {
-		0
-	};
+	let bounds = policy(lease, &binding.bank.tenant, &binding.provider)
+		.await?
+		.bounds;
 	let mut banks = vec![binding.bank.clone()];
 	let mut candidates_scope = Condition::any().add(
 		Condition::all()
@@ -925,27 +919,29 @@ async fn run_shared_recall(
 			Err(error) => return Err(error),
 		};
 		if let Outcome::Recall(Recall::Ready { units }) = outcome {
-			if start_keywords.is_some() {
-				candidates.extend(
-					units
-						.into_iter()
-						.map(|unit| (scores.get(&unit.id).copied().unwrap_or_default(), unit)),
-				);
-				continue;
+			for unit in units {
+				let score = scores.get(&unit.id).copied().unwrap_or_default();
+				let corrected = super::super::repositories::memory_reads::is_corrected(
+					lease,
+					&unit,
+					bounds.max_graph_visits,
+				)
+				.await?;
+				candidates.push((!unit.deletion_marks.is_empty(), !corrected, score, unit));
 			}
-			candidates.extend(units.into_iter().map(|unit| (0, unit)));
 		}
 	}
-	// Distinct keyword counts are comparable across banks. Stable sorting
-	// preserves the existing bank and rerank order when counts tie.
-	candidates
-		.sort_by_key(|(score, unit)| (!unit.deletion_marks.is_empty(), std::cmp::Reverse(*score)));
+	// Keyword results are comparable across banks. Preserve current-Thread
+	// and per-bank ranking for otherwise equally relevant results.
+	candidates.sort_by_key(|(marked, uncorrected, score, _)| {
+		(*marked, std::cmp::Reverse(*score), *uncorrected)
+	});
 	let limit = if start_keywords.is_some() {
-		start_result_limit
+		bounds.max_results.min(SHARED_RECALL_MAX_RESULTS)
 	} else {
 		SHARED_RECALL_MAX_RESULTS
 	};
-	for (_, unit) in candidates {
+	for (_, _, _, unit) in candidates {
 		if selected.len() >= limit {
 			break;
 		}

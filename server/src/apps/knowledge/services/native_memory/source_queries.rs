@@ -10,7 +10,7 @@ use aidash_domain::{
 	semantic::indexing::content_digest,
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Condition, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use uuid::Uuid;
 
@@ -185,7 +185,40 @@ async fn node_banks(
 		.order_by((Alias::new("b"), Alias::new("id")), Order::Asc)
 		.limit(MAX_NODE_BANKS as u64 + 1);
 	if let Some(thread) = input.source.thread {
-		select.and_where(Expr::col(("b", "thread_id")).eq(Expr::value(thread)));
+		// A Drive publication is stored in the Duty's Thread and may also
+		// have an originating Run in the requested Thread. Its dependency
+		// only finds candidate banks. The reader still verifies each source.
+		let drive_banks = Query::select()
+			.column(("memory_dependencies", "bank_id"))
+			.from(Alias::new("memory_dependencies"))
+			.inner_join(
+				Alias::new("drive_entries"),
+				Expr::col(("drive_entries", "id")).equals(("memory_dependencies", "source_id")),
+			)
+			.inner_join(
+				Alias::new("drive_versions"),
+				Condition::all()
+					.add(
+						Expr::col(("drive_entries", "drive_id"))
+							.equals(("drive_versions", "drive_id")),
+					)
+					.add(
+						Expr::col(("drive_entries", "added_in_version"))
+							.equals(("drive_versions", "version")),
+					),
+			)
+			.inner_join(
+				Alias::new("task_executions"),
+				Expr::col(("task_executions", "id")).equals(("drive_versions", "run_id")),
+			)
+			.and_where(Expr::col(("memory_dependencies", "source_kind")).eq("artifact"))
+			.and_where(Expr::col(("task_executions", "thread_id")).eq(thread))
+			.to_owned();
+		select.cond_where(
+			Condition::any()
+				.add(Expr::col(("b", "thread_id")).eq(thread))
+				.add(Expr::col(("b", "id")).in_subquery(drive_banks)),
+		);
 	}
 	if let Some(id) = input.id {
 		select.and_where(
