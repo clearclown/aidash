@@ -145,6 +145,15 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 						"a Watcher is set on the Duty itself, not added as a trigger".into(),
 					));
 				}
+				let setup = if matches!(kind, TriggerKind::Webhook) {
+					crate::authorization::execution::conductor::plan::DutySetup::lock(
+						scope.access,
+						id,
+					)
+					.await?
+				} else {
+					None
+				};
 				let duty = app::editable(&mut scope, id).await?;
 				kind.validate()?;
 				if let TriggerKind::DutyCompleted { source_duty_id } = &kind {
@@ -168,6 +177,9 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					&trigger,
 				)
 				.await?;
+				if let Some(setup) = setup {
+					setup.register(scope.access, &duty, trigger.id).await?;
+				}
 				let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
 				Ok(serde_json::to_value(view(f, trigger, true, &node))?)
 			}

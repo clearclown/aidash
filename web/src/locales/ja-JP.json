@@ -39,6 +39,7 @@
   "planWait_producer_ended": "必要な結果が確定しないまま供給元 Task が終了",
   "planUnconfirmed": "バージョン未確定",
   "planObserved": "Duty の観測結果を受信",
+  "planDutyCondition": "Duty の観測条件",
   "planWaitingForDuty": "Duty の観測待ち",
   "planProposeChange": "Task Plan の変更を提案",
   "planChooseDependency": "異なる Task を選び、必要な結果を指定してください。",

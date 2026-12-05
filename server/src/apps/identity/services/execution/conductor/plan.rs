@@ -4,7 +4,8 @@ use super::*;
 use aidash_domain::{
 	Message, Task,
 	topology::task_plan::{
-		ActivePlan, Change, Confirmation, Execution, Operation, PlannedTask, TaskDependency,
+		ActivePlan, Change, Confirmation, DutyObservation, Execution, Operation, PlannedTask,
+		TaskDependency,
 	},
 };
 use reinhardt::db::backends::TransactionExecutor;
@@ -687,6 +688,18 @@ async fn create_card(
 	f.store
 		.record_thread_tenant_in(&mut access.tx, id, &tenant, &owner)
 		.await?;
+	let mut description = format!(
+		"{}\n\nCompletion criteria\n{}",
+		task.deliverable, task.completion_criteria,
+	);
+	if let Some(setup) = &task.duty_observation {
+		use std::fmt::Write as _;
+		let _ = write!(
+			&mut description,
+			"\n\nDuty observation\n{}\nExact payload matches\n{}",
+			setup.condition, setup.matches,
+		);
+	}
 	f.store
 		.create_task_in(
 			&mut access.tx,
@@ -694,10 +707,7 @@ async fn create_card(
 			&aidash_domain::NewTask {
 				task_model: None,
 				title: task.id.clone(),
-				description: format!(
-					"{}\n\nCompletion criteria\n{}",
-					task.deliverable, task.completion_criteria
-				),
+				description,
 				goal: None,
 				requirements: json!({}),
 				dependencies: vec![],
@@ -720,6 +730,7 @@ async fn stop_task(
 	teams::lock_root(access, card).await?;
 	let team = read_team(&mut **access.tx, card).await?;
 	let sender = source.executor_subject(f.config.deployment.as_str());
+	release_setup_wait(access, card).await?;
 	let key = format!("task-stop:{}:{id}", source.id);
 	crate::apps::workspaces::models::Message::append_in(
 		&mut **access.tx,
@@ -793,7 +804,10 @@ async fn apply_next_group(
 			return Err(Error::Conflict("The Task Plan revision changed.".into()));
 		}
 		let tasks = active_team_tasks(&mut **access.tx, &state).await?;
-		if tasks.is_empty() && !has_pending_observation(&mut **access.tx, run.id).await? {
+		if tasks.is_empty()
+			&& !has_pending_observation(&mut **access.tx, run.id).await?
+			&& !has_pending_setup(&mut **access.tx, &state).await?
+		{
 			return Err(Error::Refused(
 				"There is no active work or Duty observation to wait on.".into(),
 			));
@@ -874,6 +888,15 @@ async fn apply_next_group(
 		return Ok(json!({"violations":violations}));
 	}
 	let wait_for_team = !transition.admit.is_empty() || !transition.stop.is_empty();
+	for (id, entry) in &transition.plan.entries {
+		if entry.retired.is_some()
+			&& state.plan.entries.get(id).is_some_and(|prior| {
+				prior.retired.is_none() && prior.task.duty_observation.is_some()
+			}) && let Some(card) = state.cards.get(id)
+		{
+			release_setup_wait(access, *card).await?;
+		}
+	}
 	state.plan = transition.plan;
 	for id in transition.stop {
 		let entry = &state.plan.entries[&id];
@@ -1010,6 +1033,171 @@ async fn apply_next_group(
 	Ok(result)
 }
 
+fn setup_wait_id(card: Uuid) -> Uuid {
+	Uuid::new_v5(&card, b"task-plan-duty-setup")
+}
+
+fn setup_observation(task: &topology::task_plan::PlanEntry) -> Option<&DutyObservation> {
+	(task.retired.is_none()
+		&& task.stop_reason.is_none()
+		&& matches!(task.execution, Execution::Running | Execution::Finished))
+	.then_some(task.task.duty_observation.as_ref())
+	.flatten()
+}
+
+async fn has_pending_setup(tx: &mut dyn TransactionExecutor, state: &State) -> Result<bool> {
+	let setup_ids = state
+		.cards
+		.iter()
+		.filter_map(|(id, card)| {
+			setup_observation(&state.plan.entries[id]).map(|_| setup_wait_id(*card))
+		})
+		.collect::<BTreeSet<_>>();
+	if setup_ids.is_empty() {
+		return Ok(false);
+	}
+	let registered: Vec<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("duty_plan_waits"))
+			.and_where(Expr::col("id").is_in(setup_ids.iter().copied().map(Expr::value)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(tx)
+	.await?;
+	Ok(registered.len() < setup_ids.len())
+}
+
+async fn release_setup_wait(access: &mut Access, card: Uuid) -> Result<()> {
+	native::query(
+		&Query::update()
+			.table(Alias::new("duty_plan_waits"))
+			.value(Alias::new("released_at"), chrono::Utc::now())
+			.and_where(Expr::col("id").eq(Expr::value(setup_wait_id(card))))
+			.and_where(Expr::col("released_at").is_null())
+			.and_where(Expr::col("event_id").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await?;
+	Ok(())
+}
+
+pub(crate) struct DutySetup {
+	root: Uuid,
+	card: Uuid,
+	creator: Uuid,
+}
+
+impl DutySetup {
+	/// Acquire the plan lock before the caller locks the Duty.
+	pub(crate) async fn lock(access: &mut Access, duty: Uuid) -> Result<Option<Self>> {
+		let tenant = access.identity.tenant.clone();
+		let Some(duty) = crate::apps::workspaces::repositories::duties::load(
+			&mut **access.tx,
+			&tenant,
+			duty,
+			false,
+		)
+		.await?
+		.filter(|duty| duty.requester == access.identity.subject) else {
+			return Ok(None);
+		};
+		let Some(creator) = duty.created_by_run_id else {
+			return Ok(None);
+		};
+		let Some(origin) = duty.origin_thread_id else {
+			return Ok(None);
+		};
+		let Some(card) = teams::parent_card(access, origin).await? else {
+			return Ok(None);
+		};
+		let Some(root) = teams::parent_card(access, card).await? else {
+			return Ok(None);
+		};
+		let state = read(&mut **access.tx, root).await?;
+		let scheduled = state.cards.iter().any(|(id, candidate)| {
+			*candidate == card && setup_observation(&state.plan.entries[id]).is_some()
+		});
+		if !scheduled || !teams::lock_open_root(access, root).await? {
+			return Ok(None);
+		}
+		Ok(Some(Self {
+			root,
+			card,
+			creator,
+		}))
+	}
+
+	pub(crate) async fn register(
+		self,
+		access: &mut Access,
+		duty: Uuid,
+		trigger: Uuid,
+	) -> Result<()> {
+		let state = read(&mut **access.tx, self.root).await?;
+		let Some((id, _)) = state.cards.iter().find(|(_, card)| **card == self.card) else {
+			return Ok(());
+		};
+		let Some(setup) = setup_observation(&state.plan.entries[id]) else {
+			return Ok(());
+		};
+		let team = read_team(&mut **access.tx, self.card).await?;
+		if !team
+			.runtime
+			.members
+			.values()
+			.any(|member| member.run == Some(self.creator))
+		{
+			return Ok(());
+		}
+		let Some(run) = team.runtime.conductor else {
+			return Ok(());
+		};
+		let Some(task) =
+			crate::apps::workspaces::repositories::conducted::latest_root(access, self.root)
+				.await?
+				.filter(|task| {
+					task.status == aidash_domain::TaskStatus::Running
+						&& task.created_by == access.identity.subject
+				})
+		else {
+			return Ok(());
+		};
+		let live: Option<Uuid> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.and_where(Expr::col("thread_id").eq(Expr::value(self.root)))
+				.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
+				.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **access.tx)
+		.await?;
+		if live.is_none() {
+			return Ok(());
+		}
+		let input = Observation {
+			duty: duty.id,
+			trigger,
+			condition: setup.condition.clone(),
+			observation_only: true,
+			matches: setup.matches.clone(),
+		};
+		register_observation(
+			access,
+			setup_wait_id(self.card),
+			self.root,
+			task.id,
+			run,
+			input,
+		)
+		.await
+	}
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Observation {
@@ -1029,14 +1217,9 @@ pub(super) async fn observe(
 	key: &str,
 ) -> Result<Value> {
 	use crate::apps::workspaces::repositories::{duties, duty_events};
-	use reinhardt::query::OnConflict;
 
 	let input: Observation = serde_json::from_value(input)?;
-	if input.condition.trim().is_empty()
-		|| input.condition.len() > 4000
-		|| !input.matches.is_object()
-		|| input.matches.to_string().len() > 8000
-	{
+	if !DutyObservation::valid(&input.condition, &input.matches) {
 		return Err(Error::Invalid(
 			"Provide a wait condition and a bounded object of exact payload matches.".into(),
 		));
@@ -1079,6 +1262,22 @@ pub(super) async fn observe(
 		return Err(Error::NotFound("Duty trigger".into()));
 	}
 	let id = Uuid::new_v5(&run.id, format!("task-plan-observe:{key}").as_bytes());
+	register_observation(access, id, run.thread_id, run.task_id, run.id, input).await?;
+	let mut state = read(&mut **access.tx, run.thread_id).await?;
+	refresh(&mut **access.tx, &mut state).await?;
+	let team_tasks = active_team_tasks(&mut **access.tx, &state).await?;
+	Ok(json!({"wait_id":id,"team_wait":true,"wait_seconds":3600,"team_tasks":team_tasks}))
+}
+
+async fn register_observation(
+	access: &mut Access,
+	id: Uuid,
+	thread: Uuid,
+	task: Uuid,
+	run: Uuid,
+	input: Observation,
+) -> Result<()> {
+	use reinhardt::query::OnConflict;
 	native::query(
 		&Query::insert()
 			.into_table(Alias::new("duty_plan_waits"))
@@ -1100,10 +1299,10 @@ pub(super) async fn observe(
 			)
 			.values_panic([
 				Expr::value(id),
-				Expr::value(tenant),
-				Expr::value(run.thread_id),
-				Expr::value(run.task_id),
-				Expr::value(run.id),
+				Expr::value(&access.identity.tenant),
+				Expr::value(thread),
+				Expr::value(task),
+				Expr::value(run),
 				Expr::value(input.duty),
 				Expr::value(input.trigger),
 				Expr::value(access.identity.subject.clone()),
@@ -1116,10 +1315,7 @@ pub(super) async fn observe(
 	)
 	.execute(&mut **access.tx)
 	.await?;
-	let mut state = read(&mut **access.tx, run.thread_id).await?;
-	refresh(&mut **access.tx, &mut state).await?;
-	let team_tasks = active_team_tasks(&mut **access.tx, &state).await?;
-	Ok(json!({"wait_id":id,"team_wait":true,"wait_seconds":3600,"team_tasks":team_tasks}))
+	Ok(())
 }
 
 async fn observations(access: &mut Access, thread: Uuid) -> Result<Vec<Value>> {

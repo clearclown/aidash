@@ -2533,7 +2533,12 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 		json!({})
 	);
 
-	let current = json!({"revision":0,"operations":[source,append(task("receipts",json!([])))]});
+	let mut intake = task("receipts", json!([]));
+	intake["duty_observation"] = json!({
+		"condition":"Wait for the exact archive status.",
+		"matches":{"state":"published"},
+	});
+	let current = json!({"revision":0,"operations":[source,append(intake)]});
 	let arguments = json!({"document":current.to_string()});
 	let valid = authority
 		.task_plan_call(
@@ -2582,6 +2587,69 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 			"{card}"
 		);
 	}
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let intake_card: Uuid =
+		serde_json::from_value(card["task_plan"]["cards"]["receipts"].clone()).unwrap();
+	let member_thread = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("card_thread_id").eq(Expr::value(intake_card)))
+		.to_owned();
+	let member: Uuid = aidash_server::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("thread_id").in_subquery(member_thread))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	let worker = scenario
+		.runtime
+		.store
+		.run(&TEST_FIXTURE, member)
+		.await
+		.unwrap();
+	let duty = aidash_server::apps::workspaces::services::duties::agent_tool(
+		&scenario.runtime,
+		&worker,
+		"receipt-duty",
+		"duty_create",
+		json!({"title":"Archive receipt","mission":"Collect the unique receipt."}),
+	)
+	.await
+	.unwrap();
+	let duty_id = duty["duty_id"].as_str().unwrap();
+	assert_eq!(
+		scenario.card().await["task_plan"]["observations"],
+		json!([])
+	);
+	let (status, trigger) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/duties/{duty_id}/triggers"),
+		json!({"kind":"webhook"}),
+	)
+	.await;
+	assert_eq!(status, 200);
+	let card = scenario.card().await;
+	let [registered] = card["task_plan"]["observations"]
+		.as_array()
+		.unwrap()
+		.as_slice()
+	else {
+		panic!("Expected one automatically registered Duty observation");
+	};
+	assert_eq!(registered["duty_id"], duty_id);
+	assert_eq!(registered["trigger_id"], trigger["id"]);
+	assert_eq!(
+		registered["condition"],
+		"Wait for the exact archive status."
+	);
+
 	let (status, history) = common::get(
 		&scenario.app,
 		&scenario.token,

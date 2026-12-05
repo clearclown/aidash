@@ -696,7 +696,21 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				serde_json::to_value(shown)?
 			}
 			Operation::Update(id, patch) => {
+				let setup = if patch.watcher.is_some() {
+					crate::authorization::execution::conductor::plan::DutySetup::lock(
+						scope.access,
+						id,
+					)
+					.await?
+				} else {
+					None
+				};
 				let duty = app::update(&mut scope, id, patch).await?;
+				if let Some(setup) = setup
+					&& duty.definition.watcher.is_some()
+				{
+					setup.register(scope.access, &duty, duty.id).await?;
+				}
 				one(&mut scope, duty, &mine, administers).await?
 			}
 			Operation::Pause(id) => {

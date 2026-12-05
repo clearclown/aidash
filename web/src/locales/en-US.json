@@ -39,6 +39,7 @@
   "planWait_producer_ended": "Producer ended without confirming this result",
   "planUnconfirmed": "Unconfirmed version",
   "planObserved": "Duty observation received",
+  "planDutyCondition": "Duty observation",
   "planWaitingForDuty": "Waiting for Duty",
   "planProposeChange": "Propose Task plan changes",
   "planChooseDependency": "Choose different Tasks and name the required result.",

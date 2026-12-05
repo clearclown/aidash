@@ -25,6 +25,7 @@ export type PlannedTask = {
   completion_criteria: string;
   required_byproducts?: string[];
   approvals?: string[];
+  duty_observation?: { condition: string; matches: Record<string, unknown> };
   topology?: Topology | null;
   dependencies: {
     producer: string;

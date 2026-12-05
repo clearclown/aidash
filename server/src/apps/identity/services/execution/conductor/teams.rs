@@ -18,7 +18,7 @@ pub(crate) struct Runtime {
 	pub node_tasks: BTreeMap<Uuid, String>,
 	pub links: BTreeMap<String, Uuid>,
 	pub(crate) work: Work,
-	conductor: Option<Uuid>,
+	pub(super) conductor: Option<Uuid>,
 }
 
 impl Saved {
@@ -78,7 +78,7 @@ async fn persist(access: &mut Access, root: Uuid, state: &Saved) -> Result<()> {
 	Ok(())
 }
 
-async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
+pub(super) async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
 	Ok(native::query(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -96,15 +96,16 @@ async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
 }
 
 pub(super) async fn parent_card(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
-	native::query_scalar(
+	native::query_scalar::<Option<Uuid>>(
 		&Query::select()
 			.column(Alias::new("card_thread_id"))
 			.from(Alias::new("threads"))
 			.and_where(Expr::col("id").eq(Expr::value(thread)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_one(&mut **access.tx)
+	.scalar_optional(&mut **access.tx)
 	.await
+	.map(Option::flatten)
 }
 
 pub(crate) async fn lock_root(access: &mut Access, root: Uuid) -> Result<()> {
