@@ -120,6 +120,13 @@ async fn preinstalled_reads_require_a_positive_hint_before_dispatch(
 		rest::post(UrlMatcher::regex("^/mcp$")).respond_with(move |request| {
 			let message: Value = request.body_json().unwrap();
 			let result = match message["method"].as_str().unwrap() {
+				"server/discover" => {
+					return MockResponse::json(json!({
+						"jsonrpc":"2.0","id":message["id"],
+						"error":{"code":-32601,"message":"legacy server"}
+					}))
+					.with_status(400);
+				}
 				"initialize" => json!({
 					"protocolVersion": message["params"]["protocolVersion"],
 					"capabilities": {"tools":{}},
