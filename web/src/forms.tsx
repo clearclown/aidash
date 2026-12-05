@@ -372,8 +372,9 @@ export function TaskForm({
             : "Unable to load tasks."}
         </p>
       )}
+      <Hint>{t("taskGoalCommands")}</Hint>
       <Field label={t("taskGoal")}>
-        <Textarea name="goal" maxLength={4000} rows={3} />
+        <Textarea name="goal" rows={3} />
       </Field>
       <Field label={t("requirements")}>
         <Textarea

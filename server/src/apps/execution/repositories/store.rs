@@ -1283,6 +1283,24 @@ impl Store {
 				"a conducted Thread already has its Root Task".into(),
 			));
 		}
+		if input.goal.is_some() {
+			let tenant: String = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("tenant"))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("id").eq(Expr::value(thread)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut **tx)
+			.await?;
+			crate::apps::identity::repositories::goal_judge::validate_window(
+				&mut **tx,
+				&tenant,
+				input.goal.as_deref(),
+				input.task_model.as_ref().map(|selection| &selection.model),
+			)
+			.await?;
+		}
 		for dep in input.dependencies.iter().chain(input.parent_id.iter()) {
 			let valid: bool = {
 				let query_bind_1 = dep;
@@ -1613,7 +1631,8 @@ impl Store {
 				)
 				.await?
 			};
-			aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?.required_model()?;
+			let config = aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?;
+			config.required_model()?;
 			self.require_run_projection(&snapshot)?;
 			let tenant: String = crate::database::native::query_scalar(
 				&Query::select()
@@ -1623,6 +1642,13 @@ impl Store {
 					.to_string(PostgresQueryBuilder),
 			)
 			.scalar_one(&mut **tx)
+			.await?;
+			crate::apps::identity::repositories::goal_judge::validate_window(
+				&mut **tx,
+				&tenant,
+				claimed.goal.as_deref(),
+				config.model.as_ref(),
+			)
 			.await?;
 			aidash_application::usage::require(
 				self.admission.as_ref(),
@@ -2258,30 +2284,48 @@ impl Store {
 		.fetch_optional(&mut **tx)
 		.await?;
 		if let Some(existing) = existing {
-			let completion = existing
+			let receipt = existing
 				.completion
 				.ok_or_else(|| Error::Conflict("Message is not a Completion Message".into()))?;
-			let details: aidash_domain::deliverable::CompletionDetails =
-				serde_json::from_value(completion.0)?;
+			let crate::apps::workspaces::models::StoredCompletion {
+				details,
+				harness_failure,
+			} = serde_json::from_value(receipt.0)?;
 			if details.task_id != t.id {
 				return Err(Error::Conflict("Completion belongs to another Task".into()));
 			}
-			return Ok((
-				t,
-				aidash_domain::deliverable::Completion {
-					message_id: existing.id,
-					text: existing.content,
-					verdict: details.verdict,
-					attachments: details.attachments,
-					deliverable: details.deliverable,
-				},
-			));
+			let mut replay = aidash_domain::deliverable::Completion {
+				message_id: existing.id,
+				text: existing.content,
+				verdict: details.verdict,
+				outcome: details.outcome,
+				outcome_reason: details.outcome_reason,
+				harness_failure,
+				attachments: details.attachments,
+				deliverable: details.deliverable,
+			};
+			// Receipts written before the failure reason was stored still have
+			// the Task status and the Run's saved finalization payload.
+			if !replay.failed() && t.status == TaskStatus::Failed {
+				replay.harness_failure = completion.harness_failure.clone();
+			}
+			return Ok((t, replay));
 		}
-		let impossible = completion
-			.verdict
-			.as_ref()
-			.is_some_and(|verdict| verdict.verdict == aidash_domain::goal::Verdict::Impossible);
-		if let Some(goal) = &t.goal {
+		let impossible = completion.failed();
+		if let Some(outcome) = completion.outcome {
+			aidash_domain::goal::OutcomeDeclaration {
+				outcome,
+				reason: completion.outcome_reason.clone(),
+			}
+			.validate()?;
+		}
+		if completion.outcome == Some(aidash_domain::goal::TaskOutcome::CouldNot) {
+			if completion.verdict.is_some() {
+				return Err(Error::Invalid(
+					"A could_not completion cannot carry a verdict".into(),
+				));
+			}
+		} else if let Some(goal) = &t.goal {
 			let detail =
 				crate::apps::workspaces::repositories::goals::detail(&mut **tx, &t).await?;
 			let run_id = publication.run.or(remote_run_fence.map(|fence| fence.0));
@@ -2369,6 +2413,7 @@ impl Store {
 			key,
 			publication.run,
 			&completion,
+			&self.capacity,
 		)
 		.await?;
 		self.record_output_in(
@@ -2388,6 +2433,14 @@ impl Store {
 					.value_expr(
 						reinhardt::query::Alias::new("status"),
 						Expr::value(if impossible { "FAILED" } else { "COMPLETED" }),
+					)
+					.value_expr(
+						Alias::new("outcome"),
+						Expr::value(completion.outcome.map(|outcome| outcome.as_str())),
+					)
+					.value_expr(
+						Alias::new("outcome_reason"),
+						Expr::value(completion.outcome_reason.clone()),
 					)
 					.value_expr(
 						reinhardt::query::Alias::new("completion_key"),

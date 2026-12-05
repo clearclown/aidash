@@ -107,8 +107,9 @@ impl ToolOperations for Operations {
 			encoding: None,
 		}])
 	}
-	async fn discover(&self, _search: &Search) -> Result<Value> {
-		panic!("unexpected tool effect: discover")
+	async fn discover(&self, search: &Search) -> Result<Value> {
+		self.record("agent.discover");
+		Ok(json!(search))
 	}
 	async fn create_task(&self, key: &str, input: &NewTask) -> Result<Task> {
 		self.record("task.create");
@@ -602,6 +603,8 @@ fn fixture() -> Fixture {
 		description: "Child task".into(),
 		status: TaskStatus::Open,
 		goal: None,
+		outcome: None,
+		outcome_reason: None,
 		requirements: json!({}),
 		owner: None,
 		created_by: "fixture".into(),
@@ -652,6 +655,34 @@ async fn strict_task_wait_with_no_trigger_waits_for_own_tasks(
 	assert_eq!(
 		wait.invoke(&ctx, input, "wait").await.unwrap(),
 		json!({"wait_seconds":300})
+	);
+}
+
+#[rstest]
+#[case("", None)]
+#[case("review", Some("review"))]
+#[tokio::test]
+async fn agent_discovery_ignores_blank_filters(
+	fixture: Fixture,
+	#[case] query: &str,
+	#[case] expected_query: Option<&str>,
+) {
+	let tool = builtins().remove("agent_discover").unwrap();
+	let input = json!({"query":query,"capability":"","language":"","tag":" ","model":""});
+	let context = ToolContext {
+		run: &fixture.run,
+		operations: &fixture.operations,
+	};
+	let search: Search =
+		serde_json::from_value(tool.invoke(&context, input, "discover").await.unwrap()).unwrap();
+	assert_eq!(search.query.as_deref(), expected_query);
+	assert!(search.capability.is_none());
+	assert!(search.language.is_none());
+	assert!(search.tag.is_none());
+	assert!(search.model.is_none());
+	assert_eq!(
+		*fixture.operations.calls.lock().unwrap(),
+		["agent.discover"]
 	);
 }
 

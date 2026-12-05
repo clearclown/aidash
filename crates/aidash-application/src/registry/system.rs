@@ -482,6 +482,26 @@ fn legacy_conducted_tool_entries(
 	Ok(entries)
 }
 
+/// Keep the original fixed-length Goal tool schemas available to pinned
+/// Bindings: historical Task tools whose Goal field had a 4,000-character limit.
+pub fn legacy_fixed_goal_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let mut old = Vec::new();
+	for mut entry in entries(validation, node)? {
+		entry.version = match entry.id.as_str() {
+			"aidash.task_create" | "aidash.task_delegate" => "1.2.0",
+			"aidash.subnode_task" => "1.3.0",
+			_ => continue,
+		}
+		.into();
+		entry.schema["properties"]["goal"] = json!({"type":"string","maxLength":4000});
+		old.push(entry);
+	}
+	Ok(old)
+}
+
 /// The Node's system definitions, including the private roles used to build
 /// Binding snapshots for built-in Memory.
 pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
@@ -503,6 +523,7 @@ pub fn pinned_declarations(
 		.into_iter()
 		.chain(legacy_workspace_entries(validation, node)?)
 		.chain(legacy_goal_entries(validation, node)?)
+		.chain(legacy_fixed_goal_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)
 		.chain(legacy_task_model_entries(validation, node)?)
 		.chain(legacy_memory_and_skill_entries(validation, node)?)
@@ -626,6 +647,7 @@ pub async fn seed(
 		.into_iter()
 		.chain(legacy_workspace_entries(validation, node)?)
 		.chain(legacy_goal_entries(validation, node)?)
+		.chain(legacy_fixed_goal_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)
 		.chain(legacy_task_model_entries(validation, node)?)
 		.chain(legacy_memory_and_skill_entries(validation, node)?)
@@ -749,7 +771,11 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 	(reference.version == current.version
 		|| pre_scratch_tool_version(operation) == Some(reference.version.as_str())
 		|| reference.version == "1.0.0"
-		|| (reference.version == "1.2.0" && reference.id == "aidash.subnode_task")
+		|| (reference.version == "1.2.0"
+			&& matches!(
+				reference.id.as_str(),
+				"aidash.subnode_task" | "aidash.task_create" | "aidash.task_delegate"
+			)) || (reference.version == "1.3.0" && reference.id == "aidash.subnode_task")
 		|| (matches!(
 			reference.id.as_str(),
 			"aidash.workspace_read"

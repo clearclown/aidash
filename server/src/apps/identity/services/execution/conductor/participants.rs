@@ -329,7 +329,12 @@ async fn ask(
 	)
 	.scalar_one(&mut **access.tx)
 	.await?;
-	let saved: super::Saved = serde_json::from_value(value.ok_or(Error::Forbidden)?)?;
+	let value = value.ok_or_else(|| {
+		Error::Invalid(
+			"No Topology has been applied. Omit participant to ask the requester directly.".into(),
+		)
+	})?;
+	let saved: super::Saved = serde_json::from_value(value)?;
 	if bound != run.id {
 		let active: Option<Uuid> = crate::database::native::query_scalar(
 			&Query::select()

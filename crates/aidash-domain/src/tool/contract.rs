@@ -27,7 +27,11 @@ pub fn describe_scratch_paths(
 				}
 				.into();
 			}
-			"In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
+			if reference.id == "aidash.shell" {
+				"Task Pod commands run with /bin/sh -c. Use POSIX shell syntax, for example: mkdir -p skills/a/references skills/b/references. Explicitly select an installed interpreter when you need its extensions. In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
+			} else {
+				"In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
+			}
 		}
 		("aidash.file_read", "1.0.1" | "1.1.0" | "1.2.0") => {
 			"For Scratch Space text, give a path relative to /scratch (also mounted at /work)."
@@ -560,7 +564,8 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "capability_describe"
 		| "capability_load"
 		| "capability_unload"
-		| "task_wait" => ToolReach::Run,
+		| "task_wait"
+		| "task_outcome" => ToolReach::Run,
 		"task_create" | "task_assign" | "deliverable_note" | "thread_message" | "thread_read"
 		| "thread_observe" | "thread_search" | "memory_recall" | "memory_reflect"
 		| "memory_mutate" | "file_share" | "attachment_copy" => ToolReach::HomeWorkspace,
@@ -729,6 +734,9 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		"agent_discover" => {
 			behavior.effect = ToolEffect::ReadOnly;
 		}
+		// A Run's own declaration. It names no resource and changes nothing
+		// outside its Task; the last call before the final answer wins.
+		"task_outcome" => {}
 		"thread_read" | "thread_observe" | "task_wait" | "thread_search" => {
 			auth.flag = Some(AgentFlag::WorkspaceRetrieval);
 			behavior.effect = ToolEffect::ReadOnly;
@@ -946,6 +954,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"capability_load",
 	"capability_unload",
 	"task_wait",
+	"task_outcome",
 	"task_create",
 	"task_assign",
 	"deliverable_note",
@@ -1212,6 +1221,19 @@ mod tests {
 		);
 	}
 	#[test]
+	fn task_outcome_declares_its_own_task_and_names_no_resource() {
+		let contract = builtin_contract("task_outcome").expect("declared builtin");
+		assert_eq!(contract.reach, ToolReach::Run);
+		assert_eq!(contract.behavior.effect, ToolEffect::Idempotent);
+		assert_eq!(contract.authorization.flag, None);
+		assert!(contract.authorization.requirements.is_empty());
+		assert_eq!(
+			crate::tool::providers::core_provider("task_outcome"),
+			Some("core.threads@1")
+		);
+	}
+
+	#[test]
 	fn every_builtin_has_an_explicit_reach() {
 		let by_reach = |reach: ToolReach| {
 			let mut names = ALL_BUILTINS
@@ -1236,7 +1258,8 @@ mod tests {
 				"capability_describe",
 				"capability_load",
 				"capability_unload",
-				"task_wait"
+				"task_wait",
+				"task_outcome"
 			])
 		);
 		assert_eq!(

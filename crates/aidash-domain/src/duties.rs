@@ -177,6 +177,7 @@ pub struct Definition {
 	#[serde(default)]
 	pub procedure: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	/// Write commands that must run as inline code spans in backticks.
 	pub goal: Option<String>,
 	/// The Agent of the Duty's Tenant and the version it is pinned to.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,16 +212,21 @@ fn default_pause_after_failures() -> i32 {
 	DEFAULT_PAUSE_AFTER_FAILURES
 }
 
+const DUTY_INVOCATION_GOAL_CHARACTERS: usize = 4_000;
+
 impl Definition {
 	/// The complete procedure accompanies the request even if it exceeds the Goal limit.
 	pub fn invocation_goal(&self) -> String {
 		let procedure = self.procedure.trim();
 		let goal = if procedure.is_empty() {
-			self.goal.as_deref().unwrap_or(&self.mission)
+			if let Some(goal) = &self.goal {
+				return goal.clone();
+			}
+			&self.mission
 		} else {
 			procedure
 		};
-		let limit = crate::goal::MAX_GOAL_CHARACTERS;
+		let limit = DUTY_INVOCATION_GOAL_CHARACTERS;
 		if goal.chars().count() <= limit {
 			return goal.to_owned();
 		}
@@ -449,6 +455,7 @@ pub struct Patch {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub procedure: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	/// Write commands that must run as inline code spans in backticks.
 	pub goal: Option<String>,
 	/// Move to another version of the same Agent, or another Agent.
 	#[serde(default, skip_serializing_if = "Option::is_none")]

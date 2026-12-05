@@ -1405,12 +1405,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -1480,6 +1493,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskStatus": {
             "enum": [
@@ -9946,12 +9963,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -10021,6 +10051,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskPage": {
             "properties": {
@@ -10209,12 +10243,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -10284,6 +10331,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskStatus": {
             "enum": [
@@ -10406,6 +10457,19 @@
               },
               "deliverable": {
                 "$ref": "#/components/schemas/Deliverable"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "task_id": {
                 "format": "uuid",
@@ -10626,12 +10690,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -10701,6 +10778,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskStatus": {
             "enum": [
@@ -10974,12 +11055,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -11049,6 +11143,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskStatus": {
             "enum": [
@@ -11140,12 +11238,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -11215,6 +11326,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskStatus": {
             "enum": [
@@ -11363,6 +11478,19 @@
               "deliverable": {
                 "$ref": "#/components/schemas/Deliverable"
               },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
+              },
               "task_id": {
                 "format": "uuid",
                 "type": "string"
@@ -11500,6 +11628,10 @@
             },
             "required": ["system", "item", "version", "url"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "Verdict": {
             "enum": ["met", "not_yet", "impossible"],
@@ -11663,6 +11795,19 @@
               "deliverable": {
                 "$ref": "#/components/schemas/Deliverable"
               },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
+              },
               "task_id": {
                 "format": "uuid",
                 "type": "string"
@@ -11800,6 +11945,10 @@
             },
             "required": ["system", "item", "version", "url"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "Unconfirmed": {
             "description": "How many rows one response scanned and could not confirm because `node` did\nnot answer. It is not a total, and it is not \"you should see these\": some\nof the rows can still be refused once the Node answers.",
@@ -30790,12 +30939,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -30865,6 +31027,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskStatus": {
             "enum": [
@@ -31794,12 +31960,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -31869,6 +32048,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskStatus": {
             "enum": [
@@ -36409,7 +36592,14 @@
                 "$ref": "#/components/schemas/Judgment"
               },
               "model": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "response_epoch": {
                 "format": "int64",
@@ -59977,6 +60167,18 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "completion_attachment_bytes": {
+                "description": "Effective maximum total bytes per Completion Message.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "completion_attachment_files": {
+                "description": "Effective maximum files per Completion Message.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "lease_recovery_limit": {
                 "description": "Consecutive Lease Recoveries before a Crash Loop Failure: 1 to 20, 5 by\ndefault.",
                 "format": "uint32",
@@ -59998,6 +60200,8 @@
             "required": [
               "lease_recovery_limit",
               "archived_thread_retention_days",
+              "completion_attachment_files",
+              "completion_attachment_bytes",
               "revision",
               "updated_at",
               "updated_by"
@@ -60031,6 +60235,18 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "completion_attachment_bytes": {
+                "description": "Effective maximum total bytes per Completion Message.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "completion_attachment_files": {
+                "description": "Effective maximum files per Completion Message.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "lease_recovery_limit": {
                 "description": "Consecutive Lease Recoveries before a Crash Loop Failure: 1 to 20, 5 by\ndefault.",
                 "format": "uint32",
@@ -60052,6 +60268,8 @@
             "required": [
               "lease_recovery_limit",
               "archived_thread_retention_days",
+              "completion_attachment_files",
+              "completion_attachment_bytes",
               "revision",
               "updated_at",
               "updated_by"
@@ -64046,7 +64264,14 @@
                 "$ref": "#/components/schemas/Judgment"
               },
               "model": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "response_epoch": {
                 "format": "int64",
@@ -64169,7 +64394,14 @@
                 "$ref": "#/components/schemas/Judgment"
               },
               "model": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "response_epoch": {
                 "format": "int64",
@@ -65196,6 +65428,16 @@
               "deployment": {
                 "$ref": "#/components/schemas/CapacityLimitsRow"
               },
+              "file_completion_attachment_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "file_completion_attachment_files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "file_scratch_capacity_bytes": {
                 "description": "`[deployment] scratch_capacity_bytes`, used when no row sets a Scratch\nSpace ceiling.",
                 "format": "uint64",
@@ -65212,13 +65454,25 @@
             "required": [
               "deployment",
               "tenants",
-              "file_scratch_capacity_bytes"
+              "file_scratch_capacity_bytes",
+              "file_completion_attachment_files",
+              "file_completion_attachment_bytes"
             ],
             "type": "object"
           },
           "CapacityLimitsRow": {
             "description": "One row: the Deployment's (`tenant` absent) or a Tenant's override.",
             "properties": {
+              "completion_attachment_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "completion_attachment_files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "retained_bytes": {
                 "format": "uint64",
                 "minimum": 0,
@@ -65241,6 +65495,8 @@
             "required": [
               "retained_bytes",
               "scratch_capacity_bytes",
+              "completion_attachment_files",
+              "completion_attachment_bytes",
               "revision"
             ],
             "type": "object"
@@ -65266,6 +65522,16 @@
           "CapacityLimitsRow": {
             "description": "One row: the Deployment's (`tenant` absent) or a Tenant's override.",
             "properties": {
+              "completion_attachment_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "completion_attachment_files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "retained_bytes": {
                 "format": "uint64",
                 "minimum": 0,
@@ -65288,6 +65554,8 @@
             "required": [
               "retained_bytes",
               "scratch_capacity_bytes",
+              "completion_attachment_files",
+              "completion_attachment_bytes",
               "revision"
             ],
             "type": "object"
@@ -65313,6 +65581,16 @@
           "CapacityLimitsRow": {
             "description": "One row: the Deployment's (`tenant` absent) or a Tenant's override.",
             "properties": {
+              "completion_attachment_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "completion_attachment_files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "retained_bytes": {
                 "format": "uint64",
                 "minimum": 0,
@@ -65335,6 +65613,8 @@
             "required": [
               "retained_bytes",
               "scratch_capacity_bytes",
+              "completion_attachment_files",
+              "completion_attachment_bytes",
               "revision"
             ],
             "type": "object"
@@ -67377,7 +67657,14 @@
                 "$ref": "#/components/schemas/Judgment"
               },
               "model": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "response_epoch": {
                 "format": "int64",
@@ -68410,7 +68697,14 @@
                 "$ref": "#/components/schemas/Judgment"
               },
               "model": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "response_epoch": {
                 "format": "int64",
@@ -68591,12 +68885,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -68666,6 +68973,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskStatus": {
             "enum": [

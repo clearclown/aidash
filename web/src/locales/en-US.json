@@ -1427,5 +1427,8 @@
   "signinsDeletePerson": "Delete this member's sign-ins",
   "signinsDeleteAll": "Delete everyone's sign-ins",
   "signinsConfirmPerson": "Delete all saved sign-ins of {subject}?",
-  "signinsConfirmAll": "Delete the saved sign-ins of everyone in this Tenant? This cannot be undone."
+  "signinsConfirmAll": "Delete the saved sign-ins of everyone in this Tenant? This cannot be undone.",
+  "completionAttachmentFileLimit": "Completion attachment file limit",
+  "completionAttachmentByteLimit": "Completion attachment byte limit",
+  "taskGoalCommands": "Write required commands as inline code spans in backticks."
 }

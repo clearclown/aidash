@@ -678,11 +678,17 @@ fn the_procedure_supplies_a_unicode_bounded_duty_goal() {
 	assert_eq!(duty.invocation_goal(), duty.mission);
 	duty.goal = Some("Previously configured goal".into());
 	assert_eq!(duty.invocation_goal(), "Previously configured goal");
+	let explicit = format!(
+		"{} Keep this final requirement.",
+		"調".repeat(DUTY_INVOCATION_GOAL_CHARACTERS)
+	);
+	duty.goal = Some(explicit.clone());
+	assert_eq!(duty.invocation_goal(), explicit);
 	duty.procedure = "Find yesterday's merged requests.".into();
 	assert_eq!(duty.invocation_goal(), duty.procedure);
-	duty.procedure = "調".repeat(crate::goal::MAX_GOAL_CHARACTERS + 1);
+	duty.procedure = "調".repeat(DUTY_INVOCATION_GOAL_CHARACTERS + 1);
 	let goal = duty.invocation_goal();
 	assert!(goal.starts_with("調調"));
-	assert_eq!(goal.chars().count(), crate::goal::MAX_GOAL_CHARACTERS);
+	assert_eq!(goal.chars().count(), DUTY_INVOCATION_GOAL_CHARACTERS);
 	crate::goal::validate_goal(Some(&goal)).unwrap();
 }

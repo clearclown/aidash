@@ -191,6 +191,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
+	("workspaces", "0083_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -243,6 +244,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0212_conducted_members_state"),
 	("execution", "0213_addressed_question_run_scope"),
 	("execution", "0239_merge_topology_and_task_layers"),
+	("execution", "0240_completion_attachment_limits"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -290,6 +292,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_task_outcome_tool"),
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
@@ -352,6 +355,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
+	("workspaces", "0083_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -404,6 +408,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0212_conducted_members_state"),
 	("execution", "0213_addressed_question_run_scope"),
 	("execution", "0239_merge_topology_and_task_layers"),
+	("execution", "0240_completion_attachment_limits"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -440,6 +445,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_task_outcome_tool"),
 ];
 
 /// Goal and Completion Message migrations depend on the Thread and Model Call
@@ -463,6 +469,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
+	("workspaces", "0083_task_outcome"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -479,6 +486,7 @@ const REGISTRY_PRUNING_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_task_outcome_tool"),
 ];
 
 const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
@@ -499,6 +507,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
+	("workspaces", "0083_task_outcome"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -520,6 +529,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0212_conducted_members_state"),
 	("execution", "0213_addressed_question_run_scope"),
 	("execution", "0239_merge_topology_and_task_layers"),
+	("execution", "0240_completion_attachment_limits"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -683,11 +693,11 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0108_agent_resource_kind_state"]);
+	assert_eq!(head("registry"), ["0109_task_outcome_tool"]);
 	assert_eq!(head("identity"), ["0132_conductor_model"]);
-	assert_eq!(head("execution"), ["0239_merge_topology_and_task_layers"]);
+	assert_eq!(head("execution"), ["0240_completion_attachment_limits"]);
 	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
-	assert_eq!(head("workspaces"), ["0082_nested_threads_state"]);
+	assert_eq!(head("workspaces"), ["0083_task_outcome"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
@@ -980,14 +990,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0240_policy_probe")
+		.get_migration("execution", "0241_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0239_merge_topology_and_task_layers".to_owned()
+			"0240_completion_attachment_limits".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -1087,6 +1097,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -1139,6 +1150,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0212_conducted_members_state"),
 			("execution", "0213_addressed_question_run_scope"),
 			("execution", "0239_merge_topology_and_task_layers"),
+			("execution", "0240_completion_attachment_limits"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -1352,15 +1364,12 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 	let generated = after
 		.iter()
 		.find(|migration| {
-			migration.app_label == "workspaces" && migration.name == "0083_task_description_probe"
+			migration.app_label == "workspaces" && migration.name == "0084_task_description_probe"
 		})
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"workspaces".to_owned(),
-			"0082_nested_threads_state".to_owned()
-		)]
+		vec![("workspaces".to_owned(), "0083_task_outcome".to_owned())]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {
@@ -2981,6 +2990,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -3033,6 +3043,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0212_conducted_members_state"),
 			("execution", "0213_addressed_question_run_scope"),
 			("execution", "0239_merge_topology_and_task_layers"),
+			("execution", "0240_completion_attachment_limits"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -3080,6 +3091,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0106_saved_topologies"),
 			("registry", "0107_saved_topology_state"),
 			("registry", "0108_agent_resource_kind_state"),
+			("registry", "0109_task_outcome_tool"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -5763,6 +5775,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
+	("workspaces", "0083_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("identity", "0110_threads"),
@@ -5830,6 +5843,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_task_outcome_tool"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -5851,6 +5865,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0212_conducted_members_state"),
 	("execution", "0213_addressed_question_run_scope"),
 	("execution", "0239_merge_topology_and_task_layers"),
+	("execution", "0240_completion_attachment_limits"),
 ];
 
 struct SourceLifetimeMigration {
@@ -6465,6 +6480,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0212_conducted_members_state"),
 			("execution", "0213_addressed_question_run_scope"),
 			("execution", "0239_merge_topology_and_task_layers"),
+			("execution", "0240_completion_attachment_limits"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6508,6 +6524,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_task_outcome"),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -6636,6 +6653,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0212_conducted_members_state"),
 			("execution", "0213_addressed_question_run_scope"),
 			("execution", "0239_merge_topology_and_task_layers"),
+			("execution", "0240_completion_attachment_limits"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6679,6 +6697,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_task_outcome"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -6815,6 +6834,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0212_conducted_members_state"),
 			("execution", "0213_addressed_question_run_scope"),
 			("execution", "0239_merge_topology_and_task_layers"),
+			("execution", "0240_completion_attachment_limits"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6858,6 +6878,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_task_outcome"),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -7013,6 +7034,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_task_outcome"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -7343,6 +7365,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0212_conducted_members_state"),
 			("execution", "0213_addressed_question_run_scope"),
 			("execution", "0239_merge_topology_and_task_layers"),
+			("execution", "0240_completion_attachment_limits"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -7457,6 +7480,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0212_conducted_members_state"),
 			("execution", "0213_addressed_question_run_scope"),
 			("execution", "0239_merge_topology_and_task_layers"),
+			("execution", "0240_completion_attachment_limits"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -7553,6 +7577,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0212_conducted_members_state"),
 			("execution", "0213_addressed_question_run_scope"),
 			("execution", "0239_merge_topology_and_task_layers"),
+			("execution", "0240_completion_attachment_limits"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -7649,6 +7674,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0212_conducted_members_state"),
 			("execution", "0213_addressed_question_run_scope"),
 			("execution", "0239_merge_topology_and_task_layers"),
+			("execution", "0240_completion_attachment_limits"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -7857,6 +7883,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0212_conducted_members_state"),
 			("execution", "0213_addressed_question_run_scope"),
 			("execution", "0239_merge_topology_and_task_layers"),
+			("execution", "0240_completion_attachment_limits"),
 		])
 		.await;
 
@@ -7980,6 +8007,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0212_conducted_members_state"),
 			("execution", "0213_addressed_question_run_scope"),
 			("execution", "0239_merge_topology_and_task_layers"),
+			("execution", "0240_completion_attachment_limits"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -8628,6 +8656,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0212_conducted_members_state"),
 			("execution", "0213_addressed_question_run_scope"),
 			("execution", "0239_merge_topology_and_task_layers"),
+			("execution", "0240_completion_attachment_limits"),
 		])
 		.await;
 	let tenant = "call-owner";

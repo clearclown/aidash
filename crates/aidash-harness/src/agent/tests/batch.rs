@@ -460,6 +460,8 @@ fn bench(
 			description: "Fixture task".into(),
 			status: TaskStatus::Running,
 			goal: None,
+			outcome: None,
+			outcome_reason: None,
 			requirements: json!({}),
 			owner: None,
 			created_by: "human".into(),
