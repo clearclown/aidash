@@ -226,14 +226,12 @@ impl Executor<'_> {
 	) -> Result<(Judgment, EntityRef, Option<i64>)> {
 		let guard = self.environment.authority();
 		let store = self.environment.store();
-		let (reference, mut config) = self.judge_model(run, agent, goal).await?;
-		let output = config.output_token_limit().min(2048);
-		config.max_output_tokens = Some(output);
+		let (reference, config) = self.judge_model(run, agent, goal).await?;
 		let transcript =
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
 			})?;
-		let request = judge_request(goal, transcript, answer, output, &config, evidence)?;
+		let request = judge_request(goal, transcript, answer, &config, evidence)?;
 		let provider = self.environment.provider(config.clone())?;
 		if let Some(guard) = guard {
 			guard.inference().await?;
@@ -241,18 +239,7 @@ impl Executor<'_> {
 		let attempt = Uuid::new_v4();
 		let dispatch = Dispatch::new(Purpose::GoalJudge, &request)?;
 		let reservation = match guard {
-			Some(guard) => {
-				guard
-					.reserve_inference(
-						attempt,
-						request
-							.estimated_total_tokens()
-							.saturating_sub(output as usize),
-						output,
-						&request,
-					)
-					.await?
-			}
+			Some(guard) => guard.admit_inference(attempt, &request).await?,
 			None => None,
 		};
 		let dispatched = store
@@ -357,13 +344,12 @@ pub(super) fn judge_request(
 	goal: &str,
 	transcript: &ModelContext,
 	answer: &str,
-	output: u32,
 	config: &ModelConfig,
 	evidence: &Evidence,
 ) -> Result<ModelRequest> {
 	let deliverable = evidence.deliverable_block()?;
 	let commands = evidence.command_block();
-	let build = |omitted: usize, attachments: bool| {
+	let build = |omitted: usize, attachments: bool, output: u32| {
 		let mut transcript = transcript.clone();
 		let mut omitted_attachments = 0;
 		if let ModelContext::Native(native) = &mut transcript {
@@ -393,33 +379,44 @@ pub(super) fn judge_request(
 		}
 	};
 	let window = config.context_window;
-	let full = build(0, true);
-	if full.ensure_fits(window).is_ok() {
-		return Ok(full);
-	}
+	let fit_output = |mut request: ModelRequest| {
+		request.fit_output(window, config.provider_max_output_tokens as usize)?;
+		Ok(request)
+	};
 	let history = match transcript {
 		ModelContext::Native(native) => native.history.len(),
 		ModelContext::Sampling(_) => 0,
 	};
-	// Leaving out more messages never makes the request larger, so search for the fewest.
-	for attachments in [true, false] {
-		if build(history, attachments).ensure_fits(window).is_err() {
-			continue;
+	// Prefer Reply Room by trimming optional material. If the mandatory input
+	// needs part of that room, fit the call with whatever output space remains.
+	for reserve in [config.reply_room(window).max(1), 1] {
+		let full = build(0, true, reserve);
+		if full.ensure_fits(window).is_ok() {
+			return fit_output(full);
 		}
-		let (mut fits, mut low) = (history, 0);
-		while low < fits {
-			let middle = low + (fits - low) / 2;
-			if build(middle, attachments).ensure_fits(window).is_ok() {
-				fits = middle;
-			} else {
-				low = middle + 1;
+		for attachments in [true, false] {
+			if build(history, attachments, reserve)
+				.ensure_fits(window)
+				.is_err()
+			{
+				continue;
 			}
+			let (mut fits, mut low) = (history, 0);
+			while low < fits {
+				let middle = low + (fits - low) / 2;
+				if build(middle, attachments, reserve)
+					.ensure_fits(window)
+					.is_ok()
+				{
+					fits = middle;
+				} else {
+					low = middle + 1;
+				}
+			}
+			return fit_output(build(fits, attachments, reserve));
 		}
-		return Ok(build(fits, attachments));
 	}
-	// Not even the Goal and the answer fit: report the full request's own error.
-	full.ensure_fits(window)?;
-	Ok(full)
+	fit_output(build(history, false, 1))
 }
 
 /// Keep outcomes and failures outside model history so context compaction cannot erase them.

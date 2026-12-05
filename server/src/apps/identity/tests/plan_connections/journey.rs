@@ -136,7 +136,7 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 		"id":"journey-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Native plan model"},"description":{"en":"Admission journey"},
 		"config":{"provider":"chatgpt","model_id":"gpt-5.5","endpoint":"https://api.openai.com/v1",
-			"plan_connection":"chatgpt","context_window":128000,"max_output_tokens":1024,
+			"plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":1024,
 			"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
@@ -469,7 +469,7 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 		"id":"allowance-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Plan model"},"description":{"en":"Allowance journey"},
 		"config":{"provider":"chatgpt","model_id":model_id,"endpoint":"https://api.openai.com/v1",
-			"plan_connection":"chatgpt","context_window":128000,"max_output_tokens":1024,
+			"plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":1024,
 			"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();

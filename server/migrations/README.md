@@ -1279,3 +1279,5 @@ Issue #1240 adds `execution/0237_completion_fold_leftovers` and its model state 
 `execution/0239_completion_attachment_limits` adds Deployment and Tenant attachment limits.
 `registry/0105_task_outcome_tool` adds the outcome operation to the descriptor validator.
 The PostgreSQL function update requires raw DDL.
+
+Issue #1210 adds `execution/0240_generation_actual_usage` and `0241_generation_actual_usage_state`, `knowledge/0069_actual_model_usage`, and `registry/0106_reply_room` and `0107_reply_room_state`. These migrations remove token reservation columns, require each registered model’s provider output maximum, and update the stored native memory policy validator. 0240/0241 and 0106/0107 split each physical change from its ORM state as 0185/0186 do for Browser Handover: the new `generation_budgets_used_tokens_check` and `registry_model_output_spec` checks stay database-only. `registry/0106_reply_room` rewrites each existing model’s `config.max_output_tokens` into `config.provider_max_output_tokens` before it adds `registry_model_output_spec`; Registry rows store no digest over `metadata`, so the rewrite needs no digest update.
