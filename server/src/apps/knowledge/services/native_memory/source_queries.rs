@@ -11,6 +11,7 @@ use aidash_domain::{
 };
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SimpleExpr,
 };
 use uuid::Uuid;
 
@@ -247,40 +248,21 @@ async fn node_banks(
 		.order_by((Alias::new("b"), Alias::new("id")), Order::Asc)
 		.limit(MAX_NODE_BANKS as u64 + 1);
 	if let Some(thread) = input.source.thread {
-		// A Drive publication is stored in the Duty's Thread and may also
-		// have an originating Run in the requested Thread. Its dependency
-		// only finds candidate banks. The reader still verifies each source.
-		let drive_banks = Query::select()
-			.column(("memory_dependencies", "bank_id"))
-			.from(Alias::new("memory_dependencies"))
-			.inner_join(
-				Alias::new("drive_entries"),
-				Expr::col(("drive_entries", "id")).equals(("memory_dependencies", "source_id")),
-			)
-			.inner_join(
-				Alias::new("drive_versions"),
-				Condition::all()
-					.add(
-						Expr::col(("drive_entries", "drive_id"))
-							.equals(("drive_versions", "drive_id")),
-					)
-					.add(
-						Expr::col(("drive_entries", "added_in_version"))
-							.equals(("drive_versions", "version")),
-					),
-			)
-			.inner_join(
-				Alias::new("task_executions"),
-				Expr::col(("task_executions", "id")).equals(("drive_versions", "run_id")),
-			)
-			.and_where(Expr::col(("memory_dependencies", "source_kind")).eq("artifact"))
-			.and_where(Expr::col(("task_executions", "thread_id")).eq(Expr::value(thread)))
+		select.cond_where(source_bank_filter(
+			Expr::col(("b", "thread_id")).eq(Expr::value(thread)),
+			Expr::col(("task_executions", "thread_id")).eq(Expr::value(thread)),
+		));
+	}
+	if let Some(run) = input.source.run {
+		let run_thread = Query::select()
+			.column(Alias::new("thread_id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.to_owned();
-		select.cond_where(
-			Condition::any()
-				.add(Expr::col(("b", "thread_id")).eq(Expr::value(thread)))
-				.add(Expr::col(("b", "id")).in_subquery(drive_banks)),
-		);
+		select.cond_where(source_bank_filter(
+			Expr::col(("b", "thread_id")).in_subquery(run_thread).into(),
+			Expr::col(("task_executions", "id")).eq(Expr::value(run)),
+		));
 	}
 	if let Some(id) = input.id {
 		select.and_where(
@@ -311,6 +293,39 @@ async fn node_banks(
 			})
 		})
 		.collect()
+}
+
+// A Drive publication can be stored in the Duty Thread with a Run origin in
+// a different Thread. Candidate selection leaves authority to the source gate.
+fn source_bank_filter(bank_thread: SimpleExpr, drive_origin: SimpleExpr) -> Condition {
+	let drive_banks = Query::select()
+		.column(("memory_dependencies", "bank_id"))
+		.from(Alias::new("memory_dependencies"))
+		.inner_join(
+			Alias::new("drive_entries"),
+			Expr::col(("drive_entries", "id")).equals(("memory_dependencies", "source_id")),
+		)
+		.inner_join(
+			Alias::new("drive_versions"),
+			Condition::all()
+				.add(
+					Expr::col(("drive_entries", "drive_id")).equals(("drive_versions", "drive_id")),
+				)
+				.add(
+					Expr::col(("drive_entries", "added_in_version"))
+						.equals(("drive_versions", "version")),
+				),
+		)
+		.inner_join(
+			Alias::new("task_executions"),
+			Expr::col(("task_executions", "id")).equals(("drive_versions", "run_id")),
+		)
+		.and_where(Expr::col(("memory_dependencies", "source_kind")).eq("artifact"))
+		.and_where(drive_origin)
+		.to_owned();
+	Condition::any()
+		.add(bank_thread)
+		.add(Expr::col(("b", "id")).in_subquery(drive_banks))
 }
 
 #[allow(clippy::too_many_arguments)] // Keep origin accounting and per-bank authority explicit.
