@@ -181,15 +181,13 @@ async fn a_command_stopped_at_its_time_limit_fails_with_the_limit(#[future] pod:
 
 #[derive(Debug, Clone, Copy)]
 enum Refusal {
-	PodAdmission,
 	RefusedId,
 	NotStarted,
 }
 
-/// A Runner refusal is final: the operation ends with the Runner's code and
+/// An Agent-owned Runner refusal is final: the operation ends with the Runner's code and
 /// no effects, and the command is not sent again.
 #[rstest::rstest]
-#[case::pod_admission_refused(Refusal::PodAdmission, "failed", "ADMISSION_FAILED", 0)]
 #[case::id_already_refused(Refusal::RefusedId, "cancelled", "CANCELLED", 1)]
 #[case::helper_never_started(Refusal::NotStarted, "failed", "COMMAND_FAILED", 1)]
 #[tokio::test]
@@ -206,7 +204,6 @@ async fn a_runner_refusal_ends_the_command_without_effects(
 	{
 		let mut runner = p.runner.lock();
 		match refusal_kind {
-			Refusal::PodAdmission => runner.ensure_error = Some(refusal(409, "admission_failed")),
 			Refusal::RefusedId => runner.submit_error = Some(refusal(409, "command_refused")),
 			Refusal::NotStarted => command = "unknown-binary",
 		}
@@ -230,6 +227,42 @@ async fn a_runner_refusal_ends_the_command_without_effects(
 		submits,
 		"a refused command is never sent again"
 	);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_pod_admission_outage_preserves_the_command_until_admission_recovers(#[future] pod: Pod) {
+	let p = pod.await;
+	let run = p.admit().await;
+	p.runner.lock().ensure_error = Some(refusal(409, "admission_failed"));
+	let _worker = CapabilityWorker::start(&p);
+	let (status, admitted) = p.shell(run.id, shell_input("echo recovered")).await;
+	assert_eq!(status, 200, "{admitted}");
+	let operation = &admitted["operation_id"];
+	tokio::time::timeout(Duration::from_secs(10), async {
+		while p.runner.calls("/v2/pods/ensure") < 2 {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("expected Pod admission to retry");
+	let pending = p.poll_until(run.id, operation, &["prepared"]).await;
+	assert_eq!(pending["effects_may_have_occurred"], false);
+	assert_eq!(pending["termination_confirmed"], false);
+	assert!(pending["error"].is_null());
+	assert_eq!(p.runner.calls("/v2/commands/submit"), 0);
+
+	p.runner.lock().ensure_error = None;
+	let ended = p.poll_until(run.id, operation, &["completed"]).await;
+	assert_eq!(&ended["operation_id"], operation);
+	assert_eq!(ended["exit_code"], 0);
+	let (state, result) = p.operation(operation).await;
+	assert_eq!(state, "completed");
+	assert_eq!(result["runner_acknowledged"], true);
+	let submits = p.runner.bodies("/v2/commands/submit");
+	assert_eq!(submits.len(), 1);
+	assert_eq!(&submits[0]["operation_id"], operation);
 	p.close().await;
 }
 
