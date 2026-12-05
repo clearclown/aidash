@@ -56,6 +56,11 @@ impl Coverage {
 		Self(covered)
 	}
 
+	pub(super) fn covers(&self, seq: u64) -> bool {
+		let index = self.0.partition_point(|range| *range.end() < seq);
+		self.0.get(index).is_some_and(|range| range.contains(&seq))
+	}
+
 	/// Returns gaps within an inclusive, retained source range.
 	pub fn uncovered(&self, range: RangeInclusive<u64>) -> Vec<RangeInclusive<u64>> {
 		let mut gaps = Vec::new();
@@ -106,5 +111,7 @@ mod tests {
 		]);
 		assert_eq!(coverage.uncovered(1..=10), vec![1..=4, 10..=10]);
 		assert!(coverage.uncovered(6..=9).is_empty());
+		assert!(coverage.covers(7));
+		assert!(!coverage.covers(4));
 	}
 }

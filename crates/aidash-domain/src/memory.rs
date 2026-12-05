@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod closing;
 pub mod consolidation;
 pub mod decay;
 pub mod enrollment;

@@ -388,6 +388,11 @@ impl ResponsesProvider {
 			if let Some(session) = &session {
 				call = call.header("session-id", session);
 			}
+			progress.offer_request(
+				aidash_domain::model::WireApi::Responses,
+				&body,
+				session.as_deref(),
+			);
 			let started = std::time::Instant::now();
 			let response = tokio::time::timeout(stall, call.json(&body).send())
 				.await
@@ -544,6 +549,11 @@ impl ResponsesProvider {
 		if !access.bearer.expose_secret().is_empty() {
 			call = call.bearer_auth(access.bearer.expose_secret());
 		}
+		progress.offer_request(
+			aidash_domain::model::WireApi::Responses,
+			&body,
+			session.as_deref(),
+		);
 		let started = std::time::Instant::now();
 		let response = if streaming {
 			tokio::time::timeout(stall, call.send())

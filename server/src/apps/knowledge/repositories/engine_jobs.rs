@@ -429,6 +429,7 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 	schedule_learning(store).await?;
 	managed::schedule(store).await?;
+	super::closing_prefixes::prune(store).await?;
 	let rows = native::query(
 		&Query::select()
 			.column(Alias::new("id"))
