@@ -219,7 +219,10 @@ impl Definition {
 	pub fn invocation_goal(&self) -> String {
 		let procedure = self.procedure.trim();
 		let goal = if procedure.is_empty() {
-			self.goal.as_deref().unwrap_or(&self.mission)
+			if let Some(goal) = &self.goal {
+				return goal.clone();
+			}
+			&self.mission
 		} else {
 			procedure
 		};
