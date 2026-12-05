@@ -9,7 +9,7 @@ use crate::{
 	},
 };
 use aidash_domain::semantic::Failure;
-use aidash_domain::{HumanRequest, Task, policy::Resource, registry::EntityRef};
+use aidash_domain::{HumanRequest, Message, Task, policy::Resource, registry::EntityRef};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::BTreeSet;
