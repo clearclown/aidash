@@ -510,6 +510,42 @@ impl WorkerAuthority {
 		let mut access = self.access.write().await;
 		crate::apps::workspaces::repositories::conducted::request_context(&mut access, thread).await
 	}
+	pub(crate) async fn filter_exposure_specifications(
+		&self,
+		run: &Run,
+		specs: &mut std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec>,
+	) -> Result<()> {
+		use aidash_application::authorization::tools::filter_subnode;
+		use aidash_domain::tool::providers::ToolDescriptor;
+		let snapshot = run
+			.context
+			.binding_snapshot
+			.as_ref()
+			.ok_or(Error::Forbidden)?;
+		let mut contracts = std::collections::BTreeMap::new();
+		for binding in &snapshot.bindings {
+			if let Some(alias) = &binding.alias
+				&& binding.excluded_reason.is_none()
+				&& specs.contains_key(alias)
+			{
+				let descriptor: ToolDescriptor =
+					serde_json::from_value(binding.definition.config.clone())?;
+				contracts.insert(
+					alias.clone(),
+					descriptor.declared_contract(binding.identity.clone())?,
+				);
+			}
+		}
+		let repository = crate::bootstrap::agent_tool_repository(None, &self.access, run);
+		if filter_subnode(&repository, &mut contracts, Clone::clone)
+			.await?
+			.is_some()
+		{
+			specs.retain(|alias, _| contracts.contains_key(alias));
+		}
+		Ok(())
+	}
+
 	pub(crate) async fn subnode_coordination(
 		&self,
 		run: &Run,
@@ -1136,6 +1172,32 @@ impl WorkerAuthority {
 		key: &str,
 		shared_read: bool,
 	) -> Result<Value> {
+		if matches!(name, "skill_list" | "skill_load") {
+			let outer = self.access.write().await;
+			let mut access = Access::under_lease(&outer).await?;
+			let result = async {
+				crate::apps::execution::repositories::subnodes::require_writable(
+					access.tx.native_mut(),
+					run.thread_id,
+				)
+				.await?;
+				crate::capabilities::skills::release_tool(
+					store,
+					&mut access,
+					run,
+					name,
+					input.clone(),
+				)
+				.await
+			}
+			.await;
+			match access.finish(result).await {
+				Ok(Some(result)) => return Ok(json!({"status":"completed","result":result})),
+				Ok(None) => {}
+				Err(error) => return blocked(key, error),
+			}
+		}
+
 		if matches!(name, "live_preview_start" | "live_preview_stop") {
 			return self.live_preview_tool(store, run, name, input).await;
 		}
@@ -2625,6 +2687,18 @@ impl WorkerAuthority {
 			.await;
 		access.lists = lists;
 		result
+	}
+
+	pub(crate) async fn release_skill_loaded(
+		&self,
+		run: &Run,
+		binding: &aidash_domain::registry::bindings::ResolvedBinding,
+	) -> Result<bool> {
+		let outer = self.access.read().await;
+		let mut access = Access::under_lease(&outer).await?;
+		access.shared_area = true;
+		let result = crate::capabilities::skills::release_loaded(&mut access, run, binding).await;
+		access.finish(result).await
 	}
 
 	pub async fn skill_context(&self, store: &Store, run: &Run) -> Result<String> {

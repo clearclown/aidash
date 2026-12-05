@@ -606,7 +606,8 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		"shell" | "shell_poll" | "shell_cancel" | "code_interpreter" | "python_poll"
 		| "python_cancel" | "apply_patch" | "file_save" | "file_remove" | "file_copy"
 		| "process_list" | "process_log" | "process_stop" | "live_preview_start"
-		| "live_preview_stop" => ToolReach::Execution,
+		| "live_preview_stop" | "document_read" | "document_create" | "document_poll"
+		| "document_cancel" => ToolReach::Execution,
 		// An Agent Plugin's stdio MCP server is never remote (ADR 0100), a Duty acts as one
 		// person of its own Tenant (ADR 0134), which a remote Run cannot be, and Node tools
 		// and node events act as that person too (#1012, #1013).
@@ -825,6 +826,13 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.concurrency = Concurrency::SharedRead;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
+		"document_read" | "document_create" | "document_poll" | "document_cancel" => {
+			auth.core = Some(CorePermission::Files);
+			if name != "document_cancel" {
+				behavior.continuation = Continuation::Operation;
+			}
+			contract.disclosure = DisclosureBoundary::Local;
+		}
 		"shell" | "shell_poll" | "shell_cancel" => {
 			auth.core = Some(CorePermission::Shell);
 			if name != "shell_cancel" {
@@ -1008,6 +1016,10 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"connection_request",
 	"setting_request",
 	"outbound_get",
+	"document_read",
+	"document_create",
+	"document_poll",
+	"document_cancel",
 	"shell",
 	"shell_poll",
 	"shell_cancel",
@@ -1345,6 +1357,10 @@ mod tests {
 		assert_eq!(
 			by_reach(ToolReach::Execution),
 			sorted(vec![
+				"document_read",
+				"document_create",
+				"document_poll",
+				"document_cancel",
 				"shell",
 				"shell_poll",
 				"shell_cancel",

@@ -665,6 +665,20 @@ impl ToolOperations for Operations {
 		}
 		.specifications(&self.0.run)
 	}
+	async fn filter_exposure_specifications(
+		&self,
+		specs: &mut BTreeMap<String, ToolSpec>,
+	) -> Result<()> {
+		let authority = self
+			.0
+			.home
+			.tool_authority()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		authority
+			.filter_exposure_specifications(&self.0.run, specs)
+			.await
+			.map_err(Into::into)
+	}
 	async fn intrinsic_subnode_specifications(&self) -> Result<BTreeMap<String, ToolSpec>> {
 		let providers = super::bindings::Providers {
 			federation: self.0.home.federation.clone(),
