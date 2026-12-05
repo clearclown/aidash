@@ -76,7 +76,7 @@ fn compaction_starts_when_remaining_input_space_crosses_the_reply_room() {
 	};
 	assert_eq!(fitting.size(&context), budget.window);
 	assert!(matches!(
-		compact(&context, &fitting, 1).unwrap(),
+		compact(&context, &fitting, fitting.budget.window, 1).unwrap(),
 		Compaction::Fits
 	));
 	let overflow = format!("{padding}x");
@@ -88,7 +88,7 @@ fn compaction_starts_when_remaining_input_space_crosses_the_reply_room() {
 	};
 	assert!(!fitting.fits(&context));
 	assert!(!matches!(
-		compact(&context, &fitting, 1),
+		compact(&context, &fitting, fitting.budget.window, 1),
 		Ok(Compaction::Fits)
 	));
 }
