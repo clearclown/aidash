@@ -18,7 +18,7 @@ use aidash_domain::{
 	Run, RunMetadata,
 	capabilities::files::FileSelector,
 	drive::{self, IndexSelection, Publish, PublishBase},
-	nodes::NodeName,
+	nodes::{NodeAddress, NodeName},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -408,7 +408,11 @@ async fn publishing_node(access: &mut Access, run: &RunMetadata) -> Result<NodeN
 	if row.state != "active" || creator.root_subject != access.identity.subject {
 		return Err(Error::Forbidden);
 	}
-	Ok(NodeName::parse(&row.node)?)
+	let node = NodeAddress::parse(&row.node)?;
+	if node.deployment.as_str() != access.node_id || node.node != run.node {
+		return Err(Error::Forbidden);
+	}
+	Ok(node.node)
 }
 
 async fn requester(
