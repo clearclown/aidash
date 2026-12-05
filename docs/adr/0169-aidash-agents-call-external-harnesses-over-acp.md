@@ -128,6 +128,7 @@ Runner. The Run waits for that operation and resumes with a bounded response
 and the exchange ID. Aidash stores the ACP records in the Run's history
 before acknowledging the Runner reply. A cancellation received before
 dispatch fences later submissions of the same operation ID.
+Replaying the same admitted Tool call looks up the existing Operation.
 
 Deployments configure a digest-pinned worker image, a `ReadWriteOncePod` CSI
 storage class, and the address of a dedicated CONNECT proxy that allows the

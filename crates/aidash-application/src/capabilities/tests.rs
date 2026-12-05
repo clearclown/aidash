@@ -405,21 +405,23 @@ async fn external_agent_continuation_restages_the_original_material_under_its_or
 			file: file.clone(),
 		}],
 	});
+	let arguments = json!({
+		"harness": "codex",
+		"source": {"kind": "agent_instruction"},
+		"direction": "Use Codex for these revisions",
+		"selection_reason": "Requester named Codex",
+		"continue_from_exchange": exchange,
+		"prompt": "Revise the selected work.",
+		"materials": [{"kind":"scratch","path":"brief.txt","expected_digest":file.digest}],
+	});
+	let key = format!("core:{}:{}", Uuid::from_u128(2), Uuid::from_u128(1));
 	let result = crate::external_agent::admit(
 		&mut scope,
 		&run,
 		"fixture-profile",
-		&format!("core:{}:{}", Uuid::from_u128(2), Uuid::from_u128(1)),
+		&key,
 		20,
-		json!({
-			"harness": "codex",
-			"source": {"kind": "agent_instruction"},
-			"direction": "Use Codex for these revisions",
-			"selection_reason": "Requester named Codex",
-			"continue_from_exchange": exchange,
-			"prompt": "Revise the selected work.",
-			"materials": [{"kind":"scratch","path":"brief.txt","expected_digest":file.digest}],
-		}),
+		arguments.clone(),
 	)
 	.await;
 	if failure.is_some() {
@@ -427,7 +429,7 @@ async fn external_agent_continuation_restages_the_original_material_under_its_or
 		assert!(scope.accepted.is_empty());
 		return;
 	}
-	result.unwrap();
+	let first_map = result.unwrap();
 	let input = &scope.accepted[0].input;
 	assert_eq!(input["delegation_id"], json!(delegation));
 	assert_eq!(input["continuation_of"], json!(exchange));
@@ -441,6 +443,14 @@ async fn external_agent_continuation_restages_the_original_material_under_its_or
 			.unwrap()
 			.contains(&file.path)
 	);
+	let accepted = &scope.accepted[0];
+	scope.previous = Some((accepted.id, accepted.digest.clone()));
+	let recovered =
+		crate::external_agent::admit(&mut scope, &run, "fixture-profile", &key, 20, arguments)
+			.await
+			.unwrap();
+	assert_eq!(recovered, first_map);
+	assert_eq!(scope.accepted.len(), 1);
 }
 
 #[rstest]
