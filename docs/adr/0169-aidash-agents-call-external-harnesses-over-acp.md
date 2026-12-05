@@ -68,6 +68,14 @@ links there and leaves the browser available to receive the vendor's loopback
 redirect. The worker passes this setting only to sign-in processes.
 Authentication payloads stay out of the Task history.
 
+With Preview enabled, a request that needs authentication opens a separate
+sign-in Pod with the same account profile and an empty work directory. The
+existing Browser Handover routes a screen to the Run's requester, using a
+token tied to the active sign-in job. The Preview gateway can reach only
+that screen port. The sign-in result is committed before the Runner reply
+is acknowledged. If the first request had queued the prompt, Aidash reports
+that fact and requires reconciliation before sending the work again.
+
 Claude's ACP adapter uses the Claude Agent SDK. Anthropic distinguishes a
 person signing in to the unmodified Claude Code binary from a hosted product
 using the SDK with that person's subscription. Confirm which conditions apply

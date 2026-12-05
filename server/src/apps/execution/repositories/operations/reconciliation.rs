@@ -296,6 +296,63 @@ impl OperationReconciliationScope for Scope<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn open_external_agent_handover(
+		&mut self,
+		operation: Uuid,
+		job: Uuid,
+		harness: &str,
+		token: &str,
+	) -> Result<Uuid> {
+		use crate::apps::execution::services::human_interaction::{HandoverFacts, HandoverTarget};
+		let run = self.run.as_ref().expect("reconciliation scope loaded");
+		let product = match harness {
+			"codex" => "ChatGPT (Codex)",
+			"claude_code" => "Claude Code",
+			"antigravity" => "Antigravity",
+			_ => {
+				return Err(aidash_application::Error::Invalid(
+					"unknown External Agent".into(),
+				));
+			}
+		};
+		let facts = HandoverFacts {
+			reason: format!("Sign in to {product} using the account you want this Task to use."),
+			run_id: run.id.to_string(),
+			screen_token: token.into(),
+			target: HandoverTarget::ExternalAgent {
+				external_agent_operation: operation,
+				external_agent_job: job,
+			},
+		};
+		let resource = self.access.resource("run", run.id, json!({}));
+		self.access.require(&resource, "human.request").await?;
+		let tx = self.access.tx.as_mut();
+		crate::apps::execution::models::HumanRequest::require_active_run(tx, run.id).await?;
+		let request = self
+			.store
+			.human_request_in(
+				tx,
+				run,
+				aidash_domain::browser::HANDOVER_REQUEST_KIND,
+				&serde_json::to_string(&facts)?,
+				&format!("external-agent-login:{job}"),
+			)
+			.await?;
+		Ok(request.id)
+	}
+	async fn close_external_agent_handover(&mut self, request: Uuid, done: bool) -> Result<()> {
+		let tx = self.access.tx.as_mut();
+		use crate::apps::execution::models::HumanRequest as HumanRequestRecord;
+		if HumanRequestRecord::read_in(tx, request, false)
+			.await?
+			.is_some_and(|row| row.response.is_none())
+		{
+			self.store
+				.answer_in(tx, request, json!({"done": done}), "system")
+				.await?;
+		}
+		Ok(())
+	}
 	async fn event(&mut self, data: Value) -> Result<()> {
 		self.store
 			.event(

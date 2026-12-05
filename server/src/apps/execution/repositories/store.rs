@@ -4170,7 +4170,7 @@ impl Store {
 		Ok(())
 	}
 
-	async fn human_request_in(
+	pub(crate) async fn human_request_in(
 		&self,
 		tx: &mut dyn TransactionExecutor,
 		run: &Run,

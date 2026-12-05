@@ -211,7 +211,17 @@ impl OperationReconciliationScope for Scope {
 			return Ok(trace.health.clone());
 		}
 		if method == "GET" && path == aidash_domain::external_agent::JOBS_PATH {
-			return Ok(json!({"protocol":"aidash-external-agent-jobs/1","verified":true}));
+			return Ok(
+				json!({"protocol":"aidash-external-agent-jobs/1","verified":true, "handover": trace.health["handover"]}),
+			);
+		}
+		if path.starts_with(aidash_domain::external_agent::JOBS_PATH) {
+			if path.ends_with("/ack") {
+				return Ok(json!({"acknowledged":true}));
+			}
+			if path.ends_with("/screen") {
+				return Ok(json!({"token":"fake-private-screen"}));
+			}
 		}
 		if path.contains("/files/") {
 			return Ok(trace.download.clone());
@@ -249,6 +259,24 @@ impl OperationReconciliationScope for Scope {
 			.external_history
 			.push((run, exchange, records));
 		Ok(())
+	}
+	async fn open_external_agent_handover(
+		&mut self,
+		operation: Uuid,
+		_job: Uuid,
+		harness: &str,
+		token: &str,
+	) -> Result<Uuid> {
+		assert_eq!(operation, Uuid::from_u128(1));
+		assert_eq!(harness, "codex");
+		assert_eq!(token, "fake-private-screen");
+		self.0.call("open_external_agent_handover")?;
+		Ok(Uuid::from_u128(88))
+	}
+	async fn close_external_agent_handover(&mut self, request: Uuid, done: bool) -> Result<()> {
+		assert_eq!(request, Uuid::from_u128(88));
+		assert!(done);
+		self.0.call("close_external_agent_handover")
 	}
 	async fn event(&mut self, data: Value) -> Result<()> {
 		self.0.call("event")?;
@@ -957,4 +985,92 @@ async fn external_agent_reports_authentication_required_whether_the_prompt_was_q
 	assert_eq!(saved.result["status"], "authentication_required");
 	assert_eq!(saved.result["prompt_queued"], prompt_queued);
 	assert_eq!(saved.result["effects_may_have_occurred"], prompt_queued);
+}
+
+#[rstest]
+#[tokio::test]
+async fn external_agent_sign_in_uses_the_same_profile_without_repeating_a_queued_prompt(
+	repository: Repository,
+) {
+	use aidash_domain::external_agent::{JOBS_PATH, TOOL};
+	let parent = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.health["handover"] = json!(true);
+		trace.capabilities.external_agent = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "running".into();
+		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"codex"}});
+		trace.observed = json!({"operation_id":parent,"status":"completed","reply":{
+			"status":"failed","reason":"authentication_required","prompt_queued":true,
+			"history_truncated":false,"records":[{"method":"session/prompt"}]}});
+	}
+	run(&repository).await.unwrap();
+	let job = {
+		let mut trace = repository.0.lock().unwrap();
+		assert!(trace.bodies.is_empty());
+		trace.operation = trace.saved.pop().unwrap();
+		assert_eq!(trace.external_history.len(), 1);
+		assert_eq!(
+			crate::external_agent::view(parent, "running", &trace.operation.result)["status"],
+			"running"
+		);
+		let job = crate::external_agent::login_job(&trace.operation.result).unwrap();
+		trace.observed = json!({"operation_id":job,"status":"accepted"});
+		job
+	};
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		assert!(
+			trace
+				.calls
+				.contains(&format!("request:POST:{JOBS_PATH}/{parent}/ack"))
+		);
+		assert_eq!(
+			trace.bodies,
+			vec![json!({"operation_id":job,"profile_id":"profile","job":{
+			"harness":"codex","timeout_seconds":1890,"request":{"operation":"authenticate"}}})]
+		);
+		trace.operation = trace.saved.pop().unwrap();
+		trace.observed = json!({"operation_id":job,"status":"dispatching"});
+	}
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.operation = trace.saved.pop().unwrap();
+		assert_eq!(
+			trace.operation.result["login"]["request"],
+			json!(Uuid::from_u128(88))
+		);
+		trace.observed = json!({"operation_id":job,"status":"completed","reply":{
+			"status":"authenticated","prompt_queued":false,"history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.operation = trace.saved.pop().unwrap();
+		assert_eq!(trace.operation.result["login"]["completed"], true);
+		assert!(
+			!trace
+				.calls
+				.contains(&format!("request:POST:{JOBS_PATH}/{job}/ack"))
+		);
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	let saved = trace.saved.last().unwrap();
+	assert!(
+		trace
+			.calls
+			.contains(&format!("request:POST:{JOBS_PATH}/{job}/ack"))
+	);
+	assert!(
+		trace
+			.calls
+			.contains(&"close_external_agent_handover".to_owned())
+	);
+	assert_eq!(saved.result["status"], "authenticated");
+	assert_eq!(saved.result["retry_after_sign_in"], false);
+	assert_eq!(trace.bodies.len(), 1);
 }

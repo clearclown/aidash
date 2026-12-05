@@ -39,5 +39,5 @@ pub(crate) async fn authorize_direction(
 }
 
 mod jobs;
-pub use jobs::{admit, cancel, view};
+pub use jobs::{admit, cancel, login_job, view};
 pub(crate) use jobs::{reconcile, runner_acknowledgement};

@@ -16,6 +16,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+mod login;
+pub use login::job as login_job;
+
 pub async fn admit<O: Send>(
 	scope: &mut dyn OperationAdmissionScope<O>,
 	run: &RunMetadata,
@@ -75,6 +78,9 @@ pub fn view(id: Uuid, state: &str, result: &Value) -> Value {
 	let mut output = result.clone();
 	if let Some(object) = output.as_object_mut() {
 		object.remove("dispatch_pending");
+		if object.remove("login").is_some() && matches!(state, "running" | "cancelling") {
+			object.insert("status".into(), json!(state));
+		}
 		object.remove("runner_acknowledged");
 		object.insert("operation_id".into(), json!(id));
 		object.entry("status").or_insert_with(|| json!(state));
@@ -86,7 +92,8 @@ pub fn view(id: Uuid, state: &str, result: &Value) -> Value {
 struct Observation {
 	#[serde(default)]
 	operation_id: Option<Uuid>,
-	status: State,
+	#[serde(rename = "status")]
+	state: State,
 	#[serde(default)]
 	reply: Option<Reply>,
 }
@@ -207,6 +214,11 @@ pub(crate) async fn reconcile(
 		settled(&mut operation, "uncertain", false);
 		return scope.persist(&operation).await;
 	}
+	if !operation.result["login"].is_null() {
+		let login = serde_json::from_value::<login::Login>(operation.result["login"].clone())?;
+		login.drive(scope, &mut operation, cancelling).await?;
+		return scope.persist(&operation).await;
+	}
 	let path = format!("{JOBS_PATH}/{id}");
 	let observed = if cancelling {
 		scope
@@ -224,13 +236,20 @@ pub(crate) async fn reconcile(
 			let reply = observation
 				.reply
 				.ok_or_else(|| Error::External("missing ACP reply".into()))?;
-			let result = reply.result(&operation);
+			let mut result = reply.result(&operation);
 			if !reply.records.is_empty() {
 				scope
 					.record_external_agent_history(run.id, id, reply.records)
 					.await?;
 			}
 			operation.state = match result["status"].as_str() {
+				Some("authentication_required")
+					if !cancelling
+						&& scope.request("GET", JOBS_PATH, None).await?["handover"] == true =>
+				{
+					result["login"] = serde_json::to_value(login::Login::new())?;
+					"running"
+				}
 				Some("authentication_required") => "failed",
 				Some(status) => status,
 				None => "failed",

@@ -1936,17 +1936,22 @@ class Handler(BaseHTTPRequestHandler):
         if jobs is None:
             raise Rejected(404, 'External Agent jobs unavailable')
         if self.command == 'GET' and path == '/v3/external-agent-jobs':
-            return {'protocol': 'aidash-external-agent-jobs/1', 'verified': runner.proven}
+            health = {'protocol': 'aidash-external-agent-jobs/1', 'verified': runner.proven}
+            if jobs.screen_port is not None:
+                health['handover'] = True
+            return health
         if self.command == 'POST' and path == '/v3/external-agent-jobs':
             from external_agent_jobs import MAX_REQUEST
             size = int(self.headers.get('Content-Length', '0'))
             if not 0 < size <= MAX_REQUEST + 1024:
                 raise Rejected(413, 'External Agent job request limit')
             return jobs.accept(json.loads(self.rfile.read(size)))
-        match = re.fullmatch(r'/v3/external-agent-jobs/([0-9a-f-]{36})(/cancel|/ack)?', path)
+        match = re.fullmatch(r'/v3/external-agent-jobs/([0-9a-f-]{36})(/cancel|/ack|/screen)?', path)
         if match:
             if self.command == 'GET' and match[2] is None:
                 return jobs.status(match[1])
+            if self.command == 'GET' and match[2] == '/screen':
+                return jobs.screen(match[1])
             if self.command == 'POST' and match[2] == '/cancel':
                 return jobs.cancel(match[1])
             if self.command == 'POST' and match[2] == '/ack':

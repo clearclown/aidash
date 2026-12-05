@@ -1283,10 +1283,33 @@ pub(crate) async fn handover_ticket(
 		access.finish(result).await?
 	};
 	let runner = crate::bootstrap::operation_runner(&f.store)?;
-	let address = runner
-		.browser_address(&screen.scratch_space_id, &screen.run_id)
-		.await
-		.map_err(|_| Error::Conflict("BROWSER_UNAVAILABLE".into()))?;
+	use crate::apps::execution::services::human_interaction::HandoverTarget;
+	let address = match screen.target {
+		HandoverTarget::AgentBrowser { scratch_space_id } => runner
+			.browser_address(&scratch_space_id.to_string(), &screen.run_id)
+			.await
+			.map_err(|_| Error::Conflict("BROWSER_UNAVAILABLE".into()))?,
+		HandoverTarget::ExternalAgent {
+			external_agent_job, ..
+		} => {
+			use aidash_application::ports::capabilities::runner::RunnerTransport as _;
+			let path = format!(
+				"{}/{external_agent_job}/screen",
+				aidash_domain::external_agent::JOBS_PATH
+			);
+			let target = runner
+				.request("GET", &path, None)
+				.await
+				.map_err(|_| Error::Conflict("BROWSER_UNAVAILABLE".into()))?;
+			if target["port"] != json!(port) || target["token"] != json!(screen.screen_token) {
+				return Err(Error::Conflict("BROWSER_UNAVAILABLE".into()));
+			}
+			target["address"]
+				.as_str()
+				.ok_or_else(|| Error::Conflict("BROWSER_UNAVAILABLE".into()))?
+				.to_owned()
+		}
+	};
 	let pod_host = usable_pod_address(&address)
 		.ok_or_else(|| Error::Conflict("BROWSER_UNAVAILABLE".into()))?
 		.to_string();

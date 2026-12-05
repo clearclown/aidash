@@ -50,5 +50,17 @@ pub trait OperationReconciliationScope: Send {
 	) -> Result<()> {
 		Err(crate::Error::Forbidden)
 	}
+	async fn open_external_agent_handover(
+		&mut self,
+		_operation: Uuid,
+		_job: Uuid,
+		_harness: &str,
+		_token: &str,
+	) -> Result<Uuid> {
+		Err(crate::Error::Forbidden)
+	}
+	async fn close_external_agent_handover(&mut self, _request: Uuid, _done: bool) -> Result<()> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
 }

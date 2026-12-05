@@ -342,7 +342,9 @@ data:
     {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" $acpImage) }}{{- fail "execution.runner.externalAgentJobs.image must be digest pinned" }}{{- end }}
     {{- $storage := required "execution.runner.externalAgentJobs.storageClassName is required" .storageClassName }}
     {{- $proxyIP := required "execution.runner.externalAgentJobs.proxyIP is required" .proxyIP }}
-    {{- $_ := set $runner "external_agent_jobs" (dict "image" $acpImage "storage_class" $storage "proxy_ip" $proxyIP "proxy_port" (int .proxyPort)) }}
+    {{- $acp := dict "image" $acpImage "storage_class" $storage "proxy_ip" $proxyIP "proxy_port" (int .proxyPort) }}
+    {{- if $.Values.preview.enabled }}{{- $_ := set $acp "handover_port" (int $.Values.preview.handoverPort) }}{{- end }}
+    {{- $_ := set $runner "external_agent_jobs" $acp }}
     {{- end }}
     {{- end }}
     {{- $profile := dict "runner" $runner -}}

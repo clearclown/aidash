@@ -3,6 +3,7 @@ import hashlib
 from ipaddress import ip_address, ip_network
 import json
 import re
+from secrets import token_urlsafe
 import subprocess
 import threading
 import time
@@ -14,6 +15,7 @@ TERMINAL = {'completed', 'failed', 'cancelled', 'uncertain'}
 MAX_REQUEST = 1024 * 1024
 MAX_REPLY = 8 * 1024 * 1024
 LABEL = 'aidash-external-agent'
+SCREEN_LABEL = 'aidash-external-agent-screen'
 ADAPTERS = '/opt/aidash/adapters/node_modules/.bin'
 
 
@@ -40,6 +42,7 @@ def validate_request(request):
         raise Rejected(400, 'invalid ACP request')
     fields = {
         'inspect_authentication': {'operation'},
+        'authenticate': {'operation'},
         'prompt': {'operation', 'text', 'model', 'session'},
         'recover_history': {'operation', 'session'},
     }.get(call['operation'])
@@ -64,6 +67,9 @@ class ExternalAgentJobs:
         self.root.mkdir(mode=0o700, exist_ok=True)
         self.image = profile['image']
         self.storage_class = profile['storage_class']
+        self.screen_port = profile.get('handover_port')
+        if self.screen_port is not None and (type(self.screen_port) is not int or not 1024 <= self.screen_port <= 65535):
+            raise ValueError('invalid External Agent handover port')
         if not re.fullmatch(r'[^\s]+@sha256:[0-9a-f]{64}', self.image) or not self.storage_class:
             raise ValueError('External Agent image must be digest pinned and have a CSI storage class')
         address = ip_address(profile['proxy_ip'])
@@ -111,6 +117,9 @@ class ExternalAgentJobs:
     def accept(self, request):
         operation, profile = validate_request(request)
         digest = hashlib.sha256(canonical(request)).hexdigest()
+        authenticate = request['job']['request']['operation'] == 'authenticate'
+        if authenticate and self.screen_port is None:
+            raise Rejected(409, 'External Agent handover unavailable')
         with self.lock:
             if (self.root / (operation + '.json')).exists():
                 record = self.read(operation)
@@ -123,6 +132,8 @@ class ExternalAgentJobs:
                 raise Rejected(503, 'Runner isolation is not proven')
             record = {'operation_id': operation, 'profile': profile, 'digest': digest, 'status': 'accepted',
                       'job': request['job'], 'image': self.image, 'cancel': False}
+            if authenticate:
+                record.update(screen_token=token_urlsafe(32), screen_port=self.screen_port)
             self.write(record)
             self.pending.add(operation)
             self.start(operation)
@@ -131,6 +142,32 @@ class ExternalAgentJobs:
     def status(self, operation):
         with self.lock:
             return self.public(self.read(identity(operation)))
+
+    def screen(self, operation):
+        operation = identity(operation)
+        with self.lock:
+            record = self.read(operation)
+            if record['status'] != 'dispatching' or record['cancel'] or 'screen_token' not in record:
+                raise Rejected(404, 'External Agent handover screen unavailable')
+        name = self.pod_name(operation)
+        result = self.runner.kube(['get', 'pod', name, '--ignore-not-found', '-o', 'json'], timeout=5, check=False)
+        if result.returncode or not result.stdout.strip():
+            raise Rejected(404, 'External Agent handover screen unavailable')
+        pod = json.loads(result.stdout)
+        metadata = pod.get('metadata', {})
+        raw_ip = pod.get('status', {}).get('podIP')
+        if (metadata.get('annotations', {}).get('aidash/digest') != record['digest']
+                or metadata.get('labels', {}).get(SCREEN_LABEL) != 'true' or not raw_ip):
+            raise Rejected(404, 'External Agent handover screen unavailable')
+        marker = self.runner.kube(['exec', name, '-c', 'acp', '--', '/usr/bin/test', '-f',
+                                   '/tmp/acp-handover-ready'], timeout=5, check=False)
+        if marker.returncode:
+            raise Rejected(404, 'External Agent handover screen unavailable')
+        with self.lock:
+            current = self.read(operation)
+            if current['status'] != 'dispatching' or current['cancel']:
+                raise Rejected(404, 'External Agent handover screen unavailable')
+        return {'address': str(ip_address(raw_ip)), 'port': record['screen_port'], 'token': record['screen_token']}
 
     def cancel(self, operation):
         with self.lock:
@@ -183,9 +220,12 @@ class ExternalAgentJobs:
         claim = self.claim_name(record['profile'])
         deadline = record['job']['timeout_seconds'] + 180
         mounts = {'profile': '/profile', 'work': '/work', 'temp': '/tmp'}
+        labels = {'aidash-sandbox': 'true', LABEL: 'true'}
+        if 'screen_token' in record:
+            labels[SCREEN_LABEL] = 'true'
         return {
             'apiVersion': 'v1', 'kind': 'Pod',
-            'metadata': {'name': name, 'labels': {'aidash-sandbox': 'true', LABEL: 'true'},
+            'metadata': {'name': name, 'labels': labels,
                          'annotations': {'aidash/digest': record['digest']}},
             'spec': {
                 'runtimeClassName': self.runner.config['runtime_class'], 'restartPolicy': 'Never',
@@ -250,8 +290,15 @@ class ExternalAgentJobs:
                 return {'status': 'cancelled'}
             record['status'] = 'dispatching'
             self.write(record)
-        command = ['exec', '-i', name, '-c', 'acp', '--', '/usr/local/bin/aidash-acp', ADAPTERS, '/profile', '/work']
-        result = self.runner.kube(command, canonical(record['job']), timeout=record['job']['timeout_seconds'] + 10, check=False)
+        command = ['exec', '-i', name, '-c', 'acp', '--']
+        job = record['job']
+        request = job
+        if 'screen_token' in record:
+            command += ['/usr/bin/python3', '/opt/aidash/account_handover.py']
+            request = {'job': job, 'screen_token': record['screen_token'], 'screen_port': record['screen_port']}
+        else:
+            command += ['/usr/local/bin/aidash-acp', ADAPTERS, '/profile', '/work']
+        result = self.runner.kube(command, canonical(request), timeout=job['timeout_seconds'] + 15, check=False)
         if result.returncode or len(result.stdout) > MAX_REPLY:
             return {'status': 'uncertain', 'error': 'ACP worker exit or reply could not be confirmed'}
         reply = json.loads(result.stdout)
@@ -314,6 +361,7 @@ class ExternalAgentJobs:
                 record = self.read(operation)
                 record.update(outcome, finished_at=time.time())
                 record.pop('job', None)
+                record.pop('screen_token', None)
                 record.pop('outcome', None)
                 self.write(record)
                 self.pending.discard(operation)

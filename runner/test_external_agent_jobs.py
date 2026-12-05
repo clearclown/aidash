@@ -32,6 +32,7 @@ class Kubernetes:
         self.running = Event()
         self.stopped = Event()
         self.pause = False
+        self.screen_ready = False
 
     def kube(self, args, data=None, timeout=45, check=True):
         reply = b''
@@ -42,7 +43,7 @@ class Kubernetes:
             name = manifest['metadata']['name']
             if manifest['kind'] == 'Pod':
                 assert name not in self.pods
-                self.pods[name] = manifest
+                self.pods[name] = {**manifest, 'status': {'podIP': '10.10.10.10'}}
             else:
                 self.claims.setdefault(name, manifest)
         elif args[0] == 'get':
@@ -53,6 +54,9 @@ class Kubernetes:
             self.pods.pop(args[2], None)
             self.stopped.set()
         elif args[0] == 'exec':
+            if args[1] != '-i':
+                assert args[1] in self.pods and args[-3:] == ['/usr/bin/test', '-f', '/tmp/acp-handover-ready']
+                return SimpleNamespace(returncode=0 if self.screen_ready else 1, stdout=b'', stderr=b'')
             assert args[2] in self.pods
             self.executions.append((args, json.loads(data)))
             self.running.set()
@@ -198,3 +202,32 @@ def test_stop_before_delivery_fences_a_delayed_dispatch(runner_endpoint):
     assert request('POST', path + '/cancel')[1]['status'] == 'cancelled'
     assert request('POST', '', item)[1]['status'] == 'cancelled'
     assert not kube.claims and not kube.executions
+
+
+
+def test_authentication_screen_requires_a_live_sign_in_job_and_token(runner_endpoint):
+    kube, request = runner_endpoint
+    kube.pause = True
+    item = job()
+    item['job']['request'] = {'operation': 'authenticate'}
+    path = '/' + item['operation_id']
+    assert request('POST', '', item)[0] == 409
+    kube.external_agent_jobs.screen_port = 6080
+    assert request('GET', '')[1]['handover'] is True
+    assert request('POST', '', item)[0] == 200
+    assert kube.running.wait(2)
+    assert request('GET', path + '/screen', authorized=False)[0] == 401
+    assert request('GET', path + '/screen')[0] == 404
+    kube.screen_ready = True
+    status, screen = request('GET', path + '/screen')
+    assert status == 200 and screen['address'] == '10.10.10.10' and screen['port'] == 6080
+    assert 'token' not in request('GET', path)[1]
+    [(argv, delivered)] = kube.executions
+    assert argv[-2:] == ['/usr/bin/python3', '/opt/aidash/account_handover.py']
+    assert delivered['job']['request'] == {'operation': 'authenticate'}
+    assert delivered['screen_token'] == screen['token'] and len(screen['token']) == 43
+    assert next(iter(kube.pods.values()))['metadata']['labels']['aidash-external-agent-screen'] == 'true'
+    assert request('POST', path + '/cancel')[0] == 200
+    terminal(lambda: request('GET', path)[1])
+    assert request('GET', path + '/screen')[0] == 404
+    assert 'screen_token' not in kube.external_agent_jobs.read(item['operation_id'])
