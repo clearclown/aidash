@@ -184,7 +184,7 @@ fn workbench(
 			(
 				"fixture-model",
 				"model",
-				json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":65536,"max_output_tokens":2048,"modalities":["text"],"cost":{}}),
+				json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":65536,"provider_max_output_tokens":2048,"modalities":["text"],"cost":{}}),
 			),
 			(
 				"fixture-tool",
@@ -390,37 +390,44 @@ async fn registration_omits_private_source_after_documents_are_removed(
 #[case(json!({"prompt_tokens":30}))]
 #[case(json!({"completion_tokens":5}))]
 #[tokio::test]
-async fn incomplete_usage_blocks_test_before_tool_or_second_inference(
+async fn incomplete_usage_is_recorded_without_blocking_the_test(
 	#[future(awt)] workbench: Workbench,
 	#[case] usage: Value,
 ) {
+	// #1210 removed Workbench token limits and reservations, so incomplete
+	// provider usage no longer verifies or blocks anything: the call, its tool
+	// result and the following inference proceed, and the shortfall is recorded.
 	let wb = workbench;
 	*wb.responses.lock().await = VecDeque::from([
 		json!({"choices":[{"finish_reason":"tool_calls","message":{"content":"","tool_calls":[{"id":"call-1","function":{"name":"plugin_0","arguments":"{}"}}]}}],"usage":usage}),
 		json!({"choices":[{"finish_reason":"stop","message":{"content":"Complete"}}],"usage":{"prompt_tokens":30,"completion_tokens":5}}),
 	]);
 	let session = wb.finished(json!({"expected_revision":1,"message":"Use the tool","fixtures":{"plugin_0":{"status":"success","response":{"ok":true}}}})).await;
-	assert_eq!(session["status"], "blocked", "session: {session}");
+	assert_eq!(session["status"], "completed", "session: {session}");
 	assert_eq!(session["usage"]["usage_complete"], false);
-	assert!(session["error"].as_str().unwrap().contains("usage"));
-	assert_eq!(session["tool_calls"], json!([]));
-	assert_eq!(wb.hits.load(Ordering::SeqCst), 1);
+	assert!(session["error"].is_null(), "session: {session}");
+	let tool_calls = session["tool_calls"].as_array().unwrap();
+	assert_eq!(tool_calls.len(), 1, "session: {session}");
+	assert_eq!(tool_calls[0]["name"], "plugin_0");
+	assert_eq!(tool_calls[0]["outcome"], "simulated");
+	assert_eq!(wb.hits.load(Ordering::SeqCst), 2);
 	let calls: Vec<(String, Option<uuid::Uuid>, Option<uuid::Uuid>, String)> = sqlx::query_as(
 		"SELECT m.node, m.run_id, m.stint_id, m.outcome
 		 FROM model_calls m JOIN inference_usage u ON u.model_call_id = m.id AND u.stint_id IS NULL
-		 WHERE m.tenant = 'acme' AND m.purpose = 'workbench_test'",
+		 WHERE m.tenant = 'acme' AND m.purpose = 'workbench_test'
+		 ORDER BY m.started_at, m.id",
 	)
 	.fetch_all(wb.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(
-		calls,
-		[(
-			aidash_domain::nodes::NodeName::derived("acme").to_string(),
-			None,
-			None,
-			"accepted".into()
-		)]
+	assert_eq!(calls.len(), 2, "calls: {calls:?}");
+	assert!(
+		calls.iter().all(|(node, run, stint, outcome)| node
+			== &aidash_domain::nodes::NodeName::derived("acme").to_string()
+			&& run.is_none()
+			&& stint.is_none()
+			&& outcome == "accepted"),
+		"calls: {calls:?}"
 	);
 
 	wb.cleanup().await;
@@ -2321,5 +2328,108 @@ async fn deployment_and_other_tenant_authority_never_reaches_a_tenants_workbench
 	);
 	wb.call("GET", &format!("{version}/audit"), Value::Null)
 		.await;
+	wb.cleanup().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn deferred_sandbox_replays_loads_and_unloads_only_between_model_requests(
+	#[future(awt)] workbench: Workbench,
+) {
+	let wb = workbench;
+	let mut entry = wb.draft["entry"].clone();
+	entry["config"]["exposure"] = json!({"version":"deferred@1"});
+	wb.call(
+		"PUT",
+		&wb.path(),
+		json!({"expected_revision":1,"entry":entry,"documents":[]}),
+	)
+	.await;
+	let path = "/api/workbench/test-limits/acme";
+	let current = wb.call("GET", path, Value::Null).await;
+	let mut limits = current["limits"].clone();
+	for field in ["max_input_bytes", "max_total_tokens", "max_steps"] {
+		limits[field] = current["ceilings"][field].clone();
+	}
+	wb.call("PUT", path, limits).await;
+
+	let call = |id: &str, name: &str, args: Value| json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}});
+	let calls = |batch: Vec<Value>| json!({"choices":[{"finish_reason":"tool_calls","message":{"content":"","tool_calls":batch}}],"usage":{"prompt_tokens":30,"completion_tokens":5}});
+	let end = json!({"choices":[{"finish_reason":"stop","message":{"content":"Done"}}],"usage":{"prompt_tokens":30,"completion_tokens":5}});
+	let mut input = json!({"expected_revision":2,"message":"Inspect the available tools","fixtures":{"plugin_0":{"status":"success","response":{"ok":true}}}});
+	*wb.responses.lock().await = VecDeque::from([
+		calls(vec![
+			call("search", "capability_search", json!({"query":"plugin_0"})),
+			call(
+				"describe",
+				"capability_describe",
+				json!({"alias":"plugin_0"}),
+			),
+			call(
+				"stale",
+				"capability_load",
+				json!({"alias":"plugin_0","digest":"stale"}),
+			),
+			call("early", "plugin_0", json!({})),
+		]),
+		end.clone(),
+	]);
+	let discovery = wb.finished(input.clone()).await;
+	assert_eq!(discovery["status"], "completed", "{discovery}");
+	let evidence = &discovery["tool_calls"];
+	let found = evidence[0]["result"]["results"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|row| row["alias"] == "plugin_0")
+		.unwrap();
+	assert_eq!(found["loaded"], false);
+	let digest = evidence[1]["result"]["digest"].as_str().unwrap();
+	assert_eq!(found["digest"], digest);
+	assert_eq!(evidence[2]["result"]["error"], "CAPABILITY_CHANGED");
+	assert_eq!(
+		evidence[3]["result"]["error"],
+		"capability plugin_0 is not loaded; use capability_load"
+	);
+
+	input["continue_from"] = discovery["id"].clone();
+	input["message"] = json!("Load the described tool");
+	*wb.responses.lock().await = VecDeque::from([
+		calls(vec![
+			call(
+				"load",
+				"capability_load",
+				json!({"alias":"plugin_0","digest":digest}),
+			),
+			call("same", "plugin_0", json!({})),
+		]),
+		end.clone(),
+	]);
+	let loaded = wb.finished(input.clone()).await;
+	assert_eq!(loaded["status"], "completed", "{loaded}");
+	assert_eq!(loaded["tool_calls"][0]["result"]["status"], "loaded");
+	assert_eq!(
+		loaded["tool_calls"][1]["result"]["error"],
+		"capability plugin_0 was loaded in this response; call it after the next model request"
+	);
+
+	input["continue_from"] = loaded["id"].clone();
+	input["message"] = json!("Use and unload the tool");
+	*wb.responses.lock().await = VecDeque::from([
+		calls(vec![
+			call("use", "plugin_0", json!({})),
+			call("unload", "capability_unload", json!({"alias":"plugin_0"})),
+		]),
+		calls(vec![call("after-unload", "plugin_0", json!({}))]),
+		end,
+	]);
+	let unloaded = wb.finished(input).await;
+	assert_eq!(unloaded["status"], "completed", "{unloaded}");
+	assert_eq!(unloaded["tool_calls"][0]["outcome"], "simulated");
+	assert_eq!(unloaded["tool_calls"][1]["result"]["status"], "unloaded");
+	assert_eq!(
+		unloaded["tool_calls"][2]["result"]["error"],
+		"capability plugin_0 is not loaded; use capability_load"
+	);
 	wb.cleanup().await;
 }

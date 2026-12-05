@@ -184,12 +184,9 @@ struct State {
 	/// When set, revocation past that threshold hits only the dependency sets
 	/// that contain this message.
 	revoked_message: Option<Uuid>,
-	/// The summary reservation holds a charge that a blocked call must release.
-	/// The summarizer's configured `max_output_tokens`.
+	/// Maximum completion size reported by the provider.
 	summarizer_output_tokens: u32,
-	summarizer_provider_limit: Option<u32>,
 	summarizer_window: usize,
-	reservations: Mutex<Vec<(usize, u32)>>,
 	/// Attempt identifiers of summary reservations, one per physical call.
 	summary_reservations: Mutex<Vec<Uuid>>,
 	summary_estimate_diagnostics: Option<Value>,
@@ -218,6 +215,7 @@ struct State {
 	tools_by_alias: BTreeMap<String, Arc<dyn ExecutionTool>>,
 	/// Journaled invocations by key: status and result.
 	invocations: Mutex<BTreeMap<String, (String, Option<Value>)>>,
+	agent_refusals: Mutex<std::collections::BTreeSet<String>>,
 	invocation_reasons: Mutex<BTreeMap<String, String>>,
 	invocation_delivery_counts: Mutex<BTreeMap<String, u32>>,
 	invocation_delivery_pending: Mutex<std::collections::BTreeSet<String>>,
@@ -360,7 +358,7 @@ impl Backend {
 			("agent", 128_000, 4096)
 		};
 		let mut config = json!({
-			"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"max_output_tokens":output,"modalities":["text"],"cost":{}
+			"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"provider_max_output_tokens":output,"modalities":["text"],"cost":{}
 		});
 		if id == "model" && self.0.model_reasoning {
 			config["reasoning_effort"] = json!("medium");
@@ -369,11 +367,6 @@ impl Backend {
 			&& let Some(passback) = self.0.reasoning_passback
 		{
 			config["reasoning_passback"] = json!(passback);
-		}
-		if id == "model"
-			&& let Some(limit) = self.0.summarizer_provider_limit
-		{
-			config["provider_max_output_tokens"] = json!(limit);
 		}
 		if self.0.plan_connection && id != "summarizer" {
 			config["plan_connection"] = json!("chatgpt");
@@ -611,6 +604,7 @@ impl ExecutionStore for Backend {
 			.or_insert_with(|| ("STARTED".into(), None))
 			.clone();
 		Ok(InvocationOutcome {
+			agent_refusal: self.0.agent_refusals.lock().unwrap().contains(key),
 			status,
 			result,
 			uncertain_reason: self.0.invocation_reasons.lock().unwrap().get(key).cloned(),
@@ -623,13 +617,7 @@ impl ExecutionStore for Backend {
 				.remove(key),
 		})
 	}
-	async fn invocation_not_delivered(
-		&self,
-		_run: &Run,
-		token: Uuid,
-		key: &str,
-		failure: &Value,
-	) -> Result<u32> {
+	async fn invocation_not_delivered(&self, _run: &Run, token: Uuid, key: &str) -> Result<u32> {
 		assert_eq!(token, self.0.token);
 		self.0
 			.invocation_delivery_pending
@@ -639,13 +627,6 @@ impl ExecutionStore for Backend {
 		let mut counts = self.0.invocation_delivery_counts.lock().unwrap();
 		let count = counts.entry(key.into()).or_default();
 		*count += 1;
-		if *count > aidash_domain::semantic::OUTAGE_RETRIES {
-			self.0
-				.invocations
-				.lock()
-				.unwrap()
-				.insert(key.into(), ("COMPLETED".into(), Some(failure.clone())));
-		}
 		Ok(*count)
 	}
 	async fn invocation_answer_lost(&self, _run: &Run, token: Uuid, key: &str) -> Result<()> {
@@ -698,13 +679,17 @@ impl ExecutionStore for Backend {
 		self.save_run(run, token, "execution.connection_refused")
 			.await
 	}
-	async fn invocation_finish(
+	async fn finish_tool_result(
 		&self,
 		run: &Run,
 		token: Uuid,
 		key: &str,
 		output: &Value,
+		agent_refusal: bool,
 	) -> Result<Value> {
+		if agent_refusal {
+			self.0.agent_refusals.lock().unwrap().insert(key.into());
+		}
 		let _ = run;
 		assert_eq!(token, self.0.token);
 		self.record("invocation.finish");
@@ -1088,15 +1073,14 @@ impl ExecutionHome for Backend {
 			.lock()
 			.unwrap()
 			.push(completion.text.clone());
-		self.0.task.lock().unwrap().status = if completion
-			.verdict
-			.as_ref()
-			.is_some_and(|verdict| verdict.verdict == aidash_domain::goal::Verdict::Impossible)
-		{
+		let mut task = self.0.task.lock().unwrap();
+		task.status = if completion.failed() {
 			TaskStatus::Failed
 		} else {
 			TaskStatus::Completed
 		};
+		task.outcome = completion.outcome;
+		task.outcome_reason = completion.outcome_reason.clone();
 		Ok(completion.clone())
 	}
 	async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
@@ -1270,18 +1254,13 @@ impl ExecutionAuthority for Backend {
 			has_more: true,
 		})
 	}
-	async fn reserve_inference(
+	async fn admit_inference(
 		&self,
 		token: Uuid,
-		window: usize,
-		output: u32,
 		request: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>> {
-		self.0.reservations.lock().unwrap().push((window, output));
 		if request.response_format.is_some() {
 			self.0.summary_reservations.lock().unwrap().push(token);
-		} else {
-			assert!(token == self.0.token || matches!(request.context, ModelContext::Sampling(_)));
 		}
 		self.record("reservation.admit");
 		Ok(Some(Box::new(self.clone())))
@@ -1877,6 +1856,8 @@ fn fixture() -> Fixture {
 			description: "Fixture task".into(),
 			status: TaskStatus::Open,
 			goal: None,
+			outcome: None,
+			outcome_reason: None,
 			requirements: json!({}),
 			owner: None,
 			created_by: "human".into(),
@@ -1930,9 +1911,7 @@ fn fixture() -> Fixture {
 		revoked_message: None,
 		terminal: None,
 		summarizer_output_tokens: 4096,
-		summarizer_provider_limit: None,
 		summarizer_window: 128_000,
-		reservations: Mutex::new(vec![]),
 		summary_reservations: Mutex::new(vec![]),
 		summary_estimate_diagnostics: None,
 		scripts: Mutex::new(VecDeque::new()),
@@ -1954,6 +1933,7 @@ fn fixture() -> Fixture {
 		custom: BTreeMap::new(),
 		tools_by_alias: BTreeMap::new(),
 		invocations: Mutex::new(BTreeMap::new()),
+		agent_refusals: Mutex::default(),
 		invocation_reasons: Mutex::new(BTreeMap::new()),
 		invocation_delivery_counts: Mutex::new(BTreeMap::new()),
 		invocation_delivery_pending: Mutex::new(Default::default()),
@@ -2063,16 +2043,14 @@ async fn refused_tool_call_is_a_model_correctable_result(fixture: Fixture) {
 
 #[rstest]
 #[tokio::test]
-async fn a_node_that_did_not_answer_before_the_effect_is_retried_then_returned_to_the_model(
-	fixture: Fixture,
-) {
+async fn a_node_that_did_not_answer_before_the_effect_remains_retryable(fixture: Fixture) {
 	let node = "aidash://other/sibling";
 	let unreachable = || Error::NodeUnreachable {
 		node: node.into(),
 		after_effect: false,
 	};
-	// Arrange / Act: five retries, each journaled like a request not delivered.
-	for count in 1..=aidash_domain::semantic::OUTAGE_RETRIES {
+	// The call remains pending beyond the five short retries.
+	for count in 1..=6 {
 		let retry = Executor::tool_delivery_result(
 			&fixture.backend,
 			&fixture.run,
@@ -2100,27 +2078,6 @@ async fn a_node_that_did_not_answer_before_the_effect_is_retried_then_returned_t
 		assert_eq!(seen, count);
 		assert!(message.contains(node), "{message}");
 	}
-	// The sixth failure goes back to the model, naming the Node.
-	let result = Executor::tool_delivery_result(
-		&fixture.backend,
-		&fixture.run,
-		fixture.backend.0.token,
-		"call",
-		DeliveredTool {
-			name: "task_delegate",
-			arguments: &Value::Null,
-			index: 0,
-			replay_safe: true,
-		},
-		(Err(unreachable()), None),
-	)
-	.await
-	.unwrap();
-	assert_eq!(result["error"]["kind"], "not_delivered");
-	assert!(
-		result["error"]["message"].as_str().unwrap().contains(node),
-		"{result}"
-	);
 }
 
 #[rstest]
@@ -3974,20 +3931,17 @@ async fn imported_history_is_journaled_whole_before_summary(mut fixture: Fixture
 }
 
 #[rstest]
-#[case::provider_limit_absent(None, 4096)]
-#[case::provider_limit_present(Some(2048), 2048)]
-#[case::provider_limit_below_step(Some(512), 512)]
+#[case(512)]
+#[case(8192)]
 #[tokio::test]
-async fn summary_output_exceeds_step_limit_but_respects_provider_limit(
+async fn summary_and_main_inference_use_the_registered_provider_maximum(
 	mut fixture: Fixture,
-	#[case] provider_limit: Option<u32>,
 	#[case] expected: u32,
 ) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.scoped = true;
 	state.context_policy = Some(recovery_policy(true));
-	state.summarizer_output_tokens = 1024;
-	state.summarizer_provider_limit = provider_limit;
+	state.summarizer_output_tokens = expected;
 	state.summarizer_window = 82_000;
 	state.model_reasoning = true;
 	*state.summary_text.lock().unwrap() = Some(valid_summary());
@@ -4008,10 +3962,6 @@ async fn summary_output_exceeds_step_limit_but_respects_provider_limit(
 			.find(|request| request.response_format.is_some())
 			.unwrap();
 		assert_eq!(summary.max_output_tokens, expected);
-		assert_eq!(
-			fixture.backend.0.reservations.lock().unwrap()[0],
-			(82_000, expected)
-		);
 		let configs = fixture.backend.0.provider_configs.lock().unwrap();
 		let config = configs.last().unwrap();
 		assert_eq!(
@@ -4665,7 +4615,14 @@ fn run_message_catch_up(fixture: &mut Fixture) {
 )]
 #[case::direct_skill(
 	direct_skill,
-	&["thread_read", "human_request", "skill_list", "skill_load", "skill_read"]
+	&[
+		"thread_read",
+		"human_request",
+		"task_outcome",
+		"skill_list",
+		"skill_load",
+		"skill_read"
+	]
 )]
 #[case::run_message_catch_up(
 	run_message_catch_up,
@@ -5670,6 +5627,8 @@ async fn thread_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut fixt
 		generation: 42,
 		task_id: task,
 		status: "COMPLETED".into(),
+		outcome: None,
+		outcome_reason: None,
 		duty_event: None,
 	});
 	respond(
@@ -5707,6 +5666,8 @@ async fn thread_wait_returns_a_booked_duty_event_as_data(mut fixture: Fixture) {
 		generation: 7,
 		task_id: Uuid::nil(),
 		status: "duty_event".into(),
+		outcome: None,
+		outcome_reason: None,
 		duty_event: Some(
 			json!({"kind":"duty_event","trigger":"webhook","payload":{"conclusion":"success"}}),
 		),
@@ -5898,6 +5859,8 @@ async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
 		generation: 42,
 		task_id: task,
 		status: "COMPLETED".into(),
+		outcome: None,
+		outcome_reason: None,
 		duty_event: None,
 	});
 	respond(
@@ -5957,6 +5920,8 @@ async fn remote_wait_result_reports_fingerprint_change_without_task_details(mut 
 		generation: 2,
 		task_id: Uuid::new_v4(),
 		status: "COMPLETED".into(),
+		outcome: None,
+		outcome_reason: None,
 		duty_event: None,
 	});
 	*state.child_summary.lock().unwrap() = Some(ChildTaskSummary::default());
@@ -7721,4 +7686,27 @@ async fn arguments_outside_the_schema_are_a_rejected_call(
 	);
 	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
 	assert_ne!(fixture.run.phase(), RunPhase::Failed);
+}
+
+#[rstest]
+fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fixture) {
+	let run = &mut fixture.run;
+	let call = ToolCall {
+		id: "1".into(),
+		name: "file_read".into(),
+		arguments: json!({"offset":-1}),
+	};
+	let error = json!({"error":"offset must be positive"});
+	for trusted in [true, false, true] {
+		let mut output = error.clone();
+		observe_tool_result(run, &call, &mut output, trusted);
+		assert!(output.get("warning").is_none());
+	}
+	let mut second = error.clone();
+	observe_tool_result(run, &call, &mut second, true);
+	assert!(second.get("warning").is_some());
+	assert_eq!(run.control, RunControl::Active);
+	observe_tool_result(run, &call, &mut error.clone(), true);
+	assert_eq!(run.control, RunControl::Paused);
+	assert!(run.error.as_deref().unwrap().contains("Repeat Pause"));
 }

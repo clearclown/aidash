@@ -59,6 +59,7 @@ async fn a_store_hands_the_deployment_capacity_to_its_object_runtime(
 		search_seconds: 7,
 		object_storage_full_percent: 80,
 		scratch_capacity_bytes: Some(1 << 40),
+		..Default::default()
 	};
 	let store = interruption_store.with_capacity(capacity);
 	assert_eq!(store.capacity, capacity);

@@ -81,7 +81,7 @@ fn entry(kind: &str, id: &str, config: serde_json::Value) -> Entry {
 }
 async fn seed(registry: &Registry) -> Entry {
 	registry.seed_system().await.unwrap();
-	registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model","model",json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9999/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
+	registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model","model",json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9999/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
 	registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent","research",json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Research","bindings":[],"remove_default":[]}))).await.unwrap()
 }
 fn new_task() -> NewTask {
@@ -247,7 +247,7 @@ async fn salted_run_creation_requires_a_cache_salt_key(
 	let (store, url, schema) = _store_fixture.parts();
 	let unconfigured = store.clone().with_cache_salt(None);
 	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
-	registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model","model",json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9999/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
+	registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model","model",json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9999/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
 	let agent = registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent","research",json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Research","bindings":[],"remove_default":[]}))).await.unwrap();
 	let thread = store
 		.create_thread(&ACME, "alice", "Research")
@@ -556,13 +556,7 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 		.unwrap();
 	assert_eq!(
 		store
-			.invocation_not_delivered(
-				&ACME,
-				&leased,
-				token,
-				"not-delivered",
-				&json!({"error":{"kind":"not_delivered","message":"refused"}})
-			)
+			.invocation_not_delivered(&ACME, &leased, token, "not-delivered",)
 			.await
 			.unwrap(),
 		1
@@ -583,7 +577,6 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 		.invocation_answer_lost(&ACME, &leased, token, "answer-lost")
 		.await
 		.unwrap();
-	let failed = json!({"error":{"kind":"not_delivered","message":"refused"}});
 	store
 		.invocation_start(
 			&ACME,
@@ -599,7 +592,7 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 	for attempt in 1..=6 {
 		assert_eq!(
 			store
-				.invocation_not_delivered(&ACME, &leased, token, "exhausted", &failed)
+				.invocation_not_delivered(&ACME, &leased, token, "exhausted")
 				.await
 				.unwrap(),
 			attempt
@@ -654,8 +647,8 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 		)
 		.await
 		.unwrap();
-	assert_eq!(exhausted.status, "COMPLETED");
-	assert_eq!(exhausted.result, Some(failed));
+	assert_eq!(exhausted.status, "STARTED");
+	assert!(exhausted.result.is_none());
 	let retry = store
 		.invocation_start(
 			&ACME,
@@ -1572,7 +1565,7 @@ async fn integration_failures_reach_the_agent_without_replay_or_schema_escape(
 		.keyless
 		.permit_origin_of(&endpoint)
 		.unwrap();
-	federation.registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model", "web-model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
+	federation.registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model", "web-model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
 	federation
 		.registry
 		.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), { let mut tool = entry(
@@ -1677,7 +1670,7 @@ async fn a_run_that_hits_a_statement_timeout_waits_and_completes(
 		.keyless
 		.permit_origin_of(&endpoint)
 		.unwrap();
-	federation.registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model", "web-model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
+	federation.registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model", "web-model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
 	federation
 		.registry
 		.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), { let mut tool = entry(
@@ -1842,7 +1835,7 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 		.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry(
 			"skill",
 			"bundled-skill",
-			json!({"instructions":"Read references/guide.md","files":[{"path":"references/guide.md","content":"界".repeat(3000)}]}),
+			json!({"instructions":"Read references/guide.md","files":[{"path":"references/guide.md","content":format!("前置き{}", "界".repeat(3000))}]}),
 		))
 		.await
 		.unwrap();
@@ -1866,7 +1859,7 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 		tool_calls: vec![aidash_server::provider::ToolCall {
 			id: "read-guide".into(),
 			name: "skill_read".into(),
-			arguments: json!({"skill":{"id":"bundled-skill","version":"1.0.0"},"path":"references/guide.md","offset":0,"max_chars":8000}),
+			arguments: json!({"skill":{"id":"bundled-skill","version":"1.0.0"},"path":"references/guide.md","offset":3,"max_chars":8000}),
 		}],
 		..Default::default()
 	};
@@ -1921,7 +1914,9 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 	let text = result["text"].as_str().unwrap();
 	assert!(!text.is_empty() && text.len() < 8000);
 	assert_eq!(result["budget_limited"], true);
-	assert_eq!(result["next_offset"], text.chars().count());
+	assert_eq!(text, "界".repeat(text.chars().count()));
+	assert_eq!(result["offset"], 3);
+	assert_eq!(result["next_offset"], 3 + text.chars().count());
 	assert!(json!(run.state)["data"]["request_tokens"].as_u64().unwrap() <= 10000);
 	cleanup(store, &url, &schema).await;
 }

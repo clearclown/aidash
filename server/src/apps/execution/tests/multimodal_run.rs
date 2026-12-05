@@ -1209,6 +1209,168 @@ fn selected_thread_router(
 	})).into_server_router())
 }
 
+async fn register_image_agents(
+	f: &Federation,
+	app: &common::TestApplication,
+	endpoint: &str,
+) -> String {
+	let (mut policy, token, _) = common::bootstrap_with_area(f, app, endpoint).await;
+	policy["subjects"][aidash_server::domain::qualified_agent(
+		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
+		"research",
+		"1.0.1",
+	)] = json!({"kind":"agent", "node":aidash_domain::nodes::NodeName::derived("acme")});
+	policy["subjects"][aidash_server::domain::qualified_agent(
+		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
+		"research-peer",
+		"1.0.1",
+	)] = json!({"kind":"agent", "node":aidash_domain::nodes::NodeName::derived("acme")});
+	let (status, body) = common::post(
+		app,
+		&f.config.api_token,
+		"/api/authorization/acme",
+		json!({"expected_revision":1,"bundle":policy}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+	model.version = "1.0.1".into();
+	model.config["modalities"] = json!(["text", "image"]);
+	model.config["media_routes"] = json!([{"tag":"fixture/verified", "formats":["image/png"], "source":"fixture", "verified_at":chrono::Utc::now() - chrono::Duration::hours(1), "expires_at":chrono::Utc::now() + chrono::Duration::hours(1)}]);
+	let (status, body) = common::post(app, &token, "/api/registry", json!(model)).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = common::post(app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"model","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
+	assert_eq!(status, 200, "{body}");
+	let mut agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	agent.version = "1.0.1".into();
+	agent.binding_normalization = None;
+	agent.config["model"]["version"] = json!("1.0.1");
+	let mut peer = agent.clone();
+	peer.id = "research-peer".into();
+	let (status, body) = common::post(app, &token, "/api/registry", json!(agent)).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = common::post(app, &token, "/api/registry", json!(peer)).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = common::post(app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research-peer","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = common::post(app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
+	assert_eq!(status, 200, "{body}");
+	token
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_model_input_reaches_inference(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	media_requests: MediaRequests,
+	#[from(media_router)]
+	#[with(media_requests.clone())]
+	_router: Arc<Router>,
+	#[future(awt)]
+	#[from(upstream)]
+	#[with(_router.clone())]
+	server: TestServerGuard,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let token = register_image_agents(&f, &app, &server.url).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let upload = common::tus_upload(&app, &token, "drive.png", "image/png", PNG).await;
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&format!("/api/nodes/{node}/drive/uploads"),
+		json!({"upload_id":upload,"path":"drive.png","base_version":"new","index":false}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Drive image","request":"Inspect the Drive image","target":{"id":"research","version":"1.0.1"},"target_kind":"agent"})).await;
+	assert_eq!(status, 200, "{created}");
+	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let worker = Harness {
+		federation: f.clone(),
+	};
+	assert!(worker.worker_once().await.unwrap());
+	let selected = run_tool(&f,run.id,1,"file_read",json!({"drive":{"node":node,"path":"drive.png"},"expected_digest":aidash_server::capabilities::objects::digest(PNG),"representation":"model_input"})).await;
+	assert_eq!(selected["status"], "completed", "{selected}");
+	let mut received = media_requests.receiver.lock().unwrap().take().unwrap();
+	for _ in 0..4 {
+		assert!(worker.worker_once().await.unwrap());
+		if let Ok(request) = received.try_recv() {
+			let image_url = format!(
+				"data:image/png;base64,{}",
+				base64::engine::general_purpose::STANDARD.encode(PNG)
+			);
+			assert!(
+				current_chat_parts(&request)
+					.iter()
+					.any(|part| part["image_url"]["url"] == image_url),
+				"{request}"
+			);
+			cleanup(f, &url, &schema).await;
+			return;
+		}
+	}
+	panic!("the Drive image did not reach inference");
+}
+
+/// File operations issued by the real attachment-copy and message paths share
+/// this Pod filesystem. The server still owns staging, visibility and replay.
+async fn file_pod(f: &mut Federation) -> TestServerGuard {
+	use base64::engine::general_purpose::STANDARD;
+	use sha2::{Digest, Sha256};
+	let files =
+		std::sync::Mutex::new(std::collections::BTreeMap::<(String, String), Vec<u8>>::new());
+	let router = Router::new().handler("/{*rest}", upstream_fixtures::any_handler(move |request: reinhardt::Request| {
+		let input = request.json::<Value>().unwrap();
+		let space = input["scratch_space_id"].as_str().unwrap().to_owned();
+		let mut files = files.lock().unwrap();
+		let response = match request.uri.path().splitn(5, '/').nth(4) {
+			Some("files/write") => {
+				assert_eq!(input["offset"], 0);
+				assert_eq!(input["final"], true);
+				let bytes = STANDARD.decode(input["data"].as_str().unwrap()).unwrap();
+				let size = bytes.len();
+				files.insert((space, input["path"].as_str().unwrap().to_owned()), bytes);
+				json!({"size":size})
+			}
+			Some("files/manifest") => {
+				let path = input["root"].as_str().unwrap();
+				let bytes = &files[&(space, path.to_owned())];
+				json!({"files":[{"path":path,"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}],"skipped_symlinks":[],"truncated":false})
+			}
+			Some("files/read") => {
+				let bytes = &files[&(space,input["path"].as_str().unwrap().to_owned())];
+				assert_eq!(input["offset"], 0);
+				json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
+			}
+			Some("runs/stop") => json!({"stopped": []}),
+			path => panic!("unexpected Pod request {path:?}"),
+		};
+		async move { reinhardt::Response::ok().with_json(&response).unwrap() }
+	}));
+	let peer = upstream(Arc::new(router)).await;
+	let mut profile = (*f.store.capabilities.0).clone();
+	profile.runner = Some(serde_json::from_value(json!({"endpoint":peer.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN","image":"fixture","runtime_class":"fixture","namespace":"fixture"})).unwrap());
+	f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	peer
+}
+
+async fn named_space(app: &common::TestApplication, token: &str) -> Value {
+	let (status, body) = common::post(
+		app,
+		token,
+		"/api/scratch-spaces",
+		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"name":"Message files"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	body["id"].clone()
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn visible_thread_attachment_is_selected_for_the_next_model_request(
@@ -1223,11 +1385,6 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 	#[from(upstream)]
 	#[with(_router.clone())]
 	server: TestServerGuard,
-	#[from(scratch_runner)] _runner_router: Arc<Router>,
-	#[future(awt)]
-	#[from(upstream)]
-	#[with(_runner_router.clone())]
-	runner: TestServerGuard,
 ) {
 	let mut received = selected_thread_requests
 		.receiver
@@ -1236,51 +1393,10 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 		.take()
 		.unwrap();
 	let (mut f, url, schema) = fixture.runtime.parts();
-	with_scratch_runner(&mut f, &runner);
-	let app = fixture.application;
-	let (mut policy, token, _) = common::bootstrap_with_area(&f, &app, &server.url).await;
-	policy["subjects"][aidash_server::domain::qualified_agent(
-		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
-		"research",
-		"1.0.1",
-	)] = json!({"kind":"agent", "node":aidash_domain::nodes::NodeName::derived("acme")});
-	policy["subjects"][aidash_server::domain::qualified_agent(
-		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
-		"research-peer",
-		"1.0.1",
-	)] = json!({"kind":"agent", "node":aidash_domain::nodes::NodeName::derived("acme")});
-	let (status, body) = common::post(
-		&app,
-		&f.config.api_token,
-		"/api/authorization/acme",
-		json!({"expected_revision":1,"bundle":policy}),
-	)
-	.await;
-	assert_eq!(status, 200, "{body}");
-	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
-	model.version = "1.0.1".into();
-	model.config["modalities"] = json!(["text", "image"]);
-	model.config["media_routes"] = json!([{"tag":"fixture/verified", "formats":["image/png"], "source":"fixture", "verified_at":chrono::Utc::now() - chrono::Duration::hours(1), "expires_at":chrono::Utc::now() + chrono::Duration::hours(1)}]);
-	let (status, body) = common::post(&app, &token, "/api/registry", json!(model)).await;
-	assert_eq!(status, 200, "{body}");
-	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"model","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
-	assert_eq!(status, 200, "{body}");
-	let mut agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
-	agent.version = "1.0.1".into();
-	agent.binding_normalization = None;
-	agent.config["model"]["version"] = json!("1.0.1");
-	let mut peer = agent.clone();
-	peer.id = "research-peer".into();
-	let (status, body) = common::post(&app, &token, "/api/registry", json!(agent)).await;
-	assert_eq!(status, 200, "{body}");
-	let (status, body) = common::post(&app, &token, "/api/registry", json!(peer)).await;
-	assert_eq!(status, 200, "{body}");
-	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research-peer","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
-	assert_eq!(status, 200, "{body}");
-	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
-	assert_eq!(status, 200, "{body}");
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Thread image", "request":"Inspect the image", "target":{"id":"research","version":"1.0.1"}, "target_kind":"agent"})).await;
+	let _pod = file_pod(&mut f).await;
+	let app = common::application(f.clone()).await;
+	let token = register_image_agents(&f, &app, &server.url).await;
+	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Thread image", "scratch_space_id":named_space(&app,&token).await, "request":"Inspect the image", "target":{"id":"research","version":"1.0.1"}, "target_kind":"agent"})).await;
 	assert_eq!(status, 200, "{created}");
 	let run = f
 		.store
@@ -1593,87 +1709,6 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 	cleanup(f, &url, &schema).await;
 }
 
-/// A stand-in Runner for the Execution Pod file routes. Since the Node
-/// Scratch Space (#1176), attachment_copy writes into the Run's Scratch Space
-/// and thread_message reads the files it posts from there, both through the
-/// Runner; this keeps those files in memory.
-#[rstest::fixture]
-fn scratch_runner() -> Arc<Router> {
-	use base64::engine::general_purpose::STANDARD;
-	use sha2::{Digest as _, Sha256};
-	type Files = Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>;
-	let files: Files = Arc::default();
-	let (write, manifest, read) = (files.clone(), files.clone(), files);
-	Arc::new(
-		reinhardt::test::stub::StubRouter::new()
-			.route("/v2/files/write", http::Method::POST, reply(move |request: reinhardt::Request| {
-				let files = write.clone();
-				async move {
-					let body = request.json::<Value>().unwrap();
-					let data = STANDARD.decode(body["data"].as_str().unwrap()).unwrap();
-					let offset = body["offset"].as_u64().unwrap() as usize;
-					let mut files = files.lock().unwrap();
-					let file = files.entry(body["path"].as_str().unwrap().to_owned()).or_default();
-					file.truncate(offset);
-					file.extend(data);
-					reinhardt::Response::ok().with_json(&json!({"size": file.len()})).unwrap()
-				}
-			}))
-			.route("/v2/files/manifest", http::Method::POST, reply(move |request: reinhardt::Request| {
-				let files = manifest.clone();
-				async move {
-					let body = request.json::<Value>().unwrap();
-					let root = body["root"].as_str().unwrap_or_default().to_owned();
-					let listed: Vec<Value> = files
-						.lock()
-						.unwrap()
-						.iter()
-						.filter(|(path, _)| root.is_empty() || **path == root || path.starts_with(&format!("{root}/")))
-						.map(|(path, bytes)| json!({"path": path, "size": bytes.len(), "sha256": format!("{:x}", Sha256::digest(bytes))}))
-						.collect();
-					reinhardt::Response::ok()
-						.with_json(&json!({"files": listed, "skipped_symlinks": [], "truncated": false}))
-						.unwrap()
-				}
-			}))
-			.route("/v2/files/read", http::Method::POST, reply(move |request: reinhardt::Request| {
-				let files = read.clone();
-				async move {
-					let body = request.json::<Value>().unwrap();
-					let files = files.lock().unwrap();
-					let Some(file) = files.get(body["path"].as_str().unwrap()) else {
-						return reinhardt::Response::new(reinhardt::StatusCode::NOT_FOUND)
-							.with_json(&json!({"code":"not_found","message":"no such file"}))
-							.unwrap();
-					};
-					let offset = (body["offset"].as_u64().unwrap_or(0) as usize).min(file.len());
-					let end = (offset + body["limit"].as_u64().unwrap() as usize).min(file.len());
-					reinhardt::Response::ok()
-						.with_json(&json!({"data": STANDARD.encode(&file[offset..end]), "size": file.len(), "next_offset": end, "eof": end == file.len()}))
-						.unwrap()
-				}
-			}))
-			.route("/v2/runs/stop", http::Method::POST, reply(|_request: reinhardt::Request| async {
-				reinhardt::Response::ok().with_json(&json!({"stopped": []})).unwrap()
-			}))
-			.into_server_router(),
-	)
-}
-
-/// Point this federation's capability profile at the stand-in Runner, so
-/// its worker gives a Run an Execution Pod.
-fn with_scratch_runner(f: &mut Federation, runner: &TestServerGuard) {
-	let mut profile = (*f.store.capabilities.0).clone();
-	profile.runner = Some(
-		serde_json::from_value(json!({
-			"endpoint": runner.url, "token_env": "AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
-			"image": "stub", "runtime_class": "stub", "namespace": "stub",
-		}))
-		.unwrap(),
-	);
-	f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
-}
-
 /// Run one scripted tool call and return what the Run recorded for it. The
 /// invocation key is `run:epoch:cursor`, so `epoch` names the call.
 async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: Value) -> Value {
@@ -1798,15 +1833,10 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	#[from(upstream)]
 	#[with(_router.clone())]
 	server: TestServerGuard,
-	#[from(scratch_runner)] _runner_router: Arc<Router>,
-	#[future(awt)]
-	#[from(upstream)]
-	#[with(_runner_router.clone())]
-	runner: TestServerGuard,
 ) {
 	let (mut f, url, schema) = fixture.runtime.parts();
-	with_scratch_runner(&mut f, &runner);
-	let app = fixture.application;
+	let _pod = file_pod(&mut f).await;
+	let app = common::application(f.clone()).await;
 	let (mut policy, token, _) = common::bootstrap_with_area(&f, &app, &server.url).await;
 	policy["subjects"]["bob"] = json!({"kind":"user"});
 	let (status, body) = common::post(
@@ -1819,15 +1849,16 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	assert_eq!(status, 200, "{body}");
 	let bob = common::issued_credential(&f.store, "acme", "bob").await;
 	let bob = bob["token"].as_str().unwrap();
-	// The messages are posted before the Thread has a Root Task: once it has
+	// The messages are posted before the Thread has a Root Task. Once it has
 	// one, a composer message is delivered to it as input (#1251), and the Run
-	// would then have read Alice's note too.
+	// would read Alice's note too; it also refuses a second person's message.
 	let (status, created) =
 		common::post(&app, &token, "/api/threads", json!({"title":"Report"})).await;
 	assert_eq!(status, 200, "{created}");
 	let thread = created["id"].as_str().unwrap().to_owned();
-	// The Run reads Bob's message, because its outputs stay hidden from a reader
-	// who may not read what it read. Alice's own message stays out of that.
+	// The Run reads Bob's original, because its outputs stay hidden from a
+	// reader who may not read what it read. Alice's own message stays out of
+	// that.
 	let attachment = upload(&app, bob, &thread, "selected.png", "image/png", PNG).await;
 	let (status, body) = common::post(&app, bob, &format!("/api/threads/{thread}/channel-messages"), json!({"content":"Please inspect", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
 	assert_eq!(status, 200, "{body}");
@@ -1880,9 +1911,7 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 		json!({"id":attachment["id"], "path":"copied.png", "idempotency_key":Uuid::new_v4()}),
 	)
 	.await;
-	// attachment_copy writes into the Scratch Space and names the path (#1176).
 	assert_eq!(copied["path"], "copied.png", "{copied}");
-	assert_eq!(copied["location"], "scratch", "{copied}");
 	// An Agent describes every image it posts (#622 decision 7).
 	let undescribed = run_tool(
 		&f,
@@ -2142,7 +2171,7 @@ async fn live_openrouter_thread_attachment(
 	model.config["model_id"] = json!(live_media_model());
 	model.config["modalities"] = json!(["text", "image", "audio"]);
 	model.config["streaming"] = json!(false);
-	model.config["max_output_tokens"] = json!(256);
+	model.config["provider_max_output_tokens"] = json!(256);
 	model.config["media_routes"] = json!([{"tag":std::env::var("AIDASH_LIVE_MEDIA_ROUTE").unwrap_or_else(|_| "google-vertex/us".into()), "formats":["image/png", "wav"], "source":"live-test", "verified_at":chrono::Utc::now() - chrono::Duration::minutes(1), "expires_at":chrono::Utc::now() + chrono::Duration::hours(1)}]);
 	let (status, body) = common::post(&app, &token, "/api/registry", json!(model)).await;
 	assert_eq!(status, 200, "{body}");

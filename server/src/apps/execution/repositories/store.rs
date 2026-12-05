@@ -20,6 +20,7 @@ use crate::{
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::ControlSource;
 use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::ColumnRef;
 use reinhardt::query::OnConflict;
 use reinhardt::query::SimpleExpr;
@@ -1278,6 +1279,24 @@ impl Store {
 			.map_err(|e| Error::Invalid(e.to_string()))?;
 		// No Task commits into a Thread being deleted (#1008).
 		crate::apps::workspaces::models::Thread::lock_live(&mut **tx, thread).await?;
+		if input.goal.is_some() {
+			let tenant: String = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("tenant"))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("id").eq(Expr::value(thread)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut **tx)
+			.await?;
+			crate::apps::identity::repositories::goal_judge::validate_window(
+				&mut **tx,
+				&tenant,
+				input.goal.as_deref(),
+				input.task_model.as_ref().map(|selection| &selection.model),
+			)
+			.await?;
+		}
 		for dep in input.dependencies.iter().chain(input.parent_id.iter()) {
 			let valid: bool = {
 				let query_bind_1 = dep;
@@ -1608,7 +1627,8 @@ impl Store {
 				)
 				.await?
 			};
-			aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?.required_model()?;
+			let config = aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?;
+			config.required_model()?;
 			self.require_run_projection(&snapshot)?;
 			let tenant: String = crate::database::native::query_scalar(
 				&Query::select()
@@ -1618,6 +1638,13 @@ impl Store {
 					.to_string(PostgresQueryBuilder),
 			)
 			.scalar_one(&mut **tx)
+			.await?;
+			crate::apps::identity::repositories::goal_judge::validate_window(
+				&mut **tx,
+				&tenant,
+				claimed.goal.as_deref(),
+				config.model.as_ref(),
+			)
 			.await?;
 			aidash_application::usage::require(
 				self.admission.as_ref(),
@@ -1838,6 +1865,11 @@ impl Store {
 			)));
 		}
 		let t: Task = { let query_bind_1 = id; let query_bind_2 = revision; let query_bind_3 = owner; let query_bind_4 = next; aidash_server::database::query_as(&reinhardt::query::Query::update().table(reinhardt::query::Alias::new("tasks")).value_expr(reinhardt::query::Alias::new("status"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into()])).value_expr(reinhardt::query::Alias::new("owner"), SimpleExpr::CustomWithExpr("(CASE WHEN ? = 'OPEN' THEN NULL ELSE ? END)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into(), Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).and_where(SimpleExpr::CustomWithExpr("(id = ? AND revision = ? AND (owner = ? OR (owner IS NULL AND status = 'OPEN' AND ? IN ('CANCELLED', 'FAILED'))))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_3.to_owned()).into(), Expr::value(query_bind_4.as_str()).into()])).returning_all().to_string(reinhardt::query::PostgresQueryBuilder)).fetch_optional(&mut **tx).await? }.ok_or_else(|| Error::Conflict("task revision changed".into()))?;
+		if matches!(after, TaskStatus::Cancelled | TaskStatus::Failed)
+			|| before == TaskStatus::Failed
+		{
+			super::task_pods::stint::park_pending(tx, &t).await?;
+		}
 		self.event(tx, Some(t.thread_id), "task.updated", json!(t))
 			.await?;
 		Ok(t)
@@ -2248,30 +2280,41 @@ impl Store {
 		.fetch_optional(&mut **tx)
 		.await?;
 		if let Some(existing) = existing {
-			let completion = existing
-				.completion
-				.ok_or_else(|| Error::Conflict("Message is not a Completion Message".into()))?;
-			let details: aidash_domain::deliverable::CompletionDetails =
-				serde_json::from_value(completion.0)?;
-			if details.task_id != t.id {
-				return Err(Error::Conflict("Completion belongs to another Task".into()));
+			let mut replay = existing.into_completion(t.id)?;
+			if !replay.failed() && t.status == TaskStatus::Failed {
+				// Legacy messages omitted the failure reason. Use the Task status
+				// only when it belongs to this same completion attempt.
+				let terminal_key: Option<String> = crate::database::native::query_scalar(
+					&Query::select()
+						.column(Alias::new("completion_key"))
+						.from(Alias::new("tasks"))
+						.and_where(Expr::col("id").eq(Expr::value(t.id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_one(&mut **tx)
+				.await?;
+				if terminal_key.as_deref() == Some(key) {
+					replay.harness_failure =
+						Some("The Harness recorded this completion as failed.".into());
+				}
 			}
-			return Ok((
-				t,
-				aidash_domain::deliverable::Completion {
-					message_id: existing.id,
-					text: existing.content,
-					verdict: details.verdict,
-					attachments: details.attachments,
-					deliverable: details.deliverable,
-				},
-			));
+			return Ok((t, replay));
 		}
-		let impossible = completion
-			.verdict
-			.as_ref()
-			.is_some_and(|verdict| verdict.verdict == aidash_domain::goal::Verdict::Impossible);
-		if let Some(goal) = &t.goal {
+		let impossible = completion.failed();
+		if let Some(outcome) = completion.outcome {
+			aidash_domain::goal::OutcomeDeclaration {
+				outcome,
+				reason: completion.outcome_reason.clone(),
+			}
+			.validate()?;
+		}
+		if completion.outcome == Some(aidash_domain::goal::TaskOutcome::CouldNot) {
+			if completion.verdict.is_some() {
+				return Err(Error::Invalid(
+					"A could_not completion cannot carry a verdict".into(),
+				));
+			}
+		} else if let Some(goal) = &t.goal {
 			let detail =
 				crate::apps::workspaces::repositories::goals::detail(&mut **tx, &t).await?;
 			let run_id = publication.run.or(remote_run_fence.map(|fence| fence.0));
@@ -2346,13 +2389,20 @@ impl Store {
 				.await?
 			};
 		}
+		let mut completion = completion.clone();
+		if !impossible && remote_run_fence.is_none() {
+			super::task_pods::fold::complete(self, tx, &t, &mut completion.text).await?;
+		} else if impossible {
+			super::task_pods::stint::park_pending(tx, &t).await?;
+		}
 		crate::apps::workspaces::models::Message::append_completion(
 			&mut **tx,
 			&t,
 			owner,
 			key,
 			publication.run,
-			completion,
+			&completion,
+			&self.capacity,
 		)
 		.await?;
 		self.record_output_in(
@@ -2372,6 +2422,14 @@ impl Store {
 					.value_expr(
 						reinhardt::query::Alias::new("status"),
 						Expr::value(if impossible { "FAILED" } else { "COMPLETED" }),
+					)
+					.value_expr(
+						Alias::new("outcome"),
+						Expr::value(completion.outcome.map(|outcome| outcome.as_str())),
+					)
+					.value_expr(
+						Alias::new("outcome_reason"),
+						Expr::value(completion.outcome_reason.clone()),
 					)
 					.value_expr(
 						reinhardt::query::Alias::new("completion_key"),
@@ -2394,20 +2452,33 @@ impl Store {
 			.fetch_one(&mut **tx)
 			.await?
 		};
-		self.event(
-			tx,
-			Some(t.thread_id),
-			if impossible {
-				"task.failed"
-			} else {
-				"task.completed"
-			},
-			// The dashboard reads the Task row from completion events, as it
-			// does from `task.updated` (notifications, Duty provenance).
-			json!({"task":t,"message_id":completion.message_id}),
-		)
-		.await?;
-		Ok((t, completion.clone()))
+		let event = self
+			.event(
+				tx,
+				Some(t.thread_id),
+				if impossible {
+					"task.failed"
+				} else {
+					"task.completed"
+				},
+				// The dashboard reads the Task row from completion events, as it
+				// does from `task.updated` (notifications, Duty provenance).
+				json!({"task":t,"message_id":completion.message_id}),
+			)
+			.await?;
+		if !impossible && t.parent_id.is_some() {
+			crate::database::native::query(
+				&Query::update()
+					.table("execution_task_layers")
+					.value("completion_sequence", event.sequence)
+					.and_where(Expr::col("task_id").eq(Expr::value(t.id)))
+					.and_where(Expr::col("result_version_id").is_not_null())
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **tx)
+			.await?;
+		}
+		Ok((t, completion))
 	}
 
 	pub async fn events(
@@ -3409,6 +3480,30 @@ impl Store {
 	) -> Result<(Run, Vec<aidash_domain::provider::progress::ProgressOutcome>)> {
 		let aidash_domain::run_state::persistence::WorkerSnapshot { pending, error } =
 			run.worker_snapshot(kind)?;
+		if kind == "execution.repeat_paused" {
+			let (sql, values) = Query::update()
+				.table(Alias::new("task_executions"))
+				.value(Alias::new("control"), "PAUSED")
+				.value(Alias::new("control_source"), "system")
+				.value_expr(
+					Alias::new("control_revision"),
+					Expr::col("control_revision").add(Expr::value(1_i64)),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
+				.and_where(Expr::col("control").eq("ACTIVE"))
+				.build(PostgresQueryBuilder);
+			if tx
+				.execute(&sql, convert_values(values))
+				.await?
+				.rows_affected
+				!= 1
+			{
+				return Err(Error::Conflict(
+					"worker lease or Run control changed".into(),
+				));
+			}
+		}
 		if kind == "model.completed" {
 			// Message admission takes this same row lock. A response is durable only
 			// when every accepted input was present in its provider request.
@@ -3472,6 +3567,7 @@ impl Store {
 			// Closing an open attempt appends an event, so lock first; see `lock_end`.
 			super::subnodes::lock_for_end(tx, saved.id).await?;
 			HumanRequestRecord::close_for_run(tx.as_mut(), saved.id).await?;
+			super::outages::detach(tx.as_mut(), saved.id).await?;
 		}
 		if kind == "model.completed" {
 			super::source_delivery::accept(self, tx, &saved, worker).await?;
@@ -3949,6 +4045,9 @@ impl Store {
 		.ok_or_else(|| {
 			Error::Conflict("run is terminal or cancellation is already requested".into())
 		})?;
+		if action != RunControlAction::Resume {
+			super::outages::detach(tx, id).await?;
+		}
 		if action == RunControlAction::Cancel {
 			HumanRequestRecord::close_for_run(tx, id).await?;
 			crate::apps::execution::repositories::live_previews::mark_stopped_for_run(
@@ -4654,7 +4753,6 @@ impl Store {
 		run: &Run,
 		worker: Uuid,
 		key: &str,
-		failure: &Value,
 	) -> Result<u32> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
 		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
@@ -4680,18 +4778,6 @@ impl Store {
 		.await?;
 		let count = u32::try_from(count)
 			.map_err(|_| Error::Conflict("invalid tool delivery count".into()))?;
-		if count > aidash_domain::semantic::OUTAGE_RETRIES
-			&& InvocationRecord::complete(tx.as_mut(), run.id, key, failure).await?
-		{
-			event_records::append_run(
-				tx.as_mut(),
-				run.id,
-				(run.is_local(self.deployment.as_str())).then_some(run.thread_id),
-				"tool.completed",
-				json!({"run_id":run.id,"idempotency_key":key,"result":failure}),
-			)
-			.await?;
-		}
 		tx.commit().await?;
 		Ok(count)
 	}
@@ -4776,11 +4862,13 @@ impl Store {
 		key: &str,
 		result: &Value,
 	) -> Result<Value> {
-		self.finish_invocation(scope, run, worker, key, result, None)
+		self.finish_invocation(scope, run, worker, key, result, None, false)
 			.await
 	}
+	/// Record one invocation's terminal result. Integration tests exercise the
+	/// refusal-classification path through this entry point.
 	#[allow(clippy::too_many_arguments)]
-	pub(crate) async fn finish_invocation(
+	pub async fn finish_invocation(
 		&self,
 		scope: &TenancyScope,
 		run: &Run,
@@ -4788,6 +4876,7 @@ impl Store {
 		key: &str,
 		result: &Value,
 		sampling: Option<aidash_domain::provider::progress::InferenceAttemptId>,
+		agent_refusal: bool,
 	) -> Result<Value> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
 		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
@@ -4796,7 +4885,7 @@ impl Store {
 			));
 		}
 		let journal_query = result["contract"] == "aidash.journal.query/1";
-		if InvocationRecord::complete(tx.as_mut(), run.id, key, result).await? {
+		if InvocationRecord::complete(tx.as_mut(), run.id, key, result, agent_refusal).await? {
 			event_records::append_run(
 				tx.as_mut(),
 				run.id,
@@ -5028,6 +5117,7 @@ impl Store {
 		.fetch_optional(&mut **tx)
 		.await? }
 		.ok_or_else(|| Error::Conflict("task revision changed".into()))?;
+		super::task_pods::stint::park_pending(tx, &updated).await?;
 		self.event(tx, Some(updated.thread_id), "task.updated", json!(updated))
 			.await?;
 		Ok(updated)
@@ -5782,6 +5872,7 @@ impl Store {
 		if changed == 0 {
 			return Err(Error::Conflict("worker lease lost".into()));
 		}
+		super::outages::detach(tx.as_mut(), run.id).await?;
 		self.run_event(
 			&mut tx,
 			run.id,
@@ -5837,6 +5928,7 @@ pub(crate) fn invocation_summary(alias: Option<&str>) -> reinhardt::query::Selec
 		"delivery_failures",
 		"delivery_pending",
 		"uncertain_reason",
+		"agent_refusal",
 		"created_at",
 	] {
 		if let Some(table) = alias {

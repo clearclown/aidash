@@ -15,7 +15,7 @@ pub const DATA_DIR: &str = ".aidash/plugin-data";
 /// Bound each plugin snapshot read and stored as one value to 64 MiB of file content.
 pub const MAX_PLUGIN_DATA_BYTES: u64 = 64 * 1024 * 1024;
 /// Match storage's 72 MiB bound on the packed value, including paths and length fields.
-const MAX_PACKED_DATA_BYTES: u64 = 72 * 1024 * 1024;
+pub const MAX_PACKED_DATA_BYTES: u64 = 72 * 1024 * 1024;
 const ENTRY_HEADER_BYTES: u64 = 4 + 8;
 const MAX_DATA_PATH_BYTES: usize = 1024;
 
@@ -81,6 +81,14 @@ pub fn run_plugins(run: Uuid) -> String {
 /// of the plugin in the Run shares it.
 pub fn plugin_data(run: Uuid, plugin: &PluginName) -> String {
 	format!("{DATA_DIR}/{run}/{}", plugin.as_str())
+}
+
+/// The Space Base directory holding this Agent's validated plugin snapshots.
+pub fn saved_data_directory(agent: &str) -> String {
+	format!(
+		".aidash/saved-plugin-data/{}",
+		Uuid::new_v5(&Uuid::NAMESPACE_OID, agent.as_bytes())
+	)
 }
 
 /// A path relative to the Scratch Space root, as processes in the Pod see it.

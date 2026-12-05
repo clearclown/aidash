@@ -1196,6 +1196,12 @@ test("self-issued credentials poll bounded pages and keep older active credentia
   await expect
     .poll(() => revoked)
     .toContain("/api/authorization/acme/credentials/older-active/revoke");
+  // Revoking invalidates both credential reads, so the merged list loses its
+  // only revocable row and the panel re-lays out. Wait for that refresh to
+  // land; clicking Next mid-refresh lets the moving button swallow the click.
+  await expect(
+    page.getByRole("button", { name: "Revoke", exact: true }),
+  ).toHaveCount(0);
   await page.getByRole("button", { name: "Next", exact: true }).click();
   await expect.poll(() => offsets).toContain(200);
 });

@@ -60,7 +60,7 @@ async fn simulated_test_never_invokes_the_registered_external_tool(
 			"fixture-model",
 			"model",
 			// The default tools, including the Schedule tools (#557), outgrow 32,768.
-			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":65536,"max_output_tokens":2048,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":65536,"provider_max_output_tokens":2048,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"fixture-tool",
@@ -98,7 +98,7 @@ async fn simulated_test_never_invokes_the_registered_external_tool(
 	let (status, read) = common::get(&app, token, limits_path).await;
 	assert_eq!(status, 200, "test limits: {read}");
 	let mut limits = read["limits"].clone();
-	for field in ["max_input_bytes", "max_total_tokens"] {
+	for field in ["max_input_bytes", "max_steps"] {
 		limits[field] = read["ceilings"][field].clone();
 	}
 	let (status, saved) = request(&app, token, "PUT", limits_path, limits).await;
@@ -120,8 +120,7 @@ async fn simulated_test_never_invokes_the_registered_external_tool(
 	)
 	.await;
 	assert_eq!(status, 200, "test limits: {current}");
-	let mut limits = current["limits"].clone();
-	limits["max_total_tokens"] = json!(65536);
+	let limits = current["limits"].clone();
 	let (status, saved) = request(
 		&app,
 		token,
@@ -308,7 +307,7 @@ async fn draft_conflict_register_and_factual_inspection(
 	let app = application_fixture.application.clone();
 	common::tenant_root_in(f.store.pool.fixture_driver(), "acme").await;
 	let deployment_administrator = f.config.api_token.clone();
-	let model = json!({"id":"fixture-model","version":"1.0.0","kind":"model","name":{"en":"Fixture model"},"description":{"en":"Fixture"},"capabilities":[],"tags":[],"languages":["en"],"schema":{},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9999/v1","context_window":65536,"max_output_tokens":2048,"modalities":["text"],"cost":{}}});
+	let model = json!({"id":"fixture-model","version":"1.0.0","kind":"model","name":{"en":"Fixture model"},"description":{"en":"Fixture"},"capabilities":[],"tags":[],"languages":["en"],"schema":{},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9999/v1","context_window":65536,"provider_max_output_tokens":2048,"modalities":["text"],"cost":{}}});
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
@@ -376,6 +375,17 @@ async fn draft_conflict_register_and_factual_inspection(
 	let mut changed = draft["entry"].clone();
 	changed["config"]["instructions"] = json!("Summarize accurately and cite sources");
 	let path = format!("/api/workbench/drafts/{draft_id}");
+	let validate_path = format!("{path}/validate");
+	let (status, validation) = common::post(
+		&app,
+		alice_token,
+		&validate_path,
+		json!({"expected_revision":1}),
+	)
+	.await;
+	assert_eq!(status, 200, "validation: {validation}");
+	assert_eq!(validation["revision"], 1);
+	assert_eq!(validation["valid"], true);
 	let (status, saved) = request(
 		&app,
 		alice_token,
@@ -401,13 +411,29 @@ async fn draft_conflict_register_and_factual_inspection(
 	let (status, validated) = common::post(
 		&app,
 		alice_token,
-		&format!("{path}/validate"),
+		&validate_path,
 		json!({"expected_revision":2}),
 	)
 	.await;
 	assert_eq!(status, 200, "validation: {validated}");
 	assert_eq!(validated["valid"], true, "validation: {validated}");
+	assert_eq!(validated["revision"], 2);
 	let register_path = format!("{path}/register");
+	let (status, registration) = common::post(
+		&app,
+		alice_token,
+		&register_path,
+		json!({"expected_revision":1}),
+	)
+	.await;
+	assert_eq!(status, 409, "stale registration: {registration}");
+	assert_eq!(
+		registration["error"],
+		"draft revision changed or is archived"
+	);
+	let (status, versions) = common::get(&app, alice_token, &format!("{path}/versions")).await;
+	assert_eq!(status, 200, "versions: {versions}");
+	assert_eq!(versions, json!([]));
 	let (status, registration) = common::post(
 		&app,
 		alice_token,

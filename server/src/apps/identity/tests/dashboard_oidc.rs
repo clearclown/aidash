@@ -821,7 +821,7 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 		(
 			"model",
 			"fixture-model",
-			json!({"provider":"openai_compatible","model_id":"browser-fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"browser-fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",
@@ -2867,3 +2867,18 @@ mod common_auth_settings;
 
 #[path = "support/personal_credentials.rs"]
 mod personal_credentials;
+
+#[path = "support/oidc_provider.rs"]
+mod oidc_provider;
+
+#[path = "dashboard_oidc/sign_in_flow.rs"]
+mod sign_in_flow;
+
+#[path = "dashboard_oidc/wrong_tenant.rs"]
+mod wrong_tenant;
+
+#[path = "dashboard_oidc/build_sign_in.rs"]
+mod build_sign_in;
+
+#[path = "dashboard_oidc/browser_callback.rs"]
+mod browser_callback;

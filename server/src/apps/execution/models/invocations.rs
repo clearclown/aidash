@@ -54,6 +54,8 @@ pub struct Invocation {
 	pub delivery_failures: i32,
 	#[field(default = false)]
 	pub delivery_pending: bool,
+	#[field(default = false)]
+	pub agent_refusal: bool,
 	#[field(field_type = "text", null = true)]
 	pub uncertain_reason: Option<String>,
 	#[field(auto_now_add = true)]

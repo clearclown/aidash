@@ -1,7 +1,6 @@
 //! Plan Connections through the production router and PostgreSQL (#159,
-//! ADR 0007, ADR 0031). An in-process fake OpenAI enforces PKCE, the nonce and
-//! single-use codes; the HTTP adapter itself is exercised against a fake
-//! provider in `aidash-integrations`.
+//! ADR 0007, ADR 0031). The lifecycle fixtures also exercise the production
+//! OpenAI HTTP adapter against a local provider.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
@@ -277,6 +276,7 @@ struct Parts {
 	store: Arc<MemoryStore>,
 	deployment_forbids: bool,
 	postgres: bool,
+	authorization: Option<Arc<dyn Authorization>>,
 }
 impl Default for Parts {
 	fn default() -> Self {
@@ -285,6 +285,7 @@ impl Default for Parts {
 			store: Arc::default(),
 			deployment_forbids: false,
 			postgres: true,
+			authorization: None,
 		}
 	}
 }
@@ -420,7 +421,9 @@ fn plan_runtime(
 				}),
 				store: parts.store.clone(),
 				reader: parts.store.clone(),
-				authorization: Arc::new(parts.openai.clone()),
+				authorization: parts
+					.authorization
+					.unwrap_or_else(|| Arc::new(parts.openai.clone())),
 			})
 		});
 		f.store.data_protection_floor.forbid_plan_connections = parts.deployment_forbids;
@@ -1384,7 +1387,7 @@ async fn runs_admitted_for_another_identity_never_use_a_reconnection(
 
 /// The Binding snapshot of an Agent whose model is served by Plan Connections.
 async fn snapshot(f: &Federation) -> aidash_domain::registry::bindings::BindingSnapshot {
-	let model: aidash_server::registry::Entry = serde_json::from_value(json!({"id":"plan-model","version":"1.0.0","kind":"model","name":{"en":"Plan model"},"description":{"en":"Plan model"},"config":{"provider":"chatgpt","model_id":"gpt-5.5","endpoint":"https://api.openai.com/v1","plan_connection":"chatgpt","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
+	let model: aidash_server::registry::Entry = serde_json::from_value(json!({"id":"plan-model","version":"1.0.0","kind":"model","name":{"en":"Plan model"},"description":{"en":"Plan model"},"config":{"provider":"chatgpt","model_id":"gpt-5.5","endpoint":"https://api.openai.com/v1","plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
 	let agent: aidash_server::registry::Entry = serde_json::from_value(json!({"id":"plan-agent","version":"1.0.0","kind":"agent","name":{"en":"Plan agent"},"description":{"en":"Plan agent"},"config":{"bindings":[],"model":{"id":"plan-model","version":"1.0.0"},"instructions":"Test admission"}})).unwrap();
 	f.registry
 		.register(
@@ -2165,3 +2168,5 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 
 #[path = "plan_connections/recovery.rs"]
 mod recovery;
+#[path = "plan_connections/upstream.rs"]
+mod upstream;

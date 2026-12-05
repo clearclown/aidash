@@ -4,18 +4,26 @@ use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use reinhardt::ServerRouter as Router;
 use upstream_fixtures::reply;
+#[path = "scoped_remote_execution/command_refusals.rs"]
+mod command_refusals;
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 #[path = "scoped_remote_execution/connections.rs"]
 mod connections;
+#[path = "scoped_remote_execution/knowledge_e2e.rs"]
+mod knowledge_e2e;
 #[path = "scoped_remote_execution/native_memory.rs"]
 mod native_memory;
+#[path = "scoped_remote_execution/previews.rs"]
+mod previews;
 #[path = "scoped_remote_execution/receiver_material.rs"]
 mod receiver_material;
 #[path = "../../execution/tests/support/sender_schedule.rs"]
 mod sender_schedule;
 #[path = "../../execution/tests/support/tenant_openrouter.rs"]
 mod tenant_openrouter;
+#[path = "scoped_remote_execution/tool_discovery.rs"]
+mod tool_discovery;
 use aidash_server::{
 	domain::{NewTask, qualified_agent},
 	federation::{Federation, Home},
@@ -194,6 +202,7 @@ struct Pair {
 	requests: Arc<Mutex<Vec<Value>>>,
 	servers: Vec<upstream_fixtures::FixedServerGuard>,
 	providers: Vec<Arc<reinhardt::test::fixtures::server::TestServerGuard>>,
+	_msw_provider: Option<reinhardt_test::msw::MockServiceWorker>,
 	au: String,
 	bu: String,
 	aschema: String,
@@ -400,6 +409,7 @@ mod scoped_pair_composition {
 		#[default(false)] media: bool,
 		#[default(true)] activate: bool,
 		#[default(false)] files: bool,
+		#[default(false)] msw: bool,
 		#[future(awt)]
 		#[from(scoped_infrastructure)]
 		#[with(native)]
@@ -446,7 +456,14 @@ mod scoped_pair_composition {
 		};
 		let requests = model_state.requests.clone();
 
-		let endpoint = model_server.url.clone();
+		let msw_provider = if msw {
+			Some(knowledge_e2e::provider(&model_state).await)
+		} else {
+			None
+		};
+		let endpoint = msw_provider
+			.as_ref()
+			.map_or_else(|| model_server.url.clone(), |worker| worker.url());
 		let (mut source_policy, token, mut task) =
 			common::bootstrap_with_context(&a, &aa, &endpoint, semantic).await;
 		let (receiver_policy, _receiver_token, _) = if files {
@@ -496,6 +513,7 @@ mod scoped_pair_composition {
 				thread,
 				&node_of(&b),
 				(native, large_native_journal),
+				msw_provider.as_ref().map(|_| endpoint.as_str()),
 				embedding_provider.await,
 				tenant_embedding.as_ref(),
 			)
@@ -634,6 +652,7 @@ mod scoped_pair_composition {
 			receiver_token: credential["token"].as_str().unwrap().into(),
 			servers,
 			providers,
+			_msw_provider: msw_provider,
 			au,
 			bu,
 			aschema,
@@ -977,12 +996,22 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 	p.close().await;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachmentAccess {
+	Accessible,
+	MappingRevoked,
+	MessageHidden,
+	DigestChanged,
+}
+
 #[rstest::rstest]
-#[case::accessible(false)]
-#[case::mapping_revoked(true)]
+#[case::accessible(AttachmentAccess::Accessible)]
+#[case::mapping_revoked(AttachmentAccess::MappingRevoked)]
+#[case::message_hidden(AttachmentAccess::MessageHidden)]
+#[case::digest_changed(AttachmentAccess::DigestChanged)]
 #[tokio::test]
 async fn remote_selected_thread_attachment_reaches_next_inference(
-	#[case] revoke: bool,
+	#[case] access: AttachmentAccess,
 	#[future(awt)]
 	// Select the media Agent and activate its admission.
 	#[with(false, false, false, false, (false, false, 32), false, false, true, true)]
@@ -1007,12 +1036,12 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 	)
 	.await;
 	assert_eq!(status, 200, "{attachment}");
-	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({"content":"inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
-	assert_eq!(status, 200, "{body}");
+	let (status, message) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({"content":"inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
+	assert_eq!(status, 200, "{message}");
 	let credential = common::issued_credential(&p.a.store, "acme", "alice").await;
 	assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await.0, 200);
 	*p.model.selected_attachment.lock().await = Some(attachment["id"].as_str().unwrap().to_owned());
-	if revoke {
+	let before_change = if access != AttachmentAccess::Accessible {
 		for _ in 0..8 {
 			if p.peers.attachment_fetches.load(Ordering::Acquire) > 0
 				&& p.requests.lock().await.len() == 2
@@ -1026,35 +1055,151 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 			2,
 			"selection must be admitted before revocation"
 		);
-		assert!(p.peers.attachment_fetches.load(Ordering::Acquire) > 0);
-		assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":false,"expected_revision":1})).await.0, 200);
-	}
-	for _ in 0..8 {
-		if p.requests.lock().await.len() >= 3 {
+		let fetched = p.peers.attachment_fetches.load(Ordering::Acquire);
+		assert!(fetched > 0);
+		match access {
+			AttachmentAccess::MappingRevoked => {
+				assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":false,"expected_revision":1})).await.0, 200);
+			}
+			AttachmentAccess::MessageHidden => {
+				let (status, mut policy) = request(
+					&p.aa,
+					&p.a.config.api_token,
+					"GET",
+					"/api/authorization/acme",
+					Value::Null,
+				)
+				.await;
+				assert_eq!(status, 200, "{policy}");
+				policy["bundle"]["policies"]
+					.as_array_mut()
+					.unwrap()
+					.push(json!({
+						"id":"hide-attachment-message","effect":"deny","subjects":{"any":true},
+						"actions":["message.read"],
+						"resources":{"kinds":["message"],"ids":[message["message"]["id"]]}
+					}));
+				let (status, body) = request(
+					&p.aa,
+					&p.a.config.api_token,
+					"POST",
+					"/api/authorization/acme",
+					json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
+				)
+				.await;
+				assert_eq!(status, 200, "{body}");
+			}
+			AttachmentAccess::DigestChanged => {
+				let changed = sqlx::query(
+					"UPDATE channel_attachments SET sha256 = repeat('0', 64) WHERE id = $1",
+				)
+				.bind(Uuid::parse_str(attachment["id"].as_str().unwrap()).unwrap())
+				.execute(p.a.store.pool.fixture_driver())
+				.await
+				.unwrap();
+				assert_eq!(changed.rows_affected(), 1);
+			}
+			AttachmentAccess::Accessible => unreachable!(),
+		}
+		Some(fetched)
+	} else {
+		None
+	};
+	let passes = if access == AttachmentAccess::MessageHidden {
+		40
+	} else {
+		8
+	};
+	for _ in 0..passes {
+		let run = p.run().await;
+		// A refused authority check pauses the Run; stepping it again does nothing.
+		if p.requests.lock().await.len() >= 3
+			|| run.phase().is_terminal()
+			|| run.control.as_str() == "PAUSED"
+		{
 			break;
 		}
-		p.step().await;
+		if access == AttachmentAccess::MessageHidden {
+			// The pause can land between worker passes, and `step` waits for
+			// work a paused Run never offers, so take single passes here.
+			Harness {
+				federation: p.b.clone(),
+			}
+			.worker_once()
+			.await
+			.unwrap();
+			tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+		} else {
+			p.step().await;
+		}
 	}
 	let requests = p.requests.lock().await.clone();
-	assert!(requests.len() >= 3, "{requests:?}");
+	assert!(requests.len() >= 2, "{requests:?}");
 	assert!(requests[1].to_string().contains("sample.png"));
-	assert!(p.peers.attachment_fetches.load(Ordering::Acquire) > 0);
-	if revoke {
+	let fetches = p.peers.attachment_fetches.load(Ordering::Acquire);
+	assert!(fetches > 0);
+	let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+	if before_change.is_some() {
 		assert!(
-			requests[2]
-				.to_string()
-				.contains("Thread Attachment unavailable"),
-			"{}",
-			requests[2]
+			requests[2..]
+				.iter()
+				.all(|request| !request.to_string().contains(&encoded))
 		);
-	} else {
-		assert!(
-			requests[2]
-				.to_string()
-				.contains(&base64::engine::general_purpose::STANDARD.encode(bytes)),
-			"{}",
-			requests[2]
-		);
+	}
+	match access {
+		AttachmentAccess::Accessible => {
+			assert!(requests.len() >= 3, "{requests:?}");
+			assert!(
+				requests[2].to_string().contains(&encoded),
+				"{}",
+				requests[2]
+			);
+		}
+		AttachmentAccess::MessageHidden => {
+			// Hiding the message refuses the selected attachment's read at the
+			// authority check: the system pauses the Run before another inference.
+			let run = p.run().await;
+			assert_eq!(run.control.as_str(), "PAUSED", "{:?}", run.error);
+			assert_eq!(run.control_source, aidash_domain::ControlSource::System);
+			assert!(
+				run.error
+					.as_deref()
+					.is_some_and(|error| error.contains("an authority check refused this step")),
+				"{:?}",
+				run.error
+			);
+			assert_eq!(requests.len(), 2, "{requests:?}");
+		}
+		AttachmentAccess::MappingRevoked => {
+			assert!(requests.len() >= 3, "{requests:?}");
+			assert!(
+				requests[2]
+					.to_string()
+					.contains("Thread Attachment unavailable"),
+				"{}",
+				requests[2]
+			);
+		}
+		AttachmentAccess::DigestChanged => {
+			assert_eq!(
+				Some(fetches),
+				before_change,
+				"changed metadata stops the byte fetch"
+			);
+			let run = p.run().await;
+			assert!(
+				requests[2..]
+					.iter()
+					.any(|request| request.to_string().contains("OBJECT_INTEGRITY"))
+					|| serde_json::to_string(&run.context)
+						.unwrap()
+						.contains("OBJECT_INTEGRITY")
+					|| format!("{:?}", run.error).contains("OBJECT_INTEGRITY"),
+				"phase={} error={:?} requests={requests:?}",
+				run.phase().as_str(),
+				run.error
+			);
+		}
 	}
 	for _ in 0..5 {
 		let run = p.run().await;
@@ -1067,6 +1212,7 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 				}
 			)
 		}) || run.phase().is_terminal()
+			|| run.control.as_str() == "PAUSED"
 		{
 			break;
 		}
@@ -1075,7 +1221,7 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 	let run = p.run().await;
 	assert_eq!(run.context.media_inferred_seq, 0);
 	assert!(
-		revoke
+		access != AttachmentAccess::Accessible
 			|| run.context.history.iter().any(|entry| matches!(
 				&entry.event,
 				aidash_domain::context::ContextEvent::ModelMediaObservation {
@@ -1264,7 +1410,7 @@ async fn native_remote_fixture(
         "embedding":reference("home-embedding"),"reranker":reference("native-reranker"),"tokenizer":reference("native-tokenizer"),
         "prices":{"extraction":zero,"derivation":zero,"reflection":zero,"embedding":zero,"reranker":zero},
         "retention":{"unit_max_age_days":null,"candidate_days":7,"history_days":30,"history_versions":16,"model_result_days":7,"backup_days":7,"purge_after_seconds":60,"purge_batch":32,"max_unit_records":128,"max_model_operations":1024},
-        "bounds":{"max_unit_bytes":8192,"max_input_bytes":8192,"max_units":16,"max_candidates":8,"max_entities":8,"max_evidence":8,"max_links":8,"max_graph_hops":3,"max_graph_visits":32,"max_results":4,"max_context_tokens":8192,"max_model_calls":4,"max_model_tokens":8192,"max_cost_micros":10000,"max_retries":2,"max_call_seconds":30},
+        "bounds":{"max_unit_bytes":8192,"max_input_bytes":8192,"max_units":16,"max_candidates":8,"max_entities":8,"max_evidence":8,"max_links":8,"max_graph_hops":3,"max_graph_visits":32,"max_results":4,"max_context_tokens":8192,"max_model_calls":4,"max_retries":2,"max_call_seconds":30},
         "semantic_link_min_similarity_millionths":700000,"learn_from_runs":false,"maintain_observations":false,"refresh_mental_models":false}});
 	policy["policy"]["bounds"]["max_graph_visits"] = json!(graph_visits);
 	if large_graph {
@@ -1542,6 +1688,7 @@ async fn configure_semantic(
 	thread: Uuid,
 	executor: &str,
 	memory_mode: (bool, bool),
+	provider_url: Option<&str>,
 	provider: EmbeddingProvider,
 	tenant: Option<&tenant_openrouter::TenantOpenRouter>,
 ) -> (
@@ -1557,7 +1704,7 @@ async fn configure_semantic(
 		response,
 		server,
 	} = provider;
-	let endpoint = format!("{}/v1", server.url);
+	let endpoint = format!("{}/v1", provider_url.unwrap_or(&server.url));
 	let embedding = if let Some(tenant) = tenant {
 		// The catalog base URL is fixed; the fake issuer routes calls here.
 		tenant.connect("acme").await;
@@ -1663,7 +1810,7 @@ async fn configure_semantic(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn remote_file_preview_reports_a_host_without_a_preview_domain(
+async fn remote_live_preview_reports_a_host_without_a_preview_domain(
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
@@ -1679,16 +1826,16 @@ async fn remote_file_preview_reports_a_host_without_a_preview_domain(
 	.await;
 	assert_eq!(status, 200, "{inspection}");
 	assert_eq!(inspection["preview_available"], false);
-	// The Working Area and its File versions left with #1176: the inspection
-	// reports only the Live preview, which this Run has not started.
-	assert!(inspection["live_preview"].is_null(), "{inspection}");
+	assert_eq!(inspection["live_preview"], Value::Null, "{inspection}");
 	let (status, body) = request(
 		&p.aa,
 		&p.token,
 		"POST",
 		&format!("/api/executions/{}/preview-tickets", p.admission),
-		// File previews left with the Working Area (#1176); only Live remains.
-		json!({"kind": "live", "live_preview_id": Uuid::new_v4()}),
+		json!({
+			"kind": "live",
+			"live_preview_id": Uuid::new_v4(),
+		}),
 	)
 	.await;
 	assert_eq!(status, 409, "{body}");
@@ -1712,7 +1859,7 @@ async fn remote_file_preview_reports_a_host_without_a_preview_domain(
 	.await;
 	assert_eq!(
 		status, 403,
-		"a revoked source grant cannot inspect H's previews"
+		"a revoked source grant cannot inspect H's Live preview"
 	);
 	p.close().await;
 }
@@ -3760,11 +3907,16 @@ impl Pair {
 	/// different Deployments, so a hop through the Home needs both lists, and
 	/// neither tool is a default. Both sides read these rows live.
 	async fn list_onward_tools(&self) {
-		let mut tools: Vec<String> = aidash_domain::federation::tool_lists::DEFAULT_TOOLS
-			.iter()
-			.map(|tool| (*tool).to_owned())
-			.collect();
-		tools.extend(["task_delegate".to_owned(), "agent_discover".to_owned()]);
+		self.list_forwarded_tools(&["task_delegate", "agent_discover"])
+			.await;
+	}
+
+	async fn list_forwarded_tools(&self, additional: &[&str]) {
+		let tools = [
+			aidash_domain::federation::tool_lists::DEFAULT_TOOLS,
+			additional,
+		]
+		.concat();
 		let updated =
 			sqlx::query("UPDATE node_registrations SET tool_request = $1 WHERE source_node = $2")
 				.bind(json!({"tools": tools, "hosts": []}))
@@ -5139,6 +5291,60 @@ async fn a_broken_chain_refuses_the_viewer_of_a_sleeping_remote_run(
 	p.close().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_remote_working_area_citation_reports_the_retired_format(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	p.step().await;
+	lapse_grant(&p).await;
+	let thread =
+		p.a.store
+			.task(&TEST_FIXTURE, p.task)
+			.await
+			.unwrap()
+			.thread_id;
+	let cite = async || {
+		request(
+			&p.aa,
+			&p.token,
+			"POST",
+			&format!("/api/threads/{thread}/channel-messages"),
+			json!({
+				"content": "See the draft",
+				"idempotency_key": Uuid::new_v4(),
+				"file_versions": [{"area_id": Uuid::new_v4(), "file_id": Uuid::new_v4(), "run_id": p.admission}],
+			}),
+		)
+		.await
+	};
+	let (status, body) = cite().await;
+	assert_eq!(status, 400, "{body}");
+	assert_eq!(
+		body["error"],
+		"Working Area file citations are retired; use attachments or Drive links"
+	);
+	let authorization = aidash_server::authorization::Authorization {
+		pool: p.a.store.pool.clone(),
+	};
+	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
+	bundle["policies"].as_array_mut().unwrap().push(json!({
+		"id":"alice-stays-home","effect":"deny","subjects":{"ids":["alice"]},
+		"actions":["federation.execute"],"resources":{"kinds":["node"]}
+	}));
+	common::replace_policy(&p.a.store, "acme", bundle).await;
+	let (status, body) = cite().await;
+	assert_eq!(status, 400, "{body}");
+	assert_eq!(
+		body["error"],
+		"Working Area file citations are retired; use attachments or Drive links"
+	);
+	p.close().await;
+}
+
 /// A receiving Node's deny on the trusted `source_thread_id` of a Home Thread
 /// (once `source_workspace_id`; identity 0111 rewrites stored policies) refuses
 /// a remote Run's tool on that Thread, and only there.
@@ -5612,14 +5818,8 @@ async fn a_run_message_from_the_home_cannot_reach_a_run_the_receiver_has_paused(
 	assert_eq!(paused.0, 200, "{}", paused.1);
 	// The receiver's callback to the Home is refused while the Run is not active, so nothing is
 	// queued for a paused Run on another Node (`home_commands::require_in`).
-	let sent = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&path,
-		json!({"id":Uuid::new_v4(),"content":"while paused"}),
-	)
-	.await;
+	let correction = json!({"id":Uuid::new_v4(),"content":"resend this correction after resume"});
+	let sent = request(&p.aa, &p.token, "POST", &path, correction.clone()).await;
 	assert_eq!(sent.0, 403, "{}", sent.1);
 	assert!(
 		p.b.store
@@ -5637,15 +5837,72 @@ async fn a_run_message_from_the_home_cannot_reach_a_run_the_receiver_has_paused(
 	)
 	.await;
 	assert_eq!(resumed.0, 200, "{}", resumed.1);
-	let sent = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&path,
-		json!({"id":Uuid::new_v4(),"content":"after resuming"}),
-	)
-	.await;
+	let sent = request(&p.aa, &p.token, "POST", &path, correction.clone()).await;
 	assert_eq!(sent.0, 200, "{}", sent.1);
+	assert_eq!(
+		request(&p.aa, &p.token, "POST", &path, correction.clone()).await,
+		sent
+	);
+	let inputs =
+		p.b.store
+			.run_inputs(&TEST_FIXTURE, p.admission)
+			.await
+			.unwrap();
+	assert_eq!(inputs.len(), 1);
+	assert_eq!(inputs[0].content, correction["content"].as_str().unwrap());
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let history =
+		p.a.store
+			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.await
+			.unwrap();
+	assert_eq!(
+		history
+			.messages
+			.iter()
+			.filter(|m| m.content == correction["content"])
+			.count(),
+		1
+	);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn the_executor_recovers_all_pages_of_admitted_home_messages(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	let path = format!("/api/tasks/{}/remote-grants/{}/messages", p.task, p.grant);
+	let mut expected = Vec::new();
+	for index in 0..5 {
+		let content = format!("Review correction {index}");
+		let (status, accepted) = request(
+			&p.aa,
+			&p.token,
+			"POST",
+			&path,
+			json!({"id":Uuid::new_v4(),"content": content}),
+		)
+		.await;
+		assert_eq!(status, 200, "{accepted}");
+		expected.push(content);
+	}
+	let run = p.run().await;
+	let home = aidash_server::federation::Home::new(p.b.clone(), run.clone());
+	let delivered = home.historical_run_messages().await.unwrap();
+	assert_eq!(
+		delivered.iter().map(|m| &m.content).collect::<Vec<_>>(),
+		expected.iter().collect::<Vec<_>>()
+	);
+	p.b.reconcile_run_messages(&run).await.unwrap();
+	let inputs = p.b.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(inputs.len(), expected.len());
+	for (input, message) in inputs.iter().zip(delivered) {
+		assert_eq!(input.message_id, Some(message.id));
+		assert_eq!(input.content, message.content);
+	}
 	p.close().await;
 }
 
@@ -6112,7 +6369,7 @@ async fn prepare_generated_pair(
 		None
 	};
 	let model_descriptor = descriptor(b.config.deployment.as_str(), &model);
-	let common = json!({"enabled":true,"permissions":{"roles":[],"groups":[],"attributes":{}},"approval_required":false,"limits":{"max_agents":4,"max_concurrent":4,"max_depth":4,"token_budget":4000000,"tokens_per_agent":800000,"lifetime_seconds":3600}});
+	let common = json!({"enabled":true,"permissions":{"roles":[],"groups":[],"attributes":{}},"approval_required":false,"limits":{"max_agents":4,"max_concurrent":4,"max_depth":4,"lifetime_seconds":3600}});
 	let mut parent_spec = common.clone();
 	parent_spec["template"] = parent_template;
 	if semantic {
@@ -6578,9 +6835,9 @@ async fn foreign_preparation_termination_releases_unused_allocations_once(
 	}
 	.unwrap();
 	assert_eq!(state, (expected.into(), true, None));
-	let budgets: (i64, i64) = sqlx::query_as(
+	let budgets: i64 = sqlx::query_scalar(
 		&Query::select()
-			.columns(["allocated_tokens", "allocated_embedding_calls"].map(Alias::new))
+			.column(Alias::new("allocated_embedding_calls"))
 			.from(Alias::new("generation_policies"))
 			.and_where(Expr::cust("tenant='acme' AND id='remote-child'"))
 			.to_string(PostgresQueryBuilder),
@@ -6589,8 +6846,7 @@ async fn foreign_preparation_termination_releases_unused_allocations_once(
 	.await
 	.unwrap();
 	assert_eq!(
-		budgets,
-		(0, 0),
+		budgets, 0,
 		"only unused allocations are released, exactly once"
 	);
 	let (status, _) = request(
@@ -6786,14 +7042,12 @@ async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_all
 		}
 	}
 	for node in [&pair.a, &pair.b] {
-		let usage: Vec<(String, String, i64, Option<i64>)> = {
+		let usage: Vec<(String, String, Option<i64>)> = {
 			let query_bind_1 = pair.grant;
 			let query_bind_2 = pair.admission;
 			sqlx::query_as(
 				&Query::select()
-					.columns(
-						["purpose", "state", "reserved_tokens", "reported_tokens"].map(Alias::new),
-					)
+					.columns(["purpose", "state", "reported_tokens"].map(Alias::new))
 					.from(Alias::new("generation_remote_usage"))
 					.and_where(SimpleExpr::CustomWithExpr(
 						"(grant_id=? AND admission_id=?)".to_owned(),
@@ -6828,10 +7082,10 @@ async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_all
 		assert_eq!(finalized, 2, "each owner retains a terminal attempt fence");
 		assert_eq!(usage[0].0, "embedding");
 		assert_eq!(usage[0].1, "SETTLED");
-		assert_eq!(usage[0].3, Some(1));
+		assert_eq!(usage[0].2, Some(1));
 		assert_eq!(usage[1].0, "inference");
 		assert_eq!(usage[1].1, "SETTLED");
-		assert_eq!(usage[1].3, Some(2));
+		assert_eq!(usage[1].2, Some(2));
 		let budget: (i64, i64) = sqlx::query_as(
 			&Query::select()
 				.columns(["used_tokens", "embedding_calls"].map(Alias::new))
@@ -6884,75 +7138,6 @@ async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_all
 		assert_eq!(usage["inference_attempts"], 1);
 	}
 	pair.close().await;
-}
-
-#[rstest::rstest]
-#[case(-1)]
-#[case(1)]
-#[tokio::test]
-async fn embedding_callback_rejects_a_nonexact_reservation(
-	#[future(awt)]
-	#[with(true, true)]
-	scoped_pair: Pair,
-	#[case] delta: i64,
-) {
-	let p = scoped_pair;
-	for _ in 0..4 {
-		p.step().await;
-		if !p.requests.lock().await.is_empty() {
-			break;
-		}
-	}
-	let (mut usage, boundary): (Value, Value) = sqlx::query_as(
-		&Query::select()
-			.columns(["usage", "boundary"].map(Alias::new))
-			.from(Alias::new("generation_remote_dispatches"))
-			.and_where(Expr::cust("usage->>'purpose'='embedding'"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(p.a.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	let exact = boundary["query"].as_str().unwrap().len() as i64 + 1024;
-	assert_eq!(usage["reserved_tokens"], exact);
-	usage["reserved_tokens"] = json!(exact + delta);
-	usage["attempt_id"] = json!(Uuid::new_v4());
-	let response = common::peering::signed(
-		&p.a.client,
-		&p.b.config.endpoint,
-		"/scoped/usage/reserve",
-		(&p.a, &common::default_node(&p.a.store, "acme").await),
-		&common::default_node(&p.b.store, "acme").await,
-		"",
-		&json!({"usage":usage,"boundary":boundary}),
-	)
-	.await
-	.send()
-	.await
-	.unwrap();
-	assert_eq!(response.status(), 403, "{}", response.text().await.unwrap());
-	let count: i64 = {
-		let query_bind_1 = usage["attempt_id"]
-			.as_str()
-			.unwrap()
-			.parse::<Uuid>()
-			.unwrap();
-		sqlx::query_scalar(
-			&Query::select()
-				.expr(Expr::cust("COUNT(*)"))
-				.from(Alias::new("generation_remote_usage"))
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(attempt_id=?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(p.b.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
-	assert_eq!(count, 0, "rejected callbacks must not debit an ancestor");
-	p.close().await;
 }
 
 #[rstest::rstest]
@@ -8484,11 +8669,9 @@ async fn process_sigkill_preserves_remote_receipt_and_uncertain_origin_charges(
 		"persisted receipt replay must not embed the same boundary again"
 	);
 	for node in [&p.a, &p.b] {
-		let usages: Vec<(Uuid, String, i64, Option<i64>)> = sqlx::query_as(
+		let usages: Vec<(Uuid, String, Option<i64>)> = sqlx::query_as(
 			&Query::select()
-				.columns(
-					["attempt_id", "state", "reserved_tokens", "reported_tokens"].map(Alias::new),
-				)
+				.columns(["attempt_id", "state", "reported_tokens"].map(Alias::new))
 				.from(Alias::new("generation_remote_usage"))
 				.and_where(Expr::cust("purpose='inference'"))
 				.to_string(PostgresQueryBuilder),
@@ -8499,10 +8682,10 @@ async fn process_sigkill_preserves_remote_receipt_and_uncertain_origin_charges(
 		assert_eq!(usages.len(), 2);
 		let old = usages.iter().find(|usage| usage.0 == old_attempt).unwrap();
 		assert_eq!(old.1, "RESERVED");
-		assert_eq!(old.3, None);
+		assert_eq!(old.2, None);
 		let new = usages.iter().find(|usage| usage.0 != old_attempt).unwrap();
 		assert_eq!(new.1, "SETTLED");
-		assert_eq!(new.3, Some(2));
+		assert_eq!(new.2, Some(2));
 		let used: i64 = sqlx::query_scalar(
 			&Query::select()
 				.column(Alias::new("used_tokens"))
@@ -8512,11 +8695,7 @@ async fn process_sigkill_preserves_remote_receipt_and_uncertain_origin_charges(
 		.fetch_one(node.store.pool.fixture_driver())
 		.await
 		.unwrap();
-		assert_eq!(
-			used,
-			old.2 + 3,
-			"uncertain input remains charged at every origin owner"
-		);
+		assert_eq!(used, 3, "only reported usage is charged at each origin");
 	}
 	let state: String = {
 		let query_bind_1 = old_attempt;
@@ -8541,7 +8720,7 @@ async fn process_sigkill_preserves_remote_receipt_and_uncertain_origin_charges(
 #[rstest::rstest]
 #[case("missing_usage", false)]
 #[case("malformed_usage", false)]
-#[case("overreported_usage", true)]
+#[case("overreported_usage", false)]
 #[case("wrong_model", true)]
 #[case("wrong_dimensions", true)]
 #[case("oversized_response", true)]
@@ -8586,7 +8765,11 @@ async fn generated_remote_embedding_validates_contract_and_retains_uncertain_cha
 	}
 	let calls = p.semantic.as_ref().unwrap().requests.lock().await;
 	assert_eq!(calls.len(), 5);
-	let reserved = calls.last().unwrap()["input"].as_str().unwrap().len() as i64 + 1024;
+	let embedding_tokens = if fault == "overreported_usage" {
+		99999999
+	} else {
+		0
+	};
 	drop(calls);
 	for node in [&p.a, &p.b] {
 		let budget: (i64, i64) = sqlx::query_as(
@@ -8600,7 +8783,7 @@ async fn generated_remote_embedding_validates_contract_and_retains_uncertain_cha
 		.unwrap();
 		assert_eq!(
 			budget,
-			(reserved + if rejected { 0 } else { 2 }, 1),
+			(embedding_tokens + if rejected { 0 } else { 2 }, 1),
 			"{fault} {}",
 			node.config.deployment
 		);
@@ -8610,7 +8793,6 @@ async fn generated_remote_embedding_validates_contract_and_retains_uncertain_cha
 
 #[rstest::rstest]
 #[case("receiver_calls")]
-#[case("home_tokens")]
 #[case("home_catalog")]
 #[case("receiver_expiry")]
 #[tokio::test]
@@ -8622,22 +8804,14 @@ async fn generated_remote_prerequisites_stop_before_embedding_dispatch(
 ) {
 	let p = scoped_pair;
 	match fault {
-		"receiver_calls" | "home_tokens" => {
-			let (node, column) = if fault == "receiver_calls" {
-				(&p.b, "embedding_call_limit")
-			} else {
-				(&p.a, "token_limit")
-			};
+		"receiver_calls" => {
 			sqlx::query(
 				&Query::update()
 					.table(Alias::new("generation_budgets"))
-					.value(
-						Alias::new(column),
-						if fault == "home_tokens" { 1 } else { 0 },
-					)
+					.value(Alias::new("embedding_call_limit"), 0)
 					.to_string(PostgresQueryBuilder),
 			)
-			.execute(node.store.pool.fixture_driver())
+			.execute(p.b.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		}

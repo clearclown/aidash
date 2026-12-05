@@ -8,7 +8,7 @@ fn registration_path(peer: &Federation) -> String {
 	format!("/api/tenants/acme/nodes/{node}/registrations/{peer}")
 }
 
-async fn set_lists(f: &Federation, peer: &Federation, tools: &[&str], revision: i64) {
+pub(super) async fn set_lists(f: &Federation, peer: &Federation, tools: &[&str], revision: i64) {
 	let administrator = common::BrowserMapping::new(f, "acme", "alice").await;
 	let path = format!("{}/tool-lists", registration_path(peer));
 	let (status, body) = administrator
@@ -174,7 +174,7 @@ fn result(run: &aidash_domain::Run, round: usize) -> Option<Value> {
 		})
 }
 
-async fn read_result(p: &Pair, round: usize) -> Value {
+pub(super) async fn read_result(p: &Pair, round: usize) -> Value {
 	for _ in 0..20 {
 		let run = p.run().await;
 		if let Some(found) = result(&run, round) {
@@ -373,6 +373,19 @@ async fn an_explicit_never_remote_tool_is_refused_with_its_public_name(
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
+	let inspect = async |agent: Value| {
+		request(
+			&p.aa,
+			&p.token,
+			"POST",
+			&format!("/api/tasks/{}/remote-grants/inspect", p.task),
+			json!({"node_id":node_of(&p.b),"agent":agent}),
+		)
+		.await
+	};
+	let (status, requirements) = inspect(json!({"id":"research","version":"1.0.0"})).await;
+	assert_eq!(status, 200, "{requirements}");
+	assert_eq!(requirements["native_required"], false);
 	let mut entry = receiver_agent(&p).await;
 	let tool = aidash_domain::registry::bindings::QualifiedRef::builtin(
 		p.b.config.deployment.as_str(),
@@ -393,6 +406,7 @@ async fn an_explicit_never_remote_tool_is_refused_with_its_public_name(
 		body["error"],
 		"the receiving Node cannot run duty_list, which this Agent uses, remotely"
 	);
+	assert_eq!(inspect(json!(agent)).await, (403, body));
 	let receiver = common::default_node(&p.b.store, "acme").await;
 	let (status, wire) = common::peer_request(
 		&p.ba,
@@ -447,7 +461,7 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 	assert_eq!(ask["side"], if home { "home" } else { "receiver" });
 	assert_eq!(ask["call"], paused.key);
 	let answer = format!("{asks}/{id}/answer");
-	let response = json!({"choice":choice,"key":"thread_message","call":paused.key});
+	let mut response = json!({"choice":choice,"key":"thread_message","call":paused.key});
 
 	let (status, stale) = administrator
 		.send(
@@ -491,6 +505,26 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 	assert_eq!(p.run().await.control.as_str(), "PAUSED");
 	common::replace_policy(&local.store, "acme", policy.clone()).await;
 
+	if choice == "add" {
+		response["pattern"] = json!("task_*");
+		let (status, refused) = administrator.send("POST", &answer, response.clone()).await;
+		assert_eq!(status, 400, "{refused}");
+		assert_eq!(
+			refused["error"],
+			"the pattern has to match the tool that is asked about"
+		);
+		let still_waiting = p.run().await;
+		assert_eq!(still_waiting.control.as_str(), "PAUSED");
+		assert_eq!(
+			still_waiting.recovery.paused_call,
+			waiting.recovery.paused_call
+		);
+		let (status, unchanged) = administrator.send("GET", &asks, Value::Null).await;
+		assert_eq!(status, 200, "{unchanged}");
+		assert_eq!(unchanged, listed);
+		response["pattern"] = json!("  thread_m*age  ");
+	}
+
 	let (status, answered) = administrator.send("POST", &answer, response).await;
 	assert_eq!(status, 200, "{answered}");
 	assert_eq!(answered["choice"], choice);
@@ -506,7 +540,15 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 	.unwrap();
 	let list = if home { &request["tools"] } else { &allowance };
 	let key = json!("thread_message");
-	assert_eq!(list.as_array().unwrap().contains(&key), choice == "add");
+	assert!(!list.as_array().unwrap().contains(&key), "{list}");
+	assert!(
+		!list.as_array().unwrap().contains(&json!("task_*")),
+		"{list}"
+	);
+	assert_eq!(
+		list.as_array().unwrap().contains(&json!("thread_m*age")),
+		choice == "add"
+	);
 	assert_eq!(block.as_array().unwrap().contains(&key), choice == "block");
 	let additions_sql = if home {
 		"SELECT COALESCE(tool_request_additions, '[]'::jsonb) FROM authorization_remote_grants WHERE id = $1"
@@ -580,16 +622,31 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 	assert_eq!(repeated, staged);
 
 	use base64::{Engine as _, engine::general_purpose::STANDARD};
+	let chunk_path = "/federation/v0.1/scoped/execution/deliveries/chunks";
+	let chunk = json!({
+		"grant_id":p.grant, "admission_id":p.admission, "key":key,
+		"tool":"thread_message", "file":0, "offset":0, "data":STANDARD.encode(bytes)
+	});
+	for (field, value, error) in [
+		("file", json!(1), "TRANSFER_FILE_INDEX"),
+		("data", json!("%%%"), "INVALID_CHUNK"),
+		("offset", json!(1), "TRANSFER_CHUNK_RANGE"),
+	] {
+		let mut invalid = chunk.clone();
+		invalid[field] = value;
+		let (status, refused) =
+			common::peer_request(&p.aa, (&p.b, "acme"), &destination, "", chunk_path, invalid)
+				.await;
+		assert_eq!(status, 400, "{refused}");
+		assert_eq!(refused["error"], error);
+	}
 	let (status, chunked) = common::peer_request(
 		&p.aa,
 		(&p.b, "acme"),
 		&destination,
 		"",
-		"/federation/v0.1/scoped/execution/deliveries/chunks",
-		json!({
-			"grant_id":p.grant, "admission_id":p.admission, "key":key,
-			"tool":"thread_message", "file":0, "offset":0, "data":STANDARD.encode(bytes)
-		}),
+		chunk_path,
+		chunk.clone(),
 	)
 	.await;
 	assert_eq!(status, 200, "{chunked}");
@@ -607,29 +664,208 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 		common::peer_request(&p.aa, (&p.b, "acme"), &destination, "", path, open).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed, committed);
+	let (status, late) =
+		common::peer_request(&p.aa, (&p.b, "acme"), &destination, "", chunk_path, chunk).await;
+	assert_eq!(status, 409, "{late}");
+	assert_eq!(late["error"], "TRANSFER_UNAVAILABLE");
 	let delivery = staged["transfer_id"].as_str().unwrap();
-	let reserved: i64 = sqlx::query_scalar(
-		"SELECT (data->>'reserved')::bigint FROM core_records
+	let record = async || -> Value {
+		sqlx::query_scalar(
+			"SELECT data FROM core_records
 		  WHERE kind='transfer_in' AND data->'description'->>'transfer_id'=$1",
-	)
-	.bind(delivery)
-	.fetch_one(p.a.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(reserved, 0);
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
-	let snapshot =
-		p.a.store
-			.snapshot(&TEST_FIXTURE, task.thread_id)
+		)
+		.bind(delivery)
+		.fetch_one(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+	let before = record().await;
+	assert_eq!(before["reserved"], 0);
+	let provisional: Uuid =
+		serde_json::from_value(before["chunks"]["0:0"]["file_id"].clone()).unwrap();
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let worker = tokio::spawn(aidash_server::capabilities::reclamation::run(
+		p.a.store.clone(),
+		stopping,
+	));
+	let reclaimed = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+		loop {
+			let data = record().await;
+			if data["objects_released"] == true {
+				break data;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		}
+	})
+	.await;
+	stop.send(true).unwrap();
+	worker.await.unwrap().unwrap();
+	let after = reclaimed.expect("the receiver's provisional chunks should be reclaimed");
+	assert_eq!(after["chunks"], json!({}));
+	assert_eq!(after["reserved"], 0);
+	assert_eq!(after["receipt"], committed["receipt"]);
+	let exists: bool =
+		sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM core_objects WHERE id = $1)")
+			.bind(provisional)
+			.fetch_one(p.a.store.pool.fixture_driver())
 			.await
 			.unwrap();
+	assert!(!exists, "reclamation must erase the provisional object");
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let thread = task.thread_id;
+	let (status, history) = common::get(
+		&p.aa,
+		&p.token,
+		&format!("/api/threads/{thread}/message-history"),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	let messages = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|entry| entry["message"]["content"] == "Report from the remote Run")
+		.collect::<Vec<_>>();
+	assert_eq!(messages.len(), 1, "{history}");
+	let files = messages[0]["attachments"].as_array().unwrap();
+	assert_eq!(files.len(), 1);
+	assert_eq!(files[0]["filename"], "report.txt");
+	let id = files[0]["id"].as_str().unwrap();
+	let download = common::http_response(
+		&p.aa,
+		"GET",
+		&format!("/api/threads/{thread}/attachments/{id}"),
+		&[("authorization", &format!("Bearer {}", p.token))],
+		b"",
+	)
+	.await;
+	assert_eq!(download.status_code(), 200);
+	assert_eq!(download.body().as_ref(), bytes);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn completion_attachment_retries_keep_one_planned_file_for_the_admitted_message(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+	let p = scoped_pair;
+	let destination = common::default_node(&p.a.store, "acme").await;
+	let send = async |operation: &str, input: Value| {
+		common::peer_request(
+			&p.aa,
+			(&p.b, "acme"),
+			&destination,
+			"",
+			&format!("/federation/v0.1/scoped/execution/deliveries/{operation}"),
+			input,
+		)
+		.await
+	};
+	let bytes = b"completed report";
+	let digest = aidash_server::capabilities::objects::digest(bytes);
+	let message = Uuid::now_v7();
+	let key = "completion-report";
+	let open = json!({
+		"grant_id":p.grant,"admission_id":p.admission,"key":key,
+		"purpose":{"kind":"completion_attachments","message_id":message},
+		"files":[{"path":"report.txt","digest":digest,"size":bytes.len(),"media_type":"text/plain"}]
+	});
+	let (status, staged) = send("prepare", open.clone()).await;
+	assert_eq!(status, 200, "{staged}");
+	assert_eq!(staged["state"], "staging");
+	let mut changed = open.clone();
+	changed["purpose"]["message_id"] = json!(Uuid::now_v7());
+	let (status, body) = send("prepare", changed.clone()).await;
+	assert_eq!(status, 409, "{body}");
+	let (status, body) = send("commit", changed).await;
+	assert_eq!(status, 403, "{body}");
+	let (status, body) = send("commit", open.clone()).await;
+	assert_eq!(status, 409, "{body}");
+	let chunk = json!({
+		"grant_id":p.grant,"admission_id":p.admission,"key":key,
+		"tool":"completion_attachments","file":0,"offset":0,"data":STANDARD.encode(bytes)
+	});
+	let (status, first) = send("chunks", chunk.clone()).await;
+	assert_eq!(status, 200, "{first}");
+	let mut changed = chunk.clone();
+	changed["data"] = json!(STANDARD.encode(vec![0; bytes.len()]));
+	let (status, body) = send("chunks", changed).await;
+	assert_eq!(status, 409, "{body}");
+	let (status, replayed) = send("chunks", chunk).await;
+	assert_eq!(status, 200, "{replayed}");
+	assert_eq!(replayed, first);
+	let (status, stored) = send("commit", open.clone()).await;
+	assert_eq!(status, 200, "{stored}");
+	assert_eq!(stored["state"], "committed");
+	let attachment = Uuid::new_v5(&message, b"report.txt");
+	assert_eq!(stored["receipt"]["message_id"], json!(message));
 	assert_eq!(
-		snapshot
-			.messages
-			.iter()
-			.filter(|message| message.content == "Report from the remote Run")
-			.count(),
-		1
+		stored["receipt"]["files"],
+		json!([{"attachment_id":attachment,"path":"report.txt","digest":digest,"size":bytes.len()}])
 	);
+	let (status, replayed) = send("commit", open.clone()).await;
+	assert_eq!(status, 200, "{replayed}");
+	assert_eq!(replayed["receipt"], stored["receipt"]);
+	let (status, revoked) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{revoked}");
+	let (status, denied) = send("commit", open).await;
+	assert_eq!(status, 403, "{denied}");
+	let planned: Vec<Uuid> = sqlx::query_scalar(
+		"SELECT id FROM channel_attachments WHERE planned_completion = $1 AND message_id IS NULL",
+	)
+	.bind(message)
+	.fetch_all(p.a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(planned, vec![attachment]);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn peer_tool_discovery_reads_the_receivers_current_allowance_and_block(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let home = common::BrowserMapping::new(&p.a, "acme", "alice").await;
+	let receiver = common::BrowserMapping::new(&p.b, "acme", "alice").await;
+	let configure = format!("{}/tool-lists", registration_path(&p.a));
+	let offered = format!("{}/tools", registration_path(&p.b));
+	for (revision, block) in [(1, json!([])), (2, json!(["thread_message"]))] {
+		let (status, changed) = receiver
+			.send(
+				"PUT",
+				&configure,
+				json!({
+					"revision":revision,"request":{"tools":DEFAULT_TOOLS,"hosts":[]},
+					"allowance":["thread_read","thread_message"],"block":block
+				}),
+			)
+			.await;
+		assert_eq!(status, 200, "{changed}");
+		let (status, discovered) = home.send("GET", &offered, Value::Null).await;
+		assert_eq!(status, 200, "{discovered}");
+		let keys: Vec<_> = discovered["tools"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|tool| tool["key"].as_str().unwrap())
+			.collect();
+		if revision == 1 {
+			assert_eq!(keys, ["thread_message", "thread_read"]);
+		} else {
+			assert_eq!(keys, ["thread_read"]);
+		}
+	}
 	p.close().await;
 }

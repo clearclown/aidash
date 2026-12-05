@@ -176,7 +176,7 @@ impl ExecutionPodRuntime for Runtime {
 		let bytes = files
 			.get(&request.path)
 			.ok_or_else(|| ExecutionPodError::Remote {
-				code: ExecutionPodErrorCode::Unknown("file_error".into()),
+				code: ExecutionPodErrorCode::FileNotFound,
 				message: "No such file".into(),
 			})?;
 		let start = (request.offset.unwrap_or(0) as usize).min(bytes.len());
@@ -294,9 +294,6 @@ impl ExecutionPodRuntime for Runtime {
 	async fn viewer_heartbeat(&self, _: &str, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn reset(&self, _: &ExecutionPodSettings) -> PodResult<PodReceipt> {
-		unimplemented!()
-	}
 	async fn stop(&self, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
@@ -307,8 +304,10 @@ impl ExecutionPodRuntime for Runtime {
 
 pub(crate) fn context(runtime: Arc<Runtime>) -> PodContext {
 	PodContext {
+		admission: None,
 		runtime,
 		settings: ExecutionPodSettings {
+			fallback_images: Vec::new(),
 			command_slots: 8,
 			scratch_space_id: "space".into(),
 			image: "image".into(),
@@ -576,6 +575,28 @@ async fn a_prepared_command_starts_the_pod_and_carries_the_run_credential() {
 }
 
 #[tokio::test]
+async fn node_cache_full_keeps_the_command_prepared_until_capacity_returns() {
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::NodeCacheFull,
+		message: "node cache full".into(),
+	});
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	{
+		let waiting = repository.operation.lock().unwrap();
+		assert_eq!(waiting.state, "prepared");
+		assert_eq!(waiting.result["waiting_reason"], "node cache full");
+	}
+	assert!(runtime.requests.lock().unwrap().is_empty());
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state, "running");
+	assert!(active.result.get("waiting_reason").is_none());
+	assert_eq!(runtime.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_lost_submit_reply_is_resent_unchanged() {
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));
 	runtime.reply(Err(ExecutionPodError::Transport(Error::External(
@@ -592,29 +613,37 @@ async fn a_lost_submit_reply_is_resent_unchanged() {
 }
 
 #[tokio::test]
-async fn a_refused_submit_fails_without_effects() {
+async fn a_full_queue_keeps_the_operation_available_for_retry() {
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));
 	runtime.reply(Err(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::QueueFull,
 		message: "too many commands".into(),
 	}));
-	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert!(matches!(
+		drive(&repository, Uuid::from_u128(7)).await,
+		Err(Error::Port(_))
+	));
 	let saved = repository.operation.lock().unwrap().clone();
-	assert_eq!(saved.state, "failed");
-	assert_eq!(saved.result["error"]["code"], "QUEUE_FULL");
-	assert_eq!(saved.result["effects_may_have_occurred"], false);
+	assert_eq!(saved.state, "submitted");
+	assert_eq!(saved.result["dispatch_pending"], true);
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, saved.id).await.unwrap();
+	assert_eq!(repository.operation.lock().unwrap().state, "running");
 }
 
 #[tokio::test]
-async fn a_pod_that_cannot_start_fails_the_command_before_it_is_sent() {
+async fn a_pod_that_cannot_start_keeps_its_command_prepared() {
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));
 	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::StartupFailed,
 		message: "image pull failed".into(),
 	});
-	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert!(matches!(
+		drive(&repository, Uuid::from_u128(7)).await,
+		Err(Error::Port(_))
+	));
 	assert_eq!(runtime.calls(), ["ensure"]);
-	assert_eq!(repository.operation.lock().unwrap().state, "failed");
+	assert_eq!(repository.operation.lock().unwrap().state, "prepared");
 }
 
 #[tokio::test]

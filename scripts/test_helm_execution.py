@@ -667,6 +667,18 @@ class ChartsTest(unittest.TestCase):
                 with self.subTest(chart=chart, invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
                     render(chart, dict(values, **invalid))
 
+    def test_shared_task_pod_switch_defaults_off_on_server_and_worker(self):
+        for enabled in (False, True):
+            values = dict(self.base)
+            if enabled:
+                values['execution'] = {'pods': {'allowSharedTaskPods': True}}
+            objects = render(self.aidash, values)
+            for role in ('server', 'worker'):
+                env = select(objects, 'Deployment', '-aidash-' + role)['spec']['template']['spec']['containers'][0]['env']
+                with self.subTest(role=role, enabled=enabled):
+                    self.assertEqual(next(v['value'] for v in env if v['name'] == 'AIDASH_SHARED_TASK_PODS_ALLOWED'),
+                                     str(enabled).lower())
+
     def test_execution_pod_v2_configures_separate_docker_runtime_and_claim_permissions(self):
         execution = {'createNamespaces': True, 'sandboxImage': 'sandbox' + DIGEST,
                      'runtimeClass': {'create': True},
@@ -683,13 +695,30 @@ class ChartsTest(unittest.TestCase):
         profile = select(objects, 'ConfigMap', '-profile')
         settings = json.loads(profile['data']['execution-pods.json'])
         self.assertEqual(settings['storage_class'], 'bounded')
+        self.assertEqual((settings['image_source'], settings['storage_profile'], settings['warm_pool_size']),
+                         ('auto', 'auto', 2))
+        guard = select(objects, 'DaemonSet', '-guard')['spec']['template']['spec']
+        env = {item['name']: item['value'] for item in guard['containers'][0]['env']}
+        self.assertEqual(int(env['AIDASH_NODE_CACHE_BYTES']), 200 << 30)
+        cache = next(v['hostPath']['path'] for v in guard['volumes'] if v['name'] == 'node-cache')
+        self.assertEqual(cache, settings['node_cache'])
+        self.assertEqual(cache, env['AIDASH_NODE_CACHE'])
+        for source in ('imageVolume', 'nodeCache'):
+            pods = dict(execution['pods'], imageSource=source, warmPoolSize=0)
+            rendered = render(self.aidash, dict(self.base, execution=dict(execution, pods=pods)))
+            config = json.loads(select(rendered, 'ConfigMap', '-profile')['data']['execution-pods.json'])
+            self.assertEqual((config['image_source'], config['warm_pool_size']), (source, 0))
+        for invalid in ({'imageSource': 'guess'}, {'warmPoolSize': 17}):
+            with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, execution=dict(execution, pods=dict(execution['pods'], **invalid))))
         self.assertEqual(settings['proxy_selector'], {'app': 'proxy'})
         self.assertTrue(settings['allow_docker'])
         rules = select(objects, 'Role', '-sandbox')['rules']
         self.assertTrue(any('persistentvolumeclaims' in rule.get('resources', []) and
-                            {'get', 'create', 'delete'} <= set(rule['verbs']) for rule in rules))
+                            {'get', 'create', 'delete', 'patch'} <= set(rule['verbs']) for rule in rules))
         runtime_rules = select(objects, 'ClusterRole', '-runtime')['rules']
-        self.assertIn({'apiGroups': [''], 'resources': ['nodes'], 'verbs': ['get']}, runtime_rules)
+        # Listing Nodes provides the same-node CPU and memory pairs the autoscaler refusal reports.
+        self.assertIn({'apiGroups': [''], 'resources': ['nodes'], 'verbs': ['get', 'list']}, runtime_rules)
 
     def test_execution_privileges_scheduling_and_independent_trusted_images(self):
         execution = {'createNamespaces': True, 'sandboxImage': 'sandbox@sha256:' + 'a' * 64,
@@ -795,7 +824,7 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(runner['spec']['template']['spec']['containers'][0]['image'], 'trusted-runner' + DIGEST)
         profile = json.loads(select(objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])
         self.assertEqual(profile['processes'], 128)
-        self.assertEqual(profile['host_tasks'], 512)
+        self.assertNotIn('host_tasks', profile)
         self.assertNotIn('kubeconfig', profile['runner'])
         # Only this release's application reaches the Runner; other Environments
         # in a shared cluster cannot hold its unauthenticated connections.
@@ -836,7 +865,7 @@ class ChartsTest(unittest.TestCase):
         self.assertIn({'name': 'state', 'hostPath': {'path': '/srv/guard', 'type': 'DirectoryOrCreate'}}, guard['volumes'])
         # The application capability profile accepts 16..=4096 guest processes.
         for processes, accepted in ((15, False), (16, True), (4096, True), (4097, False)):
-            limits = dict(self.base, execution={'limits': {'processes': processes, 'host_tasks': 4 * processes}})
+            limits = dict(self.base, execution={'limits': {'processes': processes}})
             if accepted:
                 render(self.aidash, limits)
             else:
@@ -907,17 +936,6 @@ class ChartsTest(unittest.TestCase):
         render(self.aidash, self.base, kube_version='1.30.0')
         # Any RFC 1123 label is a valid sandbox namespace, including one character.
         accepted(sandboxNamespace='a')
-        # The Sentry's own host threads share pids.max with the probe's guest children;
-        # only the 128/512 headroom is verified, so neither ratio nor margin may shrink.
-        for processes, host_tasks, ok in ((128, 129, False), (128, 511, False), (128, 512, True),
-                                          (16, 399, False), (16, 400, True), (256, 1023, False), (256, 1024, True)):
-            with self.subTest(processes=processes, host_tasks=host_tasks):
-                limits = {'limits': {'processes': processes, 'host_tasks': host_tasks}}
-                if ok:
-                    accepted(**limits)
-                else:
-                    with self.assertRaises(subprocess.CalledProcessError):
-                        accepted(**limits)
         # The admission probe requests 30 seconds; the guard rejects cells above 600
         # seconds, frozen sessions beyond 1800, and result files above 24 MiB.
         for limit, value, ok in (('maximum_seconds', 29, False), ('maximum_seconds', 30, True),

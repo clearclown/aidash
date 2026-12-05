@@ -951,7 +951,7 @@ async fn thread_embedding_credential_is_pinned_with_environment_model_admission(
 		(
 			"model",
 			"environment-agent-fixture-model",
-			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",
@@ -1151,7 +1151,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		max_per_tenant: 20,
 		supplied_keys: false,
 	});
-	let model: aidash_server::registry::Entry = serde_json::from_value(json!({"id":"tenant-model","version":"1.0.0","kind":"model","name":{"en":"Tenant model"},"description":{"en":"Tenant model"},"config":{"provider":"openrouter","model_id":"test/model","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
+	let model: aidash_server::registry::Entry = serde_json::from_value(json!({"id":"tenant-model","version":"1.0.0","kind":"model","name":{"en":"Tenant model"},"description":{"en":"Tenant model"},"config":{"provider":"openrouter","model_id":"test/model","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
 	assert!(
 		f.runtime
 			.registry
@@ -1212,7 +1212,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 	// Leave enough fixture headroom for the built-in catalog so this request
 	// exercises credential admission rather than the independent input bound.
 	assert_json(actor.put("/api/workbench/test-limits/beta", &json!({
-		"tenant":"beta","max_input_bytes":1000000,"max_output_tokens":1024,"max_total_tokens":1000000,
+		"tenant":"beta","max_input_bytes":1000000,
 		"max_steps":4,"max_duration_secs":30,"max_concurrent":1,"payload_days":1,"incident_evidence_days":1
 	}), "json").await.unwrap(),200);
 	let sandbox_path = format!(
@@ -1841,6 +1841,17 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 		)
 		.await
 		.unwrap();
+	let versions = store.versions("alpha", &resource).await.unwrap();
+	let stale = service
+		.rotate("alpha", row.id, 2, "stale-provider-key-157".into(), "actor")
+		.await;
+	assert!(matches!(
+		stale,
+		Err(aidash_application::Error::Domain(
+			aidash_domain::Error::Conflict(_)
+		))
+	));
+	assert_eq!(store.versions("alpha", &resource).await.unwrap(), versions);
 	assert!(store.read("alpha", &resource, &old).await.is_err());
 	assert_eq!(
 		access
@@ -3691,6 +3702,51 @@ async fn tenant_secret_http_management_refuses_other_tenants_and_deployment_admi
 		response.json::<Value>().await.unwrap()["hosts"],
 		json!(["api.example.test"])
 	);
+	for value in [alpha.clone(), format!("Bearer {alpha}")] {
+		let refused = client
+			.put(&url)
+			.bearer_auth(&alpha)
+			.json(&json!({
+				"expected_revision": metadata["revision"], "value": value
+			}))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(refused.status().as_u16(), 400);
+		let reason = refused.text().await.unwrap();
+		assert!(reason.contains("cannot hold an Aidash Subject Credential"));
+		assert!(!reason.contains(&alpha));
+	}
+	let updated = client
+		.put(&url)
+		.bearer_auth(&alpha)
+		.json(&json!({
+			"expected_revision": metadata["revision"], "hosts":["new.example.test"]
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(updated.status().as_u16(), 200);
+	let updated: Value = updated.json().await.unwrap();
+	assert_eq!(updated["fingerprint"], metadata["fingerprint"]);
+	assert_eq!(updated["hosts"], json!(["new.example.test"]));
+	let secrets = f.runtime.store.tenant_secrets.as_ref().unwrap();
+	assert_eq!(
+		secrets
+			.resolve_value("alpha", "image-key", "https://new.example.test/path")
+			.await
+			.unwrap()
+			.expose_secret(),
+		"http-tenant-secret-canary-296"
+	);
+	assert!(
+		secrets
+			.resolve_value("alpha", "image-key", "https://api.example.test/path")
+			.await
+			.unwrap_err()
+			.to_string()
+			.contains("secret_unavailable")
+	);
 	let snapshot = auth.snapshot("alpha").await.unwrap();
 	let mut bundle = serde_json::to_value(snapshot.bundle).unwrap();
 	bundle["policies"] = json!([{"id":"use-only","effect":"allow","subjects":{"any":true},"actions":["secret.use"],"resources":{"kinds":["secret"]}}]);
@@ -3712,7 +3768,7 @@ async fn tenant_secret_http_management_refuses_other_tenants_and_deployment_admi
 		let response = client
 			.request(method, &url)
 			.bearer_auth(&alpha)
-			.json(&json!({"expected_revision":metadata["revision"]}))
+			.json(&json!({"expected_revision":updated["revision"]}))
 			.send()
 			.await
 			.unwrap();
@@ -3728,3 +3784,160 @@ async fn tenant_secret_http_management_refuses_other_tenants_and_deployment_admi
 			.contains("http-tenant-secret-canary-296")
 	);
 }
+
+/// Tenant Secret management keeps the Tenant quota and the revision contract:
+/// a second name is a conflict, a stale revision cannot replace the value,
+/// an empty change and an unprintable value are invalid, and a missing name
+/// is not found. No response carries the value (ADR 0051).
+#[rstest]
+#[tokio::test]
+async fn tenant_secret_management_enforces_quota_revisions_and_value_rules(
+	#[future] endpoint: EndpointFixture,
+) {
+	let mut f = endpoint.await;
+	authorize_tenant(&f, "alpha").await;
+	let encrypted = postgres_store(&f, &"33".repeat(32), vec![]).await;
+	f.runtime.store.tenant_secrets = Some(Arc::new(aidash_application::tenant_secrets::Service {
+		repository: Arc::new(
+			aidash_server::apps::identity::repositories::tenant_secrets::NativeRepository {
+				pool: f.runtime.store.control_pool.clone(),
+			},
+		),
+		store: encrypted.clone(),
+		reader: Some(encrypted),
+		calls: None,
+		fingerprint_key: "tenant-secret-fingerprint-at-least-32-bytes".into(),
+		max_per_tenant: 1,
+	}));
+	f.context.set_singleton(f.runtime.clone());
+	let auth = aidash_server::authorization::Authorization {
+		pool: f.runtime.store.pool.clone(),
+	};
+	let token = auth
+		.issue_credential("alpha", "actor", 3600, "deployment_administrator")
+		.await
+		.unwrap()
+		.token;
+	let client = reqwest::Client::new();
+	let base = format!("{}/api/tenants/alpha/secrets", f.server.url);
+	let url = |name: &str| format!("{base}/{name}");
+	let body =
+		|value: &str| json!({"expected_revision":0,"value":value,"hosts":["api.example.test"]});
+
+	let response = client
+		.put(url("image-key"))
+		.bearer_auth(&token)
+		.json(&body("first-tenant-secret"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 200);
+	assert_eq!(response.headers()["cache-control"], "no-store");
+	let first: Value = response.json().await.unwrap();
+	assert_eq!(first["revision"], 2);
+	assert_eq!(first["last4"], "cret");
+	assert!(first.get("value").is_none());
+
+	// The Tenant holds one Tenant Secret; a second name is a conflict.
+	let response = client
+		.put(url("second-key"))
+		.bearer_auth(&token)
+		.json(&body("second-tenant-secret"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 409);
+	let refused = response.text().await.unwrap();
+	assert!(refused.contains("quota"), "{refused}");
+
+	// A new name without a value is refused before it counts against the quota.
+	let response = client
+		.put(url("third-key"))
+		.bearer_auth(&token)
+		.json(&json!({"expected_revision":0,"hosts":["api.example.test"]}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 400);
+	let refused = response.text().await.unwrap();
+	assert!(refused.contains("needs a value"), "{refused}");
+
+	// A stale revision cannot replace the current value.
+	let response = client
+		.put(url("image-key"))
+		.bearer_auth(&token)
+		.json(&json!({"expected_revision":0,"value":"stale-tenant-secret"}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 409);
+	let refused = response.text().await.unwrap();
+	assert!(refused.contains("stale"), "{refused}");
+	let response = client
+		.get(url("image-key"))
+		.bearer_auth(&token)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 200);
+	let current: Value = response.json().await.unwrap();
+	assert_eq!(current["last4"], "cret", "the stale value was not stored");
+	assert_eq!(current["revision"], 2);
+
+	// Hosts may change on their own, but an empty change is refused.
+	let response = client
+		.put(url("image-key"))
+		.bearer_auth(&token)
+		.json(&json!({"expected_revision":first["revision"],"hosts":["new.example.test"]}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 200);
+	let updated: Value = response.json().await.unwrap();
+	assert_eq!(updated["hosts"], json!(["new.example.test"]));
+	assert_eq!(updated["revision"], 3);
+	let response = client
+		.put(url("image-key"))
+		.bearer_auth(&token)
+		.json(&json!({"expected_revision":updated["revision"]}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 400);
+	let refused = response.text().await.unwrap();
+	assert!(refused.contains("nothing to change"), "{refused}");
+
+	// A value outside the printable single-line contract is refused.
+	let response = client
+		.put(url("image-key"))
+		.bearer_auth(&token)
+		.json(&json!({"expected_revision":updated["revision"],"value":"line\nbreak"}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 400);
+	let refused = response.text().await.unwrap();
+	assert!(refused.contains("printable ASCII"), "{refused}");
+
+	// A name that does not exist is not found, and the list stays metadata-only.
+	let response = client
+		.get(url("missing-key"))
+		.bearer_auth(&token)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 404);
+	let response = client.get(&base).bearer_auth(&token).send().await.unwrap();
+	assert_eq!(response.status().as_u16(), 200);
+	let listed: Value = response.json().await.unwrap();
+	assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+	assert_eq!(listed[0]["name"], "image-key");
+	assert!(!listed.to_string().contains("canary"), "{listed}");
+	assert!(
+		!listed.to_string().contains("first-tenant-secret"),
+		"{listed}"
+	);
+}
+
+#[path = "provider_credentials/host_access.rs"]
+mod host_access;

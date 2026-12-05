@@ -60,6 +60,8 @@ pub enum Error {
 	Conflict(String),
 	#[error("QUEUE_LIMIT")]
 	QueueLimit,
+	#[error("Waiting for Task Pod capacity")]
+	TaskPodCapacityPending,
 	/// Someone else decided the approval first (ADR 0135). Only a person who
 	/// may decide it now is told who and how.
 	#[error("APPROVAL_ALREADY_DECIDED")]
@@ -244,6 +246,21 @@ pub enum Error {
 }
 
 impl Error {
+	/// The transport stopped answering after dispatch. The invocation journal must
+	/// reconcile this call before another worker considers replay.
+	pub fn answer_may_be_lost(&self) -> bool {
+		match self {
+			Self::External(_) => true,
+			Self::Port(source) => {
+				source.is::<ports::capabilities::execution_pod::RunnerTimeout>()
+					|| source
+						.downcast_ref::<ports::capabilities::execution_pod::PodOutage>()
+						.is_some_and(|outage| outage.may_have_run)
+			}
+			_ => false,
+		}
+	}
+
 	/// Billable usage of a completed provider call, including a terminal one.
 	pub fn terminal_usage(&self) -> Option<&aidash_domain::provider::ModelResponse> {
 		match self {

@@ -30,7 +30,7 @@ impl Fixture {
 			(
 				"model",
 				"reporter-model",
-				json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+				json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 			),
 			(
 				"agent",
@@ -115,17 +115,7 @@ impl Fixture {
 		id
 	}
 
-	async fn publish(&self, duty: &str, version: &str, mission: Option<&str>) -> Value {
-		if let Some(mission) = mission {
-			let (status, body) = self
-				.alice(
-					"PATCH",
-					&format!("/api/duties/{duty}"),
-					json!({"mission": mission}),
-				)
-				.await;
-			assert_eq!(status, 200, "{body}");
-		}
+	async fn publish(&self, duty: &str, version: &str) -> Value {
 		let (status, published) = self
 			.alice(
 				"POST",
@@ -163,7 +153,7 @@ async fn a_published_duty_installs_as_the_installers_own_duty(
 	assert_eq!(draft["triggers"][1]["kind"], "webhook");
 	assert_eq!(draft["agent"]["id"], "reporter");
 	// Act: alice publishes it.
-	let published = f.publish(&duty, "1.0.0", None).await;
+	let published = f.publish(&duty, "1.0.0").await;
 	let key = published["key"].as_str().unwrap().to_owned();
 	// Assert: bob, a member, finds it among the Tenant's packages and reads
 	// a template that names no person, secret or Duty id.
@@ -247,6 +237,15 @@ async fn a_published_duty_installs_as_the_installers_own_duty(
 		.await;
 	assert_eq!(status, 200, "{triggers}");
 	assert_eq!(triggers, json!([]));
+	let (status, edited) = f
+		.bob(
+			"PATCH",
+			&format!("/api/duties/{bob_duty}"),
+			json!({"title":"Bob's CI duty","trigger":{"kind":"interval","every_seconds":7200}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{edited}");
+	assert_eq!(edited["trigger"]["every_seconds"], 7200);
 	// Act + Assert: a retried install returns the same Duty and reports
 	// that its own Thread was deleted.
 	assert_eq!(mine["thread_deleted"], false);
@@ -279,8 +278,16 @@ async fn a_published_duty_installs_as_the_installers_own_duty(
 		.await;
 	assert_eq!(status, 400, "{refused}");
 	// Act: alice publishes a later version.
-	f.publish(&duty, "1.1.0", Some("Fix failing CI runs and report them."))
+	let (status, edited) = f
+		.alice(
+			"PATCH",
+			&format!("/api/duties/{duty}"),
+			json!({"mission":"Fix failing CI runs and report them.","router":{"kind":"none"}}),
+		)
 		.await;
+	assert_eq!(status, 200, "{edited}");
+	assert!(edited["router"].is_null());
+	f.publish(&duty, "1.1.0").await;
 	// Assert: bob's Duty is offered the update and still has the old work.
 	let (status, page) = f
 		.bob("GET", &format!("/api/duties/{bob_duty}"), Value::Null)
@@ -336,17 +343,26 @@ async fn a_published_duty_installs_as_the_installers_own_duty(
 	assert_eq!(updated["template"]["version"], "1.1.0");
 	assert_eq!(updated["requester"], "bob");
 	assert_eq!(updated["thread_deleted"], false);
+	let (status, persisted) = f
+		.bob("GET", &format!("/api/duties/{bob_duty}"), Value::Null)
+		.await;
+	assert_eq!(status, 200, "{persisted}");
+	assert_eq!(persisted["duty"]["title"], "Bob's CI duty");
+	assert_eq!(persisted["duty"]["agent"]["id"], "reporter");
+	assert_eq!(persisted["duty"]["trigger"]["every_seconds"], 7200);
+	assert!(persisted["duty"]["router"].is_null(), "{persisted}");
 	f.d.finish().await;
 }
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_template_with_a_secret_like_field_or_credential_is_refused(
+async fn a_duty_template_requires_a_safe_instruction_for_each_trigger(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
 	// Arrange
 	let f = Fixture::new(runtime).await;
 	let duty = f.alice_duty("1. Read the failed job.").await;
+	let key = Uuid::new_v4();
 	let publish = |extra: Value| {
 		let mut body = json!({
 			"package_id": "github-ci-duty",
@@ -356,7 +372,7 @@ async fn a_template_with_a_secret_like_field_or_credential_is_refused(
 				{"kind":"time","instruction":"Hourly."},
 				{"kind":"webhook","instruction":"Add the URL as a webhook."}
 			],
-			"idempotency_key": Uuid::new_v4(),
+			"idempotency_key": key,
 		});
 		for (field, value) in extra.as_object().unwrap() {
 			body[field] = value.clone();
@@ -378,6 +394,45 @@ async fn a_template_with_a_secret_like_field_or_credential_is_refused(
 			)
 			.await;
 		assert_eq!(status, 422, "{extra}: {refused}");
+	}
+	for (extra, reason) in [
+		(
+			json!({"triggers":[{"kind":"time","instruction":"Hourly."}]}),
+			"the webhook trigger needs an instruction",
+		),
+		(
+			json!({"triggers":[{"kind":"time","instruction":"Hourly."},{"kind":"time","instruction":"Daily."}]}),
+			"two instructions for the time trigger",
+		),
+		(
+			json!({"triggers":[{"kind":"duty_completed","instruction":"Select a Duty."}]}),
+			"the Duty has no duty_completed trigger",
+		),
+		(
+			json!({"triggers":[{"kind":"time","instruction":"Hourly."},{"kind":"webhook","instruction":"Unsafe\u{0001}text"}]}),
+			"the webhook trigger needs an instruction",
+		),
+		(
+			json!({"version":"latest"}),
+			"a template's version is a semantic version",
+		),
+		(
+			json!({"description":"sk-proj-0123456789abcdefABCDEF0123456789abcd"}),
+			"carries no secrets",
+		),
+	] {
+		let (status, refused) = f
+			.alice(
+				"POST",
+				&format!("/api/duties/{duty}/template"),
+				publish(extra),
+			)
+			.await;
+		assert_eq!(status, 400, "{refused}");
+		assert!(
+			refused["error"].as_str().unwrap().contains(reason),
+			"{refused}"
+		);
 	}
 	// Act + Assert: a credential written into the Duty's procedure stays home.
 	let leaky = f
@@ -409,5 +464,18 @@ async fn a_template_with_a_secret_like_field_or_credential_is_refused(
 		f.d.count("SELECT count(*) FROM marketplace_versions WHERE kind = 'duty_template'")
 			.await;
 	assert_eq!(published, 0);
+	// A corrected submission can reuse the key of an invalid attempt.
+	let (status, corrected) = f
+		.alice(
+			"POST",
+			&format!("/api/duties/{duty}/template"),
+			publish(json!({})),
+		)
+		.await;
+	assert_eq!(status, 200, "{corrected}");
+	let published =
+		f.d.count("SELECT count(*) FROM marketplace_versions WHERE kind = 'duty_template'")
+			.await;
+	assert_eq!(published, 1);
 	f.d.finish().await;
 }

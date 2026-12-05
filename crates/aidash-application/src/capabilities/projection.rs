@@ -25,11 +25,11 @@ pub(super) fn boundary(bytes: &[u8], position: usize) -> bool {
 	let end = first + width;
 	end > bytes.len() || position >= end || std::str::from_utf8(&bytes[first..end]).is_err()
 }
-pub async fn result(
+/// Read the unprojected output and the byte offset where it begins.
+pub async fn output_bytes(
 	scope: &mut dyn OutputReader,
 	operation: &OperationView<'_>,
-	offset: usize,
-) -> Result<OperationResult> {
+) -> Result<(Vec<u8>, usize)> {
 	let (bytes, base) = if let Some(file) = operation.result.get("output_file") {
 		let entry: FileEntry = serde_json::from_value(file.clone())?;
 		(scope.read(&entry).await?, 0)
@@ -49,9 +49,18 @@ pub async fn result(
 		};
 		(bytes, base)
 	};
-	let start = offset.max(base) - base;
-	if start > bytes.len() || !boundary(&bytes, start) {
-		return Err(Error::Invalid("INVALID_READ_RANGE".into()));
+	Ok((bytes, base))
+}
+
+pub async fn result(
+	scope: &mut dyn OutputReader,
+	operation: &OperationView<'_>,
+	offset: usize,
+) -> Result<OperationResult> {
+	let (bytes, base) = output_bytes(scope, operation).await?;
+	let mut start = offset.saturating_sub(base).min(bytes.len());
+	while !boundary(&bytes, start) {
+		start -= 1;
 	}
 	let mut end = bytes.len().min(start.saturating_add(scope.read_bytes()?));
 	while !boundary(&bytes, end) {
@@ -96,6 +105,8 @@ pub async fn result(
 		exit_code: operation.result["exit_code"].as_i64(),
 		output,
 		output_unchanged,
+		corrected_offset: (offset != base.saturating_add(start))
+			.then_some(base.saturating_add(start)),
 		next_offset,
 		operation_deadline: operation.command_deadline(),
 		truncated: operation.result["truncated"] == true,

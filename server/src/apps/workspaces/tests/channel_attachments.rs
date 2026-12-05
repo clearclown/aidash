@@ -694,6 +694,94 @@ async fn media_upload_validates_decoded_content_and_records_measurements(
 	assert_eq!(refusal["error"], "MEDIA_UNDECODABLE");
 }
 
+/// Compressed audio is decoded before it is stored: each supported container
+/// records its decoded duration, and bytes that do not decode as the declared
+/// type are refused without a row (#602).
+#[rstest::rstest]
+#[tokio::test]
+async fn compressed_audio_is_decoded_and_measured_and_mislabelled_media_is_refused(
+	#[future] scoped_channel: ScopedChannel,
+) {
+	// Arrange
+	let ScopedChannel {
+		app, token, thread, ..
+	} = Box::pin(scoped_channel).await;
+	let send = async |mime: &str, bytes: &[u8]| {
+		let id = tus_upload(&app, &token, "sample", mime, bytes).await;
+		attach(&app, &token, &thread, &id, None).await
+	};
+	macro_rules! fixture {
+		($name:literal) => {
+			include_bytes!(concat!(
+				"../../../../../crates/aidash-integrations/src/media/fixtures/",
+				$name
+			))
+			.as_slice()
+		};
+	}
+	let supported = [
+		("audio/mpeg", fixture!("short.mp3")),
+		("audio/flac", fixture!("short.flac")),
+		("audio/ogg", fixture!("short.ogg")),
+		("audio/aac", fixture!("short.aac")),
+		("audio/mp4", fixture!("short.m4a")),
+		("audio/ogg", fixture!("short-opus.ogg")),
+		("audio/webm", fixture!("short-opus.webm")),
+	];
+
+	let count = async || -> i64 {
+		sqlx::query_scalar("SELECT count(*) FROM channel_attachments")
+			.fetch_one(app.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	};
+	let before = count().await;
+
+	// Act
+	let mut stored = Vec::new();
+	for (mime, bytes) in supported {
+		let (status, body) = send(mime, bytes).await;
+		assert_eq!(status, 200, "{mime}: {body}");
+		stored.push((mime, body["id"].as_str().unwrap().parse::<Uuid>().unwrap()));
+	}
+	let refused = [
+		send("audio/flac", fixture!("short.mp3")).await,
+		send("audio/mpeg", b"ID3 but not audio at all").await,
+		send("audio/x-unknown", fixture!("short.mp3")).await,
+		send(
+			"image/jpeg",
+			include_bytes!("../../execution/tests/support/media/pixel.png"),
+		)
+		.await,
+		send("image/bmp", b"BM not supported").await,
+	];
+
+	// Assert
+	for (mime, id) in stored {
+		let (duration, width): (Option<i64>, Option<i32>) =
+			sqlx::query_as("SELECT duration_ms, width FROM channel_attachments WHERE id = $1")
+				.bind(id)
+				.fetch_one(app.runtime.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		// The fixtures contain about 100 ms of audio, with codec padding.
+		assert!(
+			duration.is_some_and(|ms| (80..=160).contains(&ms)),
+			"{mime}: {duration:?}"
+		);
+		assert_eq!(width, None, "{mime}");
+	}
+	for (status, refusal) in refused {
+		assert_eq!(status, 400, "{refusal}");
+		assert_eq!(refusal["error"], "MEDIA_UNDECODABLE", "{refusal}");
+	}
+	assert_eq!(
+		count().await - before,
+		7,
+		"only the decodable uploads are stored"
+	);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn startup_grandfathers_legacy_attachments_above_retained_limit(
@@ -1052,6 +1140,81 @@ async fn post_image(app: &EndpointFixture, token: &str, thread: &str, content: &
 	.await;
 	assert_eq!(status, 200, "{message}");
 	image["id"].as_str().unwrap().to_owned()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_posted_image_over_the_index_byte_limit_is_kept_without_being_embedded(
+	#[future] scoped_channel: ScopedChannel,
+) {
+	let ScopedChannel {
+		app, token, thread, ..
+	} = Box::pin(scoped_channel).await;
+	let provider = reinhardt_test::msw::MockServiceWorker::new();
+	provider.start().await;
+	app.runtime
+		.store
+		.keyless
+		.permit_origin_of(&provider.url())
+		.unwrap();
+	let actor = aidash_server::authorization::Authorization {
+		pool: app.runtime.store.pool.clone(),
+	}
+	.authenticate(&token)
+	.await
+	.unwrap();
+	// Pin an image-capable embedding so only the byte limit can refuse the image.
+	let spec = json!({
+		"embedding":{"provider":"openai_compatible","endpoint":format!("{}/v1",provider.url()),
+			"model":"fixture","model_version":"1","dimensions":8,"inputs":["text","image"]},
+		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
+		"enabled":true,"auto_context":false,"max_sources":10,"max_results":5,
+		"max_result_tokens":128,"max_input_bytes":256,"max_image_bytes":1
+	});
+	aidash_server::semantic::service::configure(
+		&app.runtime.store,
+		&actor,
+		thread.parse().unwrap(),
+		serde_json::from_value(json!({"expected_revision":0,"spec":spec})).unwrap(),
+	)
+	.await
+	.unwrap();
+
+	let attachment = post_image(&app, &token, &thread, "An image above the index limit").await;
+	let pending = image_entry(&app, &attachment).await.unwrap();
+	assert_eq!(pending.0, "PENDING");
+	for _ in 0..2 {
+		aidash_server::semantic::worker::sweep(&app.runtime.store)
+			.await
+			.unwrap();
+		assert_eq!(
+			image_entry(&app, &attachment).await,
+			Some((
+				"UNSUPPORTED".to_owned(),
+				Some("too_large".to_owned()),
+				pending.2,
+				false
+			)),
+		);
+	}
+	provider.calls_to("/v1/embeddings").assert_not_called();
+	let (status, history) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/threads/{thread}/message-history"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	let retained = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.flat_map(|message| message["attachments"].as_array().unwrap())
+		.find(|image| image["id"] == attachment)
+		.unwrap_or_else(|| panic!("{history}"));
+	assert_eq!(retained["index_state"], "unsupported");
 }
 
 #[rstest::rstest]

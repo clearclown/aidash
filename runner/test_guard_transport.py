@@ -194,7 +194,7 @@ class StartupTest(unittest.TestCase):
               patch.object(Runner, 'verify_freeze', autospec=True, side_effect=freeze_writer),
               patch.object(Runner, 'retire_admission_probes', side_effect=lambda: steps.append('retire')),
               patch.object(Runner, 'recover', side_effect=lambda resume=True: steps.append(('recover', resume))),
-              patch('control.ExecutionPodController.recover_commands', side_effect=lambda: steps.append('watch')),
+              patch('task_pods.TaskPods.start_monitor', side_effect=lambda: steps.append('watch')),
               patch.object(Runner, 'activate_execution_pods', side_effect=lambda: steps.append('admit')),
               patch('control.threading.Thread'), contextlib.redirect_stderr(io.StringIO()) as log):
             runner = Runner(config)
@@ -239,7 +239,7 @@ class StartupTest(unittest.TestCase):
 
     def test_a_proven_boundary_resumes_recovered_work_and_admits_execution_pods(self):
         runner, steps, _ = self.construct(lambda runner: None)
-        self.assertEqual(steps, ['freeze', 'retire', ('recover', True), 'watch', 'admit'])
+        self.assertEqual(steps, ['freeze', 'retire', ('recover', True), 'admit', 'watch'])
         self.assertTrue(runner.proven)
         self.assertEqual(self.health(runner), {'verified': True, 'python_verified': True,
                                                'probe': {'protocol': 'aidash-admission-probe/2'}})

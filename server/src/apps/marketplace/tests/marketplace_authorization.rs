@@ -522,7 +522,7 @@ async fn hidden_typed_dependency_and_denial_leave_no_installation(
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	let model:Entry=serde_json::from_value(json!({"id":"hidden-model","version":"1.0.0","kind":"model","name":{"en":"Hidden model"},"description":{"en":"private"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
+	let model:Entry=serde_json::from_value(json!({"id":"hidden-model","version":"1.0.0","kind":"model","name":{"en":"Hidden model"},"description":{"en":"private"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
@@ -1371,7 +1371,7 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 	let app = common::application(f.clone()).await;
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	let model:Entry=serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
+	let model:Entry=serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
@@ -1729,7 +1729,7 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	let model: Entry = serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
+	let model: Entry = serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
@@ -3399,7 +3399,7 @@ async fn transitive_bindings_cannot_claim_to_rewrite_immutable_dependencies(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	let model:Entry=serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
+	let model:Entry=serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
@@ -3491,7 +3491,7 @@ async fn installation_rejects_missing_private_knowledge(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	let model: Entry = serde_json::from_value(json!({"id":"private-model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
+	let model: Entry = serde_json::from_value(json!({"id":"private-model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
@@ -3663,6 +3663,74 @@ async fn source_and_administration_pages_preserve_candidate_progress(
 	assert_eq!(second.0, 200, "{second:?}");
 	assert_eq!(second.1.as_array().unwrap().len(), 1);
 	assert_eq!(second.1[0]["revision"], 2);
+	common::cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[timeout(common::TEST_BOUND)]
+#[tokio::test]
+async fn approval_sets_activate_only_the_exact_reviewed_tenant_revision(
+	#[future(awt)]
+	#[from(common::native_application)]
+	application_fixture: common::ApplicationFixture,
+) {
+	let _fixture = FIXTURE_LOCK.lock().await;
+	let (f, url, schema) = application_fixture.runtime.parts();
+	let app = application_fixture.application.clone();
+	let a = token(&f, "a", "user").await;
+	let b = token(&f, "b", "user").await;
+	f.registry
+		.register(
+			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+			tool("approval-set-tool"),
+		)
+		.await
+		.unwrap();
+	approve(&f, "a", &reference("approval-set-tool")).await;
+	let package = publish(&app, &a, "approval-set-tool").await;
+	let (status, pending) = install(&app, &a, &package, &install_input(&package)).await;
+	assert_eq!(status, 200, "{pending}");
+	assert_eq!(pending["approved"], false);
+	let id = pending["installation"]["id"].as_str().unwrap();
+	let detail = format!("/api/marketplace/installations/{id}");
+	let path = "/api/marketplace/approval-sets";
+	let reviewed = json!({
+		"tenant": "a",
+		"node": aidash_domain::nodes::NodeName::derived("a"),
+		"installations": [{
+			"installation": id,
+			"revision": pending["revision"],
+			"digest": pending["digest"],
+			"expected_activation_revision": 0
+		}],
+		"approvals": [{
+			"reference": {"id":pending["entry"]["id"],"version":pending["entry"]["version"]},
+			"expected_catalog_revision": 0
+		}]
+	});
+	let foreign = request(&app, &b, "POST", path, reviewed.clone()).await;
+	assert_eq!(foreign.0, 403, "{foreign:?}");
+	let mut stale = reviewed.clone();
+	stale["installations"][0]["digest"] = json!("stale-review-digest");
+	let rejected = request(&app, &a, "POST", path, stale).await;
+	assert_eq!(rejected.0, 409, "{rejected:?}");
+	let unchanged = request(&app, &a, "GET", &detail, Value::Null).await;
+	assert_eq!(unchanged.0, 200, "{unchanged:?}");
+	assert_eq!(unchanged.1["approved"], false);
+	assert_eq!(unchanged.1["installation"], pending["installation"]);
+
+	let active = request(&app, &a, "POST", path, reviewed.clone()).await;
+	assert_eq!(active.0, 200, "{active:?}");
+	assert_eq!(active.1.as_array().unwrap().len(), 1);
+	assert_eq!(active.1[0]["id"], id);
+	assert_eq!(active.1[0]["active_revision"], pending["revision"]);
+	assert_eq!(active.1[0]["activation_revision"], 1);
+	let replayed = request(&app, &a, "POST", path, reviewed).await;
+	assert_eq!(replayed.0, 409, "{replayed:?}");
+	let committed = request(&app, &a, "GET", &detail, Value::Null).await;
+	assert_eq!(committed.0, 200, "{committed:?}");
+	assert_eq!(committed.1["approved"], true);
+	assert_eq!(committed.1["installation"], active.1[0]);
 	common::cleanup(f, &url, &schema).await;
 }
 

@@ -1,0 +1,32 @@
+{{- if .Values.executionAlerts.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ .Release.Name }}-execution
+  namespace: {{ .Release.Namespace }}
+spec:
+  groups:
+    - name: aidash.execution
+      rules:
+        - alert: AidashScratchSpaceUnavailable
+          expr: aidash_scratch_space_unavailable_seconds > 600 and on(instance, job) aidash_runner_capacity_sample_available == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: A Scratch Space has been unavailable for over ten minutes.
+        - alert: AidashOutageOpen
+          expr: aidash_outage_oldest_seconds > 1800 and on(instance, job) aidash_outage_sample_available == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: A shared dependency has been unavailable for over thirty minutes.
+        - alert: AidashRepeatedPodCrashes
+          expr: aidash_execution_pod_max_crashes_last_hour >= 3 and on(instance, job) aidash_runner_capacity_sample_available == 1
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: One Scratch Space has had at least three Execution Pod crashes in an hour.
+{{- end }}

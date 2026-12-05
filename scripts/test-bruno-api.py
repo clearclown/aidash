@@ -577,6 +577,12 @@ def main():
             observed = inventory(urls.stdout + urls.stderr)
             required = Counter((route["method"], route["path"]) for route in routes)
             if observed != required:
+                # Preserve just the public schema and registered route lines from
+                # this binary, so the catalog can be regenerated from CI evidence.
+                lines = [line for line in (urls.stdout + urls.stderr).splitlines() if inventory(line)]
+                (evidence / "showurls.txt").write_text("\n".join(lines) + "\n")
+                schema = checked([str(manage), "openapi"], cwd=ROOT / "server", env=environment)
+                (evidence / "openapi.json").write_text(json.dumps(json.loads(schema.stdout)) + "\n")
                 raise RuntimeError(
                     "native showurls inventory differs from the Bruno catalog"
                     + ": " + json.dumps(inventory_difference(required, observed), sort_keys=True)

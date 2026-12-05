@@ -433,18 +433,25 @@ async fn judge(fixture: &Fixture) -> ApprovalEvidence {
 }
 
 #[tokio::test]
-async fn a_later_batch_failure_keeps_the_answers_earlier_batches_recorded() {
+async fn a_later_batch_outage_keeps_the_answers_earlier_batches_recorded() {
 	// Arrange: the five questions span two requests, and the second fails.
 	let fixture = Fixture::new(Mode::Enforce).split().failing_after_batch(1);
 
-	// Act
-	let evidence = judge(&fixture).await;
+	// Act: every Route is unavailable, so the Run waits out the outage instead.
+	let ruling = rule_as(&fixture, Case::new(), fixture.binding.clone()).await;
 
-	// Assert: an unavailable decision still keeps the three recorded answers.
-	assert_eq!(evidence.verdict, Verdict::Blocked(BlockReason::Unavailable));
-	assert_eq!(evidence.route, None);
-	assert_eq!(evidence.answers.len(), 3, "{:?}", evidence.answers);
-	assert_eq!(fixture.recorded(), std::slice::from_ref(&evidence));
+	// Assert: the three answers the first batch recorded stay in the journal,
+	// and no ruling is settled from a partial decision.
+	assert!(matches!(ruling, Err(Error::DeciderOutage)));
+	assert!(fixture.recorded().is_empty());
+	let saved = fixture.saved.lock().unwrap();
+	let answers: Vec<_> = saved
+		.completed
+		.values()
+		.filter_map(|(_, answers)| answers.clone())
+		.collect();
+	assert_eq!(answers.len(), 1);
+	assert_eq!(answers[0].len(), 3);
 }
 
 #[tokio::test]
@@ -528,13 +535,23 @@ async fn shadow_records_the_verdict_and_settles_nothing() {
 	assert_eq!(fixture.recorded().len(), 1);
 }
 
-#[rstest::rstest]
-#[case::outage(Reply::Transport)]
-#[case::refusal(Reply::Refused)]
 #[tokio::test]
-async fn without_a_verdict_from_any_route_the_call_is_blocked_as_unavailable(#[case] reply: Reply) {
-	// Arrange
-	let fixture = Fixture::new(Mode::Enforce).replying(0, reply);
+async fn an_outage_from_every_route_waits_it_out_without_a_verdict() {
+	// Arrange: the Decider is a shared dependency, so its outage parks the Run.
+	let fixture = Fixture::new(Mode::Enforce).replying(0, Reply::Transport);
+
+	// Act
+	let ruling = rule_as(&fixture, Case::new(), fixture.binding.clone()).await;
+
+	// Assert: nothing is settled or recorded, so the retry starts clean.
+	assert!(matches!(ruling, Err(Error::DeciderOutage)));
+	assert!(fixture.recorded().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_decider_blocks_the_call_as_unavailable() {
+	// Arrange: a refusal is a verdict, not an outage to wait out.
+	let fixture = Fixture::new(Mode::Enforce).replying(0, Reply::Refused);
 
 	// Act
 	let evidence = judge(&fixture).await;
@@ -554,16 +571,13 @@ async fn without_a_verdict_from_any_route_the_call_is_blocked_as_unavailable(#[c
 }
 
 #[tokio::test]
-async fn an_unavailable_decider_in_shadow_still_settles_nothing() {
+async fn an_unavailable_decider_in_shadow_still_waits_out_the_outage() {
 	let fixture = Fixture::new(Mode::Shadow).replying(0, Reply::Transport);
 
-	let evidence = judge(&fixture).await;
+	let ruling = rule_as(&fixture, Case::new(), fixture.binding.clone()).await;
 
-	assert_eq!(evidence.verdict, Verdict::Blocked(BlockReason::Unavailable));
-	assert!(matches!(
-		settlement_of(&evidence),
-		Settlement::Shadow { .. }
-	));
+	assert!(matches!(ruling, Err(Error::DeciderOutage)));
+	assert!(fixture.recorded().is_empty());
 }
 
 #[tokio::test]

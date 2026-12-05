@@ -21,6 +21,8 @@ pub struct ThreadEvent {
 	pub generation: i64,
 	pub task_id: Uuid,
 	pub status: String,
+	pub outcome: Option<aidash_domain::goal::TaskOutcome>,
+	pub outcome_reason: Option<String>,
 	/// A Duty event delivered to this Run, which booked it (#1011): its
 	/// trigger and content, given to the model as data.
 	pub duty_event: Option<serde_json::Value>,
@@ -69,6 +71,7 @@ pub struct ExternalServiceLine {
 	pub description: String,
 }
 pub struct InvocationOutcome {
+	pub agent_refusal: bool,
 	pub status: String,
 	pub result: Option<Value>,
 	pub uncertain_reason: Option<String>,
@@ -266,16 +269,9 @@ pub trait ExecutionStore: Send + Sync {
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<InvocationOutcome>;
-	/// Record a not-delivered attempt under the lease. When the retry budget is
-	/// exhausted, atomically complete the invocation with `failure` so a crash
-	/// before the next step cannot dispatch an extra attempt.
-	async fn invocation_not_delivered(
-		&self,
-		_run: &Run,
-		_token: Uuid,
-		_key: &str,
-		_failure: &Value,
-	) -> Result<u32> {
+	/// Record an undelivered attempt under the lease. The operation stays pending
+	/// until it succeeds or its Run stops.
+	async fn invocation_not_delivered(&self, _run: &Run, _token: Uuid, _key: &str) -> Result<u32> {
 		Err(crate::Error::Invalid(
 			"tool delivery journal unavailable".into(),
 		))
@@ -335,6 +331,18 @@ pub trait ExecutionStore: Send + Sync {
 		token: Uuid,
 		key: &str,
 		output: &Value,
+	) -> Result<Value> {
+		self.finish_tool_result(run, token, key, output, false)
+			.await
+	}
+	/// Atomically record the worker's refusal classification beside the tool result.
+	async fn finish_tool_result(
+		&self,
+		run: &Run,
+		token: Uuid,
+		key: &str,
+		output: &Value,
+		agent_refusal: bool,
 	) -> Result<Value>;
 	async fn reconciliation_request(
 		&self,
@@ -675,11 +683,9 @@ pub trait ExecutionAuthority: Send + Sync {
 		messages: &[(i64, Uuid, usize)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch>;
-	async fn reserve_inference(
+	async fn admit_inference(
 		&self,
 		token: Uuid,
-		window: usize,
-		output: u32,
 		request: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>>;
 	async fn suspend(&self) -> Result<()>;
@@ -771,6 +777,23 @@ pub trait ExecutionEnvironment: Send + Sync {
 		_attachments: &[String],
 	) -> Result<()> {
 		Ok(())
+	}
+	async fn goal_evidence(
+		&self,
+		run: &Run,
+		goal: Option<&str>,
+		_attachments: &[String],
+	) -> Result<aidash_domain::goal::evidence::Evidence> {
+		Ok(aidash_domain::goal::evidence::Evidence {
+			publishes: run.context.publish_failures.iter().rev().cloned().collect(),
+			commands: goal
+				.map(aidash_domain::goal::evidence::named_commands)
+				.unwrap_or_default()
+				.into_iter()
+				.map(|command| (command, None))
+				.collect(),
+			..Default::default()
+		})
 	}
 	async fn goal_judge_model(&self, _run: &Run) -> Result<Option<Entry>> {
 		Ok(None)
