@@ -294,7 +294,8 @@ pub(super) async fn drive_file_origin(
 ) -> Result<crate::apps::drives::repository::MemoryFileOrigin> {
 	let access = lease.access().ok_or(Error::Forbidden)?;
 	let node = access.thread_node(thread).await?;
-	crate::apps::drives::repository::memory_file_origin(access, &node, file).await
+	let (origin, _) = crate::apps::drives::repository::memory_file(access, &node, file).await?;
+	Ok(origin)
 }
 
 /// [`current_in_reader`] with a choice of how changed Units count.

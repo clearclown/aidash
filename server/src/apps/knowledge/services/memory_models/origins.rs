@@ -36,6 +36,11 @@ impl Models {
 		&self,
 		units: impl Iterator<Item = &'a Unit> + Send,
 	) -> Result<()> {
+		if self.managed_pin().is_some() {
+			// The managed Requester already holds current read authority on the
+			// selected Units and pays for the consolidation with their Duty.
+			return Ok(());
+		}
 		let mut lease = Lease::within(
 			&self.store,
 			&aidash_application::tenancy::TenancyScope::tenant(&self.bank.tenant)?,

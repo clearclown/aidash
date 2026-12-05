@@ -771,11 +771,11 @@ pub(crate) struct MemoryFileOrigin {
 }
 
 /// Resolve a retained snapshot member and recheck the original producer's sources.
-pub(crate) async fn memory_file_origin(
+pub(crate) async fn memory_file(
 	access: &mut Access,
 	node: &NodeName,
 	proof: &drive::FileEvidence,
-) -> Result<MemoryFileOrigin> {
+) -> Result<(MemoryFileOrigin, File)> {
 	let gone = || Error::Conflict("memory Drive file source removed or changed".into());
 	let (drive, grant) = match drive(access, node, false).await {
 		Err(Error::NotFound(_)) => return Err(gone()),
@@ -835,7 +835,7 @@ pub(crate) async fn memory_file_origin(
 	{
 		return Err(Error::Forbidden);
 	}
-	Ok(origin)
+	Ok((origin, entry.file))
 }
 
 /// The current reader's authority is checked again for every recorded entry.

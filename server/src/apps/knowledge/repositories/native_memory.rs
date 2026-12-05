@@ -109,6 +109,7 @@ enum MutationSource {
 	Person,
 	Agent,
 	Automatic,
+	VersionedSource,
 }
 
 /// Exact receipts contain identities/revisions, not a second copy of memory bodies.
@@ -126,7 +127,7 @@ pub(crate) async fn mutate_by_person(
 	mutation: &Mutation,
 	bounds: &Bounds,
 ) -> Result<Vec<Unit>> {
-	mutate_from(lease, mutation, bounds, None, MutationSource::Person).await
+	mutate_from(lease, mutation, bounds, None, MutationSource::Person, None).await
 }
 pub(crate) async fn mutate_by_agent(
 	lease: &mut Lease<'_>,
@@ -134,7 +135,7 @@ pub(crate) async fn mutate_by_agent(
 	bounds: &Bounds,
 ) -> Result<Vec<Unit>> {
 	let origin = lease.access().and_then(|access| access.read_run);
-	mutate_from(lease, mutation, bounds, origin, MutationSource::Agent).await
+	mutate_from(lease, mutation, bounds, origin, MutationSource::Agent, None).await
 }
 
 pub(crate) async fn mutate_origin(
@@ -143,7 +144,32 @@ pub(crate) async fn mutate_origin(
 	bounds: &Bounds,
 	origin: Option<Uuid>,
 ) -> Result<Vec<Unit>> {
-	mutate_from(lease, mutation, bounds, origin, MutationSource::Automatic).await
+	mutate_from(
+		lease,
+		mutation,
+		bounds,
+		origin,
+		MutationSource::Automatic,
+		None,
+	)
+	.await
+}
+
+pub(super) async fn mutate_versioned(
+	lease: &mut Lease<'_>,
+	mutation: &Mutation,
+	bounds: &Bounds,
+	duty: &crate::apps::knowledge::services::memory_learning::DutyPin,
+) -> Result<Vec<Unit>> {
+	mutate_from(
+		lease,
+		mutation,
+		bounds,
+		None,
+		MutationSource::VersionedSource,
+		Some(duty),
+	)
+	.await
 }
 
 async fn mutate_from(
@@ -152,6 +178,7 @@ async fn mutate_from(
 	bounds: &Bounds,
 	origin: Option<Uuid>,
 	source: MutationSource,
+	duty: Option<&crate::apps::knowledge::services::memory_learning::DutyPin>,
 ) -> Result<Vec<Unit>> {
 	mutation.validate_bounds(bounds)?;
 	lock_thread(lease, mutation.bank.thread, true).await?;
@@ -350,7 +377,7 @@ async fn mutate_from(
 				unit.stale = false;
 				match change {
 					Change::Correct { content, .. } => {
-						if source != MutationSource::Automatic
+						if matches!(source, MutationSource::Person | MutationSource::Agent)
 							&& content
 								.evidence
 								.iter()
@@ -385,14 +412,18 @@ async fn mutate_from(
 				== aidash_domain::registry::bindings::memory_defaults::VERSION
 			&& !unit.deleted
 			&& !unit.content.kind.derived()
-			&& !unit
-				.content
-				.evidence
-				.iter()
-				.any(|source| matches!(source, Evidence::JournalRange { .. }))
-		{
+			&& !unit.content.evidence.iter().any(|evidence| {
+				matches!(evidence, Evidence::JournalRange { .. })
+					|| (source == MutationSource::VersionedSource
+						&& evidence.is_versioned_learning_source())
+			}) {
 			return Err(Error::Invalid(
-				"built-in memory facts require Journal provenance".into(),
+				if source == MutationSource::VersionedSource {
+					"versioned memory facts require admissible source provenance"
+				} else {
+					"built-in memory facts require Journal provenance"
+				}
+				.into(),
 			));
 		}
 		if !unit.deleted {
@@ -644,6 +675,7 @@ async fn mutate_from(
 			&policy,
 			&changed,
 			origin,
+			duty,
 		)
 		.await?;
 	}

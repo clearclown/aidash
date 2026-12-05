@@ -236,6 +236,12 @@ pub enum Evidence {
 	},
 }
 
+impl Evidence {
+	pub fn is_versioned_learning_source(&self) -> bool {
+		matches!(self, Self::Message { .. } | Self::DriveFile { .. })
+	}
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Entity {

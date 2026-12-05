@@ -639,6 +639,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 			)
 			.await?
 			{
+				app::detail(&mut scope, id).await?;
 				return Err(Error::Conflict("Built-in Memory manages this Duty".into()));
 			}
 		}

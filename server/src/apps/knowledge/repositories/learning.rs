@@ -329,3 +329,61 @@ mod offload_part_tests {
 		);
 	}
 }
+
+/// Resolve the same revision the job selected. Preserve successful empty
+/// sources without sending an empty request to a provider.
+pub(crate) async fn versioned_text(
+	store: &crate::store::Store,
+	lease: &mut Lease<'_>,
+	bank: &Bank,
+	source: &Evidence,
+	max_bytes: usize,
+) -> Result<Option<String>> {
+	match source {
+		Evidence::Message {
+			id,
+			revision,
+			digest,
+		} => {
+			let mut disclosure = super::disclosure::Disclosure { lease };
+			let message = disclosure
+				.message(*id, bank.thread)
+				.await?
+				.ok_or_else(|| Error::Conflict("memory message source removed".into()))?;
+			if !disclosure.message_visible(&message).await? {
+				return Err(Error::Forbidden);
+			}
+			if *revision != 1
+				|| aidash_domain::semantic::indexing::content_digest(&message.content) != *digest
+			{
+				return Err(Error::Conflict("memory message source changed".into()));
+			}
+			let access = disclosure.lease.access().ok_or(Error::Forbidden)?;
+			if message.run_id.is_some()
+				|| message.idempotency_key.as_deref()
+					== Some(format!("duty-mission:{}", message.thread_id).as_str())
+				|| !crate::apps::identity::repositories::approval_preferences::is_person(
+					&access.snapshot.bundle,
+					&message.sender,
+				) {
+				return Ok(None);
+			}
+			if message.content.len() > max_bytes {
+				return Err(Error::Invalid(
+					"memory message exceeds its byte bound".into(),
+				));
+			}
+			Ok(Some(message.content))
+		}
+		Evidence::DriveFile { file } => {
+			let access = lease.access().ok_or(Error::Forbidden)?;
+			let node = access.thread_node(bank.thread).await?;
+			let (_, file) =
+				crate::apps::drives::repository::memory_file(access, &node, file).await?;
+			crate::apps::drives::index::memory_text(store, &bank.tenant, &file, max_bytes).await
+		}
+		_ => Err(Error::Invalid(
+			"memory input needs a versioned source".into(),
+		)),
+	}
+}

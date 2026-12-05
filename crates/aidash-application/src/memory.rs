@@ -237,38 +237,68 @@ impl Engine<'_> {
 				"Run learning needs matching durable Run or Journal evidence".into(),
 			));
 		}
-		scope
-			.authorize(
-				bank,
-				self.provider,
-				if builtin {
-					"memory.write"
-				} else {
-					"memory.candidate.propose"
-				},
-			)
-			.await?;
+		let (mode, permission) = if builtin {
+			(extraction::Mode::OffloadedRange, "memory.write")
+		} else {
+			(extraction::Mode::RunCandidate, "memory.candidate.propose")
+		};
+		self.learn_evidence(scope, bank, run, text, evidence, mode, permission)
+			.await
+	}
+
+	/// Learn directly from the immutable input selected by a managed Duty.
+	/// A source reader supplies both the bytes and the matching authority proof.
+	pub async fn learn_versioned_source(
+		&self,
+		scope: &mut dyn MemoryScope,
+		bank: &Bank,
+		source: &Evidence,
+		text: &str,
+	) -> Result<Learned> {
+		self.validate()?;
+		if self.provider.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+			|| self.provider.version != aidash_domain::registry::bindings::memory_defaults::VERSION
+			|| !source.is_versioned_learning_source()
+		{
+			return Err(Error::Forbidden);
+		}
+		self.learn_evidence(
+			scope,
+			bank,
+			source,
+			text,
+			std::slice::from_ref(source),
+			extraction::Mode::VersionedSource,
+			"memory.write",
+		)
+		.await
+	}
+
+	#[allow(clippy::too_many_arguments)] // Input evidence and memory authority are independent.
+	async fn learn_evidence(
+		&self,
+		scope: &mut dyn MemoryScope,
+		bank: &Bank,
+		source: &Evidence,
+		text: &str,
+		evidence: &[Evidence],
+		mode: extraction::Mode,
+		permission: &str,
+	) -> Result<Learned> {
+		scope.authorize(bank, self.provider, permission).await?;
 		scope.current(bank, evidence).await?;
 		let extracted = self
-			.extract(
-				text,
-				evidence,
-				if builtin {
-					extraction::Mode::OffloadedRange
-				} else {
-					extraction::Mode::RunCandidate
-				},
-				&mut Budget::new(&self.policy.bounds),
-			)
+			.extract(text, evidence, mode, &mut Budget::new(&self.policy.bounds))
 			.await?;
 		if !extracted.causal.is_empty() {
 			return Err(Error::Invalid(
-				"Run extraction cannot bind causal links to unadmitted batch identities".into(),
+				"automatic extraction cannot bind causal links to unadmitted batch identities"
+					.into(),
 			));
 		}
 		Ok(Learned {
 			candidates: scope
-				.propose(bank, run, &extracted.facts, &self.policy.bounds)
+				.propose(bank, source, &extracted.facts, &self.policy.bounds)
 				.await?,
 			dropped: extracted.dropped.len(),
 		})

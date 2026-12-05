@@ -18,6 +18,10 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("selection", FieldType::Jsonb),
 				ColumnDefinition::new("duty_id", FieldType::Uuid),
 				ColumnDefinition::new("payer", FieldType::Jsonb),
+				ColumnDefinition::new("next_scan", FieldType::TimestampTz)
+					.with_not_null(true).with_default(Some("CURRENT_TIMESTAMP".into())),
+				ColumnDefinition::new("message_cursor", FieldType::Uuid),
+				ColumnDefinition::new("drive_cursor", FieldType::Uuid),
 			],
 			constraints: vec![
 				Constraint::ForeignKey {

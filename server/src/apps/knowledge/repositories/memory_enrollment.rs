@@ -21,7 +21,7 @@ pub(crate) struct Enrollment {
 }
 
 pub(crate) async fn read(access: &mut Access, node: &NodeName) -> Result<Enrollment> {
-	load(access, node, false).await
+	load(access, node, None).await
 }
 
 /// Managed Duties are dispatched by the memory worker.
@@ -66,10 +66,14 @@ pub(crate) async fn lock(access: &mut Access, node: &NodeName) -> Result<Enrollm
 	)
 	.execute(&mut *access.tx)
 	.await?;
-	load(access, node, true).await
+	load(access, node, Some(LockType::Update)).await
 }
 
-async fn load(access: &mut Access, node: &NodeName, lock: bool) -> Result<Enrollment> {
+pub(crate) async fn read_for_dispatch(access: &mut Access, node: &NodeName) -> Result<Enrollment> {
+	load(access, node, Some(LockType::Share)).await
+}
+
+async fn load(access: &mut Access, node: &NodeName, lock: Option<LockType>) -> Result<Enrollment> {
 	let mut query = Query::select();
 	query
 		.column(ColumnRef::Asterisk)
@@ -77,14 +81,14 @@ async fn load(access: &mut Access, node: &NodeName, lock: bool) -> Result<Enroll
 		.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
 		.and_where(Expr::col("node").eq(node.as_str()))
 		.and_where(Expr::col("requester").eq(access.identity.subject.as_str()));
-	if lock {
-		query.lock(LockType::Update);
+	if let Some(lock) = lock {
+		query.lock(lock);
 	}
 	let Some(row) = native::query(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(&mut *access.tx)
 		.await?
 	else {
-		if lock {
+		if lock.is_some() {
 			return Err(Error::Conflict("memory enrollment disappeared".into()));
 		}
 		return Ok(Enrollment::default());

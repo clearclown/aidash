@@ -48,6 +48,7 @@ pub(crate) struct Models {
 	pub(crate) cycle: i32,
 	indexing: bool,
 	pub(crate) node_query: bool,
+	managed_duty: Option<super::memory_learning::AuthorizedDuty>,
 	inference: tokio::sync::Mutex<Authorities>,
 	bank_id: Uuid,
 	roles: Vec<Entry>,
@@ -216,6 +217,30 @@ impl Models {
 		)
 		.await
 	}
+	#[allow(clippy::too_many_arguments)] // The Duty, bank, and operation have separate identities.
+	pub(crate) async fn resolve_managed(
+		store: &Store,
+		lease: &mut Lease<'_>,
+		provider: EntityRef,
+		bank: Bank,
+		policy: Policy,
+		operation: Uuid,
+		digest: String,
+		duty: super::memory_learning::AuthorizedDuty,
+	) -> Result<Self> {
+		let mut models = Self::resolve(
+			store, lease, provider, bank, policy, operation, digest, None,
+		)
+		.await?;
+		models.agent_model = Some(EntityRef {
+			id: duty.model.id.clone(),
+			version: duty.model.version.clone(),
+		});
+		models.agent_entry = Some(duty.model.clone());
+		models.managed_duty = Some(duty);
+		Ok(models)
+	}
+
 	#[allow(clippy::too_many_arguments)] // Shared admission checks receive every authority boundary explicitly.
 	async fn resolve_inner(
 		store: &Store,
@@ -399,6 +424,7 @@ impl Models {
 			cycle: 0,
 			indexing,
 			node_query,
+			managed_duty: None,
 			inference: tokio::sync::Mutex::new(Authorities {
 				runs: run.into_iter().collect(),
 				leases: inference
@@ -458,12 +484,28 @@ impl Models {
 			.store
 			.control_pool
 			.atomic(&scope, async |tx| {
-				let charge = if let Some(run) = self.work_run {
+				let charge = if let Some(duty) = &self.managed_duty {
+					duty.charge.clone()
+				} else if let Some(run) = self.work_run {
 					budgets::charge_of(tx, run).await?.ok_or(Error::Forbidden)?
 				} else {
 					budgets::thread_charge(tx, tenant, self.bank.thread).await?
 				};
-				budgets::admit(budgets::gate_for(tx, &charge, Utc::now()).await?.0)?;
+				let (gate, covering) = budgets::gate_for(tx, &charge, Utc::now()).await?;
+				budgets::admit(gate)?;
+				if self.managed_duty.as_ref().is_some_and(|duty| {
+					matches!(
+						duty.payer,
+						aidash_domain::memory::enrollment::Payer::OpenRouter { .. }
+					)
+				}) && !covering.iter().any(|budget| {
+					matches!(
+						budget.definition.scope,
+						aidash_domain::budgets::Scope::Duty { duty_id } if duty_id == charge.duty
+					)
+				}) {
+					return Err(Error::Forbidden);
+				}
 				on_admitted(tx, charge).await
 			})
 			.await;
@@ -524,6 +566,10 @@ impl Models {
 		}
 		tx.commit().await?;
 		Ok(())
+	}
+
+	pub(crate) fn managed_pin(&self) -> Option<&super::memory_learning::DutyPin> {
+		self.managed_duty.as_ref().map(|duty| &duty.pin)
 	}
 
 	pub fn role(&self, reference: &EntityRef, kind: &str) -> Result<&Entry> {
@@ -990,7 +1036,8 @@ impl Models {
 		};
 		request.fit_output(config.context_window, output)?;
 
-		self.require_origins(Some(reference)).await?;
+		self.require_origins(self.managed_duty.is_none().then_some(reference))
+			.await?;
 		// Keep the existing operation replay key across the wire representation change.
 		let mut identity = serde_json::to_value(&request)?;
 		identity["context"] = context;
@@ -998,7 +1045,11 @@ impl Models {
 			.as_object_mut()
 			.expect("model request serializes as an object")
 			.remove("input_format");
-		let identity = json!({"role":reference,"request":identity});
+		let mut identity = json!({"role":reference,"request":identity});
+		if let Some(duty) = &self.managed_duty {
+			identity["duty"] = json!(duty.charge.duty);
+			identity["payer"] = serde_json::to_value(&duty.payer)?;
+		}
 		let replay_key = aidash_domain::registry::rules::digest(&identity);
 		let reservation = match self
 			.prepare::<T>(ModelStep::Required, &identity, allowance)
@@ -1030,13 +1081,17 @@ impl Models {
 			None
 		};
 
-		let provider = crate::bootstrap::admitted_model_provider(
-			&self.store,
-			config.clone(),
-			self.run,
-			self.bank.tenant.clone(),
-			self.run.is_none().then_some(purpose),
-		)?;
+		let provider = if let Some(duty) = &self.managed_duty {
+			super::memory_learning::duty_provider(&self.store, config.clone(), duty)?
+		} else {
+			crate::bootstrap::admitted_model_provider(
+				&self.store,
+				config.clone(),
+				self.run,
+				self.bank.tenant.clone(),
+				self.run.is_none().then_some(purpose),
+			)?
+		};
 		let tenant = &self.bank.tenant;
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 		let model_call = self
@@ -1132,7 +1187,8 @@ impl Models {
 		}
 		let response = response?;
 		recorded?;
-		self.require_origins(Some(reference)).await?;
+		self.require_origins(self.managed_duty.is_none().then_some(reference))
+			.await?;
 		if !response.tool_calls.is_empty() {
 			return Err(Error::Invalid(
 				"memory role returned undeclared tools".into(),
@@ -1341,9 +1397,16 @@ impl MemoryModels for Models {
 		bounds: &Bounds,
 		allowance: Allowance,
 	) -> aidash_application::Result<Produced<extraction::Extraction>> {
+		let instruction = if mode == extraction::Mode::VersionedSource {
+			std::borrow::Cow::Owned(format!(
+				"{EXTRACTION_INSTRUCTION} In versioned_source mode return an empty causal array."
+			))
+		} else {
+			std::borrow::Cow::Borrowed(EXTRACTION_INSTRUCTION)
+		};
 		self.model_formatted(
 			model,
-			EXTRACTION_INSTRUCTION,
+			instruction.as_ref(),
 			extraction_context(text, evidence, mode, bounds),
 			Some(extraction::Extraction::response_format()),
 			self.policy.prices.extraction,

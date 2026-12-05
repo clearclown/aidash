@@ -1,4 +1,5 @@
-//! Fixed memory learning roles are provisioned by the ordinary approval flow.
+//! Enrollment and dispatch authority for Built-in Memory learning.
+mod provider;
 use crate::{
 	Error, Result, apps::identity::repositories::approval_preferences::is_person,
 	authorization::access::Access, federation::Federation,
@@ -6,6 +7,7 @@ use crate::{
 use aidash_domain::{
 	memory::learning_roles::openrouter_roles, nodes::NodeName, registry::EntityRef,
 };
+pub(super) use provider::provider as duty_provider;
 
 pub(crate) async fn provision_requested_role(
 	access: &mut Access,
@@ -49,6 +51,7 @@ use crate::{
 		workspaces::{repositories::duties as duties_repo, services::duties::Adapter},
 	},
 	authorization::identity::Actor,
+	store::Store,
 };
 use aidash_application::duties::{self as duties, DutyScope};
 use aidash_domain::{
@@ -144,7 +147,7 @@ pub(crate) async fn enrollment(
 		if !awaiting.is_empty() {
 			return Ok(view(current, awaiting));
 		}
-		let payer = match current_payer(&mut access, runtime, selected, &roles).await? {
+		let payer = match current_payer(&mut access, &runtime.store, selected, &roles).await? {
 			Some(payer) => payer,
 			None => return Ok(view(current, vec![Awaiting::InferenceRoute])),
 		};
@@ -216,7 +219,7 @@ async fn approved_model(
 	access: &mut Access,
 	node: &NodeName,
 	root: &EntityRef,
-) -> Result<Option<ModelConfig>> {
+) -> Result<Option<aidash_domain::registry::Entry>> {
 	let tenant = access.identity.tenant.clone();
 	if !identity::catalog_approvals::approved(&mut access.tx, &tenant, node, root).await? {
 		return Ok(None);
@@ -241,7 +244,7 @@ async fn approved_model(
 		if entry.kind != "model" {
 			return Err(Error::Invalid("memory Duty requires a Model".into()));
 		}
-		Ok(serde_json::from_value(entry.config)?)
+		Ok(entry)
 	}
 	.await;
 	match result {
@@ -253,18 +256,27 @@ async fn approved_model(
 
 async fn current_payer(
 	access: &mut Access,
-	runtime: &Federation,
+	store: &Store,
 	selected: &Selection,
-	models: &[ModelConfig],
+	entries: &[aidash_domain::registry::Entry],
 ) -> Result<Option<Payer>> {
+	let models = entries
+		.iter()
+		.map(|entry| ModelConfig::from_stored(entry.config.clone()))
+		.collect::<aidash_domain::Result<Vec<_>>>()?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
-	for model in models {
+	for model in &models {
 		let route = match selected.route {
 			Route::ChatGptPlan => model.plan_connection.as_deref() == Some("chatgpt"),
 			Route::OpenRouter => model.provider_credential.as_deref() == Some("openrouter"),
 			Route::DeploymentHosted => {
-				model.provider_credential.is_none() && model.plan_connection.is_none()
+				model.provider_credential.is_none()
+					&& model.plan_connection.is_none()
+					&& matches!(
+						store.keyless.data_protection_destination(&model.endpoint),
+						Ok(aidash_domain::data_protection::Destination::DeploymentHosted)
+					)
 			}
 		};
 		if !route {
@@ -272,7 +284,7 @@ async fn current_payer(
 		}
 		match identity::provider_credentials::check_task_route(
 			&mut *access.tx,
-			&runtime.store,
+			store,
 			&tenant,
 			&subject,
 			model,
@@ -287,7 +299,7 @@ async fn current_payer(
 		}
 	}
 	if selected.route == Route::OpenRouter {
-		let source = crate::bootstrap::model_catalog(runtime.store.semantic_client.clone());
+		let source = crate::bootstrap::model_catalog(store.semantic_client.clone());
 		let Ok(catalog) = crate::apps::execution::services::management::OPENROUTER_CATALOG
 			.get(source.as_ref(), Utc::now)
 			.await
@@ -395,4 +407,99 @@ async fn ensure_duty(
 		duties::Origin::Person,
 	)
 	.await?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LearningStage {
+	Extraction,
+	Consolidation,
+}
+
+/// Stable authority carried by a claimed source job. The worker looks it up
+/// using the Requester's credential recorded by the Duty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DutyPin {
+	pub duty: Uuid,
+	pub revision: i64,
+	pub stage: LearningStage,
+}
+
+pub(crate) struct AuthorizedDuty {
+	pub pin: DutyPin,
+	pub payer: Payer,
+	pub model: aidash_domain::registry::Entry,
+	pub charge: identity::budgets::Charge,
+}
+
+/// Recheck one enrollment under a shared lock held through dispatch and fact
+/// admission. A settings update takes an exclusive lock and expires old jobs.
+pub(crate) async fn authorize_duty(
+	store: &Store,
+	access: &mut Access,
+	node: &NodeName,
+	pin: &DutyPin,
+) -> Result<AuthorizedDuty> {
+	if !is_person(&access.snapshot.bundle, &access.identity.subject) {
+		return Err(Error::Forbidden);
+	}
+	access.use_node(node.clone()).await?;
+	let current = memory_enrollment::read_for_dispatch(access, node).await?;
+	if current.revision != pin.revision || current.duty != Some(pin.duty) {
+		return Err(Error::Forbidden);
+	}
+	let selection = current.selection.ok_or(Error::Forbidden)?;
+	let payer = current.payer.ok_or(Error::Forbidden)?;
+	let tenant = access.identity.tenant.clone();
+	let requester = access.identity.subject.clone();
+	let duty = duties_repo::load(&mut *access.tx, &tenant, pin.duty, false)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	if duty.halt.is_some()
+		|| duty.requester != requester
+		|| duty.credential_id != access.identity.credential_id
+		|| access.thread_node(duty.thread_id).await? != *node
+		|| duty.definition.agent != selection.extraction_agent
+	{
+		return Err(Error::Forbidden);
+	}
+	let root = match pin.stage {
+		LearningStage::Extraction => &selection.extraction_agent,
+		LearningStage::Consolidation => &selection.consolidation_agent,
+	};
+	let model = approved_model(access, node, root)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	if current_payer(access, store, &selection, std::slice::from_ref(&model))
+		.await?
+		.as_ref()
+		!= Some(&payer)
+	{
+		return Err(Error::Forbidden);
+	}
+	let charge = identity::budgets::Charge {
+		tenant,
+		node: node.as_str().to_owned(),
+		root_subject: requester,
+		duty: pin.duty,
+	};
+	let (gate, covering) =
+		identity::budgets::gate_for(&mut *access.tx, &charge, Utc::now()).await?;
+	identity::budgets::admit(gate)?;
+	if matches!(&payer, Payer::OpenRouter { .. })
+		&& !covering.iter().any(|budget| {
+			matches!(
+				budget.definition.scope,
+				aidash_domain::budgets::Scope::Duty { duty_id } if duty_id == pin.duty
+			)
+		}) {
+		return Err(Error::Forbidden);
+	}
+	Ok(AuthorizedDuty {
+		pin: pin.clone(),
+		payer,
+		model,
+		charge,
+	})
 }

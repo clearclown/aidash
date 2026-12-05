@@ -1,7 +1,12 @@
 //! Home-owned bounded engine jobs. Claims, attempts and outcomes survive process cuts.
 //! Inputs contain exact evidence identities, never a second copy of memory bodies.
 use super::{access::Lease, native_memory as repository, units};
-use crate::{Error, Result, database::native, store::Store};
+use crate::{
+	Error, Result,
+	apps::knowledge::services::memory_learning::{self, DutyPin, LearningStage},
+	database::native,
+	store::Store,
+};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{memory::*, registry::EntityRef};
 use chrono::{Duration, Utc};
@@ -14,6 +19,7 @@ use uuid::Uuid;
 mod completion;
 mod consolidation;
 mod discovery;
+mod managed;
 pub(crate) mod offloads;
 
 const MAINTENANCE: TenancyScope =
@@ -21,6 +27,7 @@ const MAINTENANCE: TenancyScope =
 #[cfg(test)]
 mod tests;
 pub(crate) use completion::completion_ready;
+const MAX_VERSIONED_SOURCE_BYTES: usize = 1024 * 1024;
 use offloads::OffloadVersion;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,9 +47,20 @@ pub(crate) enum Input {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		version: Option<OffloadVersion>,
 	},
+	VersionedSource {
+		duty: DutyPin,
+		source: Evidence,
+		source_key: String,
+		part: usize,
+		partition: Option<OffloadVersion>,
+	},
 	Observation {
 		source: Evidence,
 		origin_run: Option<Uuid>,
+	},
+	ManagedObservation {
+		source: Evidence,
+		duty: DutyPin,
 	},
 	MentalModel {
 		target: Uuid,
@@ -58,6 +76,7 @@ impl Input {
 	fn origin_run(&self) -> Option<Uuid> {
 		match self {
 			Self::Learn { run, .. } | Self::OffloadedRange { run, .. } => Some(*run),
+			Self::VersionedSource { .. } | Self::ManagedObservation { .. } => None,
 			Self::Observation { origin_run, .. } | Self::MentalModel { origin_run, .. } => {
 				*origin_run
 			}
@@ -65,8 +84,10 @@ impl Input {
 	}
 	fn kind(&self) -> &'static str {
 		match self {
-			Self::Learn { .. } | Self::OffloadedRange { .. } => "learn",
-			Self::Observation { .. } => "observation",
+			Self::Learn { .. } | Self::OffloadedRange { .. } | Self::VersionedSource { .. } => {
+				"learn"
+			}
+			Self::Observation { .. } | Self::ManagedObservation { .. } => "observation",
 			Self::MentalModel { .. } => "mental_model",
 		}
 	}
@@ -113,6 +134,9 @@ async fn enqueue(
 			if previous != input {
 				return Err(Error::Conflict("offloaded range job changed".into()));
 			}
+		}
+		if matches!(input, Input::VersionedSource { .. }) && previous != input {
+			return Err(Error::Conflict("versioned source job changed".into()));
 		}
 		if matches!(input, Input::MentalModel { .. })
 			&& previous != input
@@ -211,6 +235,7 @@ pub(crate) async fn changed(
 	policy: &Policy,
 	changed: &[Unit],
 	origin_run: Option<Uuid>,
+	duty: Option<&DutyPin>,
 ) -> Result<()> {
 	for unit in changed {
 		if policy.maintain_observations
@@ -228,15 +253,28 @@ pub(crate) async fn changed(
 				provider,
 				policy,
 				id,
-				Input::Observation {
-					source: unit.evidence(),
-					origin_run,
+				if let Some(duty) = duty {
+					Input::ManagedObservation {
+						source: unit.evidence(),
+						duty: DutyPin {
+							stage: LearningStage::Consolidation,
+							..duty.clone()
+						},
+					}
+				} else {
+					Input::Observation {
+						source: unit.evidence(),
+						origin_run,
+					}
 				},
 				"pending",
 				None,
 			)
 			.await?;
 		}
+	}
+	if duty.is_some() {
+		return Ok(());
 	}
 	consolidation::repairs(lease, bank, provider, policy, changed, origin_run).await?;
 	if !policy.refresh_mental_models {
@@ -390,6 +428,7 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 /// Safe to run from both the janitor and deterministic recovery tests.
 pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 	schedule_learning(store).await?;
+	managed::schedule(store).await?;
 	let rows = native::query(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -659,7 +698,7 @@ async fn execute(
 			return Err(Error::Conflict("engine claim was replaced".into()));
 		}
 		crate::semantic::native_memory::bank_provider(&mut lease, bank, provider).await?;
-		let policy =
+		let mut policy =
 			crate::semantic::native_memory::policy(&mut lease, &bank.tenant, provider).await?;
 		let digest =
 			aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(input)?);
@@ -688,7 +727,39 @@ async fn execute(
 		}
 		// Run learning and maintenance triggered by Run writes retain the origin's
 		// authority and model allowance in addition to the finite bank policy.
-		let models = if run_id.is_some() {
+		let duty = match input {
+			Input::VersionedSource { duty, .. } if duty.stage == LearningStage::Extraction => {
+				Some(duty)
+			}
+			Input::ManagedObservation { duty, .. }
+				if duty.stage == LearningStage::Consolidation =>
+			{
+				// The selected chat route is approved for fact consolidation.
+				// Keyword neighbors remain available without a second paid route.
+				policy.embedding = None;
+				Some(duty)
+			}
+			Input::VersionedSource { .. } | Input::ManagedObservation { .. } => {
+				return Err(Error::Forbidden);
+			}
+			_ => None,
+		};
+		let models = if let Some(duty) = duty {
+			let access = lease.access().ok_or(Error::Forbidden)?;
+			let node = access.thread_node(bank.thread).await?;
+			let duty = memory_learning::authorize_duty(store, access, &node, duty).await?;
+			crate::semantic::services::memory_models::Models::resolve_managed(
+				store,
+				&mut lease,
+				provider.clone(),
+				bank.clone(),
+				policy.clone(),
+				operation,
+				digest,
+				duty,
+			)
+			.await?
+		} else if run_id.is_some() {
 			crate::semantic::services::memory_models::Models::resolve(
 				store,
 				&mut lease,
@@ -724,7 +795,7 @@ async fn execute(
 			delivered: &mut Vec::new(),
 			start_keyword_scores: None,
 		};
-		// Extracted facts the host could not admit; only Run learning extracts.
+		// Extracted facts the host could not admit.
 		let mut dropped = 0_usize;
 		match input {
 			Input::OffloadedRange {
@@ -799,7 +870,37 @@ async fn execute(
 					.await?
 					.dropped;
 			}
-			Input::Observation { source, .. } => {
+			Input::VersionedSource {
+				source,
+				part,
+				partition,
+				..
+			} => {
+				let text = super::learning::versioned_text(
+					store,
+					scope.lease,
+					bank,
+					source,
+					MAX_VERSIONED_SOURCE_BYTES,
+				)
+				.await?;
+				let text = text.as_deref().filter(|text| !text.trim().is_empty());
+				match (text, partition) {
+					(Some(text), Some(partition)) => {
+						let parts = partition.parts(text)?;
+						let text = parts.get(*part).ok_or_else(|| {
+							Error::Conflict("versioned memory source part changed".into())
+						})?;
+						dropped = engine
+							.learn_versioned_source(&mut scope, bank, source, text)
+							.await?
+							.dropped;
+					}
+					(None, None) if *part == 0 => {}
+					_ => return Err(Error::Conflict("versioned memory source changed".into())),
+				}
+			}
+			Input::Observation { source, .. } | Input::ManagedObservation { source, .. } => {
 				if !policy.maintain_observations {
 					return Err(Error::Forbidden);
 				}

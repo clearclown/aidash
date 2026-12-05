@@ -29,11 +29,15 @@ fn automatic_changes(
 	source: &Evidence,
 	content: &[Content],
 ) -> Result<Vec<Change>> {
-	if !matches!(source, Evidence::JournalRange { .. }) {
+	let namespace = if matches!(source, Evidence::JournalRange { .. }) {
+		"offload-fact"
+	} else if source.is_versioned_learning_source() {
+		"source-fact"
+	} else {
 		return Err(Error::Invalid(
-			"automatic memory needs a Journal range".into(),
+			"automatic memory needs a direct input".into(),
 		));
-	}
+	};
 	let mut changes = Vec::with_capacity(content.len());
 	for (index, fact) in content.iter().enumerate() {
 		if fact.kind.derived() || !fact.evidence.contains(source) {
@@ -46,7 +50,7 @@ fn automatic_changes(
 		changes.push(Change::Add {
 			id: crate::semantic::native_memory::request_id(
 				operation,
-				&format!("offload-fact:{index}"),
+				&format!("{namespace}:{index}"),
 			)?,
 			content: fact,
 		});
@@ -588,9 +592,12 @@ impl MemoryScope for Scope<'_, '_> {
 		mutation: &Mutation,
 		bounds: &Bounds,
 	) -> aidash_application::Result<Vec<Unit>> {
-		repository::mutate_origin(self.lease, mutation, bounds, self.models.run)
-			.await
-			.map_err(Into::into)
+		if let Some(pin) = self.models.managed_pin() {
+			repository::mutate_versioned(self.lease, mutation, bounds, pin).await
+		} else {
+			repository::mutate_origin(self.lease, mutation, bounds, self.models.run).await
+		}
+		.map_err(Into::into)
 	}
 	async fn propose(
 		&mut self,
@@ -611,7 +618,13 @@ impl MemoryScope for Scope<'_, '_> {
 					bank: bank.clone(),
 					changes,
 				};
-				repository::mutate_origin(self.lease, &mutation, bounds, self.models.run).await?;
+				if run.is_versioned_learning_source() {
+					let pin = self.models.managed_pin().ok_or(Error::Forbidden)?;
+					repository::mutate_versioned(self.lease, &mutation, bounds, pin).await?;
+				} else {
+					repository::mutate_origin(self.lease, &mutation, bounds, self.models.run)
+						.await?;
+				}
 			}
 			return Ok(Vec::new());
 		}
@@ -745,14 +758,21 @@ impl MemoryScope for Scope<'_, '_> {
 #[cfg(test)]
 mod automatic_tests {
 	use super::*;
-	#[test]
-	fn offloaded_facts_are_recorded_directly_with_stable_provenance() {
-		let run = Uuid::now_v7();
-		let source = Evidence::JournalRange {
-			run_id: run,
-			from_seq: 2,
-			through_seq: 4,
-		};
+	#[rstest::rstest]
+	#[case::journal(Evidence::JournalRange {
+		run_id: Uuid::from_u128(1),
+		from_seq: 2,
+		through_seq: 4,
+	})]
+	#[case::file(Evidence::DriveFile {
+		file: aidash_domain::drive::FileEvidence {
+			drive_id: Uuid::from_u128(1),
+			version: 2,
+			entry_id: Uuid::from_u128(3),
+			digest: "ab".repeat(32),
+		},
+	})]
+	fn extracted_facts_are_recorded_directly_with_stable_provenance(#[case] source: Evidence) {
 		let fact = Content {
 			mental_model: None,
 			text: "A fact".into(),
