@@ -72,7 +72,7 @@ async fn associated_runs(
 	inputs
 		.column(Alias::new("run_id"))
 		.from(Alias::new("run_inputs"))
-		.and_where(Expr::col("message_id").eq(message));
+		.and_where(Expr::col("message_id").eq(Expr::value(message)));
 	if direct_input_only {
 		use aidash_domain::run_input::{CHANNEL_MESSAGE_PREFIX, THREAD_CONTINUATION_PREFIX};
 		inputs
@@ -86,7 +86,7 @@ async fn associated_runs(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("thread_id").eq(thread))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.and_where(Expr::col("id").in_subquery(inputs))
 			.limit(cap.saturating_add(1) as u64)
 			.to_string(PostgresQueryBuilder),
@@ -168,7 +168,7 @@ pub(crate) async fn expired_citations(
 				.from(Alias::new(
 					crate::apps::execution::repositories::context_journal::EVENTS,
 				))
-				.and_where(Expr::col("run_id").eq(run_id))
+				.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
 				.and_where(Expr::col("seq").gte(from_seq as i64))
 				.and_where(Expr::col("seq").lte(through_seq as i64))
 				.to_string(PostgresQueryBuilder),
@@ -273,7 +273,7 @@ pub(super) async fn matches_filter(
 						&Query::select()
 							.column(ColumnRef::Asterisk)
 							.from(Alias::new("task_executions"))
-							.and_where(Expr::col("id").eq(run))
+							.and_where(Expr::col("id").eq(Expr::value(run)))
 							.to_string(PostgresQueryBuilder),
 					)
 					.fetch_optional(&mut **lease.tx())
@@ -305,8 +305,8 @@ pub(super) async fn matches_filter(
 				&Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("task_executions"))
-					.and_where(Expr::col("thread_id").eq(thread))
-					.and_where(Expr::col("id").is_in(runs.iter().copied()))
+					.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+					.and_where(Expr::col("id").is_in(runs.iter().copied().map(Expr::value)))
 					.limit(1)
 					.to_string(PostgresQueryBuilder),
 			)
@@ -325,7 +325,7 @@ pub(super) async fn matches_filter(
 			&Query::select()
 				.column(Alias::new("run_id"))
 				.from(Alias::new("authorization_execution"))
-				.and_where(Expr::col("run_id").is_in(runs))
+				.and_where(Expr::col("run_id").is_in(runs.into_iter().map(Expr::value)))
 				.and_where(Expr::col("root_subject").eq(user.as_str()))
 				.limit(1)
 				.to_string(PostgresQueryBuilder),

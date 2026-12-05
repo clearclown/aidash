@@ -50,7 +50,7 @@ async fn require_connection(
 			)
 			.from(Alias::new("oauth_connections"))
 			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
-			.and_where(Expr::col("id").eq(id))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("state").eq("active"))
 			.lock(LockType::Share)
 			.to_string(PostgresQueryBuilder),
@@ -111,8 +111,8 @@ pub(crate) async fn source(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(run_id))
-			.and_where(Expr::col("thread_id").eq(thread))
+			.and_where(Expr::col("id").eq(Expr::value(run_id)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_one(&mut **lease.tx())

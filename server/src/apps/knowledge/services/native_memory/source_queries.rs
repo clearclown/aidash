@@ -212,11 +212,11 @@ async fn node_banks(
 				Expr::col(("task_executions", "id")).equals(("drive_versions", "run_id")),
 			)
 			.and_where(Expr::col(("memory_dependencies", "source_kind")).eq("artifact"))
-			.and_where(Expr::col(("task_executions", "thread_id")).eq(thread))
+			.and_where(Expr::col(("task_executions", "thread_id")).eq(Expr::value(thread)))
 			.to_owned();
 		select.cond_where(
 			Condition::any()
-				.add(Expr::col(("b", "thread_id")).eq(thread))
+				.add(Expr::col(("b", "thread_id")).eq(Expr::value(thread)))
 				.add(Expr::col(("b", "id")).in_subquery(drive_banks)),
 		);
 	}

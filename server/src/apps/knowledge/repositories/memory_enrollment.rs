@@ -35,7 +35,7 @@ pub(crate) async fn managed_duty(
 			.column(Alias::new("id"))
 			.from(Alias::new(TABLE))
 			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("duty_id").eq(duty))
+			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)

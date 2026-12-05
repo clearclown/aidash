@@ -1,5 +1,5 @@
 //! Catalog definitions the memory learning activation flow can provision.
-use crate::registry::{EntityRef, Entry, bindings::DEFAULT_TOOLS};
+use crate::registry::{EntityRef, Entry};
 use serde_json::{Value, json};
 
 pub struct LearningRole {

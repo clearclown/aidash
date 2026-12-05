@@ -174,7 +174,7 @@ impl Scope<'_, '_> {
 				&Query::select()
 					.column(Alias::new("root_subject"))
 					.from(Alias::new("authorization_execution"))
-					.and_where(Expr::col("run_id").eq(run))
+					.and_where(Expr::col("run_id").eq(Expr::value(run)))
 					.to_string(PostgresQueryBuilder),
 			)
 			.scalar_optional(&mut **self.lease.tx())

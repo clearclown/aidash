@@ -357,8 +357,8 @@ pub(super) async fn human_response(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("human_requests"))
-			.and_where(Expr::col("id").eq(id))
-			.and_where(Expr::col("thread_id").eq(thread))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.lock(LockType::Share)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -370,8 +370,8 @@ pub(super) async fn human_response(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(record.run_id))
-			.and_where(Expr::col("thread_id").eq(thread))
+			.and_where(Expr::col("id").eq(Expr::value(record.run_id)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_one(&mut **lease.tx())

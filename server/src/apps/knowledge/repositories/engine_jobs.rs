@@ -170,7 +170,7 @@ async fn enqueue(
 					.value(Alias::new("last_error"), None::<String>)
 					.value(Alias::new("last_error_detail"), None::<String>)
 					.value(Alias::new("updated_at"), Utc::now())
-					.and_where(Expr::col("id").eq(id))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
 					.to_string(PostgresQueryBuilder),
 			)
 			.execute(&mut **lease.tx())
@@ -890,7 +890,7 @@ async fn execute(
 					&Query::select()
 						.column(ColumnRef::Asterisk)
 						.from(Alias::new("task_executions"))
-						.and_where(Expr::col("id").eq(*run))
+						.and_where(Expr::col("id").eq(Expr::value(*run)))
 						.to_string(PostgresQueryBuilder),
 				)
 				.fetch_one(&mut **scope.lease.tx())

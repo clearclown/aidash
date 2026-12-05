@@ -40,7 +40,7 @@ async fn opted_in(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<bool> {
 				Alias::new("duties"),
 				Expr::col(("duties", "id")).equals(("memory_learning_enrollments", "duty_id")),
 			)
-			.and_where(Expr::col(("task_executions", "id")).eq(run))
+			.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run)))
 			.and_where(Expr::col(("memory_learning_enrollments", "selection")).is_not_null())
 			.and_where(Expr::col(("memory_learning_enrollments", "payer")).is_not_null())
 			.and_where(Expr::col(("duties", "halt")).is_null())
@@ -75,7 +75,7 @@ pub(crate) async fn retain(
 		&Query::select()
 			.columns(["id", "tenant", "first_seq"].map(Alias::new))
 			.from(Alias::new("inference_attempts"))
-			.and_where(Expr::col("run_id").eq(run))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("outcome").eq("accepted"))
 			.order_by(Alias::new("first_seq"), Order::Desc)
 			.limit(1)
@@ -131,7 +131,7 @@ pub(crate) async fn retain(
 			.value(Alias::new("attempt_sequence"), sequence)
 			.value(Alias::new("request"), request)
 			.value(Alias::new("expires_at"), expires)
-			.and_where(Expr::col("run_id").eq(run))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("attempt_sequence").lt(sequence))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -147,7 +147,7 @@ pub(crate) async fn load(
 	let latest = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("inference_attempts"))
-		.and_where(Expr::col("run_id").eq(run))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
 		.and_where(Expr::col("outcome").eq("accepted"))
 		.order_by(Alias::new("first_seq"), Order::Desc)
 		.limit(1)
@@ -156,9 +156,9 @@ pub(crate) async fn load(
 		&Query::select()
 			.column(Alias::new("request"))
 			.from(Alias::new(TABLE))
-			.and_where(Expr::col("run_id").eq(run))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("attempt_id").in_subquery(latest))
-			.and_where(Expr::col("expires_at").gt(Utc::now()))
+			.and_where(Expr::col("expires_at").gt(Expr::value(Utc::now())))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut **lease.tx())
@@ -169,7 +169,7 @@ pub(crate) async fn discard(tx: &mut dyn TransactionExecutor, run: Uuid) -> Resu
 	native::query(
 		&Query::delete()
 			.from_table(Alias::new(TABLE))
-			.and_where(Expr::col("run_id").eq(run))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(tx)
@@ -212,7 +212,7 @@ pub(crate) async fn prune(store: &crate::store::Store) -> Result<()> {
 	let expired = Query::select()
 		.column(Alias::new("run_id"))
 		.from(Alias::new(TABLE))
-		.and_where(Expr::col("expires_at").lte(Utc::now()))
+		.and_where(Expr::col("expires_at").lte(Expr::value(Utc::now())))
 		.order_by(Alias::new("expires_at"), Order::Asc)
 		.limit(128)
 		.to_owned();
@@ -220,7 +220,7 @@ pub(crate) async fn prune(store: &crate::store::Store) -> Result<()> {
 		&Query::delete()
 			.from_table(Alias::new(TABLE))
 			.and_where(Expr::col("run_id").in_subquery(expired))
-			.and_where(Expr::col("expires_at").lte(Utc::now()))
+			.and_where(Expr::col("expires_at").lte(Expr::value(Utc::now())))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(store.pool.in_scope(&scope))

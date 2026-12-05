@@ -33,7 +33,7 @@ pub(super) async fn schedule(store: &Store) -> Result<()> {
 			.and_where(Expr::col("selection").is_not_null())
 			.and_where(Expr::col("duty_id").is_not_null())
 			.and_where(Expr::col("payer").is_not_null())
-			.and_where(Expr::col("next_scan").lte(Utc::now()))
+			.and_where(Expr::col("next_scan").lte(Expr::value(Utc::now())))
 			.order_by(Alias::new("next_scan"), Order::Asc)
 			.order_by(Alias::new("id"), Order::Asc)
 			.limit(4)
@@ -52,7 +52,7 @@ pub(super) async fn schedule(store: &Store) -> Result<()> {
 			&Query::update()
 				.table(Alias::new("memory_learning_enrollments"))
 				.value(Alias::new("next_scan"), Utc::now() + Duration::seconds(30))
-				.and_where(Expr::col("id").is_in(ids))
+				.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut *tx)
@@ -167,7 +167,7 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 				Alias::new("published_drive_entry"),
 				discovered.published_drive_entry,
 			)
-			.and_where(Expr::col("id").eq(row.try_get::<Uuid>("id")?))
+			.and_where(Expr::col("id").eq(Expr::value(row.try_get::<Uuid>("id")?)))
 			.and_where(Expr::col("revision").eq(pin.revision))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -187,7 +187,7 @@ async fn resume_consolidation(access: &mut Access, duty: &DutyPin) -> Result<()>
 	let field = |key: &'static str| {
 		recorded.clone().binary(
 			BinOper::PgOperator(PgBinOper::JsonGetAsText),
-			Expr::value(key),
+			Expr::value(key).into(),
 		)
 	};
 	native::query(
@@ -323,7 +323,7 @@ async fn published_drive(
 				.add(
 					Condition::all()
 						.add(Expr::col(("drive_entries", "added_in_version")).eq(version))
-						.add(Expr::col(("drive_entries", "id")).gt(entry)),
+						.add(Expr::col(("drive_entries", "id")).gt(Expr::value(entry))),
 				),
 		);
 	} else {
@@ -399,7 +399,7 @@ async fn candidates(
 		.order_by(("human_requests", "id"), Order::Asc)
 		.limit(PAGE);
 	if let Some(cursor) = row.try_get::<Option<Uuid>>("human_cursor")? {
-		human.and_where(Expr::col(("human_requests", "id")).gt(cursor));
+		human.and_where(Expr::col(("human_requests", "id")).gt(Expr::value(cursor)));
 	}
 	let mut human_cursor = None;
 	for row in native::query(&human.to_string(PostgresQueryBuilder))
@@ -428,7 +428,7 @@ async fn candidates(
 		.order_by(("messages", "id"), Order::Asc)
 		.limit(PAGE);
 	if let Some(cursor) = row.try_get::<Option<Uuid>>("message_cursor")? {
-		messages.and_where(Expr::col(("messages", "id")).gt(cursor));
+		messages.and_where(Expr::col(("messages", "id")).gt(Expr::value(cursor)));
 	}
 	let mut message_cursor = None;
 	for row in native::query(&messages.to_string(PostgresQueryBuilder))
@@ -459,7 +459,7 @@ async fn candidates(
 		.order_by(("drive_entries", "id"), Order::Asc)
 		.limit(PAGE);
 	if let Some(cursor) = row.try_get::<Option<Uuid>>("drive_cursor")? {
-		files.and_where(Expr::col(("drive_entries", "id")).gt(cursor));
+		files.and_where(Expr::col(("drive_entries", "id")).gt(Expr::value(cursor)));
 	}
 	let mut drive_cursor = None;
 	for row in native::query(&files.to_string(PostgresQueryBuilder))
@@ -494,7 +494,7 @@ async fn candidates(
 		.order_by(("task_executions", "id"), Order::Asc)
 		.limit(PAGE);
 	if let Some(cursor) = row.try_get::<Option<Uuid>>("run_cursor")? {
-		runs.and_where(Expr::col(("task_executions", "id")).gt(cursor));
+		runs.and_where(Expr::col(("task_executions", "id")).gt(Expr::value(cursor)));
 	}
 	let runs: Vec<Uuid> = native::query_scalar(&runs.to_string(PostgresQueryBuilder))
 		.scalar_all(&mut *access.tx)
@@ -516,7 +516,7 @@ async fn candidates(
 			.and_where(Expr::col(("invocations", "status")).eq("COMPLETED"))
 			.and_where(
 				Expr::col(("invocations", "connection_id"))
-					.is_in(scopes.iter().map(|scope| scope.connection)),
+					.is_in(scopes.iter().map(|scope| Expr::value(scope.connection))),
 			)
 			.order_by(("invocations", "idempotency_key"), Order::Asc)
 			.limit(PAGE);
@@ -706,7 +706,7 @@ async fn already_queued(lease: &mut Lease<'_>, bank: &Bank, key: &str) -> Result
 		&Query::select()
 			.columns(["input", "state", "dropped_facts"].map(Alias::new))
 			.from(Alias::new("memory_engine_jobs"))
-			.and_where(Expr::col("bank_id").eq(bank_id))
+			.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
 			.and_where(Expr::col("kind").eq("learn"))
 			.and_where(
 				Expr::col("input")

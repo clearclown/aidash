@@ -793,10 +793,10 @@ pub(crate) async fn start_with(
 	key: (DateTime<Utc>, &str),
 	(title, description): (String, String),
 ) -> Result<Uuid> {
-	let tenant = lease.access_mut().identity.tenant.clone();
+	let duty_tenant = lease.access_mut().identity.tenant.clone();
 	if crate::apps::knowledge::repositories::memory_enrollment::managed_duty(
 		lease.tx(),
-		&tenant,
+		&duty_tenant,
 		duty.id,
 	)
 	.await?

@@ -143,7 +143,7 @@ pub(super) async fn eligible(
 			.from(Alias::new(
 				crate::apps::execution::repositories::context_journal::EVENTS,
 			))
-			.and_where(Expr::col("run_id").eq(run.id))
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 			.and_where(Expr::col("seq").lte(through as i64))
 			.and_where(
 				Expr::col("event")

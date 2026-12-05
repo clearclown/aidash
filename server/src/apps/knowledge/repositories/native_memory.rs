@@ -222,7 +222,7 @@ async fn without_deleted_facts(
 		&Query::select()
 			.columns(["deleted_text_digest", "evidence"].map(Alias::new))
 			.from(Alias::new("memory_units"))
-			.and_where(Expr::col("bank_id").eq(bank_id))
+			.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
 			.and_where(Expr::col("deleted").eq(true))
 			.and_where(Expr::col("deleted_text_digest").is_in(digests))
 			.to_string(PostgresQueryBuilder),
@@ -716,7 +716,7 @@ async fn mutate_from(
 					Alias::new("deleted_text_digest"),
 					deleted_text_digest(&deleted.content.text),
 				)
-				.and_where(Expr::col("id").eq(deleted.id))
+				.and_where(Expr::col("id").eq(Expr::value(deleted.id)))
 				.and_where(Expr::col("deleted").eq(true))
 				.to_string(PostgresQueryBuilder),
 		)

@@ -23,7 +23,7 @@ async fn events(lease: &mut Lease<'_>, run: Uuid) -> Result<Vec<HistoryEntry>> {
 			.from(Alias::new(
 				crate::apps::execution::repositories::context_journal::EVENTS,
 			))
-			.and_where(Expr::col("run_id").eq(run))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.order_by(Alias::new("seq"), Order::Asc)
 			.limit(MAX_EVENTS + 1)
 			.lock(LockType::Share)
@@ -115,7 +115,7 @@ pub(super) async fn learn(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(run))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_one(&mut **scope.lease.tx())
@@ -183,7 +183,7 @@ pub(super) async fn learn(
 		&Query::select()
 			.columns(["title", "description"].map(Alias::new))
 			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(record.task_id))
+			.and_where(Expr::col("id").eq(Expr::value(record.task_id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_one(&mut **scope.lease.tx())
@@ -333,7 +333,7 @@ pub(super) async fn schedule_run(store: &Store, id: Uuid) -> Result<()> {
 				Alias::new("duties"),
 				Expr::col(("duties", "id")).equals(("memory_learning_enrollments", "duty_id")),
 			)
-			.and_where(Expr::col(("task_executions", "id")).eq(id))
+			.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(id)))
 			.and_where(Expr::col(("task_executions", "phase")).is_in(["COMPLETED", "FAILED"]))
 			.and_where(Expr::col(("memory_learning_enrollments", "selection")).is_not_null())
 			.and_where(Expr::col(("memory_learning_enrollments", "payer")).is_not_null())
@@ -373,7 +373,7 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 		&Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(id))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_one(&mut **lease.tx())
@@ -423,7 +423,7 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 				reinhardt::query::Condition::any()
 					.add(
 						reinhardt::query::Condition::all()
-							.add(Expr::col("id").eq(job))
+							.add(Expr::col("id").eq(Expr::value(job)))
 							.add(Expr::col("state").ne("blocked")),
 					)
 					.add(Expr::col("state").is_in(["pending", "running"]))
