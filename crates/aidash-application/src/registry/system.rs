@@ -535,6 +535,7 @@ pub fn pinned_declarations(
 ) -> Result<impl Iterator<Item = Entry>> {
 	Ok(declarations(validation, node)?
 		.into_iter()
+		.chain(preinstalled_entries(validation, node)?)
 		.chain(conductor::definitions_for_version(
 			node,
 			aidash_domain::tool::conductor::TASK_PLANNING_VERSION,
@@ -549,6 +550,17 @@ pub fn pinned_declarations(
 		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?))
+}
+
+/// Keep the old package and tool bytes for Agents that pin those identities.
+pub fn preinstalled_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
+	let mut entries: Vec<_> = packages::declarations(validation, node)?
+		.into_iter()
+		.filter(|group| group.operations.iter().all(is_preinstalled))
+		.flat_map(|group| group.operations.into_iter().chain([group.bundle]))
+		.collect();
+	entries.push(crate::web_request::definition(node)?);
+	Ok(entries)
 }
 
 /// Resolve a pinned system definition, including versions no longer listed.
@@ -657,6 +669,9 @@ pub async fn seed(
 ) -> Result<()> {
 	let mut offered = Vec::new();
 	for group in packages::offered(validation, validation, node)? {
+		if group.operations.iter().all(is_preinstalled) {
+			continue;
+		}
 		offered.extend(packages::legacy_entries(node, &group)?);
 		offered.extend(group.operations);
 		offered.push(group.bundle);
@@ -674,6 +689,7 @@ pub async fn seed(
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?)
 		.chain(offered)
+		.chain(preinstalled_entries(validation, node)?)
 		.chain(preinstalled::entries(node)?)
 		.chain([tenant_default_embedding()?])
 		.chain(configurator::definitions(node)?)
@@ -847,6 +863,46 @@ pub fn is_deployment_definition(entry: &Entry) -> bool {
 		|| entry.id.starts_with("provider.openrouter.")
 }
 
+fn preinstalled_descriptor(
+	entry: &Entry,
+) -> Option<aidash_domain::tool::providers::ToolDescriptor> {
+	if entry.kind != "tool" || !is_deployment_definition(entry) || entry.installation.is_some() {
+		return None;
+	}
+	serde_json::from_value::<aidash_domain::tool::providers::ToolDescriptor>(entry.config.clone())
+		.ok()
+		.filter(|descriptor| descriptor.is_preinstalled())
+}
+
+pub fn is_preinstalled(entry: &Entry) -> bool {
+	preinstalled_descriptor(entry).is_some()
+}
+
+/// Web request's read methods are available before its effect approval.
+pub fn can_admit_without_catalog_approval(entry: &Entry) -> bool {
+	approval_exempt(entry)
+		|| (entry.id == aidash_domain::tool::preinstalled::WEB_REQUEST_ID && is_preinstalled(entry))
+}
+
+pub fn approval_exempt(entry: &Entry) -> bool {
+	is_builtin(entry)
+		|| preinstalled_descriptor(entry).is_some_and(|descriptor| {
+			descriptor.preinstalled_effect() == Some(aidash_domain::tool::ToolEffect::ReadOnly)
+		}) || entry.kind == "bundle"
+		&& entry.installation.is_none()
+		&& (matches!(
+			entry.id.as_str(),
+			"aidash.bundle.research_page" | "aidash.bundle.outbound_get"
+		) || entry
+			.id
+			.strip_prefix("aidash.bundle.")
+			.is_some_and(|alias| {
+				aidash_domain::tool::provider_tools::TOOLS
+					.iter()
+					.any(|tool| tool.alias == alias && tool.is_read_only())
+			}))
+}
+
 pub fn reject_distribution(entry: &Entry) -> Result<()> {
 	if is_deployment_definition(entry) {
 		return Err(crate::Error::Invalid("system builtin declarations cannot be published, installed or mutated through Marketplace".into()));
@@ -866,6 +922,7 @@ pub fn reject_owner_definition(entry: &Entry) -> Result<()> {
 				// Node providers are declared only by the Node's packages.
 				descriptor.provider.starts_with("core.")
 					|| descriptor.provider.starts_with("research.")
+					|| descriptor.is_preinstalled()
 					|| aidash_domain::tool::provider_tools::declaration(&descriptor.provider)
 						.is_some()
 			}) {

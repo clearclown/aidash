@@ -93,7 +93,7 @@ fn a_deployment_without_a_runner_offers_no_runner_groups() {
 }
 
 #[test]
-fn page_reading_is_one_ordinary_tool_that_waits_for_tool_call_approval() {
+fn page_reading_binds_as_a_read_only_preinstalled_tool() {
 	let validation = validation(true);
 	let groups = declarations(&validation, "aidash://node").unwrap();
 	let page = groups
@@ -119,7 +119,8 @@ fn page_reading_is_one_ordinary_tool_that_waits_for_tool_call_approval() {
 			version: entry.version.clone(),
 		})
 		.unwrap();
-	assert!(contract.behavior.tool_call_approval);
+	assert!(!contract.behavior.tool_call_approval);
+	assert!(crate::registry::system::approval_exempt(entry));
 	assert_eq!(entry.schema["required"], json!(["url"]));
 }
 

@@ -415,6 +415,22 @@ impl ToolContract {
 		if self.digest()? == digest {
 			return Ok(Some(self));
 		}
+		if matches!(&self.identity, ToolIdentity::Descriptor(reference) if reference.id == "aidash.research.page.fetch")
+		{
+			let mut previous = self.clone();
+			previous.behavior.tool_call_approval = true;
+			if previous.digest()? == digest {
+				return Ok(Some(self));
+			}
+		}
+		if self.provider_owned && self.behavior.tool_call_approval {
+			let mut previous = self.clone();
+			previous.behavior.effect = ToolEffect::ReadOnly;
+			previous.behavior.tool_call_approval = false;
+			if previous.digest()? == digest {
+				return Ok(Some(self));
+			}
+		}
 		if let Some(mut previous) = self.legacy_skill_reach() {
 			if previous.digest()? == digest {
 				return Ok(Some(previous));
@@ -607,6 +623,7 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "drive_publish"
 		| "drive_search"
 		| "drive_copy"
+		| super::preinstalled::WEB_REQUEST_OPERATION
 		| "drive_publish_status" => ToolReach::Never,
 		// The Agent Browser's screen is shown by this Node to the person asked, and a Saved
 		// Site Sign-in is never loaded for a Federation-delegated Run (ADR 0163, 0164).
@@ -860,6 +877,11 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		"outbound_get" => {
 			auth.core = Some(CorePermission::Outbound);
 			behavior.effect = ToolEffect::ReadOnly;
+			contract.disclosure = DisclosureBoundary::External;
+		}
+		super::preinstalled::WEB_REQUEST_OPERATION => {
+			behavior.effect = ToolEffect::Unsafe;
+			behavior.tool_call_approval = true;
 			contract.disclosure = DisclosureBoundary::External;
 		}
 		// The Catalog Approval of the `mcp_stdio` group lets the stdio MCP servers of

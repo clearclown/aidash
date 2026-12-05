@@ -598,8 +598,8 @@ async fn a_sandboxed_built_in_is_usable_only_after_the_tenant_approves_it(
 		.as_array()
 		.unwrap()
 		.iter()
-		.find(|version| version["entry"]["id"] == "aidash.bundle.outbound_get")
-		.unwrap_or_else(|| panic!("the Deployment offers outbound requests: {versions}"))
+		.find(|version| version["entry"]["id"] == "aidash.bundle.apply_patch")
+		.unwrap_or_else(|| panic!("the Deployment offers Apply Patch: {versions}"))
 		.clone();
 	assert_eq!(bundle["needs_approval"], true);
 	assert_eq!(bundle["approval"], Value::Null);
@@ -607,15 +607,15 @@ async fn a_sandboxed_built_in_is_usable_only_after_the_tenant_approves_it(
 	let (alone, refusal) = approve(
 		&owner,
 		"acme",
-		json!([approval("aidash.bundle.outbound_get", "1.0.0", true)]),
+		json!([approval("aidash.bundle.apply_patch", "1.1.0", true)]),
 	)
 	.await;
 	let (closure, _) = approve(
 		&owner,
 		"acme",
 		json!([
-			approval("aidash.bundle.outbound_get", "1.0.0", true),
-			approval("aidash.outbound_get", "1.0.0", true)
+			approval("aidash.bundle.apply_patch", "1.1.0", true),
+			approval("aidash.apply_patch", "1.1.0", true)
 		]),
 	)
 	.await;
