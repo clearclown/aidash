@@ -68,7 +68,7 @@ pub fn evidence<'a>(
 		}
 		if end < data.len() {
 			data.truncate(end);
-			data.push_str("…");
+			data.push('…');
 		}
 		used += data.len() + 96;
 		if used > EVIDENCE_BYTES {
