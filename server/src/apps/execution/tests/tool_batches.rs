@@ -1590,12 +1590,77 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 		assert_eq!(unit["content"]["evidence"][0]["kind"], "deliverable");
 	}
 
+	// Submit a later correction in a different Thread. The earlier wording
+	// matches more search terms, so merging the banks must preserve priority.
+	let correction = if used_external_tool {
+		None
+	} else {
+		let text = "Kestrel now stops at 42 mV.";
+		let review = b
+			.delegate(task_in_new_thread(&b, "Review Kestrel", "Check the latest reading.").await)
+			.await;
+		let (status, sent) = common::post(
+			&b.app,
+			&b.token,
+			&format!("/api/executions/{}/message", review.id),
+			json!({"content":text}),
+		)
+		.await;
+		assert_eq!(status, 200, "{sent}");
+		complete(&b.f, review.id).await;
+		let message: Uuid = sqlx::query_scalar(
+			"SELECT message_id FROM run_inputs WHERE run_id = $1 AND content = $2",
+		)
+		.bind(review.id)
+		.bind(text)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+		let extraction = json!({
+			"facts":[{"text":text,"kind":"world","learning":"fact","occurred":null,"entities":[],"evidence":[0]}],
+			"causal":[]
+		});
+		b.responses.lock().unwrap().push_back(json!({
+			"role":"assistant", "content":extraction.to_string(),
+			"when_request_contains":["versioned_source mode", text]
+		}));
+		// Wake the periodic scan without waiting for another full interval.
+		sqlx::query("UPDATE memory_learning_enrollments SET next_scan = now() WHERE duty_id = $1")
+			.bind(duty)
+			.execute(pool)
+			.await
+			.unwrap();
+		aidash_server::semantic::worker::sweep(&b.f.store)
+			.await
+			.unwrap();
+		let (status, result) = common::post(
+			&b.app,
+			&b.token,
+			&format!("/api/threads/{}/memory/units/query", review.thread_id),
+			json!({
+				"provider":{"id":"aidash.memory","version":"1.0.0"},
+				"bank":{"home":review.home_node,"tenant":"acme","workspace":review.thread_id}
+			}),
+		)
+		.await;
+		assert_eq!(status, 200, "{result}");
+		let unit = result["units"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|unit| unit["content"]["text"] == text)
+			.expect("the Duty learned the authorized correction");
+		assert_eq!(unit["content"]["evidence"][0]["kind"], "message");
+		assert_eq!(unit["content"]["evidence"][0]["id"], json!(message));
+		Some(serde_json::from_value::<Uuid>(unit["id"].clone()).unwrap())
+	};
+
 	let reader = b
 		.delegate(
 			task_in_new_thread(
 				&b,
 				"Kestrel calibration and inspection",
-				"Retrieve the calibration threshold and inspection interval from memory.",
+				"Retrieve the calibration threshold in millivolts and the inspection interval from memory.",
 			)
 			.await,
 		)
@@ -1608,6 +1673,19 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 	complete(&b.f, reader.id).await;
 	let reader = b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap();
 	assert_ne!(reader.thread_id, task.thread_id);
+	if let Some(correction) = correction {
+		let original: Uuid = serde_json::from_value(learned["id"].clone()).unwrap();
+		let start = start_recall_units(&reader);
+		let corrected_at = start
+			.iter()
+			.position(|id| *id == correction)
+			.expect("the next Run received the corrected value");
+		let original_at = start
+			.iter()
+			.position(|id| *id == original)
+			.expect("the original citation remains traceable");
+		assert!(corrected_at < original_at, "{start:?}");
+	}
 	let (_, _, recalled) = tool_events(&reader)
 		.into_iter()
 		.find(|(id, _, _)| id == "recall-kestrel")

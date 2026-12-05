@@ -931,10 +931,10 @@ async fn run_shared_recall(
 			}
 		}
 	}
-	// Keyword results are comparable across banks. Preserve current-Thread
-	// and per-bank ranking for otherwise equally relevant results.
+	// Keep the authorized correction preference when merging ranked banks.
+	// Keyword scores order results within the same correction priority.
 	candidates.sort_by_key(|(marked, uncorrected, score, _)| {
-		(*marked, std::cmp::Reverse(*score), *uncorrected)
+		(*marked, *uncorrected, std::cmp::Reverse(*score))
 	});
 	let limit = if start_keywords.is_some() {
 		bounds.max_results.min(SHARED_RECALL_MAX_RESULTS)
