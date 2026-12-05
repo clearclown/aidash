@@ -600,12 +600,12 @@ export function TaskPlanGraph({
               {t("planSend")}
             </button>
           </form>
-          {response && (
-            <p role="status" className="mt-2 text-sm">
-              {response}
-            </p>
-          )}
         </details>
+      )}
+      {response && (
+        <p role="status" className="mt-2 text-sm">
+          {response}
+        </p>
       )}
     </section>
   );

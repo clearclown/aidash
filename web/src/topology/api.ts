@@ -87,6 +87,7 @@ export const readTopology = (id: string, signal?: AbortSignal) =>
   apiFetch<Snapshot>(base(id), { signal });
 export type MarkKind =
   | "topology_update"
+  | "task_plan_revision"
   | "topology_request"
   | "question"
   | "failure"

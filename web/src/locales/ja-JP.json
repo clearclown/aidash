@@ -29,6 +29,7 @@
   "topModelId": "コンダクターモデル ID",
   "topModelVersion": "コンダクターモデルのバージョン",
   "topMembers": "参加者",
+  "task_plan_revision": "Task Plan の変更",
   "planTitle": "Task Plan",
   "planCollapse": "折りたたむ",
   "planExpand": "展開",

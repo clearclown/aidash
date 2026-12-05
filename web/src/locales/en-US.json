@@ -29,6 +29,7 @@
   "topModelId": "Conductor model ID",
   "topModelVersion": "Conductor model version",
   "topMembers": "Participants",
+  "task_plan_revision": "Task plan revision",
   "planTitle": "Task plan",
   "planCollapse": "Collapse",
   "planExpand": "Expand",

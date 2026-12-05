@@ -213,6 +213,12 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<Value> {
 	let mut state = read(&mut **access.tx, thread).await?;
 	refresh(&mut **access.tx, &mut state).await?;
+	let mut projection = project(access, thread, state).await?;
+	projection["observations"] = json!(observations(access, thread).await?);
+	Ok(projection)
+}
+
+async fn project(access: &mut Access, thread: Uuid, mut state: State) -> Result<Value> {
 	let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
 	if !owner {
 		let mut visible = BTreeSet::new();
@@ -273,8 +279,35 @@ pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<Value> {
 				)
 		);
 	}
-	projection["observations"] = json!(observations(access, thread).await?);
+	projection["observations"] = json!([]);
 	Ok(projection)
+}
+
+fn revision_id(thread: Uuid, revision: u64) -> Uuid {
+	Uuid::new_v5(&thread, &revision.to_be_bytes())
+}
+
+pub(crate) async fn replay(
+	access: &mut Access,
+	thread: Uuid,
+	revision: u64,
+) -> Result<Option<Value>> {
+	let snapshot: Option<Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("snapshot"))
+			.from(Alias::new("task_plan_revisions"))
+			.and_where(Expr::col("id").eq(Expr::value(revision_id(thread, revision))))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	let Some(snapshot) = snapshot else {
+		return Ok(None);
+	};
+	let mut state: State = serde_json::from_value(snapshot)?;
+	state.proposals.clear();
+	Ok(Some(project(access, thread, state).await?))
 }
 
 pub(crate) async fn propose(
@@ -808,12 +841,26 @@ pub(super) async fn apply(
 		proposal.status = ProposalStatus::Adopted;
 	}
 	write(access, run.thread_id, &state).await?;
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("task_plan_revisions"))
+			.columns(["id", "tenant", "thread_id", "snapshot"].map(Alias::new))
+			.values_panic([
+				Expr::value(revision_id(run.thread_id, state.plan.revision)),
+				Expr::value(&tenant),
+				Expr::value(run.thread_id),
+				Expr::value(serde_json::to_value(&state)?),
+			])
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await?;
 	f.store
 		.event(
 			&mut access.tx,
 			Some(run.thread_id),
 			"task_plan.changed",
-			json!({"revision":state.plan.revision}),
+			json!({"revision":state.plan.revision,"run_id":run.id}),
 		)
 		.await?;
 	let mut result =

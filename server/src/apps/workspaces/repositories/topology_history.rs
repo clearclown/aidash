@@ -287,6 +287,26 @@ async fn frame(
 			}
 		}
 	}
+	let plan: Option<Event> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("events"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(id)))
+			.and_where(Expr::col("kind").eq("task_plan.changed"))
+			.and_where(Expr::col("sequence").lte(sequence))
+			.order_by(Alias::new("sequence"), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **access.tx)
+	.await?;
+	if let Some(event) = plan
+		&& let Some(revision) = event.data["revision"].as_u64()
+		&& access.event_visible(&event).await?
+	{
+		frame.task_plan =
+			crate::authorization::execution::conductor::plan::replay(access, id, revision).await?;
+	}
 	let update: Option<Event> = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -566,6 +586,7 @@ pub(crate) async fn history(
 			Expr::col("kind")
 				.is_in([
 					"topology.updated",
+					"task_plan.changed",
 					"topology.requested",
 					"topology.verdict",
 					"topology.work",
@@ -632,6 +653,7 @@ pub(crate) async fn history(
 		}
 		let kind = match event.kind.as_str() {
 			"topology.updated" => "topology_update",
+			"task_plan.changed" => "task_plan_revision",
 			"topology.requested" => "topology_request",
 			"human.requested" => "question",
 			"topology.verdict" => "verdict",

@@ -129,23 +129,29 @@ export function ExecutionSettings({
               const configured = current.task_pod_override[field];
               const effective = current.task_pod.capacity[field] / unit;
               return (
-                <Field key={field} label={t(label)}>
-                  {canUpdate && (
-                    <Input
-                      type="number"
-                      name={field}
-                      min={unit === 1 ? 1 : 0.001}
-                      step={unit === 1 ? 1 : "any"}
-                      defaultValue={configured == null ? "" : configured / unit}
-                      placeholder={number.format(effective)}
-                      disabled={busy}
-                    />
+                <div key={field} className="space-y-1">
+                  {canUpdate ? (
+                    <Field label={t(label)}>
+                      <Input
+                        type="number"
+                        name={field}
+                        min={unit === 1 ? 1 : 0.001}
+                        step={unit === 1 ? 1 : "any"}
+                        defaultValue={
+                          configured == null ? "" : configured / unit
+                        }
+                        placeholder={number.format(effective)}
+                        disabled={busy}
+                      />
+                    </Field>
+                  ) : (
+                    <p className="text-sm font-medium">{t(label)}</p>
                   )}
                   <Hint>
                     {number.format(effective)} ·{" "}
                     {t("taskPodSource_" + current.task_pod[source])}
                   </Hint>
-                </Field>
+                </div>
               );
             })}
           </fieldset>

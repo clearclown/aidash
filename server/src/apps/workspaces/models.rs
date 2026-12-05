@@ -15,6 +15,7 @@ pub use messages::Message;
 mod message_file_versions;
 pub use message_file_versions::MessageFileVersion;
 mod task_dependencies;
+mod task_plan_revisions;
 pub use task_dependencies::TaskDependency;
 mod tasks;
 pub use tasks::Task;
