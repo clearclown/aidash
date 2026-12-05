@@ -20,6 +20,7 @@ pub(super) async fn schedule(store: &Store) -> Result<()> {
 					"revision",
 					"message_cursor",
 					"drive_cursor",
+					"run_cursor",
 				]
 				.map(Alias::new),
 			)
@@ -101,8 +102,17 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 		Ok::<_, Error>(sources)
 	}
 	.await;
-	let (sources, message_cursor, drive_cursor) = access.finish(result).await?;
-	for (thread, kind) in sources {
+	let discovered = access.finish(result).await?;
+	for run in discovered.runs {
+		match super::closing::schedule_run(store, run).await {
+			Ok(()) | Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
+			}
+			Err(error) => {
+				tracing::warn!(run_id = %run, %error, "closing extraction discovery failed")
+			}
+		}
+	}
+	for (thread, kind) in discovered.sources {
 		match enqueue_source(store, &identity, &node, thread, &pin, kind).await {
 			Ok(())
 			| Err(
@@ -119,8 +129,9 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 	native::query(
 		&Query::update()
 			.table(Alias::new("memory_learning_enrollments"))
-			.value(Alias::new("message_cursor"), message_cursor)
-			.value(Alias::new("drive_cursor"), drive_cursor)
+			.value(Alias::new("message_cursor"), discovered.message_cursor)
+			.value(Alias::new("drive_cursor"), discovered.drive_cursor)
+			.value(Alias::new("run_cursor"), discovered.run_cursor)
 			.and_where(Expr::col("id").eq(row.try_get::<Uuid>("id")?))
 			.and_where(Expr::col("revision").eq(pin.revision))
 			.to_string(PostgresQueryBuilder),
@@ -135,12 +146,20 @@ enum Candidate {
 	File(FileEvidence),
 }
 
+struct Discovery {
+	sources: Vec<(Uuid, Candidate)>,
+	runs: Vec<Uuid>,
+	message_cursor: Option<Uuid>,
+	drive_cursor: Option<Uuid>,
+	run_cursor: Option<Uuid>,
+}
+
 async fn candidates(
 	access: &mut Access,
 	node: &NodeName,
 	duty_thread: Uuid,
 	row: &native::Row,
-) -> Result<(Vec<(Uuid, Candidate)>, Option<Uuid>, Option<Uuid>)> {
+) -> Result<Discovery> {
 	let mut messages = Query::select();
 	messages
 		.columns([("messages", "id"), ("messages", "thread_id")])
@@ -204,7 +223,34 @@ async fn candidates(
 			}),
 		));
 	}
-	Ok((sources, message_cursor, drive_cursor))
+	let mut runs = Query::select();
+	runs.column(("task_executions", "id"))
+		.from(Alias::new("task_executions"))
+		.inner_join(
+			Alias::new("authorization_execution"),
+			Expr::col(("authorization_execution", "run_id")).equals(("task_executions", "id")),
+		)
+		.and_where(Expr::col(("task_executions", "node")).eq(node.as_str()))
+		.and_where(
+			Expr::col(("authorization_execution", "root_subject"))
+				.eq(access.identity.subject.as_str()),
+		)
+		.and_where(Expr::col(("task_executions", "phase")).is_in(["COMPLETED", "FAILED"]))
+		.order_by(("task_executions", "id"), Order::Asc)
+		.limit(PAGE);
+	if let Some(cursor) = row.try_get::<Option<Uuid>>("run_cursor")? {
+		runs.and_where(Expr::col(("task_executions", "id")).gt(cursor));
+	}
+	let runs: Vec<Uuid> = native::query_scalar(&runs.to_string(PostgresQueryBuilder))
+		.scalar_all(&mut *access.tx)
+		.await?;
+	Ok(Discovery {
+		sources,
+		message_cursor,
+		drive_cursor,
+		run_cursor: runs.last().copied(),
+		runs,
+	})
 }
 
 async fn enqueue_source(
@@ -220,6 +266,13 @@ async fn enqueue_source(
 	access.use_node(node.clone()).await?;
 	access.require_thread(thread, "thread.read").await?;
 	access.worker();
+	let enrollment = super::super::memory_enrollment::read_for_dispatch(&mut access, node).await?;
+	if enrollment.revision != duty.revision
+		|| enrollment.duty != Some(duty.duty)
+		|| enrollment.payer.is_none()
+	{
+		return Err(Error::Forbidden);
+	}
 	let mut lease = Lease::Scoped(Box::new(access));
 	let result = async {
 		let bank = Bank {

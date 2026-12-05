@@ -2,14 +2,110 @@
 use crate::context::{ContextEvent, HistoryEntry};
 use std::ops::RangeInclusive;
 
-use super::journal_coverage::Coverage;
+use super::{
+	Bounds, Content, Entity, Evidence, Learning, TimeRange, Verification,
+	extraction::{Dropped, ExtractedKind},
+	journal_coverage::Coverage,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// Temporary native request capture. The serialized body retains the provider's
 /// exact request rather than rebuilding it from a rendered projection.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct WireRequest {
+	#[serde(default)]
+	pub provider: String,
 	pub wire: crate::model::WireApi,
 	pub body: String,
+	pub session: Option<String>,
+}
+
+impl WireRequest {
+	/// A replay can learn only from source results actually present in the
+	/// prefix. An offload marker or missing tool output requires reconstruction.
+	pub fn has_tool_results(&self, ids: &[&str]) -> bool {
+		let Ok(body) = serde_json::from_str::<serde_json::Value>(&self.body) else {
+			return false;
+		};
+		let (field, id_field, output_field) = match self.wire {
+			crate::model::WireApi::Chat => ("messages", "tool_call_id", "content"),
+			crate::model::WireApi::Responses => ("input", "call_id", "output"),
+		};
+		let Some(items) = body[field].as_array() else {
+			return false;
+		};
+		ids.iter().all(|id| {
+			items.iter().any(|item| {
+				if item[id_field].as_str() != Some(*id) {
+					return false;
+				}
+				let Some(text) = item[output_field].as_str() else {
+					return false;
+				};
+				!text.is_empty()
+					&& !serde_json::from_str::<serde_json::Value>(text).is_ok_and(|result| {
+						ContextEvent::is_elided_result(&result)
+							|| ContextEvent::is_withheld_result(&result)
+					})
+			})
+		})
+	}
+
+	/// Replay the model-visible prefix on a compatible route. Exactly one user
+	/// item is appended; the salt, tools, session and other request fields stay
+	/// as they were. The caller rechecks the original source and route first.
+	pub fn append_user(
+		&self,
+		wire: crate::model::WireApi,
+		provider: &str,
+		model: &str,
+		instruction: &str,
+	) -> crate::Result<Option<serde_json::Value>> {
+		use crate::model::WireApi;
+		if self.wire != wire
+			|| self.provider != provider
+			|| self.body.len() > MAX_WIRE_REQUEST_BYTES
+		{
+			return Ok(None);
+		}
+		let mut body: serde_json::Value = serde_json::from_str(&self.body)?;
+		if body["model"].as_str() != Some(model) {
+			return Ok(None);
+		}
+		let (field, appended) = match wire {
+			WireApi::Chat => {
+				if body["response_format"].is_object() {
+					return Ok(None);
+				}
+				(
+					"messages",
+					serde_json::json!({"role":"user","content":instruction}),
+				)
+			}
+			WireApi::Responses => {
+				if body["text"]["format"].is_object() {
+					return Ok(None);
+				}
+				(
+					"input",
+					serde_json::json!({"role":"user","content":[{"type":"input_text","text":instruction}]}),
+				)
+			}
+		};
+		let Some(messages) = body
+			.get_mut(field)
+			.and_then(serde_json::Value::as_array_mut)
+		else {
+			return Ok(None);
+		};
+		messages.push(appended);
+		Ok(Some(body))
+	}
+}
+
+pub struct ReplayRequest {
+	pub body: serde_json::Value,
 	pub session: Option<String>,
 }
 
@@ -63,6 +159,119 @@ pub fn contains(ranges: &[RangeInclusive<u64>], from: u64, through: u64) -> bool
 			.any(|range| range.contains(&from) && range.contains(&through))
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Citation {
+	pub from_seq: u64,
+	pub through_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fact {
+	pub text: String,
+	pub kind: ExtractedKind,
+	pub learning: Learning,
+	pub occurred: Option<TimeRange>,
+	pub entities: Vec<Entity>,
+	pub evidence: Vec<Citation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Answer {
+	pub facts: Vec<Fact>,
+	pub more: bool,
+}
+
+pub struct Admitted {
+	pub facts: Vec<Content>,
+	pub dropped: Vec<Dropped>,
+	pub more: bool,
+}
+
+impl Answer {
+	pub const MAX_FACTS: usize = 16;
+	pub const MAX_CALLS: usize = 4;
+
+	pub fn response_format() -> serde_json::Value {
+		let mut format = super::extraction::Extraction::response_format();
+		let definition = &mut format["json_schema"];
+		definition["name"] = serde_json::json!("closing_extraction");
+		let schema = &mut definition["schema"];
+		schema["required"] = serde_json::json!(["facts", "more"]);
+		schema["properties"]
+			.as_object_mut()
+			.expect("extraction properties")
+			.remove("causal");
+		schema["properties"]["more"] = serde_json::json!({"type":"boolean"});
+		schema["properties"]["facts"]["maxItems"] = serde_json::json!(Self::MAX_FACTS);
+		schema["properties"]["facts"]["items"]["properties"]["evidence"]["items"] = serde_json::json!({
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["from_seq", "through_seq"],
+			"properties": {
+				"from_seq": {"type":"integer","minimum":1},
+				"through_seq": {"type":"integer","minimum":1}
+			}
+		});
+		format
+	}
+
+	/// Keep every independently supported fact and bind its citations to the
+	/// actual Run. A model cannot cite a source outside the eligible range.
+	pub fn admit(self, run: Uuid, ranges: &[RangeInclusive<u64>], bounds: &Bounds) -> Admitted {
+		let mut facts = Vec::new();
+		let mut dropped = Vec::new();
+		for (index, fact) in self.facts.into_iter().enumerate() {
+			let reason = if index >= Self::MAX_FACTS.min(bounds.max_units) {
+				"closing extraction fact bound"
+			} else if fact.evidence.is_empty()
+				|| fact
+					.evidence
+					.iter()
+					.any(|citation| !contains(ranges, citation.from_seq, citation.through_seq))
+			{
+				"closing extraction citation is outside retained eligible evidence"
+			} else {
+				let content = Content {
+					mental_model: None,
+					text: fact.text,
+					kind: fact.kind.into(),
+					learning: fact.learning,
+					verification: Verification::Recorded,
+					occurred: fact.occurred,
+					entities: fact.entities,
+					evidence: fact
+						.evidence
+						.into_iter()
+						.map(|citation| Evidence::JournalRange {
+							run_id: run,
+							from_seq: citation.from_seq,
+							through_seq: citation.through_seq,
+						})
+						.collect(),
+					links: vec![],
+				};
+				if content.validate(bounds).is_ok() {
+					facts.push(content);
+					continue;
+				}
+				"invalid closing extraction fact"
+			};
+			dropped.push(Dropped {
+				index,
+				reason: reason.to_owned(),
+			});
+		}
+		Admitted {
+			facts,
+			dropped,
+			more: self.more,
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -111,11 +320,56 @@ mod tests {
 			part_count: 1,
 			part: 0,
 		}]);
+		assert_eq!(
+			eligible_ranges(&entries, &Coverage::default()),
+			[1..=1, 5..=7]
+		);
 		let ranges = eligible_ranges(&entries, &coverage);
 		assert_eq!(ranges, [1..=1, 6..=7]);
 		assert!(contains(&ranges, 6, 7));
 		assert!(contains(&ranges, 7, 7));
 		assert!(!contains(&ranges, 1, 6));
 		assert!(!contains(&ranges, 3, 3));
+	}
+	#[test]
+	fn replay_inserts_one_message_without_rewriting_the_provider_prefix() {
+		use crate::model::WireApi;
+		let original = json!({
+			"model": "example",
+			"messages": [
+				{"role":"system","content":"salted instructions"},
+				{"role":"tool","tool_call_id":"c","content":"data"}
+			],
+			"prompt_cache_key": "session",
+			"tools": [{"type": "function"}],
+			"max_tokens": 16384
+		});
+		let wire = WireRequest {
+			provider: "openrouter".into(),
+			wire: WireApi::Chat,
+			body: original.to_string(),
+			session: None,
+		};
+		assert!(wire.has_tool_results(&["c"]));
+		assert!(!wire.has_tool_results(&["unseen"]));
+		assert!(
+			wire.append_user(
+				WireApi::Chat,
+				"openrouter",
+				"different-model",
+				"extract facts"
+			)
+			.unwrap()
+			.is_none()
+		);
+		let mut appended = wire
+			.append_user(WireApi::Chat, "openrouter", "example", "extract facts")
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			appended["messages"].as_array_mut().unwrap().pop(),
+			Some(json!({"role":"user","content":"extract facts"}))
+		);
+		assert_eq!(appended, original);
 	}
 }

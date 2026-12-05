@@ -16,6 +16,7 @@ use reinhardt::query::{
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+pub(crate) mod closing;
 mod completion;
 mod consolidation;
 mod discovery;
@@ -58,6 +59,12 @@ pub(crate) enum Input {
 		source: Evidence,
 		origin_run: Option<Uuid>,
 	},
+	ClosingRun {
+		duty: DutyPin,
+		run: Uuid,
+		revision: i64,
+		ranges: Vec<aidash_domain::memory::closing::Citation>,
+	},
 	ManagedObservation {
 		source: Evidence,
 		duty: DutyPin,
@@ -76,7 +83,9 @@ impl Input {
 	fn origin_run(&self) -> Option<Uuid> {
 		match self {
 			Self::Learn { run, .. } | Self::OffloadedRange { run, .. } => Some(*run),
-			Self::VersionedSource { .. } | Self::ManagedObservation { .. } => None,
+			Self::VersionedSource { .. }
+			| Self::ClosingRun { .. }
+			| Self::ManagedObservation { .. } => None,
 			Self::Observation { origin_run, .. } | Self::MentalModel { origin_run, .. } => {
 				*origin_run
 			}
@@ -84,9 +93,10 @@ impl Input {
 	}
 	fn kind(&self) -> &'static str {
 		match self {
-			Self::Learn { .. } | Self::OffloadedRange { .. } | Self::VersionedSource { .. } => {
-				"learn"
-			}
+			Self::Learn { .. }
+			| Self::OffloadedRange { .. }
+			| Self::VersionedSource { .. }
+			| Self::ClosingRun { .. } => "learn",
 			Self::Observation { .. } | Self::ManagedObservation { .. } => "observation",
 			Self::MentalModel { .. } => "mental_model",
 		}
@@ -511,6 +521,9 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 		)
 		.execute(&mut *claim_tx)
 		.await?;
+		if let Input::ClosingRun { run, .. } = &input {
+			super::closing_prefixes::discard(&mut *claim_tx, *run).await?;
+		}
 		claim_tx.commit().await?;
 		return Ok(false);
 	}
@@ -554,7 +567,7 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 	// attempt from being spent on it (#728).
 	settle_while_claimed(|| async {
 		let mut tx = store.pool.begin(&MAINTENANCE).await?;
-		native::query(
+		let written = native::query(
 			&Query::update()
 				.table(Alias::new("memory_engine_jobs"))
 				.value(Alias::new("state"), state)
@@ -575,7 +588,14 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut *tx)
-		.await?;
+		.await?
+		.rows_affected();
+		if written == 1
+			&& state != "pending"
+			&& let Input::ClosingRun { run, .. } = &input
+		{
+			super::closing_prefixes::discard(&mut *tx, *run).await?;
+		}
 		tx.commit().await
 	})
 	.await?;
@@ -729,7 +749,9 @@ async fn execute(
 		// Run learning and maintenance triggered by Run writes retain the origin's
 		// authority and model allowance in addition to the finite bank policy.
 		let duty = match input {
-			Input::VersionedSource { duty, .. } if duty.stage == LearningStage::Extraction => {
+			Input::VersionedSource { duty, .. } | Input::ClosingRun { duty, .. }
+				if duty.stage == LearningStage::Extraction =>
+			{
 				Some(duty)
 			}
 			Input::ManagedObservation { duty, .. }
@@ -740,7 +762,9 @@ async fn execute(
 				policy.embedding = None;
 				Some(duty)
 			}
-			Input::VersionedSource { .. } | Input::ManagedObservation { .. } => {
+			Input::VersionedSource { .. }
+			| Input::ClosingRun { .. }
+			| Input::ManagedObservation { .. } => {
 				return Err(Error::Forbidden);
 			}
 			_ => None,
@@ -870,6 +894,18 @@ async fn execute(
 					.learn(&mut scope, bank, &proof, &text, &evidence)
 					.await?
 					.dropped;
+			}
+			Input::ClosingRun {
+				duty,
+				run,
+				revision,
+				ranges,
+			} => {
+				if !policy.learn_from_runs {
+					return Err(Error::Forbidden);
+				}
+				dropped = closing::learn(&mut scope, bank, duty, *run, *revision, ranges).await?;
+				super::closing_prefixes::discard(&mut **scope.lease.tx(), *run).await?;
 			}
 			Input::VersionedSource {
 				source,

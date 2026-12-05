@@ -802,6 +802,9 @@ _Avoid_: Summary (unqualified), run message summary
 A tool result that the Context Projection shows only as a marker naming its place in the Context Journal, either on arrival because it is too large or later to free room. The original stays in the Context Journal, and the Agent reads it back with Journal Query.
 _Avoid_: pruned result, truncated result, elided result, cleared result
 
+**Closing Extraction**:
+The background learning pass for a completed or failed Run. It extracts facts from eligible Context Journal evidence that earlier extraction has not covered. When the last accepted provider request is still available and compatible with the authorized route, the pass replays its prefix with one appended user message. Otherwise it rebuilds the input from the Journal.
+
 **Built-in Memory**:
 The Tenant's collection of source-backed facts, preferences, decisions and observations available to Agents and people under their current authority. Shared facts are available within their Node and restricted facts follow the visibility of their sources. Recall reaches the model as data. A person's deletion of a fact puts a Deletion Mark on the facts learned from Runs that recalled it and tells the running Runs that read it. Ordinary eviction, correction and reconciliation do not create a Deletion Mark or notify Runs.
 _Avoid_: default memory, preinstalled memory, Hindsight (the upstream project)

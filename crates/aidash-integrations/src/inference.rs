@@ -624,6 +624,13 @@ impl ModelProvider for OpenRouterProvider {
 				body["stream"] = json!(true);
 				body["stream_options"] = json!({"include_usage": true});
 			}
+			let (body, session) = closing_replay(
+				&self.config,
+				aidash_domain::model::WireApi::Chat,
+				body,
+				session,
+				progress,
+			)?;
 			let access = self
 				.access
 				.resolve(
@@ -648,6 +655,7 @@ impl ModelProvider for OpenRouterProvider {
 			}
 			progress.offer_request(
 				aidash_domain::model::WireApi::Chat,
+				&self.config.provider,
 				&body,
 				session.as_deref(),
 			);
@@ -733,6 +741,49 @@ pub(crate) fn routing_session(
 /// `reasoning` go only to OpenRouter. A Keyless (`openai_compatible`) endpoint
 /// receives only Chat Completions fields, with reasoning effort as the
 /// standard `reasoning_effort` (#1169).
+/// A closing request preserves its original prefix only when current routing
+/// and disclosure controls agree. Otherwise the caller's Journal reconstruction
+/// is sent using the ordinary provider path.
+fn closing_replay(
+	config: &ModelConfig,
+	wire: aidash_domain::model::WireApi,
+	fallback: Value,
+	session: Option<String>,
+	progress: &dyn InferenceProgressSink,
+) -> Result<(Value, Option<String>)> {
+	let Some(replay) = progress.replay_request(wire, &config.provider, &config.model_id)? else {
+		return Ok((fallback, session));
+	};
+	let same_requirements = [
+		"provider",
+		"transforms",
+		"plugins",
+		"stream",
+		"stream_options",
+		"store",
+	]
+	.into_iter()
+	.all(|field| replay.body[field] == fallback[field]);
+	let local_tools = replay.body.get("tools").is_none_or(|value| {
+		value.as_array().is_some_and(|tools| {
+			tools
+				.iter()
+				.all(|tool| tool["type"].as_str() == Some("function"))
+		})
+	});
+	let within_output_bound = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+		.into_iter()
+		.all(|field| {
+			replay.body[field]
+				.as_u64()
+				.is_none_or(|value| value <= u64::from(config.provider_max_output_tokens))
+		});
+	if !same_requirements || !local_tools || !within_output_bound {
+		return Ok((fallback, session));
+	}
+	Ok((replay.body, replay.session))
+}
+
 fn request_body(
 	config: &ModelConfig,
 	request: &ModelRequest,

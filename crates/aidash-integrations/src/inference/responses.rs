@@ -366,6 +366,13 @@ impl ResponsesProvider {
 		// opaque Sticky-routing id (ADR 0115).
 		let session = super::routing_session(self.cache_salt.as_ref(), request)?;
 		let body = request_body(&self.config, request, salt.as_deref(), session.as_deref())?;
+		let (body, session) = super::closing_replay(
+			&self.config,
+			aidash_domain::model::WireApi::Responses,
+			body,
+			session,
+			progress,
+		)?;
 		let context = self.call_context(request.max_output_tokens, request.provider_tools.clone());
 		let source = self.source();
 		// OpenAI may reject an access token that has not expired; one
@@ -390,6 +397,7 @@ impl ResponsesProvider {
 			}
 			progress.offer_request(
 				aidash_domain::model::WireApi::Responses,
+				&self.config.provider,
 				&body,
 				session.as_deref(),
 			);
@@ -533,6 +541,13 @@ impl ResponsesProvider {
 		if streaming {
 			body["stream"] = json!(true);
 		}
+		let (body, session) = super::closing_replay(
+			&self.config,
+			aidash_domain::model::WireApi::Responses,
+			body,
+			session,
+			progress,
+		)?;
 		let access = self
 			.access
 			.resolve(&context, &self.config.endpoint, &self.source())
@@ -551,6 +566,7 @@ impl ResponsesProvider {
 		}
 		progress.offer_request(
 			aidash_domain::model::WireApi::Responses,
+			&self.config.provider,
 			&body,
 			session.as_deref(),
 		);

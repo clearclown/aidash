@@ -125,6 +125,7 @@ pub(crate) async fn configure(
 		payer: None,
 	};
 	save(access, node, current.revision, &next).await?;
+	super::closing_prefixes::discard_enrollment(access, node).await?;
 	Ok(next)
 }
 

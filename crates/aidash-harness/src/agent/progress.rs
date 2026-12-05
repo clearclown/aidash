@@ -143,6 +143,7 @@ impl InferenceProgressSink for ProgressBuffer {
 	fn offer_request(
 		&self,
 		wire: aidash_domain::model::WireApi,
+		provider: &str,
 		body: &serde_json::Value,
 		session: Option<&str>,
 	) {
@@ -154,6 +155,7 @@ impl InferenceProgressSink for ProgressBuffer {
 			.ok()
 			.filter(|body| body.len() <= MAX_WIRE_REQUEST_BYTES);
 		*request.lock().unwrap_or_else(PoisonError::into_inner) = capture.map(|body| WireRequest {
+			provider: provider.into(),
 			wire,
 			body,
 			session: session.map(str::to_owned),

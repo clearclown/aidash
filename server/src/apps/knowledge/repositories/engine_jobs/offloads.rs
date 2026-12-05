@@ -68,7 +68,7 @@ impl OffloadVersion {
 
 /// Only clean, fully processed versions cover a range. This includes a
 /// successful empty extraction. Legacy receipts cannot prove the final part.
-async fn completed(
+pub(super) async fn completed(
 	lease: &mut Lease<'_>,
 	bank: Uuid,
 	provider: &EntityRef,

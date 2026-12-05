@@ -36,10 +36,17 @@ async fn opted_in(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<bool> {
 							.equals(("authorization_execution", "root_subject")),
 					),
 			)
+			.inner_join(
+				Alias::new("duties"),
+				Expr::col(("duties", "id")).equals(("memory_learning_enrollments", "duty_id")),
+			)
 			.and_where(Expr::col(("task_executions", "id")).eq(run))
 			.and_where(Expr::col(("memory_learning_enrollments", "selection")).is_not_null())
 			.and_where(Expr::col(("memory_learning_enrollments", "payer")).is_not_null())
+			.and_where(Expr::col(("duties", "halt")).is_null())
 			.limit(1)
+			.lock(reinhardt::query::LockType::Share)
+			.lock_tables([Alias::new("memory_learning_enrollments")])
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(tx)
@@ -131,6 +138,72 @@ pub(crate) async fn retain(
 	.execute(&mut *tx)
 	.await?;
 	tx.commit().await
+}
+
+pub(crate) async fn load(
+	lease: &mut super::access::Lease<'_>,
+	run: Uuid,
+) -> Result<Option<WireRequest>> {
+	let latest = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("inference_attempts"))
+		.and_where(Expr::col("run_id").eq(run))
+		.and_where(Expr::col("outcome").eq("accepted"))
+		.order_by(Alias::new("first_seq"), Order::Desc)
+		.limit(1)
+		.to_owned();
+	native::query_scalar(
+		&Query::select()
+			.column(Alias::new("request"))
+			.from(Alias::new(TABLE))
+			.and_where(Expr::col("run_id").eq(run))
+			.and_where(Expr::col("attempt_id").in_subquery(latest))
+			.and_where(Expr::col("expires_at").gt(Utc::now()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **lease.tx())
+	.await
+}
+
+pub(crate) async fn discard(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<()> {
+	native::query(
+		&Query::delete()
+			.from_table(Alias::new(TABLE))
+			.and_where(Expr::col("run_id").eq(run))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await?;
+	Ok(())
+}
+
+pub(crate) async fn discard_enrollment(
+	access: &mut crate::authorization::access::Access,
+	node: &aidash_domain::nodes::NodeName,
+) -> Result<()> {
+	let runs = Query::select()
+		.column(("task_executions", "id"))
+		.from(Alias::new("task_executions"))
+		.inner_join(
+			Alias::new("authorization_execution"),
+			Expr::col(("authorization_execution", "run_id")).equals(("task_executions", "id")),
+		)
+		.and_where(Expr::col(("task_executions", "node")).eq(node.as_str()))
+		.and_where(Expr::col(("task_executions", "tenant")).eq(access.identity.tenant.as_str()))
+		.and_where(
+			Expr::col(("authorization_execution", "root_subject"))
+				.eq(access.identity.subject.as_str()),
+		)
+		.to_owned();
+	native::query(
+		&Query::delete()
+			.from_table(Alias::new(TABLE))
+			.and_where(Expr::col("run_id").in_subquery(runs))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *access.tx)
+	.await?;
+	Ok(())
 }
 
 pub(crate) async fn prune(store: &crate::store::Store) -> Result<()> {
