@@ -1213,6 +1213,9 @@ async fn forget(f: &Federation, now: DateTime<Utc>) {
 	if let Err(error) = duty_events::forget_deliveries(&f.store.pool, before, FORGET).await {
 		tracing::warn!(%error, "old Duty webhook deliveries could not be forgotten");
 	}
+	if let Err(error) = duty_events::finish_plan_observations(&f.store.pool).await {
+		tracing::warn!(%error, "ended Task Plan observations could not be settled");
+	}
 	if let Err(error) = duty_events::forget_ended_bookings(&f.store.pool, FORGET).await {
 		tracing::warn!(%error, "bookings of ended Runs could not be dropped");
 	}

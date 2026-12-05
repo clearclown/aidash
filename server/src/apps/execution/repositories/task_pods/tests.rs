@@ -71,7 +71,21 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 			if message.contains("cannot fit one Task Pod")
 				&& message.contains(&(20_u64 << 30).to_string())
 				&& message.contains(&(8_u64 << 30).to_string())));
-		tx.commit().await.unwrap();
+		let task_capacity = PodCapacity {
+			cpu_millis: 750,
+			memory_bytes: 2 << 30,
+			storage_bytes: 8 << 30,
+		};
+		let sized = ExecutionPodSettings {
+			task_capacity: Some(task_capacity),
+			..below_minimum
+		};
+		let placed = place(&store, &mut tx, "acme", space, Uuid::new_v4(), &sized)
+			.await
+			.unwrap()
+			.expect("an eight GiB Space fits this configured Task Pod");
+		assert_eq!(placed.capacity, task_capacity);
+		tx.rollback().await.unwrap();
 	}
 	let first_task = Uuid::new_v4();
 	let allocate = async |task| {

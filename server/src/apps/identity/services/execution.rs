@@ -1015,44 +1015,63 @@ impl WorkerAuthority {
 					.ok_or_else(|| {
 						Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into())
 					})?;
-				let space_id =
-					Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Forbidden)?;
-				let tenant = access.identity.tenant.clone();
-				let space = scratch::read(&mut **access.tx, &tenant, space_id)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				let Some(readers) = scratch::copy_audience(access, &space).await? else {
-					return Ok(copy_would_disclose());
-				};
-				for subject in readers {
-					if !access
-						.snapshot
-						.bundle
-						.subjects
-						.get(&subject)
-						.is_some_and(|value| value.enabled)
-					{
-						continue;
+				use reinhardt::query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
+				let message: Uuid = serde_json::from_value(record["message_id"].clone())?;
+				let exchange = crate::database::native::query(
+					&Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("messages"))
+						.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+						.and_where(Expr::col("id").eq(Expr::value(message)))
+						.and_where(Expr::col("run_id").is_not_null())
+						.and_where(Expr::col("idempotency_key").like(format!("{}%:exchange-files",
+							aidash_domain::run_input::TEAM_NOTICE_PREFIX)))
+						.to_string(PostgresQueryBuilder),
+				).fetch_optional(&mut **access.tx).await?.is_some();
+				if exchange {
+					if pod.runtime.execution_fence().is_none_or(|fence| fence.task_id != run.task_id) {
+						return Err(Error::Forbidden);
 					}
-					let audit = access.audit;
-					let mut reader = access.scratch_reader_view(subject).await?;
-					reader.audit = false;
-					let readable = reader
-						.tool_thread_record(
-							run.thread_id,
-							run.thread_id,
-							"attachment",
-							attachment_id,
-						)
-						.await;
-					drop(reader);
-					access.audit = audit;
-					match readable {
-						Ok(_) => {}
-						Err(Error::NotFound(_) | Error::Forbidden) => {
-							return Ok(copy_would_disclose());
+				} else {
+					let space_id =
+						Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Forbidden)?;
+					let tenant = access.identity.tenant.clone();
+					let space = scratch::read(&mut **access.tx, &tenant, space_id)
+						.await?
+						.ok_or(Error::Forbidden)?;
+					let Some(readers) = scratch::copy_audience(access, &space).await? else {
+						return Ok(copy_would_disclose());
+					};
+					for subject in readers {
+						if !access
+							.snapshot
+							.bundle
+							.subjects
+							.get(&subject)
+							.is_some_and(|value| value.enabled)
+						{
+							continue;
 						}
-						Err(error) => return Err(error),
+						let audit = access.audit;
+						let mut reader = access.scratch_reader_view(subject).await?;
+						reader.audit = false;
+						let readable = reader
+							.tool_thread_record(
+								run.thread_id,
+								run.thread_id,
+								"attachment",
+								attachment_id,
+							)
+							.await;
+						drop(reader);
+						access.audit = audit;
+						match readable {
+							Ok(_) => {}
+							Err(Error::NotFound(_) | Error::Forbidden) => {
+								return Ok(copy_would_disclose());
+							}
+							Err(error) => return Err(error),
+						}
 					}
 				}
 				let path = match input["path"].as_str() {
@@ -1066,6 +1085,9 @@ impl WorkerAuthority {
 						format!("threads/{}/{filename}", run.thread_id)
 					}
 				};
+				if exchange && !path.starts_with(&format!("threads/{}/", run.thread_id)) {
+					return Err(Error::Invalid("Import team files below the receiving Task Layer's Thread directory.".into()));
+				}
 				validate_path(&path)?;
 				let digest = crate::registry::digest(&json!([
 					"attachment_copy",
@@ -1085,7 +1107,7 @@ impl WorkerAuthority {
 				.await?;
 				let size = files::write(&pod, &run.id.to_string(), &path, &content, None).await?;
 				let value = json!({
-					"status":"completed", "location":"scratch", "path":path, "size":size,
+					"status":"completed", "location":if exchange {"task_layer"} else {"scratch"}, "path":path, "size":size,
 					"digest":record["sha256"], "media_type":attachment.media_type,
 					"source":{"message_id":record["message_id"],"attachment_id":attachment_id},
 				});
@@ -2118,6 +2140,7 @@ impl WorkerAuthority {
 				access: &mut access,
 				federation: f,
 				node_address,
+				card_thread_id: None,
 				creator_authority,
 				members,
 			},
@@ -3495,15 +3518,51 @@ impl WorkerAuthority {
 		message: Uuid,
 		paths: &[String],
 	) -> Result<Vec<Uuid>> {
+		self.completion_attachments_for(store, run, Some(home), message, paths)
+			.await
+	}
+
+	async fn completion_attachments_for(
+		&self,
+		store: &Store,
+		run: &Run,
+		home: Option<&Home>,
+		message: Uuid,
+		paths: &[String],
+	) -> Result<Vec<Uuid>> {
 		use crate::apps::execution::repositories::{deliverables, operations::pods};
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
 
 		let mut outer = self.access.write().await;
-		if home.local() {
+		if home.is_none_or(Home::local) {
 			let thread = outer.thread(run.thread_id).await?;
 			outer.require(&thread, "message.create").await?;
+		}
+		if home.is_none() && !paths.is_empty() {
+			let ids: Vec<_> = paths
+				.iter()
+				.map(|path| Uuid::new_v5(&message, path.as_bytes()))
+				.collect();
+			let existing: Vec<Uuid> = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("channel_attachments"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+					.and_where(Expr::col("planned_completion").eq(Expr::value(message)))
+					.and_where(
+						Expr::col("uploaded_by")
+							.eq(Expr::value(run.executor_subject(store.deployment.as_str()))),
+					)
+					.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_all(&mut **outer.tx)
+			.await?;
+			if existing.len() == ids.len() {
+				return Ok(ids);
+			}
 		}
 		let tenant = outer.identity.tenant.clone();
 		let pod = pods::tool_context(store, &mut outer, &run.metadata())
@@ -3516,7 +3575,7 @@ impl WorkerAuthority {
 					.map_err(Into::into)
 			})
 			.await?;
-		if !home.local() {
+		if let Some(home) = home.filter(|home| !home.local()) {
 			drop(outer);
 			let ids = home
 				.deliver_completion_attachments(&tenant, message, &staged)

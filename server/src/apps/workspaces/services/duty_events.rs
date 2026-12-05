@@ -668,6 +668,14 @@ async fn apply(
 			.await?;
 		}
 		repository::insert_event(lease.tx(), tenant, duty.thread_id, event, run).await?;
+		if duty.halt.is_none()
+			&& lease
+				.access_mut()
+				.allowed(duty.thread_id, "thread.read")
+				.await?
+		{
+			repository::fanout_observation(lease.tx(), tenant, event).await?;
+		}
 		if let Intake::Direct(Some(delivery)) = intake {
 			repository::record_delivery(lease.tx(), tenant, event, delivery).await?;
 		}

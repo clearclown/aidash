@@ -1075,6 +1075,7 @@ impl Builtin {
 				ctx.operations.duty(key, self.name, input).await
 			}
 			op if aidash_domain::tool::conductor::TOOLS.contains(&op)
+				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
 				|| aidash_domain::topology::team::TOOLS.contains(&op) =>
 			{
 				ctx.operations.conduct(op, input, key).await

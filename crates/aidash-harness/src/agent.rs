@@ -3762,7 +3762,7 @@ connection: None,
 					return Ok(());
 				}
 				if let FrameworkResult::Wait(seconds) = framework && !resumed_operation {
-					let handoff = run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(), "work_handoff" | "goal_propose");
+					let handoff = run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(), "work_handoff" | "goal_propose" | "task_plan_apply" | "task_plan_observe");
 					let seconds = if output["team_wait"] == true && (handoff || aidash_domain::topology::team::TOOLS.contains(&call.name.as_str())) {
                         run.recovery.team_wait = true;
                         if handoff {

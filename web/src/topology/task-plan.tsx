@@ -1,0 +1,493 @@
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent, ReactElement, RefCallback } from "react";
+import { useI18n } from "../ui";
+import { sendRequest, type PlannedTask, type TaskPlanSnapshot } from "./api";
+import { TopologyPicture } from "./picture";
+
+type Dependency = PlannedTask["dependencies"][number];
+type Edge = {
+  from: string;
+  to: string;
+  requirements: { receiver: string; dependency: Dependency }[];
+};
+type Route = {
+  edge: Edge;
+  line: string;
+  x: number;
+  y: number;
+};
+
+function dependencyEdges(
+  entries: TaskPlanSnapshot["plan"]["entries"],
+  open: ReadonlySet<string>,
+) {
+  const tasks = Object.values(entries).filter((entry) => !entry.retired);
+  const representative = (id: string) => {
+    let visible = id;
+    let parent = entries[id]?.task.parent;
+    while (parent && entries[parent]) {
+      if (!open.has(parent)) visible = parent;
+      parent = entries[parent].task.parent;
+    }
+    return visible;
+  };
+  const groups = new Map<string, Edge>();
+  for (const { task } of tasks)
+    for (const dependency of task.dependencies) {
+      const from = representative(dependency.producer);
+      const to = representative(task.id);
+      if (from === to) continue;
+      const key = JSON.stringify([from, to]);
+      const edge = groups.get(key) ?? { from, to, requirements: [] };
+      edge.requirements.push({ receiver: task.id, dependency });
+      groups.set(key, edge);
+    }
+  return [...groups.values()];
+}
+
+function routeDependencies(
+  root: HTMLElement,
+  edges: Edge[],
+  headers: ReadonlyMap<string, HTMLElement>,
+): Route[] {
+  const base = root.getBoundingClientRect();
+  return edges.flatMap((edge, index) => {
+    const from = headers.get(edge.from)?.getBoundingClientRect();
+    const to = headers.get(edge.to)?.getBoundingClientRect();
+    if (!from || !to) return [];
+    const x = 18 + index * 22;
+    const startX = from.left - base.left;
+    const startY = from.top - base.top + from.height / 2;
+    const finishX = to.left - base.left;
+    const finishY = to.top - base.top + to.height / 2;
+    return [
+      {
+        edge,
+        line:
+          "M" +
+          startX +
+          "," +
+          startY +
+          " H" +
+          x +
+          " V" +
+          finishY +
+          " H" +
+          finishX,
+        x,
+        y: (startY + finishY) / 2,
+      },
+    ];
+  });
+}
+
+export function TaskPlanGraph({
+  id,
+  snapshot,
+  canWrite,
+}: {
+  id: string;
+  snapshot: TaskPlanSnapshot;
+  canWrite: boolean;
+}) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
+  const [selected, setSelected] = useState<Edge | null>(null);
+  const [linkStart, setLinkStart] = useState<string>();
+  const [linkEnd, setLinkEnd] = useState<string>();
+  const editor = useRef<HTMLDetailsElement>(null);
+  const resultInput = useRef<HTMLInputElement>(null);
+  const [routes, setRoutes] = useState<Route[]>([]);
+  const [proposal, setProposal] = useState("");
+  const [reason, setReason] = useState("");
+  const [response, setResponse] = useState("");
+  const [busy, setBusy] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const headers = useRef(new Map<string, HTMLElement>());
+  const marker = useId().replace(/:/g, "");
+  const { entries, revision } = snapshot.plan;
+  const edges = useMemo(() => dependencyEdges(entries, open), [entries, open]);
+  const visible = Object.values(entries).filter((entry) => !entry.retired);
+  const register =
+    (task: string): RefCallback<HTMLElement> =>
+    (element) => {
+      if (element) headers.current.set(task, element);
+      else headers.current.delete(task);
+    };
+  useLayoutEffect(() => {
+    const graph = root.current;
+    if (!graph) return;
+    const reflow = () =>
+      setRoutes(routeDependencies(graph, edges, headers.current));
+    const observer = new ResizeObserver(reflow);
+    observer.observe(graph);
+    for (const header of headers.current.values()) observer.observe(header);
+    reflow();
+    return () => observer.disconnect();
+  }, [edges]);
+  const focused =
+    selected &&
+    edges.find(
+      (edge) => edge.from === selected.from && edge.to === selected.to,
+    );
+  const toggle = (task: string) =>
+    setOpen((current) => {
+      const next = new Set(current);
+      if (next.has(task)) next.delete(task);
+      else next.add(task);
+      return next;
+    });
+  const connect = (task: string) => {
+    if (!linkStart || task === linkStart || linkEnd) {
+      setLinkStart(task);
+      setLinkEnd(undefined);
+      return;
+    }
+    setLinkEnd(task);
+    if (editor.current) editor.current.open = true;
+    resultInput.current?.focus();
+  };
+  const addDependency = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const from = String(fields.get("from"));
+    const to = String(fields.get("to"));
+    const result = String(fields.get("result")).trim();
+    const receiver = entries[to]?.task;
+    if (!receiver || from === to || !result) {
+      setResponse(t("planChooseDependency"));
+      return;
+    }
+    const confirmed = [...snapshot.results]
+      .reverse()
+      .find((record) => record.task === from && record.name === result);
+    if (
+      receiver.dependencies.some(
+        (dependency) =>
+          dependency.producer === from && dependency.result === result,
+      )
+    ) {
+      setResponse(t("planDuplicateDependency"));
+      return;
+    }
+    const dependency = {
+      producer: from,
+      result,
+      confirmed_by: confirmed?.by ?? "conductor",
+      version: confirmed?.version,
+    };
+    setProposal(
+      JSON.stringify(
+        [
+          {
+            operation: "edit",
+            task: {
+              ...receiver,
+              dependencies: [...receiver.dependencies, dependency],
+            },
+          },
+        ],
+        null,
+        2,
+      ),
+    );
+  };
+  const send = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setBusy(true);
+    setResponse("");
+    try {
+      const operations: unknown = JSON.parse(proposal);
+      if (!Array.isArray(operations) || !operations.length) {
+        setResponse(t("planProvideChanges"));
+        return;
+      }
+      const result = await sendRequest(
+        id,
+        {
+          task_plan: true,
+          expected_revision: revision,
+          document: { revision, operations },
+          changes: [],
+          summary: t("planProposeChange"),
+          reason,
+        },
+        crypto.randomUUID(),
+      );
+      setResponse(
+        result.plan_review?.status === "draft"
+          ? t("planDraftSaved") + " " + (result.plan_review.reviewing ?? "")
+          : t("planSent"),
+      );
+      setProposal("");
+      setReason("");
+    } catch (error) {
+      setResponse(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  function regions(parent?: string): ReactElement[] {
+    return visible
+      .filter(({ task }) => (task.parent ?? undefined) === parent)
+      .map(({ task, execution, stop_reason }) => {
+        const children = visible.some((entry) => entry.task.parent === task.id);
+        return (
+          <article
+            key={task.id}
+            className="rounded-xl border border-dotted px-3 py-2"
+          >
+            <header
+              ref={register(task.id)}
+              className="flex min-w-0 items-start gap-2"
+            >
+              {children && (
+                <button
+                  type="button"
+                  className="rounded border px-2"
+                  aria-expanded={open.has(task.id)}
+                  aria-label={
+                    task.id +
+                    " " +
+                    t(open.has(task.id) ? "planCollapse" : "planExpand")
+                  }
+                  onClick={() => toggle(task.id)}
+                >
+                  {open.has(task.id) ? "−" : "+"}
+                </button>
+              )}
+              <div className="min-w-0">
+                <h4 className="break-words font-medium">{task.deliverable}</h4>
+                <p className="text-sm text-muted-foreground">
+                  {task.id} · {t("planState_" + execution)}
+                </p>
+              </div>
+              {canWrite && visible.length > 1 && (
+                <button
+                  type="button"
+                  className="ml-auto rounded border px-2 text-sm"
+                  aria-pressed={task.id === linkStart}
+                  onClick={() => connect(task.id)}
+                >
+                  {t(
+                    linkStart && !linkEnd && task.id !== linkStart
+                      ? "planConnectTo"
+                      : "planConnectFrom",
+                  )}
+                </button>
+              )}
+            </header>
+            <p className="mb-2 mt-3 whitespace-pre-wrap text-sm">
+              {task.completion_criteria}
+            </p>
+            {stop_reason && <p className="mb-2 text-sm">{stop_reason}</p>}
+            {task.topology && <TopologyPicture doc={task.topology} />}
+            {open.has(task.id) && (
+              <div className="ml-4 mt-3 space-y-3">{regions(task.id)}</div>
+            )}
+          </article>
+        );
+      });
+  }
+  return (
+    <section className="space-y-3" aria-label={t("planTitle")}>
+      <h3 className="font-semibold">{t("planTitle")}</h3>
+      {visible.length > 0 && (
+        <div className="overflow-x-auto">
+          <div
+            ref={root}
+            className="relative min-w-fit"
+            style={{ paddingLeft: edges.length ? 42 + edges.length * 22 : 0 }}
+          >
+            <svg
+              className="pointer-events-none absolute inset-0 h-full w-full"
+              aria-hidden="true"
+            >
+              <defs>
+                <marker
+                  id={marker}
+                  viewBox="0 0 10 10"
+                  refX="9"
+                  refY="5"
+                  markerWidth="7"
+                  markerHeight="7"
+                  orient="auto"
+                >
+                  <path d="M0 0 L10 5 L0 10z" fill="currentColor" />
+                </marker>
+              </defs>
+              {routes.map(({ edge, line }) => (
+                <path
+                  key={JSON.stringify([edge.from, edge.to])}
+                  d={line}
+                  fill="none"
+                  stroke="currentColor"
+                  markerEnd={"url(#" + marker + ")"}
+                  className={
+                    edge === focused ? "text-primary" : "text-muted-foreground"
+                  }
+                />
+              ))}
+            </svg>
+            {routes.map(({ edge, x, y }) => (
+              <button
+                className="absolute z-10 max-w-40 -translate-x-1/2 -translate-y-1/2 truncate rounded border bg-background px-1 text-xs"
+                style={{ left: x, top: y }}
+                key={JSON.stringify([edge.from, edge.to])}
+                type="button"
+                aria-pressed={edge === focused}
+                aria-label={
+                  edge.from +
+                  " → " +
+                  edge.to +
+                  " " +
+                  edge.requirements
+                    .map(({ dependency }) => dependency.result)
+                    .join(", ")
+                }
+                onClick={() => setSelected(edge)}
+              >
+                {edge.requirements
+                  .map(({ dependency }) => dependency.result)
+                  .join(", ")}
+              </button>
+            ))}
+            <div className="min-w-80 space-y-3">{regions()}</div>
+          </div>
+        </div>
+      )}
+      {focused && (
+        <section className="rounded border p-3 text-sm">
+          {focused.requirements.map(({ receiver, dependency }) => (
+            <div
+              key={JSON.stringify([
+                receiver,
+                dependency.producer,
+                dependency.result,
+              ])}
+            >
+              <strong>
+                {dependency.producer} → {receiver}
+              </strong>
+              <p>{dependency.result}</p>
+              <p>
+                {typeof dependency.confirmed_by === "string"
+                  ? t("planByConductor")
+                  : dependency.confirmed_by.exit_point}
+              </p>
+              <p className="break-all">
+                {dependency.version ?? t("planUnconfirmed")}
+              </p>
+            </div>
+          ))}
+        </section>
+      )}
+      {snapshot.observations.map((wait) => (
+        <div key={wait.id} className="rounded border p-2 text-sm">
+          <strong>
+            {t(wait.event_id ? "planObserved" : "planWaitingForDuty")}
+          </strong>{" "}
+          {wait.condition}
+        </div>
+      ))}
+      {snapshot.proposals.map((draft) => (
+        <details key={draft.id} className="rounded border p-2 text-sm">
+          <summary>
+            {t("planProposal_" + draft.status)} · {draft.reason}
+          </summary>
+          <pre className="overflow-auto">
+            {JSON.stringify(draft.change.operations, null, 2)}
+          </pre>
+        </details>
+      ))}
+      {canWrite && (
+        <details ref={editor} className="rounded border p-3">
+          <summary>{t("planProposeChange")}</summary>
+          {visible.length > 1 && (
+            <form
+              onSubmit={addDependency}
+              className="my-3 flex flex-wrap items-end gap-2"
+            >
+              <label>
+                {t("planProducer")}
+                <select
+                  name="from"
+                  value={linkStart ?? ""}
+                  onChange={(event) => setLinkStart(event.target.value)}
+                  className="block rounded border bg-background"
+                >
+                  <option value="" disabled>
+                    {t("planProducer")}
+                  </option>
+                  {visible.map(({ task }) => (
+                    <option key={task.id}>{task.id}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                {t("planReceiver")}
+                <select
+                  name="to"
+                  value={linkEnd ?? ""}
+                  onChange={(event) => setLinkEnd(event.target.value)}
+                  className="block rounded border bg-background"
+                >
+                  <option value="" disabled>
+                    {t("planReceiver")}
+                  </option>
+                  {visible.map(({ task }) => (
+                    <option key={task.id}>{task.id}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                {t("planRequiredResult")}
+                <input
+                  ref={resultInput}
+                  name="result"
+                  required
+                  className="block rounded border bg-background"
+                />
+              </label>
+              <button className="rounded border px-2">
+                {t("planDraftDependency")}
+              </button>
+            </form>
+          )}
+          <form onSubmit={send} className="grid gap-2">
+            <label>
+              {t("planOperations")}
+              <textarea
+                className="block w-full rounded border bg-background font-mono"
+                rows={6}
+                value={proposal}
+                onChange={(event) => setProposal(event.target.value)}
+                required
+              />
+            </label>
+            <label>
+              {t("planReason")}
+              <input
+                className="block w-full rounded border bg-background"
+                value={reason}
+                onChange={(event) => setReason(event.target.value)}
+                required
+              />
+            </label>
+            <button
+              className="justify-self-start rounded border px-2"
+              disabled={busy}
+            >
+              {t("planSend")}
+            </button>
+          </form>
+          {response && (
+            <p role="status" className="mt-2 text-sm">
+              {response}
+            </p>
+          )}
+        </details>
+      )}
+    </section>
+  );
+}

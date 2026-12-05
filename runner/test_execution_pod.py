@@ -4249,6 +4249,12 @@ class GuardV2CapacityTest(unittest.TestCase):
                 self.assertEqual(result['scratch_capacity_bytes'], 99 << 30)
                 self.assertEqual((sentry / 'pids.max').read_text(), '512')
                 self.assertEqual((sentry / 'memory.swap.max').read_text(), '0')
+                (sentry / 'cpu.max').write_text('75000 100000')
+                fractional = dict(request, cpu=1, cpu_millis=750)
+                self.assertEqual(node_guard.handle(fractional)['cpu'], 0.75)
+                with self.assertRaisesRegex(ValueError, 'cgroup limits'):
+                    node_guard.handle(dict(fractional, cpu_millis=751))
+                (sentry / 'cpu.max').write_text('200000 100000')
                 (cgroups / 'pids.max').write_text('128')
                 with self.assertRaisesRegex(ValueError, 'cgroup limits'):
                     node_guard.handle(request)

@@ -17,6 +17,50 @@ export type MemberState = { id: string; state: Activity } & (
       open_questions?: never;
     }
 );
+type Confirmer = "conductor" | { exit_point: string };
+export type PlannedTask = {
+  id: string;
+  parent?: string | null;
+  deliverable: string;
+  completion_criteria: string;
+  required_byproducts?: string[];
+  approvals?: string[];
+  topology?: Topology | null;
+  dependencies: {
+    producer: string;
+    result: string;
+    confirmed_by: Confirmer;
+    version?: string;
+  }[];
+};
+export type TaskPlanSnapshot = {
+  plan: {
+    revision: number;
+    entries: Record<
+      string,
+      {
+        task: PlannedTask;
+        execution:
+          | "ready"
+          | "running"
+          | "stopping"
+          | "stopped"
+          | "finished"
+          | "failed";
+        stop_reason?: string;
+        retired?: string;
+      }
+    >;
+  };
+  proposals: {
+    id: string;
+    reason: string;
+    status: "reviewing" | "draft" | "adopted" | "rejected" | "withdrawn";
+    change: { revision: number; operations: unknown[] };
+  }[];
+  observations: { id: string; condition: string; event_id: string | null }[];
+  results: { task: string; name: string; version: string; by: Confirmer }[];
+};
 export type Snapshot = {
   conducted: boolean;
   conductor: {
@@ -28,6 +72,7 @@ export type Snapshot = {
   topology: { revision: number; document: Topology } | null;
   participants: MemberState[];
   can_write?: boolean;
+  task_plan?: TaskPlanSnapshot;
   thread_ids?: Record<string, string>;
 };
 const base = (id: string) =>
@@ -80,6 +125,7 @@ export async function readReplay(
   };
 }
 export type EditRequest = {
+  task_plan?: boolean;
   expected_revision: number;
   document: unknown;
   reason: string;
@@ -87,7 +133,10 @@ export type EditRequest = {
   changes: import("./edit-model").Change[];
 };
 export const sendRequest = (id: string, request: EditRequest, key: string) =>
-  apiFetch<{ message_id: string }>(base(id) + "/requests", {
+  apiFetch<{
+    message_id: string;
+    plan_review?: { status: string; reviewing?: string };
+  }>(base(id) + "/requests", {
     method: "POST",
     headers: { "Content-Type": "application/json", "Idempotency-Key": key },
     body: JSON.stringify(request),

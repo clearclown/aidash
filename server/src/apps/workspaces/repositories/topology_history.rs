@@ -63,6 +63,7 @@ fn initial(conducted: bool) -> CardTopology {
 			cost_nanocredits: None,
 		}),
 		topology: None,
+		task_plan: None,
 		participants: vec![],
 		thread_ids: Default::default(),
 		can_write: false,

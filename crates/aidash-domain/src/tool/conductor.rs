@@ -1,6 +1,13 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
 pub const VERSION: &str = "0.1.3";
+pub const TASK_PLAN_TOOLS: &[&str] = &[
+	"task_plan_read",
+	"task_plan_apply",
+	"task_plan_confirm",
+	"task_plan_reject",
+	"task_plan_observe",
+];
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
@@ -23,6 +30,7 @@ pub const TEAM_TOOLS: &[&str] = &["topology_check", "topology_apply", "work_hand
 
 pub fn allows(operation: &str) -> bool {
 	TOOLS.contains(&operation)
+		|| TASK_PLAN_TOOLS.contains(&operation)
 		|| matches!(
 			operation,
 			"thread_read"
@@ -52,8 +60,11 @@ pub fn remote_exclusion(operation: &str) -> Option<&'static str> {
 
 /// A grant-free document can be applied without requesting an approval.
 pub fn grants_nothing(document: &str) -> bool {
-	crate::topology::decode(document).is_ok_and(|doc| doc.participants.iter().all(|p| matches!(p,
-		crate::topology::Participant::Agent { tools, secrets, .. } | crate::topology::Participant::Person { tools, secrets, .. } | crate::topology::Participant::Draft { tools, secrets, .. } if tools.is_empty() && secrets.is_empty())))
+	crate::topology::decode(document).is_ok_and(|doc| {
+		doc.participants
+			.iter()
+			.all(|p| !matches!(p, crate::topology::Participant::Node { .. }))
+	})
 }
 
 /// The requester approves the exact call. Private roles, instructions, and discussions
@@ -97,7 +108,7 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 	if agent == ID {
 		supports_version(version) && allows(operation)
 	} else {
-		!TOOLS.contains(&operation)
+		!TOOLS.contains(&operation) && !TASK_PLAN_TOOLS.contains(&operation)
 	}
 }
 

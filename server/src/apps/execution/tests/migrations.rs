@@ -293,6 +293,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
 	("registry", "0109_task_outcome_tool"),
+	("registry", "0110_task_plan_tools"),
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
@@ -460,6 +461,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0130_goal_judge_model"),
 	("identity", "0131_thread_card_defaults"),
 	("identity", "0132_conductor_model"),
+	("identity", "0133_task_pod_capacity"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -470,6 +472,8 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
 	("workspaces", "0083_task_outcome"),
+	("workspaces", "0084_conducted_task_plan"),
+	("workspaces", "0085_duty_plan_waits"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -693,11 +697,11 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0109_task_outcome_tool"]);
-	assert_eq!(head("identity"), ["0132_conductor_model"]);
+	assert_eq!(head("registry"), ["0110_task_plan_tools"]);
+	assert_eq!(head("identity"), ["0133_task_pod_capacity"]);
 	assert_eq!(head("execution"), ["0240_completion_attachment_limits"]);
 	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
-	assert_eq!(head("workspaces"), ["0083_task_outcome"]);
+	assert_eq!(head("workspaces"), ["0085_duty_plan_waits"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations

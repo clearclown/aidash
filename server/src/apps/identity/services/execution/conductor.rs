@@ -4,6 +4,8 @@
 mod nodes;
 #[path = "conductor/participants.rs"]
 pub(crate) mod participants;
+#[path = "conductor/plan.rs"]
+pub(crate) mod plan;
 
 #[path = "conductor/teams.rs"]
 pub(crate) mod teams;
@@ -12,7 +14,7 @@ use crate::{
 	Error, Result,
 	apps::{
 		identity::repositories::subnodes::{
-			Creation, Management, allowance_name, binding_authority, usable_tool_bindings,
+			Creation, Management, binding_authority, usable_tool_bindings,
 		},
 		registry::repositories::bindings,
 		workspaces::repositories::goals,
@@ -77,6 +79,77 @@ struct Team {
 	draft: Option<participants::DraftSeat>,
 }
 
+pub(crate) async fn require_handoff_reads(
+	access: &mut Access,
+	source: Uuid,
+	receiver: &EntityRef,
+	node: &str,
+	task: &aidash_domain::Task,
+) -> Result<()> {
+	let subject = aidash_domain::agent_subject(node, &receiver.id, &receiver.version);
+	let mut chain = access.subjects.clone();
+	if chain.last() != Some(&subject) {
+		chain.push(subject);
+	}
+	check_handoff_visibility(access, source, receiver, task, chain).await
+}
+
+/// Check the receiving Run's admitted chain rather than passing the sender's
+/// Agent authority through a Participant handoff.
+pub(super) async fn recipient_subjects(access: &mut Access, run: Uuid) -> Result<Vec<String>> {
+	let row = native::query(
+		&Query::select()
+			.columns(["root_subject", "credential_id", "subject_chain"].map(Alias::new))
+			.from(Alias::new("authorization_execution"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **access.tx)
+	.await?
+	.ok_or(Error::Forbidden)?;
+	let owner: String = row.try_get("root_subject")?;
+	let credential: Uuid = row.try_get("credential_id")?;
+	if owner != access.identity.subject || credential != access.identity.credential_id {
+		return Err(Error::Forbidden);
+	}
+	Ok(row.try_get("subject_chain")?)
+}
+
+async fn check_handoff_visibility(
+	access: &mut Access,
+	source: Uuid,
+	receiver: &EntityRef,
+	task: &aidash_domain::Task,
+	chain: Vec<String>,
+) -> Result<()> {
+	use aidash_application::authorization::visibility::provenance::ReadBlock;
+
+	let identity = access.identity.clone();
+	let mut view = access.publisher_view(identity, chain).await?;
+	view.context = json!({"thread_id":task.thread_id,"task_id":task.id});
+	let mark = view.call_mark();
+	if view.run_reads_visible(source).await? {
+		return Ok(());
+	}
+	if let unavailable @ Error::NodeUnreachable { .. } = view.named_since(mark, Error::Forbidden) {
+		return Err(unavailable);
+	}
+	let dependency = match view.read_block.as_ref() {
+		Some(ReadBlock::Definition(reference)) => format!(
+			"the Registry definition {}@{}",
+			reference.id, reference.version
+		),
+		Some(ReadBlock::Source { kind, .. }) => format!("a recorded {kind}"),
+		Some(ReadBlock::RemoteRead) => "a federated read dependency".into(),
+		Some(ReadBlock::SemanticRead) => "a semantic read dependency".into(),
+		None => "a recorded read dependency".into(),
+	};
+	Err(Error::Refused(format!(
+		"Cannot hand work to {}@{}: the recipient cannot read {dependency}.",
+		receiver.id, receiver.version
+	)))
+}
+
 pub(crate) const SUPPORTED: topology::Support<'static> = topology::STAGE_THREE;
 
 async fn check(
@@ -90,21 +163,24 @@ async fn check(
 	let mut team = BTreeMap::new();
 	for (i, p) in doc.participants.iter().enumerate() {
 		let template = participants::check(access, live, p, i, &mut violations).await?;
-		let (agent_ref, model, tools, secrets, role, draft) = match p {
+		for (field, values) in [("tools", p.tools()), ("secrets", p.secrets())] {
+			if !values.is_empty() {
+				violations.push(Violation::new(
+					Rule::Authority,
+					"participant_capability_declaration",
+					format!("/participants/{i}/{field}"),
+					"The Agent's bindings and the requester's authority determine capabilities.",
+				));
+			}
+		}
+		let (agent_ref, model, role, draft) = match p {
 			Participant::Agent {
-				agent,
-				model,
-				tools,
-				secrets,
-				role,
-				..
-			} => (reference(agent), model, tools, secrets, role, None),
+				agent, model, role, ..
+			} => (reference(agent), model, role, None),
 			Participant::Draft {
 				id,
 				draft,
 				model,
-				tools,
-				secrets,
 				role,
 				..
 			} => {
@@ -149,7 +225,7 @@ async fn check(
 						components: vec![],
 					},
 				};
-				(Some(member), model, tools, secrets, role, Some(selected))
+				(Some(member), model, role, Some(selected))
 			}
 			_ => continue,
 		};
@@ -190,6 +266,14 @@ async fn check(
 			.as_ref()
 			.and_then(|e| e.config.get("model"))
 			.filter(|v| !v.is_null());
+		if pinned.is_some() && model.is_some() && draft.is_none() {
+			issue(
+				Rule::Models,
+				"agent_model_already_set",
+				"model",
+				"Omit the model because the Agent version already specifies it.",
+			);
+		}
 		let selection = model.as_deref().and_then(reference).map(|model| TaskModel {
 			model,
 			reasoning_effort: None,
@@ -248,7 +332,6 @@ async fn check(
 			}
 		}
 		let mut allowed = Allowance::default();
-		let mut aliases = std::collections::BTreeMap::new();
 		if let Some(entry) = entry {
 			let deployment = access.node_id.clone();
 			let configured = store.provider_credentials.is_some();
@@ -292,48 +375,25 @@ async fn check(
 			}
 			let usable = usable_tool_bindings(access, &snapshot, &config).await?;
 			allowed = binding_authority(&usable, &config)?;
-			for binding in &usable.bindings {
-				if let Some(alias) = &binding.alias {
-					aliases.insert(alias.clone(), allowance_name(binding)?);
-				}
+		}
+		allowed
+			.tools
+			.retain(|tool| !aidash_domain::topology::team::prohibited_tool(tool));
+		let mut secrets = std::collections::BTreeSet::new();
+		for secret in allowed.secrets {
+			let resource = access.resource("secret", &secret, json!({"name":secret}));
+			if access.decide(&resource, "secret.use").await? {
+				secrets.insert(secret);
 			}
 		}
-		let mut granted = Allowance::default();
-		for (idx, tool) in tools.iter().enumerate() {
-			let canonical = aliases.get(tool).unwrap_or(tool);
-			if allowed.tools.contains(canonical)
-				&& !aidash_domain::topology::team::prohibited_tool(canonical)
-			{
-				granted.tools.insert(canonical.clone());
-			} else {
-				issue(
-					Rule::Authority,
-					"tool_unavailable",
-					&format!("tools/{idx}"),
-					"The requester and the Agent must both be able to use this tool.",
-				);
-			}
-		}
-		for (idx, secret) in secrets.iter().enumerate() {
-			let resource = access.resource("secret", secret, json!({"name":secret}));
-			if allowed.secrets.contains(secret) && access.decide(&resource, "secret.use").await? {
-				granted.secrets.insert(secret.clone());
-			} else {
-				issue(
-					Rule::Authority,
-					"secret_unavailable",
-					&format!("secrets/{idx}"),
-					"The requester and the Agent must both be able to use this Secret.",
-				);
-			}
-		}
+		allowed.secrets = secrets;
 		if let Some(agent) = agent_ref {
 			team.insert(
 				p.id().to_owned(),
 				Team {
 					agent,
 					model: selection,
-					allowance: granted,
+					allowance: allowed,
 					role: role.clone(),
 					draft,
 				},
@@ -346,7 +406,7 @@ async fn check(
 /// Build the fixed one-Agent team from the caller's currently usable bindings.
 pub(crate) async fn agent_document(
 	access: &mut Access,
-	f: &Federation,
+	_f: &Federation,
 	agent: &EntityRef,
 	selection: Option<&TaskModel>,
 	reason: &str,
@@ -355,23 +415,12 @@ pub(crate) async fn agent_document(
 	if entry.kind != "agent" {
 		return Err(Error::Invalid("Expected an Agent.".into()));
 	}
-	let snapshot = bindings::snapshot_mode(
-		&mut access.tx,
-		&access.node_id,
-		&entry,
-		false,
-		false,
-		f.store.provider_credentials.is_some(),
-		None,
-	)
-	.await?;
-	let config = AgentConfig::from_snapshot(&snapshot)?;
-	let usable = usable_tool_bindings(access, &snapshot, &config).await?;
-	let allowance = binding_authority(&usable, &config)?;
-	let model = selection.map(|s| format!("{}@{}", s.model.id, s.model.version));
+	let model = selection
+		.filter(|_| entry.config.get("model").is_none_or(Value::is_null))
+		.map(|s| format!("{}@{}", s.model.id, s.model.version));
 	Ok(serde_json::from_value(json!({
 		"participants":[{"id":"worker","agent":format!("{}@{}",agent.id,agent.version),"role":reason,
-			"model":model,"tools":allowance.tools,"secrets":allowance.secrets,"why":reason}],
+			"model":model,"why":reason}],
 		"shape":{"one":"worker","why":reason},"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":reason
 	}))?)
@@ -631,6 +680,36 @@ impl WorkerAuthority {
 		{
 			return Err(Error::Forbidden);
 		}
+		if participant && let Some(paths) = input.get("files") {
+			if !matches!(op, "ask" | "pass" | "work_return" | "write_note")
+				|| input
+					.get("question")
+					.is_some_and(|question| !question.is_null())
+			{
+				return Err(Error::Invalid(
+					"Files can only be attached to local team work.".into(),
+				));
+			}
+			let paths: Vec<String> = serde_json::from_value(paths.clone())?;
+			if paths.is_empty()
+				|| paths
+					.iter()
+					.collect::<std::collections::BTreeSet<_>>()
+					.len() != paths.len()
+			{
+				return Err(Error::Invalid(
+					"Choose one or more distinct file paths.".into(),
+				));
+			}
+			self.completion_attachments_for(
+				&f.store,
+				run,
+				None,
+				teams::file_exchange_id(run.id, key, &input),
+				&paths,
+			)
+			.await?;
+		}
 		let mut lease = self.access.write().await;
 		lease.set_node(run.node.clone());
 		// As for task_assign, pin the requester-visible Catalog before the
@@ -755,10 +834,11 @@ async fn invoke(
 		return Err(Error::Forbidden);
 	}
 	access.require(&thread, "thread.read").await?;
-	if op != "topology_check" {
+	let read_only = matches!(op, "topology_check" | "task_plan_read");
+	if !read_only {
 		teams::lock_root(access, run.thread_id).await?;
 	}
-	let task = goals::task(&mut **access.tx, run.task_id, op != "topology_check").await?;
+	let task = goals::task(&mut **access.tx, run.task_id, !read_only).await?;
 	if task.thread_id != run.thread_id
 		|| task.parent_id.is_some()
 		|| task.status != aidash_domain::TaskStatus::Running
@@ -853,6 +933,20 @@ async fn invoke(
 		return Err(Error::Refused(
 			"Agree the Goal with the requester first.".into(),
 		));
+	}
+
+	if matches!(op, "task_plan_apply" | "task_plan_observe") && selected.is_some() {
+		return Err(Error::Refused(
+			"This Task uses a Topology chosen by the requester.".into(),
+		));
+	}
+	match op {
+		"task_plan_apply" => return plan::apply(access, f, run, input, key).await,
+		"task_plan_read" => return plan::view(access, run.thread_id).await,
+		"task_plan_confirm" => return plan::confirm(access, run, input).await,
+		"task_plan_reject" => return plan::reject(access, run, input).await,
+		"task_plan_observe" => return plan::observe(access, run, input, key).await,
+		_ => {}
 	}
 
 	team_operation(access, f, run, &task, TeamCall::Tool(op), input, key).await
@@ -1246,6 +1340,7 @@ async fn team_operation(
 			access: &mut *management.access,
 			federation: f,
 			node_address,
+			card_thread_id: None,
 			creator_authority: team.allowance.clone(),
 			members: [(member, team.allowance)].into(),
 		};

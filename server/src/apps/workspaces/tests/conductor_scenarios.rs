@@ -550,12 +550,12 @@ async fn no_handoff_before_goal_and_question_goes_to_the_requester(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn applied_team_waits_for_the_person_before_granting_a_tool(
+async fn applied_team_uses_its_own_bindings_and_waits_for_the_person_question(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let team = document(&["thread_read", "human_request"]);
+	let team = document(&[]);
 	let mut bad = document(&["not_bound"]);
 	bad["participants"][0]["secrets"] = json!(["not_available"]);
 	bad["shape"]["why"] = json!("");
@@ -604,31 +604,14 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 		],
 	)
 	.await;
-	let waiting = scenario.until(RunPhase::Waiting).await;
-	let (id, _) = common::awaited_tool_call(&waiting).expect("Tool grant needs the requester");
-	assert!(scenario.card().await["topology"].is_null());
-	assert_eq!(
-		scenario.card().await["conductor"]["state"],
-		"waiting_on_person"
-	);
+	let waiting = scenario
+		.advance_until(|r| r.recovery.handoff_task.is_some())
+		.await;
+	assert!(common::awaited_tool_call(&waiting).is_none());
 	let node = aidash_domain::nodes::NodeName::derived("acme");
-	let (status, board) = common::get(
-		&scenario.app,
-		&scenario.token,
-		&format!("/api/nodes/{node}/kanban"),
-	)
-	.await;
-	assert_eq!(status, 200, "{board}");
-	assert!(
-		board["your_turn"]["cards"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.any(|c| c["thread_id"] == json!(scenario.thread) && c["open_approvals"] == 1)
-	);
 	let checked = scenario.requests.lock().unwrap()[2]["messages"].to_string();
 	assert!(
-		checked.contains("tool_unavailable") && checked.contains("secret_unavailable"),
+		checked.contains("participant_capability_declaration"),
 		"{checked}"
 	);
 	let checked_plan = scenario.requests.lock().unwrap()[3]["messages"].to_string();
@@ -637,12 +620,6 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 			&& checked_plan.contains("/tasks/1/topology/participants/0/secrets"),
 		"{checked_plan}"
 	);
-	let (status, approved) =
-		common::decide_tool_call(&scenario.app, &scenario.token, id, "allow_once").await;
-	assert_eq!(status, 200, "{approved}");
-	let waiting = scenario
-		.advance_until(|r| r.recovery.handoff_task.is_some())
-		.await;
 	let attempts = scenario.attempts().await;
 	let child = waiting.recovery.handoff_task.unwrap();
 	let nested = scenario
@@ -1535,7 +1512,7 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 	fixture: common::ApplicationFixture,
 ) {
 	let (runtime, _, _) = fixture.runtime.parts();
-	let mut team = document(&["human_request"]);
+	let mut team = document(&[]);
 	team["participants"].as_array_mut().unwrap().push(json!({"id":"reviewer","person":"bob","role":"Review receipts.","why":"Bob can confirm the total."}));
 	team["shape"] = json!({"star":{"hub":"worker","spokes":["reviewer"]},"why":"The worker needs the reviewer."});
 	team["threads"] = json!([{"id":"review","participants":["worker","reviewer"],"writers":["worker","reviewer"],"ask":[],"pass":[],"why":"Confirm the total."}]);
@@ -1559,11 +1536,6 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 		Start::Design,
 	)
 	.await;
-	let approval = scenario.until(RunPhase::Waiting).await;
-	let (id, _) = common::awaited_tool_call(&approval).unwrap();
-	let (status, decision) =
-		common::decide_tool_call(&scenario.app, &scenario.token, id, "allow_once").await;
-	assert_eq!(status, 200, "{decision}");
 	let bob = common::issued_credential(&scenario.runtime.store, "acme", "bob").await;
 	let token = bob["token"].as_str().unwrap();
 	let worker = Harness {
@@ -2051,13 +2023,15 @@ async fn requester_confirms_only_the_exact_graph_edit(
 	fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(&fixture, false, vec![]).await;
-	let mut doc = document(&["thread_read"]);
+	let mut doc = document(&[]);
 	let (status, posted) = common::post(&scenario.app, &scenario.token,
         &format!("/api/threads/{}/topology/requests", scenario.thread),
-        json!({"expected_revision":0, "document":doc, "changes":[], "reason":"Read the report.", "summary":"Give the reviewer Thread read access."})).await;
+        json!({"expected_revision":0, "document":doc, "changes":[], "reason":"Read the report.", "summary":"Choose the approved local reviewer."})).await;
 	assert_eq!(status, 200, "{posted}");
 	if alter {
-		doc["participants"][0]["tools"] = json!(["thread_read", "human_request"]);
+		doc["participants"][0] = json!({
+			"id":"worker","node":"aidash://peer/supplier","role":"Check the report.","why":"Supplier owns the report."
+		});
 	}
 	scenario.responses.lock().unwrap().extend([
 		call("goal_propose", json!({"goal":"Check the report."})),

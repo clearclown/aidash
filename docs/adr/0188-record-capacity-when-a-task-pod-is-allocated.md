@@ -9,3 +9,12 @@ For [#1333](https://github.com/kent8192/aidash/issues/1333), the Deployment Admi
 Admission, Scratch Space accounting and Runner provisioning use the same recorded allocation. A Task keeps its allocation through Pod stop, restart and recovery of the same Task Layer. Retained storage counts at its recorded size until it is released. New Tasks use the current settings and can reuse a warm Pod in their Space when its image and capacity match. The Scratch Space budget remains separately configurable.
 
 CPU is expressed in millicores through admission and Runner provisioning. Memory and storage are counted in bytes and displayed using MiB and GiB. Configuration validation reports when the execution environment cannot honor a requested allocation.
+
+A Deployment Administrator sets defaults and bounds in the Deployment settings under
+`[deployment.task_pods]`. A Tenant Administrator reads the effective allocation and
+submits per-resource overrides through Tenant execution settings. The
+`/api/tenants/{tenant}/execution-settings` response reports the allocation and each
+resource's source. In a versioned update to that endpoint, omit `task_pod` to
+preserve the overrides, or send an empty object to inherit all three resources.
+A server or worker refuses a Deployment configuration that leaves stored Tenant
+allocations outside the permitted bounds.

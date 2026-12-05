@@ -13,3 +13,15 @@ The host checks permission for both the Thread exchange and the Drive copy befor
 The Participant chooses which other by-products to publish, such as a source ledger, a validation log or a reusable script. A Task can require named by-products in its completion criteria. Temporary files and regenerable caches follow normal Task Layer handling.
 
 Successful Root Task completion requires the exchanged file copies and required by-products to be recorded in Node Drive. If the original destination becomes unavailable, the publisher can use another authorized destination under the existing Drive rules.
+
+For a file exchange, include local Task Layer paths in `files` on `ask`, `pass`,
+`work_return` or `write_note`. An intended recipient receives attachment IDs and
+SHA-256 digests in its Thread. Call `attachment_copy` with the attachment ID to
+import it into the receiver's Task Layer. Its response contains the local path,
+the byte count and the digest.
+
+The default archive paths are `private/<requester>/tasks/<root-task>/exchanges`
+for exchanges and `private/<requester>/tasks/<root-task>/byproducts` for other
+files. A Participant publishes by-products with `drive_publish`. A planned Task
+can list required names in `required_byproducts`. The Root Task checks the
+current Drive entries before completing successfully.
