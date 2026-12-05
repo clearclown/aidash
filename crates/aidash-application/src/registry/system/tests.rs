@@ -763,6 +763,8 @@ fn configurator_sandbox_metadata_is_limited_to_pinned_local_operations() {
 
 #[test]
 fn only_the_incremental_conductor_binds_task_plan_calls() {
+	use aidash_domain::registry::bindings::QualifiedRef;
+
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let current = entries(&validation, NODE).unwrap();
 	let [_, current_conductor] = conductor::definitions(NODE).unwrap();

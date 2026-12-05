@@ -275,6 +275,16 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 			"Task {id} is still active in the committed plan."
 		)));
 	}
+	let setups = setup_waits(&state);
+	let observed = setup_events(&mut *tx, &setups).await?;
+	if let Some((id, _)) = setups
+		.iter()
+		.find(|(_, wait)| !observed.get(*wait).is_some_and(Option::is_some))
+	{
+		return Err(Error::Refused(format!(
+			"Task {id} still needs its declared Duty observation."
+		)));
+	}
 	let required = state
 		.plan
 		.entries
@@ -1045,27 +1055,39 @@ fn setup_observation(task: &topology::task_plan::PlanEntry) -> Option<&DutyObser
 	.flatten()
 }
 
-async fn has_pending_setup(tx: &mut dyn TransactionExecutor, state: &State) -> Result<bool> {
-	let setup_ids = state
+fn setup_waits(state: &State) -> BTreeMap<&str, Uuid> {
+	state
 		.cards
 		.iter()
 		.filter_map(|(id, card)| {
-			setup_observation(&state.plan.entries[id]).map(|_| setup_wait_id(*card))
+			setup_observation(&state.plan.entries[id]).map(|_| (id.as_str(), setup_wait_id(*card)))
 		})
-		.collect::<BTreeSet<_>>();
-	if setup_ids.is_empty() {
-		return Ok(false);
+		.collect()
+}
+
+async fn setup_events(
+	tx: &mut dyn TransactionExecutor,
+	setups: &BTreeMap<&str, Uuid>,
+) -> Result<BTreeMap<Uuid, Option<Uuid>>> {
+	if setups.is_empty() {
+		return Ok(BTreeMap::new());
 	}
-	let registered: Vec<Uuid> = native::query_scalar(
+	let rows: Vec<(Uuid, Option<Uuid>)> = native::query_as(
 		&Query::select()
-			.column(Alias::new("id"))
+			.columns(["id", "event_id"].map(Alias::new))
 			.from(Alias::new("duty_plan_waits"))
-			.and_where(Expr::col("id").is_in(setup_ids.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("id").is_in(setups.values().copied().map(Expr::value)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_all(tx)
+	.columns(&["id", "event_id"])
+	.fetch_all(tx)
 	.await?;
-	Ok(registered.len() < setup_ids.len())
+	Ok(rows.into_iter().collect())
+}
+
+async fn has_pending_setup(tx: &mut dyn TransactionExecutor, state: &State) -> Result<bool> {
+	let setups = setup_waits(state);
+	Ok(setup_events(tx, &setups).await?.len() < setups.len())
 }
 
 async fn release_setup_wait(access: &mut Access, card: Uuid) -> Result<()> {

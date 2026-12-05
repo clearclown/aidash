@@ -38,7 +38,6 @@ pub struct PlannedTask {
 #[serde(deny_unknown_fields)]
 pub struct DutyObservation {
 	pub condition: String,
-	#[serde(default = "crate::empty_object")]
 	pub matches: serde_json::Value,
 }
 

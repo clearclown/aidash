@@ -246,6 +246,7 @@ fn running_work_can_change_its_team_without_changing_its_input_contract() {
 
 #[test]
 fn duty_setup_states_a_condition_and_exact_payload_matches() {
+	assert!(serde_json::from_value::<DutyObservation>(json!({"condition":"Published."})).is_err());
 	let mut setup = task("availability");
 	setup.duty_observation = Some(DutyObservation {
 		condition: "Wait for the release API to report a published archive.".into(),
