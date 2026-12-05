@@ -3834,6 +3834,7 @@ connection: None,
 						output["allowance_resets_at"].clone(),
 					)?;
 					let mut resume = Box::new(run.state.tool()?.clone());
+					output["allowance_wait_started_at_unix_ms"] = json!(chrono::Utc::now().timestamp_millis());
 					resume.wait_result = Some(output);
 					run.state = RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance { resets_at, resume }));
 					store.save_run(run, token, "execution.waiting_for_external_agent_allowance").await?;
@@ -3995,6 +3996,7 @@ connection: None,
 						run.context.push(ContextEvent::Human { response, request, request_kind: h.kind });
 					}
 				}
+				let mut allowance_wait = None;
 				run.state = match waiting {
 					WaitingState::Dependencies { resume, .. } => RunState::Ready(resume),
 					WaitingState::TaskWait { wake_at, cursor, mut resume } => {
@@ -4072,13 +4074,23 @@ connection: None,
 						resume.into_state()
 					}
 					WaitingState::ExternalAgentAllowance { resets_at, mut resume } => {
-						let reason = if resets_at.is_some_and(|at| at <= chrono::Utc::now()) {
+						let now = chrono::Utc::now();
+						let reason = if resets_at.is_some_and(|at| at <= now) {
 							"reported_reset"
 						} else {
 							"new_input"
 						};
 						let receipt = resume.wait_result.as_mut().ok_or_else(|| Error::Invalid("external allowance wait has no receipt".into()))?;
 						receipt["allowance_resume_reason"] = json!(reason);
+						if let Some(elapsed) = receipt["allowance_wait_started_at_unix_ms"].as_i64()
+							.and_then(|started_at| now.timestamp_millis().checked_sub(started_at))
+							.and_then(|elapsed| u64::try_from(elapsed).ok())
+						{
+							let product = aidash_application::external_agent::metric_product(receipt["harness"].as_str());
+							let model = aidash_application::external_agent::metric_model_family(receipt["model"].as_str());
+							receipt["allowance_wait_ms"] = json!(elapsed);
+							allowance_wait = Some((elapsed, product, model, reason));
+						}
 						RunState::ToolCall(resume)
 					}
 					WaitingState::Operation { operation_id, mut resume, .. } => {
@@ -4142,6 +4154,11 @@ connection: None,
 					}
 				};
 				store.save_run(run, token, if outage_resume { "execution.outage_resumed" } else { "execution.resumed" }).await?;
+				if let Some((elapsed, product, model, reason)) = allowance_wait {
+					metrics::histogram!("aidash_external_agent_allowance_wait_seconds",
+						"product" => product, "model" => model, "reason" => reason)
+						.record(elapsed as f64 / 1000.0);
+				}
 			}
 			RunState::Completed(_) | RunState::Failed(_) | RunState::Cancelled(_) => {
 				return Err(Error::Conflict("run is not executable".into()));

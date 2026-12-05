@@ -2284,6 +2284,8 @@ pub(crate) fn approval_scope<'a>(
 		store,
 		access,
 		run: None,
+		external_agent_approval: false,
+		external_agent_wait: None,
 	}
 }
 

@@ -820,7 +820,10 @@ pub(crate) async fn approval_decide(
 ) -> Result<ApprovalDecided> {
 	let mut access = access(&f, actor).await?;
 	let result = super::approvals::decide(&f.store, &mut access, id, input).await;
-	let value = access.finish(result).await?;
+	let (value, external_agent_wait) = access.finish(result).await?;
+	if let Some(wait) = external_agent_wait {
+		wait.record();
+	}
 	f.notify.notify_waiters();
 	typed(value)
 }

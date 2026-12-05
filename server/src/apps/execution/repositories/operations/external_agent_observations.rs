@@ -55,12 +55,9 @@ impl Transition {
 				})
 				.map(str::to_owned)
 		};
-		let product = match operation.input["job"]["harness"].as_str() {
-			Some("claude_code") => "claude_code",
-			Some("codex") => "codex",
-			Some("antigravity") => "antigravity",
-			_ => "unreported",
-		};
+		let product = aidash_application::external_agent::metric_product(
+			operation.input["job"]["harness"].as_str(),
+		);
 		Self {
 			delegation: operation.input["delegation_id"]
 				.as_str()
@@ -101,7 +98,7 @@ impl Transition {
 			"failed" | "allowance_exhausted" | "sign_in_required" | "signed_in" => "failed",
 			_ => return,
 		};
-		let model = model_family(self.model.as_deref());
+		let model = aidash_application::external_agent::metric_model_family(self.model.as_deref());
 		metrics::counter!("aidash_external_agent_exchanges_total", "product" => self.product,
 			"model" => model, "outcome" => outcome)
 		.increment(1);
@@ -116,33 +113,4 @@ impl Transition {
 			.record(elapsed as f64 / 1000.0);
 		}
 	}
-}
-
-/// A vendor can report any identifier. Keep metric labels bounded and put the
-/// reported model identifier in the scoped exchange and diagnostic event.
-fn model_family(model: Option<&str>) -> &'static str {
-	let Some(model) = model else {
-		return "unreported";
-	};
-	[
-		"claude-haiku",
-		"claude-sonnet",
-		"claude-opus",
-		"gpt-5.6",
-		"gpt-5.5",
-		"gpt-5.4",
-		"gpt-5.3",
-		"gpt-5.2",
-		"gpt-5.1",
-		"gpt-5",
-		"gemini-3",
-		"gemini-2.5",
-	]
-	.into_iter()
-	.find(|prefix| {
-		model
-			.strip_prefix(prefix)
-			.is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['-', '.']))
-	})
-	.unwrap_or("other")
 }

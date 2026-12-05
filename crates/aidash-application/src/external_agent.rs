@@ -45,3 +45,42 @@ pub use jobs::{
 	Continuation, ResolvedMaterial, TransferFile, admit, cancel, login_job, replay_job, view,
 };
 pub(crate) use jobs::{reconcile, runner_acknowledgement};
+
+/// An External Agent product label for deployment metrics.
+pub fn metric_product(product: Option<&str>) -> &'static str {
+	match product {
+		Some("claude_code") => "claude_code",
+		Some("codex") => "codex",
+		Some("antigravity") => "antigravity",
+		_ => "unreported",
+	}
+}
+
+/// A vendor can report any identifier. Keep metric labels bounded and put the
+/// reported model identifier in the scoped exchange and diagnostic event.
+pub fn metric_model_family(model: Option<&str>) -> &'static str {
+	let Some(model) = model else {
+		return "unreported";
+	};
+	[
+		"claude-haiku",
+		"claude-sonnet",
+		"claude-opus",
+		"gpt-5.6",
+		"gpt-5.5",
+		"gpt-5.4",
+		"gpt-5.3",
+		"gpt-5.2",
+		"gpt-5.1",
+		"gpt-5",
+		"gemini-3",
+		"gemini-2.5",
+	]
+	.into_iter()
+	.find(|prefix| {
+		model
+			.strip_prefix(prefix)
+			.is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['-', '.']))
+	})
+	.unwrap_or("other")
+}

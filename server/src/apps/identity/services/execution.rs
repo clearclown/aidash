@@ -1778,6 +1778,14 @@ impl WorkerAuthority {
 				aidash_application::capabilities::approvals::ToolCallRequest { area, ..request };
 			let mut scope = crate::bootstrap::approval_scope(Some(store), &mut access);
 			scope.run = Some(Box::new(run.clone()));
+			if let aidash_application::capabilities::approvals::ToolCallTarget::Registry(reference) =
+				&request.tool
+				&& let Some(binding) = run.context.binding_snapshot.as_ref().and_then(|snapshot| {
+					snapshot.operation(aidash_domain::external_agent::TOOL).ok()
+				}) {
+				scope.external_agent_approval = binding.identity.id == reference.id
+					&& binding.identity.version == reference.version;
+			}
 			aidash_application::capabilities::approvals::tool_call(
 				&mut scope,
 				&run.metadata(),

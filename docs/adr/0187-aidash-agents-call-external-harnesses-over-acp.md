@@ -58,6 +58,11 @@ Replayed records and child sessions do not supply these measurements. Aidash
 publishes the observed operation transitions after committing them, and the
 deployment's Prometheus endpoint exposes exchange counts and latency
 histograms grouped by product, model family and outcome.
+The approval histogram measures from a pending Tool call approval to the
+person's decision, by requested model family. The allowance histogram measures
+from a saved Run wait to its resumption, by the external agent's reported
+model family and the wake reason. A wait without a recorded start has no
+duration sample.
 
 Before delivery, revisions within the scope of the same delegated work continue in its ACP session when the external harness can restore it. After delivery, a Correction Request starts a new Task. If the tool is enabled and an explicit direction covers the correction, the Agent opens a fresh session with the specified Deliverable version and the requested change. The Task's recorded history remains readable if the ACP session is lost. An operation whose outcome is unknown requires reconciliation before retry.
 
