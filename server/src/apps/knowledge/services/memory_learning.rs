@@ -331,26 +331,6 @@ async fn current_payer(
 			Err(error) => return Err(error),
 		}
 	}
-	if selected.route == Route::OpenRouter {
-		let source = crate::bootstrap::model_catalog(store.semantic_client.clone());
-		let Ok(catalog) = crate::apps::execution::services::management::OPENROUTER_CATALOG
-			.get(source.as_ref(), Utc::now)
-			.await
-		else {
-			return Ok(None);
-		};
-		if models.iter().any(|model| {
-			!catalog.models.iter().any(|entry| {
-				entry.id == model.model_id
-					&& entry
-						.supported_parameters
-						.iter()
-						.any(|name| name == "structured_outputs")
-			})
-		}) {
-			return Ok(None);
-		}
-	}
 	Ok(match selected.route {
 		Route::ChatGptPlan => {
 			identity::plan_connections::held(&mut *access.tx, &tenant, &subject, Provider::Chatgpt)
@@ -360,14 +340,39 @@ async fn current_payer(
 					identity: plan.identity_id,
 				})
 		}
-		Route::OpenRouter => Some(Payer::OpenRouter {
-			credential: identity::provider_credentials::bound_credential_id(
+		Route::OpenRouter => {
+			use aidash_application::provider_access::{Context, MaintenancePurpose};
+			let credential = identity::provider_credentials::bound_credential_id(
 				&mut *access.tx,
 				&tenant,
 				Provider::Openrouter.id(),
 			)
-			.await?,
-		}),
+			.await?;
+			let provider_access = identity::provider_credentials::AdmittedAccess {
+				store: store.clone(),
+			};
+			let context = Context {
+				tenant,
+				provider_credential_id: Some(credential),
+				maintenance: Some(MaintenancePurpose::MemoryRetention),
+				..Context::default()
+			};
+			for model in &models {
+				if !matches!(
+					aidash_integrations::openrouter::structured_output_available(
+						&store.provider_clients,
+						&provider_access,
+						&context,
+						&model.model_id,
+					)
+					.await,
+					Ok(true)
+				) {
+					return Ok(None);
+				}
+			}
+			Some(Payer::OpenRouter { credential })
+		}
 		Route::DeploymentHosted => Some(Payer::DeploymentHosted),
 	})
 }
