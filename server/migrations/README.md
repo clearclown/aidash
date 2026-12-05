@@ -1321,3 +1321,5 @@ Issue #1210 adds `execution/0240_generation_actual_usage` and `0241_generation_a
 and actual-usage histories. The develop attachment-limit migration is shared.
 The Topology migrations extend the registry and workspaces histories after
 the shared Task outcome migrations.
+
+`registry/0109_preinstalled_integrations` admits the Preinstalled tier for HTTP and MCP descriptors (#1359). PostgreSQL validation function bodies have no typed Reinhardt operation. The SQL delegates to the previous descriptor validator with the tier normalized for validation, preserving transport and lifecycle checks. Rollback refuses while any immutable definition uses the new tier.
