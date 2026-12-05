@@ -68,6 +68,12 @@ links there and leaves the browser available to receive the vendor's loopback
 redirect. The worker passes this setting only to sign-in processes.
 Authentication payloads stay out of the Task history.
 
+Claude's ACP adapter uses the Claude Agent SDK. Anthropic distinguishes a
+person signing in to the unmodified Claude Code binary from a hosted product
+using the SDK with that person's subscription. Confirm which conditions apply
+to the Aidash deployment before testing a subscription-backed prompt through
+that adapter. See [Claude Code authentication and credential use](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use).
+
 The worker image builds from `runner/acp.Dockerfile` for Linux amd64 and arm64.
 It includes the pinned Claude and Codex adapters, the verified Antigravity
 CLI, and the ACP executable. The image runs as an unprivileged user. The

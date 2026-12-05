@@ -211,13 +211,11 @@ pub(crate) async fn reconcile(
 		scope
 			.request("POST", &format!("{path}/cancel"), None)
 			.await?
+	} else if operation.result["dispatch_pending"] == true {
+		let body = json!({"operation_id":id,"profile_id":operation.input["profile_id"],"job":operation.input["job"]});
+		scope.request("POST", JOBS_PATH, Some(body)).await?
 	} else {
-		if operation.result["dispatch_pending"] == true {
-			let body = json!({"operation_id":id,"profile_id":operation.input["profile_id"],"job":operation.input["job"]});
-			scope.request("POST", JOBS_PATH, Some(body)).await?
-		} else {
-			scope.request("GET", &path, None).await?
-		}
+		scope.request("GET", &path, None).await?
 	};
 	let observation = verify_observation(id, observed)?;
 	match observation.state {

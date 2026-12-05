@@ -146,7 +146,7 @@ impl OperationWithdrawalRepository for Repository<'_> {
 						records,
 					)
 					.await?;
-					tx.commit().await.map_err(crate::Error::from)?;
+					tx.commit().await?;
 				}
 				return Ok(reply);
 			}
