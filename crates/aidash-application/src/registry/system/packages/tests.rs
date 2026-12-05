@@ -155,7 +155,7 @@ fn owners_cannot_declare_research_node_providers() {
 }
 
 #[test]
-fn provider_tools_need_approval_and_cannot_be_replaced_or_distributed() {
+fn a_provider_read_has_implicit_catalog_approval_and_is_immutable() {
 	let validation = validation(false);
 	let group = declarations(&validation, "aidash://node")
 		.unwrap()
@@ -169,6 +169,7 @@ fn provider_tools_need_approval_and_cannot_be_replaced_or_distributed() {
 		.next()
 		.expect("Provider tool definition");
 	assert!(!crate::registry::system::is_builtin(&entry));
+	assert!(crate::registry::system::approval_exempt(&entry));
 	assert!(crate::registry::system::reject_owner_definition(&entry).is_err());
 	assert!(crate::registry::system::reject_distribution(&entry).is_err());
 	let mut disguised = entry;

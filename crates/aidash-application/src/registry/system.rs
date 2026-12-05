@@ -671,13 +671,22 @@ pub async fn seed(
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?)
 		.chain(offered)
-		.chain(preinstalled_entries(validation, node)?)
 		.chain([tenant_default_embedding()?])
 		.chain(configurator::definitions(node)?)
 		.chain(conductor::definitions(node)?)
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
+		.chain(preinstalled_entries(validation, node)?)
 		.collect();
 	for entry in dependencies_first(entries, node) {
+		// Keep the historical declaration resolvable, and wait for official
+		// documentation before installing this experimental provider tool.
+		if matches!(
+			entry.id.as_str(),
+			"provider.openrouter.experimental__search_models"
+				| "aidash.bundle.provider_search_models"
+		) {
+			continue;
+		}
 		aidash_domain::registry::rules::validate_metadata(&entry, false)?;
 		// Restart may precede recovery of a prepared transaction. Even an
 		// INSERT that does nothing takes Registry's statement-level write guard.
