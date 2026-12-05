@@ -116,9 +116,8 @@ async fn preinstalled_reads_require_a_positive_hint_before_dispatch(
 	#[case] dispatched: bool,
 ) {
 	let server = MockServiceWorker::new();
-	server
-		.handle(rest::post(UrlMatcher::regex("^/mcp$")))
-		.respond_with(move |request| {
+	server.handle(
+		rest::post(UrlMatcher::regex("^/mcp$")).respond_with(move |request| {
 			let message: Value = request.body_json().unwrap();
 			let result = match message["method"].as_str().unwrap() {
 				"initialize" => json!({
@@ -137,7 +136,8 @@ async fn preinstalled_reads_require_a_positive_hint_before_dispatch(
 				_ => return MockResponse::empty().with_status(202),
 			};
 			MockResponse::json(json!({"jsonrpc":"2.0","id":message["id"],"result":result}))
-		});
+		}),
+	);
 	server.start().await;
 	let endpoint = format!("{}/mcp", server.url());
 	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap())
