@@ -920,7 +920,7 @@ pub(super) async fn participate(
 		));
 	}
 	if op == "work_return"
-		&& let Some(question) = input.get("question")
+		&& let Some(question) = input.get("question").filter(|value| !value.is_null())
 	{
 		let mut output = nodes::reply(access, run, question, text).await?;
 		output["team_wait"] = json!(true);

@@ -118,3 +118,143 @@ async fn a_patch_changes_the_scratch_space_through_the_runner(#[future] pod: Pod
 	);
 	p.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
+	let p = pod.await;
+	let address =
+		aidash_domain::nodes::NodeAddress::derived(p.f.config.deployment.as_str(), "acme");
+	let mut policy = serde_json::from_value(p.policy.clone()).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &address);
+	common::replace_policy(&p.f.store, "acme", json!(policy)).await;
+	let doc = json!({
+		"participants": ["hub", "first", "second"].map(|id| json!({
+			"id":id,"agent":"research@1.1.0","role":id,"why":"Independent artifact production"
+		})),
+		"shape":{"star":{"hub":"hub","spokes":["first","second"]},"why":"Integrate both files"},
+		"threads":[
+			{"id":"first-file","participants":["hub","first"],"writers":["hub","first"],"ask":[["hub","first"]],"pass":[],"why":"Receive the first file"},
+			{"id":"second-file","participants":["hub","second"],"writers":["hub","second"],"ask":[["hub","second"]],"pass":[],"why":"Receive the second file"}
+		],
+		"entry_points":["hub"],"exit_points":["hub"],"why_entry_exit":"The hub integrates both files."
+	});
+	let (status, opened) = p
+		.post(
+			"/api/threads",
+			json!({
+				"request":"Collect both files.",
+				"node":address.node,
+				"task_model":{"model":{"id":"model","version":"1.0.0"}}
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{opened}");
+	let root: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+	p.runner.script([
+		call(
+			"goal_propose",
+			json!({"goal":"Collect both original files."}),
+		),
+		call("topology_apply", json!({"document":doc.to_string()})),
+		call(
+			"work_handoff",
+			json!({"instruction":"Ask each spoke for its file."}),
+		),
+	]);
+	let harness = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	let advance = |test: fn(&[aidash_server::domain::Run]) -> bool| {
+		let harness = &harness;
+		let store = &p.f.store;
+		async move {
+			let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+			loop {
+				let runs = store.runs(&TEST_FIXTURE).await.unwrap();
+				if test(&runs) {
+					return;
+				}
+				assert!(
+					tokio::time::Instant::now() < deadline,
+					"Conducted Runs stalled: {:?}",
+					runs.iter()
+						.map(|run| (&run.agent_id, run.phase(), &run.error))
+						.collect::<Vec<_>>()
+				);
+				if !harness.worker_once().await.unwrap() {
+					tokio::time::sleep(Duration::from_millis(30)).await;
+				}
+			}
+		}
+	};
+	advance(|runs| {
+		runs.iter()
+			.any(|run| run.recovery.team_wait && run.agent_id == aidash_domain::tool::conductor::ID)
+	})
+	.await;
+	let hub_thread: Uuid = sqlx::query_scalar(
+		"SELECT t.thread_id FROM tasks t JOIN authorization_task_origins o ON (o.task_id=t.id) WHERE t.title = 'hub'",
+	)
+	.fetch_one(p.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	for (seat, filename, bytes) in [
+		("first", "first.bin", b"first\0\xff".as_slice()),
+		("second", "second.bin", b"second\0\xfe".as_slice()),
+	] {
+		p.runner
+			.lock()
+			.files
+			.insert(filename.into(), bytes.to_vec());
+		p.runner.script([
+			call(
+				"ask",
+				json!({"to":seat,"thread":format!("{seat}-file"),"content":"Return your original file."}),
+			),
+			call(
+				"work_return",
+				json!({"content":format!("Here is {filename}."),"files":[filename]}),
+			),
+		]);
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+		let (attachment, sha256): (Uuid, String) = loop {
+			let found = sqlx::query_as("SELECT id,sha256 FROM channel_attachments WHERE thread_id=$1 AND filename=$2 AND message_id IS NOT NULL")
+				.bind(hub_thread).bind(filename).fetch_optional(p.f.store.pool.fixture_driver()).await.unwrap();
+			if let Some(found) = found {
+				break found;
+			}
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"The hub did not receive {filename}."
+			);
+			if !harness.worker_once().await.unwrap() {
+				tokio::time::sleep(Duration::from_millis(30)).await;
+			}
+		};
+		assert_eq!(sha256, aidash_server::capabilities::objects::digest(bytes));
+		let path = format!("threads/{hub_thread}/{filename}");
+		p.runner.script([call(
+			"attachment_copy",
+			json!({
+				"id":attachment,"idempotency_key":Uuid::new_v4(),"path":path
+			}),
+		)]);
+		while !p.runner.lock().files.contains_key(&path) {
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"The hub did not import {filename}."
+			);
+			if !harness.worker_once().await.unwrap() {
+				tokio::time::sleep(Duration::from_millis(30)).await;
+			}
+		}
+		assert_eq!(p.runner.lock().files[&path], bytes);
+	}
+	let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	assert!(
+		runs.iter()
+			.any(|run| run.thread_id == root && !run.phase().is_terminal())
+	);
+	p.close().await;
+}

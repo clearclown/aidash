@@ -917,8 +917,22 @@ pub(crate) async fn finish_plan_observations(pool: &Pool) -> Result<()> {
 		&Query::select()
 			.distinct()
 			.columns(["tenant", "duty_id"].map(Alias::new))
-			.from(Alias::new("duty_plan_waits"))
+			.from_as(Alias::new("duty_plan_waits"), Alias::new("candidate"))
 			.and_where(Expr::col("observation_only").eq(true))
+			.and_where(
+				Expr::exists(
+					Query::select()
+						.expr(Expr::value(1))
+						.from_as(Alias::new("duty_plan_waits"), Alias::new("pending"))
+						.and_where(
+							Expr::col(("pending", "duty_id")).equals(("candidate", "duty_id")),
+						)
+						.and_where(Expr::col(("pending", "event_id")).is_null())
+						.and_where(Expr::col(("pending", "released_at")).is_null())
+						.to_owned(),
+				)
+				.not(),
+			)
 			.limit(100)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -938,16 +952,17 @@ pub(crate) async fn finish_plan_observations(pool: &Pool) -> Result<()> {
 				.all_with_executor(tx)
 				.await
 				.map_err(framework)?;
-			if !waits
+			if waits
 				.iter()
-				.any(|wait| wait.observation_only && wait.requester == duty.requester)
-				|| waits
-					.iter()
-					.any(|wait| wait.event_id.is_none() && wait.released_at.is_none())
+				.any(|wait| wait.event_id.is_none() && wait.released_at.is_none())
 			{
 				return Ok(());
 			}
-			if duty.halt.is_none() {
+			if duty.halt.is_none()
+				&& waits
+					.iter()
+					.any(|wait| wait.observation_only && wait.requester == duty.requester)
+			{
 				let now = Utc::now();
 				duty.stop(aidash_domain::duties::Halt::Paused, now);
 				duty.halt_reason = Some("The last Task Plan observation ended.".into());

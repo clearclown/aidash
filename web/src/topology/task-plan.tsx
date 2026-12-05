@@ -192,6 +192,44 @@ export function TaskPlanGraph({
       ),
     );
   };
+  const appendTask = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const task = {
+      id: String(fields.get("task")).trim(),
+      parent: String(fields.get("parent") || "") || null,
+      deliverable: String(fields.get("deliverable")).trim(),
+      completion_criteria: String(fields.get("criteria")).trim(),
+      dependencies: [],
+    };
+    if (
+      !task.id ||
+      !task.deliverable ||
+      !task.completion_criteria ||
+      entries[task.id]
+    ) {
+      setResponse(t("planTaskFieldsRequired"));
+      return;
+    }
+    setProposal(JSON.stringify([{ operation: "append", task }], null, 2));
+  };
+  const removeDependency = (receiver: string, dependency: Dependency) => {
+    const task = entries[receiver]?.task;
+    if (!task) return;
+    const dependencies = task.dependencies.filter(
+      (existing) =>
+        existing.producer !== dependency.producer ||
+        existing.result !== dependency.result,
+    );
+    setProposal(
+      JSON.stringify(
+        [{ operation: "edit", task: { ...task, dependencies } }],
+        null,
+        2,
+      ),
+    );
+    if (editor.current) editor.current.open = true;
+  };
   const send = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setBusy(true);
@@ -378,6 +416,15 @@ export function TaskPlanGraph({
               <p className="break-all">
                 {dependency.version ?? t("planUnconfirmed")}
               </p>
+              {canWrite && (
+                <button
+                  type="button"
+                  className="mt-1 rounded border px-2"
+                  onClick={() => removeDependency(receiver, dependency)}
+                >
+                  {t("planRemoveDependency")}
+                </button>
+              )}
             </div>
           ))}
         </section>
@@ -403,6 +450,53 @@ export function TaskPlanGraph({
       {canWrite && (
         <details ref={editor} className="rounded border p-3">
           <summary>{t("planProposeChange")}</summary>
+          <form
+            onSubmit={appendTask}
+            className="my-3 grid gap-2 sm:grid-cols-2"
+          >
+            <label>
+              {t("planTaskId")}
+              <input
+                name="task"
+                required
+                maxLength={80}
+                className="block w-full rounded border bg-background"
+              />
+            </label>
+            <label>
+              {t("planParent")}
+              <select
+                name="parent"
+                className="block w-full rounded border bg-background"
+              >
+                <option value="">{t("planRoot")}</option>
+                {visible.map(({ task }) => (
+                  <option key={task.id} value={task.id}>
+                    {task.id}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              {t("planDeliverable")}
+              <input
+                name="deliverable"
+                required
+                className="block w-full rounded border bg-background"
+              />
+            </label>
+            <label>
+              {t("planCompletionCriteria")}
+              <input
+                name="criteria"
+                required
+                className="block w-full rounded border bg-background"
+              />
+            </label>
+            <button className="justify-self-start rounded border px-2">
+              {t("planDraftTask")}
+            </button>
+          </form>
           {visible.length > 1 && (
             <form
               onSubmit={addDependency}

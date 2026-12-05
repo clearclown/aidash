@@ -779,6 +779,136 @@ async fn applied_team_uses_its_own_bindings_and_waits_for_the_person_question(
 	);
 }
 
+async fn participant_result(scenario: &Scenario, name: &str) -> Value {
+	let harness = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..100 {
+		let runs = scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		if let Some(run) = runs.iter().find(|run| run.agent_id == "skill-author")
+			&& let Some(result) = run.context.events().find_map(|event| match event {
+				aidash_domain::context::ContextEvent::Tool { call, result }
+					if call.name == name =>
+				{
+					Some(result.clone())
+				}
+				_ => None,
+			}) {
+			return result;
+		}
+		tick(&harness).await;
+	}
+	panic!("The conducted Participant never completed {name}");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conducted_author_can_read_its_bound_skill_asset(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = document(&[]);
+	team["participants"][0]["agent"] = json!("skill-author@1.0.0");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call(
+				"goal_propose",
+				json!({"goal":"Read the authoring instructions and checklist."}),
+			),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call(
+				"work_handoff",
+				json!({"instruction":"Read your Skill and its checklist."}),
+			),
+			call("capability_search", json!({})),
+		],
+	)
+	.await;
+	let f = &scenario.runtime;
+	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+	let mut policy: aidash_domain::policy::PolicyBundle =
+		serde_json::from_value(common::policy(f.config.deployment.as_str())).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &address);
+	let mut policy = json!(policy);
+	policy["subjects"][aidash_server::domain::qualified_agent(&address, "skill-author", "1.0.0")] =
+		json!({"kind":"agent","node":address.node});
+	common::replace_policy(&f.store, "acme", policy).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut author = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	author.id = "skill-author".into();
+	author.binding_normalization = None;
+	author.config["bindings"] = json!([{
+		"kind":"skill",
+		"target":{"registry_deployment":f.config.deployment,"id":"author-guide","version":"1.0.0"},
+		"narrow":{}
+	}]);
+	author.config["exposure"] = json!({
+		"version":"deferred@1","metadata_bytes":12288,"schema_bytes":12288,"skill_bytes":12288
+	});
+	let skill = |id: &str, name: &str| {
+		json!({
+			"id":id,"version":"1.0.0","kind":"skill","name":{"en":name},
+			"description":{"en":"Prepare the requested document."},"schema":{},
+			"config":{"instructions":"Check the supporting file before drafting.",
+				"files":[{"path":"references/checklist.md","content":"Check both editions against the signed report."}]}
+		})
+	};
+	for entry in [
+		skill("author-guide", "Author guide"),
+		skill("unrelated-guide", "Unrelated guide"),
+		json!(author),
+	] {
+		let (status, registered) = common::post(
+			&scenario.app,
+			&scenario.token,
+			"/api/registry",
+			entry.clone(),
+		)
+		.await;
+		assert_eq!(status, 200, "{registered}");
+		let (status, approved) = common::post(
+			&scenario.app, &scenario.token, "/api/authorization/acme/catalog/approvals",
+			json!({"node":address.node,"approvals":[{"entry":{"id":entry["id"],"version":entry["version"]},"expected_revision":0,"enabled":true}]}),
+		).await;
+		assert_eq!(status, 200, "{approved}");
+	}
+	let search = participant_result(&scenario, "capability_search").await;
+	let found = search["results"].as_array().expect("capability results");
+	assert!(
+		!found
+			.iter()
+			.any(|result| result["name"] == "Unrelated guide")
+	);
+	let guide = found
+		.iter()
+		.find(|result| result["name"] == "Author guide")
+		.expect("bound Skill");
+	scenario.responses.lock().unwrap().push_back(call(
+		"capability_load",
+		json!({"alias":guide["alias"],"digest":guide["digest"]}),
+	));
+	let loaded = participant_result(&scenario, "capability_load").await;
+	assert_eq!(loaded["status"], "loaded", "{loaded}");
+	scenario.responses.lock().unwrap().push_back(call(
+		"skill_asset_read",
+		json!({"alias":guide["alias"],"digest":guide["digest"],"path":"references/checklist.md"}),
+	));
+	let asset = participant_result(&scenario, "skill_asset_read").await;
+	assert_eq!(
+		asset["content"], "Check both editions against the signed report.",
+		"{asset}"
+	);
+	assert!(scenario.requests.lock().unwrap().iter().any(|request| {
+		request["messages"]
+			.to_string()
+			.contains("Check the supporting file before drafting.")
+			&& request["tools"].to_string().contains("skill_asset_read")
+	}));
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn the_conducted_goal_uses_the_delegated_runs_shell_result(
