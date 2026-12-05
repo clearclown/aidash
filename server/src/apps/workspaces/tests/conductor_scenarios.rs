@@ -1625,11 +1625,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		assert_eq!(source_card, scenario.thread);
 	}
 	assert_eq!(received.agent_id, conductor::ID);
+	let history_path = format!(
+		"/api/threads/{}/topology/history?limit=100",
+		scenario.thread
+	);
 	if !planned {
-		let history_path = format!(
-			"/api/threads/{}/topology/history?limit=100",
-			scenario.thread
-		);
 		let (status, history) = common::get(&aa, &scenario.token, &history_path).await;
 		assert_eq!(status, 200, "{history}");
 		let frames = history["events"].as_array().unwrap();
