@@ -30,6 +30,8 @@ fn run_job(root: &Path, harness: &str, request: Value) -> Value {
 			root.join("profile"),
 			root.join("work"),
 		])
+		.env("HTTPS_PROXY", "http://untrusted.test:5555")
+		.env("AIDASH_ACP_HTTPS_PROXY", "http://192.0.2.20:3128")
 		.env("AIDASH_FIXTURE_SECRET", "supervisor-only")
 		.env("AIDASH_ACP_AUTH_BROWSER_PORT", "41234")
 		.stdin(Stdio::piped())
@@ -73,6 +75,9 @@ assert Path(os.environ["HOME"], "signed-in").is_file()
 assert "AIDASH_FIXTURE_SECRET" not in os.environ
 assert "AIDASH_ACP_AUTH_BROWSER_PORT" not in os.environ
 assert "BROWSER" not in os.environ
+assert os.environ["HTTPS_PROXY"] == "http://192.0.2.20:3128"
+assert os.environ["NO_PROXY"] == "localhost,127.0.0.1,::1"
+assert "AIDASH_ACP_HTTPS_PROXY" not in os.environ
 
 def receive(method):
     request = json.loads(input())

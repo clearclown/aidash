@@ -4,6 +4,7 @@
 use std::{
 	ffi::OsString,
 	io,
+	net::SocketAddr,
 	num::NonZeroU16,
 	path::{Path, PathBuf},
 	process::Stdio,
@@ -183,6 +184,8 @@ pub struct Mounts<'a> {
 	pub profile: &'a Path,
 	pub work: &'a Path,
 	pub authentication_browser_port: Option<NonZeroU16>,
+	/// A Deployment-owned CONNECT proxy selected outside the model request.
+	pub proxy: Option<SocketAddr>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -220,14 +223,21 @@ pub async fn run(
 			JobRequest::Authenticate => mounts.authentication_browser_port,
 			_ => None,
 		};
-		let mut child = command(&adapters, &profile, &work, program, browser_port)
-			.args(args)
-			.stdin(Stdio::piped())
-			.stdout(Stdio::piped())
-			.stderr(Stdio::null())
-			.kill_on_drop(true)
-			.spawn()
-			.map_err(ProcessError::Launch)?;
+		let mut child = command(
+			&adapters,
+			&profile,
+			&work,
+			program,
+			browser_port,
+			mounts.proxy,
+		)
+		.args(args)
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::null())
+		.kill_on_drop(true)
+		.spawn()
+		.map_err(ProcessError::Launch)?;
 		let stdin = child.stdin.take().expect("piped adapter stdin");
 		let stdout = child.stdout.take().expect("piped adapter stdout");
 		let observed_history = Arc::clone(&history);
@@ -286,6 +296,7 @@ pub async fn claude_terminal_login(mounts: Mounts<'_>) -> Result<(), ProcessErro
 		&work,
 		program,
 		mounts.authentication_browser_port,
+		mounts.proxy,
 	);
 	if let Some(term) = std::env::var_os("TERM") {
 		login.env("TERM", term);
@@ -308,9 +319,18 @@ fn command(
 	work: &Path,
 	program: &str,
 	browser_port: Option<NonZeroU16>,
+	proxy: Option<SocketAddr>,
 ) -> Command {
 	let mut command = Command::new(adapters.join(program));
 	command.env_clear().env("HOME", profile).current_dir(work);
+	if let Some(proxy) = proxy {
+		let endpoint = format!("http://{proxy}");
+		command
+			.env("HTTPS_PROXY", &endpoint)
+			.env("HTTP_PROXY", endpoint)
+			.env("NO_PROXY", "localhost,127.0.0.1,::1")
+			.env("NODE_USE_ENV_PROXY", "1");
+	}
 	let mut path = OsString::new();
 	if let Some(port) = browser_port {
 		let browser = adapters.join("login");

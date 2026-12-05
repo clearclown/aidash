@@ -73,6 +73,19 @@ It includes the pinned Claude and Codex adapters, the verified Antigravity
 CLI, and the ACP executable. The image runs as an unprivileged user. The
 supervisor mounts the per-person harness profile at `/profile` and the Task
 workspace at `/work`. The image provides the process and its dependencies.
+
+The Runner accepts an ACP job through its authenticated control service. It
+records a job before dispatch, uses a fresh gVisor Pod and work volume, and
+mounts a single-Pod CSI volume for the person's chosen harness. An operation
+ID binds one request. If the Runner stops after dispatch, recovery retires the
+Pod and records an unknown outcome when no reply was secured.
+
+Deployments configure a digest-pinned worker image, a `ReadWriteOncePod` CSI
+storage class, and the address of a dedicated CONNECT proxy that allows the
+approved vendor hosts. Kubernetes policy confines worker egress to that proxy.
+The Runner uses the fixed executable over a private Kubernetes exec stream so
+ACP prompts and replies do not enter container logs.
+
 See the
 [Claude adapter](https://github.com/agentclientprotocol/claude-agent-acp#standalone-executables),
 [Codex adapter](https://github.com/agentclientprotocol/codex-acp), and

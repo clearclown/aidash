@@ -4,6 +4,7 @@ use std::{
 	env,
 	error::Error,
 	io::{self, Read, Write},
+	net::SocketAddr,
 	num::NonZeroU16,
 	path::PathBuf,
 };
@@ -36,11 +37,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
 				.ok_or("invalid ACP authentication browser port")
 		})
 		.transpose()?;
+	let proxy = env::var_os("AIDASH_ACP_HTTPS_PROXY")
+		.map(|value| {
+			value
+				.to_str()
+				.and_then(|value| value.strip_prefix("http://"))
+				.and_then(|address| address.parse::<SocketAddr>().ok())
+				.filter(|address| address.port() != 0)
+				.ok_or("invalid ACP HTTPS proxy")
+		})
+		.transpose()?;
 	let mounts = Mounts {
 		adapters: &adapters,
 		profile: &profile,
 		work: &work,
 		authentication_browser_port,
+		proxy,
 	};
 	if terminal_login {
 		process::claude_terminal_login(mounts).await?;
