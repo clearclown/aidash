@@ -1443,17 +1443,35 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 		"{closing}"
 	);
 	let citation = json!({"from_seq":read_seq,"through_seq":read_seq});
-	let extraction = json!({
+	let closing_extraction = json!({
 		"facts":[{
 			"text":fact,"kind":"world","learning":"fact","occurred":null,
 			"entities":[],"evidence":[citation]
 		}],
 		"more":false
 	});
-	b.responses.lock().unwrap().push_back(json!({
-		"role":"assistant",
-		"content":extraction.to_string()
-	}));
+	let thread_fact = "The inspection interval for Kestrel is eleven months.";
+	let (status, posted) = common::post(
+		&b.app,
+		&b.token,
+		&format!("/api/threads/{}/messages", task.thread_id),
+		json!({"content":thread_fact}),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	let source_extraction = json!({
+		"facts":[{
+			"text":thread_fact,"kind":"world","learning":"fact","occurred":null,
+			"entities":[],"evidence":[0]
+		}],
+		"causal":[]
+	});
+	for extraction in [closing_extraction, source_extraction] {
+		b.responses.lock().unwrap().push_back(json!({
+			"role":"assistant",
+			"content":extraction.to_string()
+		}));
+	}
 	aidash_server::semantic::worker::sweep(&b.f.store)
 		.await
 		.unwrap();
@@ -1478,6 +1496,14 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 		learned["content"]["evidence"],
 		json!([{"kind":"journal_range","run_id":run.id,"from_seq":read_seq,"through_seq":read_seq}])
 	);
+	let from_message = listed["units"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|unit| unit["content"]["text"] == thread_fact)
+		.expect("the Duty also learned the message posted after the Run's final inference");
+	assert_eq!(from_message["content"]["evidence"][0]["kind"], "message");
+	assert_eq!(from_message["content"]["evidence"][0]["id"], posted["id"]);
 	b.close().await;
 }
 
@@ -1549,6 +1575,29 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	assert_eq!(source["file"]["drive_id"], published["version"]["drive_id"]);
 	assert_eq!(source["file"]["version"], published["version"]["version"]);
 	assert!(b.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+
+	let mut policy = common::policy(b.f.config.deployment.as_str());
+	policy["subjects"]["reader"] = json!({"kind":"user"});
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"hide-dutys-thread-from-reader","effect":"deny",
+		"subjects":{"ids":["reader"]},"actions":["thread.read"],
+		"resources":{"kinds":["thread"],"ids":[thread]}
+	}));
+	common::replace_policy(&b.f.store, "acme", policy).await;
+	let reader = common::subject_credential(&b.f.store, "acme", "reader").await;
+	let (status, private_thread) =
+		common::get(&b.app, &reader, &format!("/api/threads/{thread}")).await;
+	assert!(matches!(status, 403 | 404), "{private_thread}");
+	let (status, shared) = common::post(&b.app, &reader, &list_path, bank.clone()).await;
+	assert_eq!(status, 200, "{shared}");
+	assert!(
+		shared["units"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|unit| unit["id"] == fact_unit["id"]),
+		"{shared}"
+	);
 
 	let (status, trashed) = common::post(
 		&b.app,

@@ -448,14 +448,19 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 	if !policy.learn_from_runs {
 		return Ok(());
 	}
-	crate::semantic::native_memory::scope(store, lease, &binding.bank, "memory.write").await?;
-	let access = lease.access().ok_or(Error::Forbidden)?;
-	let node = access.thread_node(binding.bank.thread).await?;
-	memory_learning::authorize_duty(store, access, &node, &duty).await?;
 	let ranges = eligible(lease, &binding.bank, &binding.provider, &run).await?;
+	let bank = Bank {
+		participant: None,
+		..binding.bank
+	};
+	super::super::bank_settings::ensure(lease, &bank, &binding.provider).await?;
+	crate::semantic::native_memory::scope(store, lease, &bank, "memory.write").await?;
+	let access = lease.access().ok_or(Error::Forbidden)?;
+	let node = access.thread_node(bank.thread).await?;
+	memory_learning::authorize_duty(store, access, &node, &duty).await?;
 	enqueue(
 		lease,
-		&binding.bank,
+		&bank,
 		&binding.provider,
 		&policy,
 		job,
