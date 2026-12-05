@@ -426,7 +426,7 @@ impl RunInput {
 				Expr::col((Alias::new("run_inputs"), Alias::new("message_id")))
 					.equals((Alias::new("messages"), Alias::new("id"))),
 			)
-			.and_where(Expr::col(("run_inputs", "run_id")).eq(run))
+			.and_where(Expr::col(("run_inputs", "run_id")).eq(Expr::value(run)))
 			.cond_where(
 				Condition::any()
 					.add(
@@ -449,12 +449,12 @@ impl RunInput {
 	) -> Result<Option<Uuid>> {
 		let mut query = Self::delivered_inputs(run);
 		match kind {
-			"message" => query.and_where(Expr::col(("messages", "id")).eq(id)),
+			"message" => query.and_where(Expr::col(("messages", "id")).eq(Expr::value(id))),
 			"attachment" => query.and_where(Expr::exists(
 				Query::select()
 					.expr(Expr::val(1))
 					.from("channel_attachments")
-					.and_where(Expr::col(("channel_attachments", "id")).eq(id))
+					.and_where(Expr::col(("channel_attachments", "id")).eq(Expr::value(id)))
 					.and_where(
 						Expr::col(("channel_attachments", "message_id")).equals(("messages", "id")),
 					)
@@ -486,8 +486,8 @@ impl RunInput {
 		let denied = Query::select()
 			.expr(Expr::val(true))
 			.from("messages")
-			.and_where(Expr::col("id").eq(message.id))
-			.and_where(Expr::col("thread_id").eq(message.thread_id))
+			.and_where(Expr::col("id").eq(Expr::value(message.id)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(message.thread_id)))
 			.cond_where(
 				Condition::any()
 					.add(Expr::col("idempotency_key").like("team-file-source:%"))
@@ -500,7 +500,7 @@ impl RunInput {
 				Expr::exists(
 					Self::delivered_inputs(run)
 						.expr(Expr::val(1))
-						.and_where(Expr::col(("messages", "id")).eq(message.id))
+						.and_where(Expr::col(("messages", "id")).eq(Expr::value(message.id)))
 						.to_owned(),
 				)
 				.not(),
