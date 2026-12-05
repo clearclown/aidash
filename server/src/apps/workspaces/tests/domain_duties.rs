@@ -31,7 +31,7 @@ async fn fixture(app: &EndpointFixture) -> (Arc<APIClient>, String) {
 			"domain-duty-model",
 			json!({"provider": "openai_compatible", "model_id": "fixture",
 				"endpoint": "https://compatible.example/v1", "context_window": 65536,
-				"max_output_tokens": 4096, "modalities": ["text"], "cost": {}}),
+				"provider_max_output_tokens": 4096, "modalities": ["text"], "cost": {}}),
 		),
 		definition(
 			"agent",
