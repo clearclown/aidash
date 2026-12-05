@@ -298,6 +298,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_preinstalled_integrations"),
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
@@ -456,6 +457,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_preinstalled_integrations"),
 ];
 
 /// Goal and Completion Message migrations depend on the Thread and Model Call
@@ -499,6 +501,7 @@ const REGISTRY_PRUNING_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_preinstalled_integrations"),
 ];
 
 const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
@@ -3209,6 +3212,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0106_saved_topologies"),
 			("registry", "0107_saved_topology_state"),
 			("registry", "0108_agent_resource_kind_state"),
+			("registry", "0109_preinstalled_integrations"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -5963,6 +5967,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_preinstalled_integrations"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
