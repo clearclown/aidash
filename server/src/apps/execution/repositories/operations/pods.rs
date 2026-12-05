@@ -470,7 +470,12 @@ impl PodOperationRepository for Repository<'_> {
 			tx.commit().await?;
 			return Ok(false);
 		};
-		if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true {
+		// A late refusal may update a pending dispatch. Once the durable
+		// pending flag has cleared, the same refusal cannot re-arm it.
+		if expected == "submitted"
+			&& result["dispatch_pending"] == true
+			&& prior["dispatch_pending"] != true
+		{
 			tx.commit().await?;
 			return Ok(false);
 		}
