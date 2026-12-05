@@ -187,16 +187,16 @@ async fn external_agent_alias_checks_its_admitted_source_before_dispatch(
 
 	// An alias and a believable model-supplied quote grant nothing by themselves.
 	assert!(matches!(
-		authorize(&repository, &run, &agent, &call, &contract).await,
+		super::authorize(&repository, &run, &agent, &call, &contract).await,
 		Err(Error::Invalid(_))
 	));
 	repository.direction = Some((Some(message), "> Use Claude Code for the slides.".into()));
 	assert!(matches!(
-		authorize(&repository, &run, &agent, &call, &contract).await,
+		super::authorize(&repository, &run, &agent, &call, &contract).await,
 		Err(Error::Invalid(_))
 	));
 	repository.direction = Some((Some(message), "Use Claude Code for the slides.".into()));
-	authorize(&repository, &run, &agent, &call, &contract)
+	super::authorize(&repository, &run, &agent, &call, &contract)
 		.await
 		.unwrap();
 
@@ -204,12 +204,12 @@ async fn external_agent_alias_checks_its_admitted_source_before_dispatch(
 	call.arguments["source"] = json!({"kind":"agent_instruction"});
 	call.arguments["direction"] = json!("For slides, use Claude Code.");
 	repository.direction = Some((None, "For slides, use Claude Code.".into()));
-	authorize(&repository, &run, &agent, &call, &contract)
+	super::authorize(&repository, &run, &agent, &call, &contract)
 		.await
 		.unwrap();
 	call.arguments["harness"] = json!("codex");
 	assert!(matches!(
-		authorize(&repository, &run, &agent, &call, &contract).await,
+		super::authorize(&repository, &run, &agent, &call, &contract).await,
 		Err(Error::Invalid(_))
 	));
 }
