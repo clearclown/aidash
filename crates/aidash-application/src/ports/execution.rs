@@ -821,6 +821,9 @@ pub trait ExecutionEnvironment: Send + Sync {
 			"operation polling is unavailable".into(),
 		))
 	}
+	async fn deliverable_correction(&self, _run: &Run, _task: &Task) -> Result<Option<Value>> {
+		Ok(None)
+	}
 	async fn external_agent_findings_input(
 		&self,
 		_run: &Run,

@@ -499,7 +499,7 @@ impl AgentToolScope for Scope<'_> {
 		self.0.record("external_agent_direction");
 		let id = match source {
 			DirectionSource::ThreadMessage { id } => Some(*id),
-			DirectionSource::AgentInstruction => None,
+			DirectionSource::AgentInstruction | DirectionSource::CorrectionRequest => None,
 		};
 		Ok(self
 			.0

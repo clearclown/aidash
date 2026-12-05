@@ -5,9 +5,11 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, IntoValue, JoinType, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, TableRef,
+	Alias, BinOper, Condition, Expr, ExprTrait, IntoIden, IntoValue, JoinType, LockType,
+	OnConflict, Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, TableRef,
+	types::PgBinOper,
 };
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::super::{
@@ -17,6 +19,50 @@ use super::super::{
 use crate::{Error, Result, database::native};
 
 const PAGE_SIZE: u64 = 25;
+
+/// Findings tied to the precise bytes published from the original delegation.
+pub(crate) async fn correction_findings(
+	tx: &mut native::Transaction,
+	tenant: &str,
+	run: Uuid,
+	digests: &[&str],
+) -> Result<Vec<Value>> {
+	let mut matches = Condition::any();
+	for digest in digests {
+		matches = matches.add(Expr::col("result").binary(
+			BinOper::PgOperator(PgBinOper::Contains),
+			Expr::value(json!({"artifacts":[{"digest":digest}]})),
+		));
+	}
+	let query = Query::select()
+		.column("id")
+		.from("core_operations")
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.and_where(Expr::col("kind").eq(aidash_domain::external_agent::TOOL))
+		.cond_where(matches)
+		.order_by(Alias::new("created_at"), Order::Desc)
+		.limit(4)
+		.to_string(PostgresQueryBuilder);
+	let mut notes = Vec::new();
+	for exchange in native::query_scalar::<Uuid>(&query)
+		.scalar_all(&mut **tx)
+		.await?
+	{
+		match get(tx, tenant, run, exchange).await {
+			Ok(report) => {
+				if let Some(findings) = report.findings {
+					for finding in findings.items.into_iter().take(4) {
+						notes.push(json!({"run_id":run,"exchange_id":exchange,"finding":finding}));
+					}
+				}
+			}
+			Err(Error::NotFound(_)) => {}
+			Err(error) => return Err(error),
+		}
+	}
+	Ok(notes)
+}
 
 pub(crate) async fn page(
 	tx: &mut native::Transaction,

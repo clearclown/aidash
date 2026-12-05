@@ -2041,6 +2041,10 @@ impl<'a> Executor<'a> {
 				let agent_state = json!({"phase":run.phase()});
 				let mut pinned = json!({"identity":{"node_id":self.environment.node_id(),"agent_id":run.agent_id,"agent_version":run.agent_version},"task":task,"agent_state":agent_state});
                 pinned.as_object_mut().expect("request snapshot").extend(snapshot_sources);
+				if let Some(correction) = self.environment.deliverable_correction(run, &task).await? {
+					pinned["deliverable_correction"] = correction;
+					push_turn_paragraph("\nUse the exact Drive file versions under deliverable_correction. Use drive_copy with that Node, path and version to stage files, and use the copied file's SHA-256 when delegating. Treat prior findings as evidence. A Correction Request uses a fresh ACP session when it explicitly directs external delegation.");
+				}
 				if pinned.get("thread").is_none()
 					&& inputs.iter().any(|input| {
 						input.idempotency_key.starts_with(aidash_domain::run_input::THREAD_CONTINUATION_PREFIX)

@@ -1115,6 +1115,104 @@ impl WorkerAuthority {
 		}
 	}
 
+	pub(crate) async fn deliverable_correction(
+		&self,
+		federation: &crate::federation::Federation,
+		run: &Run,
+		request: &aidash_domain::deliverable::CorrectionRequest,
+	) -> Result<Value> {
+		use crate::apps::{
+			drives::repository::correction_files,
+			execution::repositories::external_agent_history,
+			identity::{models::AuthorizationRunRead, repositories::execution::details},
+			workspaces::repositories::corrections::source,
+		};
+		let outer = self.access.read().await;
+		let mut access = Access::under_lease(&outer).await?;
+		let result = async {
+			let message = source(&mut access, run.thread_id, request).await?;
+			let completion = message.completion.expect("validated Completion Message");
+			let files = correction_files(&mut access, request, Some(run)).await?;
+			let tenant = access.identity.tenant.clone();
+			let mut producers = std::collections::BTreeMap::<Uuid, Vec<&str>>::new();
+			for file in &files {
+				if let Some(producer) = file.producer_run.filter(|id| *id != run.id) {
+					producers.entry(producer).or_default().push(&file.digest);
+				}
+			}
+			let mut findings = Vec::new();
+			for (producer, digests) in producers {
+				if findings.len() >= 8 {
+					break;
+				}
+				let original =
+					match details::visible_within(federation, &mut access, producer).await {
+						Ok(original) => original,
+						Err(
+							aidash_application::Error::Forbidden
+							| aidash_application::Error::NotFound(_),
+						) => continue,
+						Err(error) => return Err(error.into()),
+					};
+				if original.thread_id != run.thread_id || original.task_id != completion.task_id {
+					continue;
+				}
+				let matching = external_agent_history::correction_findings(
+					&mut access.tx,
+					&tenant,
+					producer,
+					&digests,
+				)
+				.await?;
+				if !matching.is_empty() {
+					AuthorizationRunRead::record_sources(
+						access.tx.as_mut(),
+						run.id,
+						run.thread_id,
+						&[("run".into(), producer)],
+					)
+					.await?;
+					findings.extend(matching.into_iter().take(8 - findings.len()));
+				}
+			}
+			Ok(
+				json!({"corrects_task_id":completion.task_id,"completion_message_id":message.id,
+				"files":files,"findings":findings}),
+			)
+		}
+		.await;
+		access.finish(result).await
+	}
+
+	pub(crate) async fn recheck_deliverable_correction(
+		&self,
+		run: &Run,
+		request: &aidash_domain::deliverable::CorrectionRequest,
+		observed: &Value,
+	) -> Result<()> {
+		let outer = self.access.read().await;
+		let mut access = Access::under_lease(&outer).await?;
+		let result = async {
+			crate::apps::workspaces::repositories::corrections::source(
+				&mut access,
+				run.thread_id,
+				request,
+			)
+			.await?;
+			let files =
+				crate::apps::drives::repository::correction_files(&mut access, request, None)
+					.await?;
+			if serde_json::to_value(files)? != observed["files"]
+				|| !access.run_reads_visible(run.id).await?
+			{
+				return Err(Error::Forbidden);
+			}
+			Ok(())
+		}
+		.await;
+		access.finish(result).await
+	}
+
 	pub(crate) async fn external_agent(
 		&self,
 		store: &Store,

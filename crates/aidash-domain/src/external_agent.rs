@@ -27,6 +27,7 @@ pub enum Harness {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DirectionSource {
 	ThreadMessage { id: Uuid },
+	CorrectionRequest,
 	AgentInstruction,
 }
 

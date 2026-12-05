@@ -1525,6 +1525,27 @@ impl ExecutionEnvironment for Environment<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn deliverable_correction(&self, run: &Run, task: &Task) -> Result<Option<Value>> {
+		if task.id != run.task_id || run.id != self.step_run.id {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let Some(request) =
+			aidash_domain::deliverable::CorrectionRequest::from_requirements(&task.requirements)?
+		else {
+			return Ok(None);
+		};
+		let authority = self
+			.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.local_authority())
+			.ok_or(aidash_application::Error::Forbidden)?;
+		Ok(Some(
+			authority
+				.deliverable_correction(&self.federation, run, &request)
+				.await?,
+		))
+	}
+
 	async fn external_agent_findings_input(
 		&self,
 		run: &Run,
@@ -1703,6 +1724,19 @@ impl ExecutionEnvironment for Environment<'_> {
 				.guard
 				.recheck_source_observation(&self.federation.store, content)
 				.await?;
+			if let Some(observed) = content.get("deliverable_correction") {
+				let request = aidash_domain::deliverable::CorrectionRequest::from_requirements(
+					&content["task"]["requirements"],
+				)?
+				.ok_or(aidash_application::Error::Forbidden)?;
+				let local = authority
+					.guard
+					.local_authority()
+					.ok_or(aidash_application::Error::Forbidden)?;
+				local
+					.recheck_deliverable_correction(run, &request, observed)
+					.await?;
+			}
 		} else if let Some(semantic) = content.get("semantic_memory").filter(|v| !v.is_null()) {
 			let mut lease = crate::semantic::service::Lease::within(
 				&self.federation.store,

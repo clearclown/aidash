@@ -116,18 +116,47 @@ impl AgentToolScope for Scope<'_> {
 		{
 			return Ok(None);
 		}
-		let DirectionSource::ThreadMessage { id } = *source else {
-			return self
-				.run
-				.context
-				.binding_snapshot
-				.as_deref()
-				.map(|snapshot| {
-					aidash_domain::registry::AgentConfig::from_snapshot(snapshot)
-						.map(|config| config.instructions)
-				})
-				.transpose()
-				.map_err(Into::into);
+		let id = match *source {
+			DirectionSource::CorrectionRequest => {
+				let thread = self.run.thread_id;
+				let mut scope = crate::bootstrap::run_visibility_scope(&mut self.access);
+				let resource = scope.thread(thread).await?;
+				scope.require(&resource, "thread.read").await?;
+				let Some(task) = scope.task_record(thread, self.run.task_id).await? else {
+					return Ok(None);
+				};
+				if task.created_by != requester || !scope.task_visible(&task).await? {
+					return Ok(None);
+				}
+				let Some(request) =
+					aidash_domain::deliverable::CorrectionRequest::from_requirements(
+						&task.requirements,
+					)?
+				else {
+					return Ok(None);
+				};
+				crate::apps::workspaces::repositories::corrections::source(
+					&mut self.access,
+					thread,
+					&request,
+				)
+				.await?;
+				return Ok(Some(task.description));
+			}
+			DirectionSource::ThreadMessage { id } => id,
+			DirectionSource::AgentInstruction => {
+				return self
+					.run
+					.context
+					.binding_snapshot
+					.as_deref()
+					.map(|snapshot| {
+						aidash_domain::registry::AgentConfig::from_snapshot(snapshot)
+							.map(|config| config.instructions)
+					})
+					.transpose()
+					.map_err(Into::into);
+			}
 		};
 		let tenant = self.access.identity.tenant.clone();
 		if !RunInput::observed_requester_message(

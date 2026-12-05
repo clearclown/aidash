@@ -2,7 +2,7 @@
 status: accepted
 ---
 
-# 0169. Aidash Agents call external harnesses over ACP
+# 0187. Aidash Agents call external harnesses over ACP
 
 Aidash provides one Preinstalled tool for delegating work to Claude Code, Codex and Antigravity over the Agent Client Protocol. The tool starts disabled for every Agent. Calling it requires both enabling it for that Agent and an explicit direction to delegate the work, either from the requester in the Thread or from an applicable Agent Instruction. The Aidash harness directs the work and uses the result to complete the Task.
 
@@ -52,6 +52,15 @@ Additional observations include explicitly streamed thought chunks, tool names, 
 Operators can trace a delegation by identifier, product and adapter version, timestamps, state changes and error categories. Aggregate views by product and model distinguish time to first response, execution time and time spent waiting for approval or allowance. They count completed, failed, interrupted and unknown outcomes separately. Actual model and usage come from the product when reported, and missing values stay unknown. Request text, replies and files are available through the Thread under their original access rules. Operational logs carry only the metadata needed to diagnose the call.
 
 Before delivery, revisions within the scope of the same delegated work continue in its ACP session when the external harness can restore it. After delivery, a Correction Request starts a new Task. If the tool is enabled and an explicit direction covers the correction, the Agent opens a fresh session with the specified Deliverable version and the requested change. The Task's recorded history remains readable if the ACP session is lost. An operation whose outcome is unknown requires reconciliation before retry.
+
+The requester starts a Correction Request from a Completion Message in the
+Thread by selecting a published Drive version and the paths to change. The new
+Task keeps the Completion Message, version and paths in its requirements.
+Aidash rechecks the selected files under the current Run's authority and
+supplies their exact version and digest. It includes findings with links to
+their original exchange and records when the publishing Run is readable and
+the files have the same digest as its ACP outputs. To delegate the correction,
+the requester can give an explicit direction in the new Task description.
 
 A follow-up names the latest confirmed exchange in the active Run. Aidash verifies
 the requester profile and harness, rechecks the earlier materials, and stages
