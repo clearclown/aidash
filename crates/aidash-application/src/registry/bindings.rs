@@ -486,11 +486,10 @@ pub async fn resolve_with_model(
 				for (companion, suffix) in
 					[(companions.poll, "poll"), (companions.cancel, "cancel")]
 				{
-					let operation = if descriptor.operation == "shell" {
-						format!("shell_{suffix}")
-					} else {
-						format!("python_{suffix}")
-					};
+					let operation = format!(
+						"{}_{suffix}",
+						aidash_domain::tool::providers::lifecycle_stem(&descriptor.operation)
+					);
 					pending.push(Pending {
 						normalized: NormalizedBinding {
 							binding: Binding::tool(companion),

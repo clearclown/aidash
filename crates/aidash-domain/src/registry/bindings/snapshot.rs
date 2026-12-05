@@ -231,11 +231,7 @@ impl BindingSnapshot {
 					{
 						let operation = format!(
 							"{}_{suffix}",
-							if descriptor.operation == "shell" {
-								"shell"
-							} else {
-								"python"
-							}
+							crate::tool::providers::lifecycle_stem(&descriptor.operation)
 						);
 						pending.push((
 							NormalizedBinding {

@@ -81,6 +81,9 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		"drive_publish" | "drive_publish_status" | "drive_search" | "drive_copy" => "core.drives@1",
 		"memory_mutate" | "memory_recall" | "memory_reflect" => "core.memory@1",
 		"journal_search" | "journal_read" | "journal_query" => "core.journal@1",
+		"document_read" | "document_create" | "document_poll" | "document_cancel" => {
+			"core.documents@1"
+		}
 		"shell" | "shell_poll" | "shell_cancel" | "code_interpreter" | "python_poll"
 		| "python_cancel" => "core.sandbox@1",
 		"outbound_get" => "core.egress@1",
@@ -180,8 +183,25 @@ pub fn research_contract(_operation: ResearchOperation) -> ToolContract {
 		reach: ToolReach::Never,
 	}
 }
+pub const DOCUMENT_TOOLS: &[&str] = &[
+	"document_read",
+	"document_create",
+	"document_poll",
+	"document_cancel",
+];
+
+/// The operation kind that owns this command's poll and cancellation records.
+pub fn lifecycle_stem(operation: &str) -> &'static str {
+	match operation {
+		"shell" => "shell",
+		"document_read" | "document_create" => "document",
+		_ => "python",
+	}
+}
+
 pub fn requires_runner(operation: &str) -> bool {
 	crate::browser::is_browser_tool(operation)
+		|| DOCUMENT_TOOLS.contains(&operation)
 		|| matches!(
 			operation,
 			"shell"
@@ -206,6 +226,7 @@ pub fn tier(operation: &str) -> Option<ToolTier> {
 	core_provider(operation)?;
 	Some(
 		if crate::browser::is_browser_tool(operation)
+			|| DOCUMENT_TOOLS.contains(&operation)
 			|| matches!(
 				operation,
 				"shell"
@@ -235,6 +256,7 @@ pub fn core_descriptor(node: &str, operation: &str) -> Result<ToolDescriptor> {
 	let companions = match operation {
 		"shell" => Some(("shell_poll", "shell_cancel")),
 		"code_interpreter" => Some(("python_poll", "python_cancel")),
+		"document_read" | "document_create" => Some(("document_poll", "document_cancel")),
 		_ => None,
 	};
 	Ok(ToolDescriptor {
@@ -478,6 +500,7 @@ pub fn reserved_aliases() -> BTreeSet<&'static str> {
 		.iter()
 		.chain(crate::registry::bindings::DEFAULT_TOOLS)
 		.chain(crate::registry::bindings::EXPOSURE_TOOLS)
+		.chain(DOCUMENT_TOOLS)
 		.copied()
 		.chain([
 			crate::registry::bindings::SKILL_ASSET_READ,
