@@ -2540,6 +2540,20 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 			.unwrap(),
 		valid
 	);
+	let wait = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":"{\"revision\":1,\"operations\":[]}"}),
+			"wait-for-existing",
+		)
+		.await
+		.unwrap();
+	assert_eq!(wait["revision"], 1);
+	assert_eq!(wait["team_wait"], true);
+	assert_eq!(wait["team_tasks"], valid["team_tasks"]);
+
 	let card = scenario.card().await;
 	for id in ["ledger", "receipts"] {
 		assert_eq!(

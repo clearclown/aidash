@@ -154,6 +154,40 @@ async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<
 	Ok(())
 }
 
+async fn active_team_tasks(
+	tx: &mut dyn TransactionExecutor,
+	state: &State,
+) -> Result<BTreeSet<Uuid>> {
+	let mut tasks = BTreeSet::new();
+	for (id, entry) in &state.plan.entries {
+		if entry.retired.is_none()
+			&& matches!(entry.execution, Execution::Running | Execution::Stopping)
+			&& let Some(card) = state.cards.get(id)
+		{
+			let team = read_team(tx, *card).await?;
+			tasks.extend(team.runtime.members.values().map(|member| member.task));
+			tasks.extend(team.runtime.node_tasks.keys().copied());
+		}
+	}
+	Ok(tasks)
+}
+
+async fn has_pending_observation(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<bool> {
+	let pending: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("duty_plan_waits"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("event_id").is_null())
+			.and_where(Expr::col("released_at").is_null())
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await?;
+	Ok(pending.is_some())
+}
+
 pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
 	let mut state = read(tx, thread).await?;
 	refresh(tx, &mut state).await?;
@@ -672,6 +706,21 @@ pub(super) async fn apply(
 	let mut state = read(&mut **access.tx, run.thread_id).await?;
 	refresh(&mut **access.tx, &mut state).await?;
 	let change: Change = serde_json::from_str(document)?;
+	if change.operations.is_empty() && input["proposal"].is_null() {
+		if change.revision != state.plan.revision {
+			return Err(Error::Conflict("The Task Plan revision changed.".into()));
+		}
+		let tasks = active_team_tasks(&mut **access.tx, &state).await?;
+		if tasks.is_empty() && !has_pending_observation(&mut **access.tx, run.id).await? {
+			return Err(Error::Refused(
+				"There is no active work or Duty observation to wait on.".into(),
+			));
+		}
+		return Ok(json!({
+			"revision":state.plan.revision,"violations":[],
+			"team_tasks":tasks,"team_wait":true,"wait_seconds":3600
+		}));
+	}
 	let proposal = input
 		.get("proposal")
 		.filter(|v| !v.is_null())
@@ -742,6 +791,7 @@ pub(super) async fn apply(
 	if !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}
+	let wait_for_team = !transition.admit.is_empty() || !transition.stop.is_empty();
 	state.plan = transition.plan;
 	for id in transition.stop {
 		let entry = &state.plan.entries[&id];
@@ -756,7 +806,6 @@ pub(super) async fn apply(
 		)
 		.await?;
 	}
-	let mut team_tasks = BTreeSet::new();
 	let root_context = access.context.clone();
 	let root_subjects = access.subjects.clone();
 	for (id, (document, team, messages, previous)) in checked {
@@ -812,7 +861,7 @@ pub(super) async fn apply(
 			return Err(Error::Refused(json!(errors).to_string()));
 		}
 		teams::require_entry_inputs(access, &team_document, &messages).await?;
-		let output = teams::conduct(
+		teams::conduct(
 			access,
 			f,
 			run,
@@ -824,9 +873,6 @@ pub(super) async fn apply(
 			&format!("{operation}:handoff"),
 		)
 		.await?;
-		team_tasks.extend(serde_json::from_value::<Vec<Uuid>>(
-			output["team_tasks"].clone(),
-		)?);
 		state.cards.insert(id.clone(), card.thread_id);
 		entry.execution = Execution::Running;
 	}
@@ -863,9 +909,10 @@ pub(super) async fn apply(
 			json!({"revision":state.plan.revision,"run_id":run.id}),
 		)
 		.await?;
+	let team_tasks = active_team_tasks(&mut **access.tx, &state).await?;
 	let mut result =
 		json!({"revision":state.plan.revision,"team_tasks":team_tasks,"violations":[]});
-	if !team_tasks.is_empty() {
+	if wait_for_team && !team_tasks.is_empty() {
 		result["team_wait"] = json!(true);
 		result["wait_seconds"] = json!(3600);
 	}
@@ -987,7 +1034,10 @@ pub(super) async fn observe(
 	)
 	.execute(&mut **access.tx)
 	.await?;
-	Ok(json!({"wait_id":id,"team_wait":true,"wait_seconds":3600,"team_tasks":[]}))
+	let mut state = read(&mut **access.tx, run.thread_id).await?;
+	refresh(&mut **access.tx, &mut state).await?;
+	let team_tasks = active_team_tasks(&mut **access.tx, &state).await?;
+	Ok(json!({"wait_id":id,"team_wait":true,"wait_seconds":3600,"team_tasks":team_tasks}))
 }
 
 async fn observations(access: &mut Access, thread: Uuid) -> Result<Vec<Value>> {
