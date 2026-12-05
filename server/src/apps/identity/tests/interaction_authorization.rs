@@ -2,7 +2,6 @@
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_application::tenancy::TEST_FIXTURE;
-use aidash_server::domain::qualified_agent;
 use common::*;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -52,17 +51,10 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 		.await
 	}
 	.unwrap();
-	assert_eq!(
-		chain,
-		vec![
-			"alice".to_owned(),
-			qualified_agent(
-				&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
-				aidash_domain::tool::conductor::ID,
-				aidash_domain::tool::conductor::VERSION
-			)
-		]
-	);
+	// The Conductor executes the Root Task with the requester's authority.
+	assert_eq!(chain, ["alice"]);
+	assert_eq!(run.agent_id, aidash_domain::tool::conductor::ID);
+	assert_eq!(run.agent_version, aidash_domain::tool::conductor::VERSION);
 	let sender: String = {
 		let query_bind_1 = run.thread_id;
 		sqlx::query_scalar(

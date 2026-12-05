@@ -227,7 +227,8 @@ test("subject dashboard completes a conversation and clears expired access", asy
     );
     await dialog.getByRole("button", { name: "依頼する", exact: true }).click();
     const opened = await opening;
-    expect(opened.status(), await opened.text()).toBe(200);
+    // The dashboard navigates to the new Thread after the response.
+    expect(opened.status(), "Open the Thread").toBe(200);
     await expect(dialog).toHaveCount(0);
     await page
       .locator(".request-card")
@@ -250,7 +251,8 @@ test("subject dashboard completes a conversation and clears expired access", asy
     );
     await goalApproval.getByRole("button", { name: "今回だけ許可" }).click();
     const decided = await decision;
-    expect(decided.status(), await decided.text()).toBe(200);
+    // Completing the approval can navigate away and discard the response body.
+    expect(decided.status(), "Approve the proposed Goal").toBe(200);
     await expect
       .poll(
         async () => {

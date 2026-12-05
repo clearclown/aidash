@@ -123,6 +123,25 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut bundle, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	// Keep the denied Task payload distinct from the readable Thread request.
+	{
+		use aidash_server::apps::workspaces::models::Task;
+		use reinhardt::db::orm::Model;
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let mut row = Task::objects()
+			.filter(Task::field_id().eq(task))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		row.description = "private-task-content".into();
+		Task::objects()
+			.save_with_executor(&mut *tx, &row)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
 	let task_record = f.store.task(&TEST_FIXTURE, task).await.unwrap();
 	assert_eq!(
 		common::post(
@@ -173,6 +192,7 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 		&format!("/api/threads/{}", task_record.thread_id),
 	)
 	.await;
+	assert!(before["tasks"].to_string().contains("private-task-content"));
 	let message = before["messages"]
 		.as_array()
 		.unwrap()
@@ -215,7 +235,7 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 			"message leaked through {path}"
 		);
 		assert!(
-			!body.to_string().contains("Use approved tools"),
+			!body.to_string().contains("private-task-content"),
 			"task leaked through {path}"
 		);
 	}
