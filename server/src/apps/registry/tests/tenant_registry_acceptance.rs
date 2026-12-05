@@ -1760,7 +1760,18 @@ async fn builtin_agents_start_on_a_128k_task_model_without_agent_approval(
 		200
 	);
 	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let versions = all_versions(&owner, &versions_path("acme")).await;
 	for id in agents::IDS {
+		let version = versions["versions"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|version| {
+				version["entry"]["id"] == id && version["entry"]["version"] == agents::VERSION
+			})
+			.unwrap_or_else(|| panic!("{id} is missing from the Tenant Registry"));
+		assert_eq!(version["approval"], Value::Null, "{id}");
+		assert_eq!(version["needs_approval"], false, "{id}");
 		let opened = assert_json(
 			owner
 				.post(
@@ -1812,7 +1823,13 @@ async fn builtin_agents_start_on_a_128k_task_model_without_agent_approval(
 		let cost = estimated_tokens(
 			&json!({"instructions": instructions, "tools": specifications}).to_string(),
 		);
-		println!("{id}: {cost} estimated tokens for instructions and all resolved ToolSpecs");
+		let headroom = crate::bootstrap::registry_validation()
+			.bound_prompt_headroom(&snapshot, &Value::Null)
+			.unwrap();
+		println!(
+			"{id}: {cost} estimated tokens across instructions and all resolved ToolSpecs, {headroom} tokens of admitted context headroom"
+		);
 		assert!(cost < 128_000, "{id}: {cost}");
+		assert!(headroom > 0, "{id}");
 	}
 }
