@@ -105,10 +105,11 @@ async fn link(access: &mut Access, f: &Federation, run: &Run, name: &str) -> Res
 	let id = Uuid::new_v4();
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
-	let scratch = crate::apps::workspaces::repositories::scratch::default_space_id(
+	// Every link of a Card works in the Card's Scratch Space (#1271 decision 45).
+	let scratch = crate::apps::workspaces::repositories::scratch::thread_space_id(
 		&mut **access.tx,
 		&tenant,
-		run.node.as_str(),
+		run.thread_id,
 	)
 	.await?;
 	f.store

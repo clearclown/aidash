@@ -538,6 +538,25 @@ pub(crate) async fn default_space_id(
 		.ok_or_else(|| Error::NotFound("Node Scratch Space".into()))
 }
 
+/// The Scratch Space a Thread was opened in. Threads a Card's team or
+/// Subnode works in share it, so their Runs bind to the Card's space.
+pub(crate) async fn thread_space_id(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	thread: Uuid,
+) -> Result<Uuid> {
+	let sql = Query::select()
+		.column(Alias::new("scratch_space_id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("id").eq(Expr::value(thread)))
+		.to_string(PostgresQueryBuilder);
+	crate::database::native::query_scalar(&sql)
+		.scalar_optional(tx)
+		.await?
+		.ok_or_else(|| Error::NotFound("Thread Scratch Space".into()))
+}
+
 pub(crate) async fn create_default(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,

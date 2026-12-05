@@ -975,7 +975,7 @@ _Avoid_: standing approval, allowlist, allow for this Run (the button, not the r
 The former file store and Run queue. Nodes now provide Scratch Space for work in progress and Drive for versioned files.
 
 **Scratch Space**:
-A disposable place where Agents actually work: they install tools, download data and keep build output there across commands and Tasks. Every Node has one that its Threads, Duties and Subnodes share, and anyone who may give work to the Node can see it; a separate named one can be made in the Node for work that must be kept apart. Nothing in it is kept as a File version and nothing wipes it on a timer: its content goes only when someone clears it or its Node goes. What should outlive it is published to a Drive.
+A disposable place where Agents actually work: they install tools, download data and keep build output there across commands and Tasks. Every Node has one that its Threads, Duties and Subnodes share, and anyone who may give work to the Node can see it; a separate named one can be made in the Node for work that must be kept apart, and a person picks it when starting a Thread. A Card's nested Threads and Subnodes work in the space its top-level Thread picked, and the Conductor cannot change it. Nothing in it is kept as a File version and nothing wipes it on a timer: its content goes only when someone clears it or its Node goes. What should outlive it is published to a Drive.
 _Avoid_: shared workspace, scratch (unqualified), temp folder, sandbox, desk (an analogy only)
 
 **Default Scratch Space**:

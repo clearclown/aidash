@@ -52,9 +52,10 @@ impl CollaborationManagement {
 			let Actor::Subject(identity) = actor else {
 				return Err(Error::Forbidden);
 			};
-			if input.goal.is_some() || input.scratch_space_id.is_some() {
+			// The Conductor drafts the Goal with the requester (#1271 decision 15).
+			if input.goal.is_some() {
 				return Err(Error::Invalid(
-					"Start a conducted Thread with the request, Node and optional Task Model."
+					"Start a conducted Thread with the request, Node, optional Task Model and optional Scratch Space."
 						.into(),
 				));
 			}
@@ -80,6 +81,7 @@ impl CollaborationManagement {
 					interaction::StartTopology::Design,
 					interaction::StartTopology::Saved,
 				),
+				input.scratch_space_id,
 			)
 			.await;
 		}
