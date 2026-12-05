@@ -19,13 +19,15 @@ pub mod agents;
 pub mod conductor;
 pub mod configurator;
 
-/// Install each release-owned Agent as a Run-only subject. The Conductor borrows
-/// the requester's subject chain and has no roles or groups of its own.
+/// Install each release-owned Agent as a Run-only subject. Built-in workers use
+/// the ordinary Agent groups. The Conductor borrows the requester's subject chain.
 pub fn install_subjects(
 	bundle: &mut aidash_domain::policy::PolicyBundle,
 	node: &aidash_domain::nodes::NodeAddress,
 ) -> bool {
 	let mut changed = configurator::install_subject(bundle, node);
+	let worker_groups =
+		aidash_domain::identity::tenant_administration::default_agent_groups(bundle);
 	for (agent, version) in [(conductor::ID, conductor::VERSION)]
 		.into_iter()
 		.chain(agents::IDS.map(|id| (id, agents::VERSION)))
@@ -35,7 +37,11 @@ pub fn install_subjects(
 			slot.insert(aidash_domain::policy::Subject {
 				kind: aidash_domain::policy::SubjectKind::Agent,
 				node: Some(node.node.clone()),
-				groups: Default::default(),
+				groups: if agent == conductor::ID {
+					Default::default()
+				} else {
+					worker_groups.clone()
+				},
 				roles: Default::default(),
 				enabled: true,
 				delegated_by: None,
@@ -510,6 +516,7 @@ pub fn legacy_fixed_goal_entries(
 pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
 	let mut declared = entries(validation, node)?;
 	declared.extend(configurator::definitions(node)?);
+	declared.extend(agents::definitions(node)?);
 	declared.extend(conductor::definitions(node)?);
 	declared.push(tenant_default_embedding()?);
 	declared.push(aidash_domain::registry::bindings::source_defaults::workspace_observation()?);
@@ -524,6 +531,10 @@ pub fn pinned_declarations(
 ) -> Result<impl Iterator<Item = Entry>> {
 	Ok(declarations(validation, node)?
 		.into_iter()
+		.chain(conductor::definitions_for_version(
+			node,
+			aidash_domain::tool::conductor::TASK_PLANNING_VERSION,
+		)?)
 		.chain(legacy_workspace_entries(validation, node)?)
 		.chain(legacy_goal_entries(validation, node)?)
 		.chain(legacy_fixed_goal_entries(validation, node)?)

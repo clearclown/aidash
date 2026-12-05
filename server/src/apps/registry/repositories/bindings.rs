@@ -6,6 +6,7 @@ use crate::{
 		marketplace::models::{InstalledPackage, InstalledRevision},
 	},
 };
+use aidash_domain::registry::bindings::builtin_agents::optional_tool;
 use aidash_domain::{
 	marketplace::{Installation, Revision, definitions::key},
 	registry::Projection,
@@ -377,25 +378,19 @@ async fn authorized_mode(
 		};
 		let reference = definition.identity.local();
 		let serial = access.decision_serial;
-		let current =
-			if aidash_domain::registry::bindings::builtin_agents::optional_sandbox_operation(
-				&snapshot.agent,
-				&definition.identity,
+		let current = if optional_tool(&snapshot.agent, &definition.identity) {
+			// Pin readable metadata before the first Catalog Approval. Dispatch
+			// still requires the ordinary approval on each use.
+			crate::authorization::catalog::readable(access, &reference).await
+		} else {
+			crate::authorization::catalog::closure_entry(
+				access,
+				&reference,
+				"registry.read",
+				&users,
 			)
-			.is_some()
-			{
-				// Pin readable metadata before the first Catalog Approval. Dispatch
-				// still requires the ordinary approval on each use.
-				crate::authorization::catalog::readable(access, &reference).await
-			} else {
-				crate::authorization::catalog::closure_entry(
-					access,
-					&reference,
-					"registry.read",
-					&users,
-				)
-				.await
-			};
+			.await
+		};
 		let mut current = match current {
 			Ok(current) => current,
 			Err(error) => {

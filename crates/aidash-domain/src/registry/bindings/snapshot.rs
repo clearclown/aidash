@@ -125,11 +125,8 @@ impl BindingSnapshot {
 				continue;
 			}
 			if binding.kind == BindingKind::Tool
-				&& crate::registry::bindings::builtin_agents::optional_sandbox_operation(
-					&self.agent,
-					&binding.target,
-				)
-				.is_some() && !definitions.contains_key(&binding.target)
+				&& super::builtin_agents::optional_tool(&self.agent, &binding.target)
+				&& !definitions.contains_key(&binding.target)
 			{
 				continue;
 			}
@@ -204,7 +201,17 @@ impl BindingSnapshot {
 			if binding.kind == BindingKind::Tool {
 				let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone())?;
 				config.exposure_policy().admit_tool(&descriptor)?;
-				descriptor.declared_contract(binding.target.clone())?;
+				let contract = descriptor.declared_contract(binding.target.clone())?;
+				if !crate::tool::conductor::permits_tool(
+					&self.agent.id,
+					&self.agent.version,
+					&descriptor,
+					&contract,
+				) {
+					return Err(Error::Invalid(
+						"snapshot contains tools outside the Conductor's role".into(),
+					));
+				}
 				validate_restrictions(&descriptor.operation, &binding.narrow)?;
 				binding.narrow = descriptor.narrow.intersect(&binding.narrow)?;
 				if let Some((provider, operation)) = lifecycle

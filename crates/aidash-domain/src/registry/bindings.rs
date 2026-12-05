@@ -1256,14 +1256,11 @@ impl BindingSnapshot {
 			for (reference, kind) in
 				definition_references(&definition.identity, &definition.definition)?
 			{
-				// An unavailable optional sandbox operation has no snapshot
+				// An unavailable optional tool has no snapshot
 				// definition or dispatch. All retained edges must match their type.
 				if definition.identity == self.agent
-					&& crate::registry::bindings::builtin_agents::optional_sandbox_operation(
-						&self.agent,
-						&reference,
-					)
-					.is_some() && !definitions.contains_key(&reference)
+					&& builtin_agents::optional_tool(&self.agent, &reference)
+					&& !definitions.contains_key(&reference)
 				{
 					continue;
 				}

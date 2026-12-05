@@ -20,11 +20,16 @@ const PROFILES: [Profile; IDS.len()] = [
 	Profile {
 		name: "General assistant",
 		instructions: "Clarify the request when needed. Answer or organize the work, using available files and history for evidence. Report the result and any open decisions.",
-		tools: &["thread_search", "memory_recall", "deliverable_note"],
+		tools: &[
+			"thread_search",
+			"memory_recall",
+			"deliverable_note",
+			"connection_request",
+		],
 	},
 	Profile {
 		name: "Researcher",
-		instructions: "Investigate the question using available sources. Check original evidence, cite it beside each claim, and state where sources disagree or leave gaps.",
+		instructions: "Investigate the question using available sources. Load the Web research Skill for online work. Check original evidence, cite it beside each claim, and state where sources disagree or leave gaps.",
 		tools: &["thread_search", "drive_search", "connection_request"],
 	},
 	Profile {
@@ -39,12 +44,12 @@ const PROFILES: [Profile; IDS.len()] = [
 	},
 	Profile {
 		name: "Data analyst",
-		instructions: "Check data quality, definitions and denominators. Use reproducible calculations. Present the result with units, uncertainty and any limits of the input.",
+		instructions: "Use the Data analysis Skill for tabular work. Check data quality, definitions and denominators. Use reproducible calculations and report units, uncertainty and input limits.",
 		tools: &["attachment_copy", "drive_search", "deliverable_note"],
 	},
 	Profile {
 		name: "Document maker",
-		instructions: "Create the requested document for its intended reader. Use the relevant document Skill, inspect the output, and present the saved file in the Thread.",
+		instructions: "Create the requested document for its intended reader. Use the Word, Excel, PowerPoint or PDF Skill that fits the requested format. Inspect the output and present the saved file in the Thread.",
 		tools: &["attachment_copy", "deliverable_note"],
 	},
 	Profile {
@@ -78,7 +83,7 @@ pub fn definitions(node: &str) -> crate::Result<Vec<Entry>> {
 					) && !profile.tools.contains(op)
 				})
 				.collect();
-			let bindings: Vec<_> = builtin_agents::sandbox_tools(id)
+			let mut bindings: Vec<_> = builtin_agents::sandbox_tools(id)
 				.iter()
 				.map(|&(op, version)| {
 					let mut target = QualifiedRef::builtin(node, op);
@@ -86,6 +91,16 @@ pub fn definitions(node: &str) -> crate::Result<Vec<Entry>> {
 					json!({"kind":"tool","target":target,"alias":op})
 				})
 				.collect();
+			let page = builtin_agents::page_target(node);
+			let agent = QualifiedRef {
+				registry_deployment: node.into(),
+				id: (*id).into(),
+				version: VERSION.into(),
+			};
+			if builtin_agents::optional_page(&agent, &page) {
+				bindings.push(json!({"kind":"tool","target":page}));
+			}
+
 			Ok(serde_json::from_value(json!({
 				"id":id,"kind":"agent","version":VERSION,
 				"name":{"en":profile.name},"description":{"en":profile.instructions},
