@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 pub mod consolidation;
 pub mod decay;
+pub mod enrollment;
 pub mod extraction;
 pub mod graph;
 pub mod impact;

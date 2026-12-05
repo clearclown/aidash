@@ -41,3 +41,358 @@ pub(crate) async fn provision_requested_role(
 	}
 	Ok(())
 }
+
+use super::super::repositories::memory_enrollment::{self, Enrollment};
+use crate::{
+	apps::{
+		identity::{repositories as identity, services::catalog},
+		workspaces::{repositories::duties as duties_repo, services::duties::Adapter},
+	},
+	authorization::identity::Actor,
+};
+use aidash_application::duties::{self as duties, DutyScope};
+use aidash_domain::{
+	duties::{Definition, Duty, Patch},
+	memory::enrollment::{Payer, Route, Selection},
+	model::ModelConfig,
+	provider_credentials::Provider,
+};
+use chrono::Utc;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EnrollmentUpdate {
+	pub(crate) expected_revision: i64,
+	pub(crate) selection: Option<Selection>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Awaiting {
+	CatalogApproval { root: EntityRef },
+	InferenceRoute,
+	DutyBudget,
+	DutyPaused,
+	PayerAuthorization,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(crate) struct EnrollmentView {
+	pub(crate) revision: i64,
+	pub(crate) selection: Option<Selection>,
+	pub(crate) duty_id: Option<Uuid>,
+	pub(crate) awaiting: Vec<Awaiting>,
+}
+
+fn view(enrollment: Enrollment, awaiting: Vec<Awaiting>) -> EnrollmentView {
+	EnrollmentView {
+		revision: enrollment.revision,
+		selection: enrollment.selection,
+		duty_id: enrollment.duty,
+		awaiting,
+	}
+}
+
+/// An authenticated user may inspect or change their enrollment on this Thread's Node.
+pub(crate) async fn enrollment(
+	runtime: &Federation,
+	actor: Actor,
+	thread: Uuid,
+	update: Option<EnrollmentUpdate>,
+) -> Result<EnrollmentView> {
+	let update_is_requested = update.is_some();
+	let Actor::Subject(person) = actor else {
+		return Err(Error::Forbidden);
+	};
+	let mut access = Access::begin(&runtime.store, &person).await?;
+	let result = async {
+		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
+			return Err(Error::Forbidden);
+		}
+		access.require_thread(thread, "thread.read").await?;
+		let node = access.thread_node(thread).await?;
+		access.use_node(node.clone()).await?;
+		let current = if let Some(update) = &update {
+			memory_enrollment::configure(
+				&mut access,
+				&node,
+				update.expected_revision,
+				update.selection.clone(),
+			)
+			.await?
+		} else {
+			memory_enrollment::read(&mut access, &node).await?
+		};
+		let Some(selected) = &current.selection else {
+			return Ok(view(current, vec![]));
+		};
+		let roots = [&selected.extraction_agent, &selected.consolidation_agent];
+		let mut awaiting = Vec::new();
+		let mut roles = Vec::new();
+		for root in roots {
+			if update.is_some() {
+				provision_requested_role(&mut access, runtime, &node, root).await?;
+			}
+			match approved_model(&mut access, &node, root).await? {
+				Some(role) => roles.push(role),
+				None => awaiting.push(Awaiting::CatalogApproval { root: root.clone() }),
+			}
+		}
+		if !awaiting.is_empty() {
+			return Ok(view(current, awaiting));
+		}
+		let payer = match current_payer(&mut access, runtime, selected, &roles).await? {
+			Some(payer) => payer,
+			None => return Ok(view(current, vec![Awaiting::InferenceRoute])),
+		};
+		if current
+			.payer
+			.as_ref()
+			.is_some_and(|pinned| *pinned != payer)
+		{
+			return Ok(view(current, vec![Awaiting::PayerAuthorization]));
+		}
+
+		let existing = match current.duty {
+			Some(duty) => {
+				let tenant = access.identity.tenant.clone();
+				duties_repo::load(&mut *access.tx, &tenant, duty, update.is_some()).await?
+			}
+			None => None,
+		};
+		let duty = match (update_is_requested, existing) {
+			(true, existing) => {
+				ensure_duty(runtime, &mut access, thread, selected, existing).await?
+			}
+			(false, Some(duty)) => duty,
+			(false, None) => return Ok(view(current, vec![Awaiting::PayerAuthorization])),
+		};
+		let budget_available = match &payer {
+			Payer::OpenRouter { .. } => has_duty_budget(&mut access, &node, duty.id).await?,
+			_ => true,
+		};
+		if duty.halt.is_some() {
+			awaiting.push(Awaiting::DutyPaused);
+		}
+		if !budget_available {
+			awaiting.push(Awaiting::DutyBudget);
+		}
+		let permitted = awaiting.is_empty();
+		if permitted && current.payer.is_none() {
+			awaiting.push(Awaiting::PayerAuthorization);
+		}
+		// A read can report missing prerequisites but cannot register or activate a Duty.
+		if !update_is_requested {
+			return Ok(view(current, awaiting));
+		}
+		memory_enrollment::attach(
+			&mut access,
+			&node,
+			&current,
+			duty.id,
+			if permitted {
+				Some(payer)
+			} else {
+				current.payer.clone()
+			},
+		)
+		.await?;
+		if permitted {
+			awaiting.clear();
+		}
+		Ok(view(
+			memory_enrollment::read(&mut access, &node).await?,
+			awaiting,
+		))
+	}
+	.await;
+	access.finish(result).await
+}
+
+async fn approved_model(
+	access: &mut Access,
+	node: &NodeName,
+	root: &EntityRef,
+) -> Result<Option<ModelConfig>> {
+	let tenant = access.identity.tenant.clone();
+	if !identity::catalog_approvals::approved(&mut access.tx, &tenant, node, root).await? {
+		return Ok(None);
+	}
+	let result = async {
+		let agent = catalog::entry(access, root, "agent.execute").await?;
+		if agent.kind != "agent" {
+			return Err(Error::Invalid("memory Duty requires an Agent".into()));
+		}
+		let model: EntityRef = serde_json::from_value(agent.config["model"].clone())
+			.map_err(|_| Error::Invalid("memory Duty Agent requires a pinned Model".into()))?;
+		let address = access.catalog_address().await?;
+		let subjects = access.subjects.clone();
+		access.subjects.push(aidash_domain::qualified_agent(
+			&address,
+			&root.id,
+			&root.version,
+		));
+		let entry = catalog::entry(access, &model, "model.infer").await;
+		access.subjects = subjects;
+		let entry = entry?;
+		if entry.kind != "model" {
+			return Err(Error::Invalid("memory Duty requires a Model".into()));
+		}
+		Ok(serde_json::from_value(entry.config)?)
+	}
+	.await;
+	match result {
+		Ok(model) => Ok(Some(model)),
+		Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::NotFound(_)) => Ok(None),
+		Err(error) => Err(error),
+	}
+}
+
+async fn current_payer(
+	access: &mut Access,
+	runtime: &Federation,
+	selected: &Selection,
+	models: &[ModelConfig],
+) -> Result<Option<Payer>> {
+	let tenant = access.identity.tenant.clone();
+	let subject = access.identity.subject.clone();
+	for model in models {
+		let route = match selected.route {
+			Route::ChatGptPlan => model.plan_connection.as_deref() == Some("chatgpt"),
+			Route::OpenRouter => model.provider_credential.as_deref() == Some("openrouter"),
+			Route::DeploymentHosted => {
+				model.provider_credential.is_none() && model.plan_connection.is_none()
+			}
+		};
+		if !route {
+			return Ok(None);
+		}
+		match identity::provider_credentials::check_task_route(
+			&mut *access.tx,
+			&runtime.store,
+			&tenant,
+			&subject,
+			model,
+			model.reasoning_effort,
+			false,
+		)
+		.await
+		{
+			Ok(()) => {}
+			Err(Error::Invalid(_) | Error::Forbidden | Error::Plan(_)) => return Ok(None),
+			Err(error) => return Err(error),
+		}
+	}
+	if selected.route == Route::OpenRouter {
+		let source = crate::bootstrap::model_catalog(runtime.store.semantic_client.clone());
+		let Ok(catalog) = crate::apps::execution::services::management::OPENROUTER_CATALOG
+			.get(source.as_ref(), Utc::now)
+			.await
+		else {
+			return Ok(None);
+		};
+		if models.iter().any(|model| {
+			!catalog.models.iter().any(|entry| {
+				entry.id == model.model_id
+					&& entry
+						.supported_parameters
+						.iter()
+						.any(|name| name == "structured_outputs")
+			})
+		}) {
+			return Ok(None);
+		}
+	}
+	Ok(match selected.route {
+		Route::ChatGptPlan => {
+			identity::plan_connections::held(&mut *access.tx, &tenant, &subject, Provider::Chatgpt)
+				.await?
+				.map(|plan| Payer::ChatGptPlan {
+					connection: plan.id,
+					identity: plan.identity_id,
+				})
+		}
+		Route::OpenRouter => Some(Payer::OpenRouter {
+			credential: identity::provider_credentials::bound_credential_id(
+				&mut *access.tx,
+				&tenant,
+				Provider::Openrouter.id(),
+			)
+			.await?,
+		}),
+		Route::DeploymentHosted => Some(Payer::DeploymentHosted),
+	})
+}
+
+async fn has_duty_budget(access: &mut Access, node: &NodeName, duty: Uuid) -> Result<bool> {
+	use aidash_domain::budgets::{Gate, Scope};
+	let charge = identity::budgets::Charge {
+		tenant: access.identity.tenant.clone(),
+		node: node.as_str().to_owned(),
+		root_subject: access.identity.subject.clone(),
+		duty,
+	};
+	let (gate, budgets) = identity::budgets::gate_for(&mut *access.tx, &charge, Utc::now()).await?;
+	Ok(matches!(gate, Gate::Open)
+		&& budgets.iter().any(
+			|budget| matches!(budget.definition.scope, Scope::Duty { duty_id } if duty_id == duty),
+		))
+}
+
+async fn ensure_duty(
+	runtime: &Federation,
+	access: &mut Access,
+	thread: Uuid,
+	selection: &Selection,
+	existing: Option<Duty>,
+) -> Result<Duty> {
+	let mut scope = Adapter {
+		access,
+		store: &runtime.store,
+		scratch_policy: &runtime.config.scratch_policy,
+		now: Utc::now(),
+	};
+	let agent = selection.extraction_agent.clone();
+	if let Some(duty) = existing {
+		if duty.requester != scope.subject() {
+			return Err(Error::Forbidden);
+		}
+		if duty.definition.agent != agent {
+			return Ok(duties::update(
+				&mut scope,
+				duty.id,
+				Patch {
+					agent: Some(agent),
+					..Default::default()
+				},
+			)
+			.await?);
+		}
+		return Ok(duty);
+	}
+	Ok(duties::register(
+		&mut scope,
+		thread,
+		Definition {
+			task_model: None,
+			title: "Built-in Memory learning".into(),
+			mission:
+				"Learn durable facts from authorized Node sources and maintain the memory bank."
+					.into(),
+			procedure: String::new(),
+			goal: None,
+			agent,
+			trigger: None,
+			approval_mode: None,
+			max_lateness_seconds: aidash_domain::duties::DEFAULT_MAX_LATENESS_SECONDS,
+			pause_after_failures: aidash_domain::duties::DEFAULT_PAUSE_AFTER_FAILURES,
+			router: None,
+			watcher: None,
+		},
+		duties::Origin::Person,
+	)
+	.await?)
+}
