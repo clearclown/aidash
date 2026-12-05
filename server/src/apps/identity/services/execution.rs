@@ -1175,24 +1175,8 @@ impl WorkerAuthority {
 		if matches!(name, "skill_list" | "skill_load") {
 			let outer = self.access.write().await;
 			let mut access = Access::under_lease(&outer).await?;
-			let result = match crate::apps::execution::repositories::subnodes::require_writable(
-				access.tx.native_mut(),
-				run.thread_id,
-			)
-			.await
-			{
-				Ok(()) => {
-					crate::capabilities::skills::release_tool(
-						store,
-						&mut access,
-						run,
-						name,
-						input.clone(),
-					)
-					.await
-				}
-				Err(error) => Err(error),
-			};
+			let result =
+				Self::release_skill_tool(store, &mut access, run, name, input.clone()).await;
 			match access.finish(result).await {
 				Ok(Some(result)) => return Ok(json!({"status":"completed","result":result})),
 				Ok(None) => {}
@@ -1218,6 +1202,23 @@ impl WorkerAuthority {
 			)),
 			Err(error) => blocked(key, error),
 		}
+	}
+
+	fn release_skill_tool<'a>(
+		store: &'a Store,
+		access: &'a mut Access,
+		run: &'a Run,
+		name: &'a str,
+		input: Value,
+	) -> futures_util::future::BoxFuture<'a, Result<Option<Value>>> {
+		Box::pin(async move {
+			crate::apps::execution::repositories::subnodes::require_writable(
+				access.tx.native_mut(),
+				run.thread_id,
+			)
+			.await?;
+			crate::capabilities::skills::release_tool(store, access, run, name, input).await
+		})
 	}
 
 	pub(crate) async fn web_request(
