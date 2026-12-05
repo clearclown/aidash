@@ -388,6 +388,10 @@ pub async fn resolve_with_model(
 			}
 			config.exposure_policy().admit_tool(&descriptor)?;
 			let mut contract = providers.contract(&descriptor, &target)?;
+			if optional && remote && contract.reach == aidash_domain::tool::ToolReach::Never {
+				definitions.remove(&target);
+				continue;
+			}
 			if remote_without_mounted_skills
 				&& origin == BindingOrigin::Default
 				&& let Some(previous) = contract.legacy_skill_reach()

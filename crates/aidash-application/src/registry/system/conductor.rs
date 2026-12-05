@@ -1,5 +1,8 @@
 //! Release-pinned Conductor and the Skill it reads on its first turn.
-use aidash_domain::registry::{Entry, bindings::QualifiedRef};
+use aidash_domain::registry::{
+	Entry,
+	bindings::{QualifiedRef, builtin_agents},
+};
 pub use aidash_domain::tool::conductor::{ID, VERSION};
 use aidash_domain::{
 	exposure::ExposurePolicy,
@@ -66,7 +69,15 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 			..Default::default()
 		});
 		bindings[0]["exposure"] = json!("eager");
-		bindings.push(json!({"kind":"tool","target":aidash_domain::registry::bindings::builtin_agents::page_target(node)}));
+		bindings.push(json!({"kind":"tool","target":builtin_agents::page_target(node)}));
+		bindings.extend(
+			builtin_agents::connector_targets(&QualifiedRef {
+				registry_deployment: node.into(),
+				id: ID.into(),
+				version: version.into(),
+			})
+			.map(|target| json!({"kind":"tool","target":target})),
+		);
 	}
 	for &name in aidash_domain::tool::conductor::TOOLS {
 		let mut binding =
@@ -119,6 +130,47 @@ mod tests {
 			"aidash.research.page.fetch"
 		);
 		assert!(agent.config["bindings"][1].get("exposure").is_none());
+	}
+
+	#[test]
+	fn seeded_connector_bindings_are_deferred_and_allow_only_confirmed_reads() {
+		use aidash_domain::tool::providers::ToolDescriptor;
+
+		let node = "aidash://test";
+		let [_, conductor] = definitions(node).unwrap();
+		let seeded = super::super::preinstalled::entries(node).unwrap();
+		let normalized = conductor.normalized_bindings(node).unwrap();
+		let mut aliases = Vec::new();
+		for normalized in normalized {
+			let binding = normalized.binding;
+			if !binding.target.id.starts_with("aidash.preinstalled.") {
+				continue;
+			}
+			let entry = seeded
+				.iter()
+				.find(|entry| {
+					entry.id == binding.target.id && entry.version == binding.target.version
+				})
+				.expect("an exact seeded connector operation");
+			let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone()).unwrap();
+			let contract = descriptor.declared_contract(binding.target).unwrap();
+			assert!(
+				aidash_domain::tool::conductor::permits_tool(ID, VERSION, &descriptor, &contract,),
+				"{}",
+				entry.id
+			);
+			assert_ne!(
+				binding.exposure,
+				Some(aidash_domain::exposure::BindingExposure::Eager)
+			);
+			aliases.push(descriptor.default_alias);
+		}
+		assert!(aliases.iter().any(|alias| alias == "parallel_search"));
+		assert!(
+			aliases
+				.iter()
+				.any(|alias| alias == "google_drive_read_file")
+		);
 	}
 
 	#[test]

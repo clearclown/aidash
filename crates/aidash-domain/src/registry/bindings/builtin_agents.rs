@@ -41,12 +41,66 @@ pub fn optional_page(agent: &QualifiedRef, target: &QualifiedRef) -> bool {
 		&& target == &page_target(&agent.registry_deployment)
 }
 
+const SEARCH: &[&str] = &["exa_search", "parallel_search", "perplexity_search"];
+const REPOSITORIES: &[&str] = &["github_search_repositories", "github_get_file_contents"];
+const DRIVE: &[&str] = &["google_drive_search_files", "google_drive_read_file"];
+const MAIL: &[&str] = &[
+	"gmail_search_threads",
+	"gmail_get_thread",
+	"gmail_get_message",
+];
+const CALENDAR: &[&str] = &[
+	"google_calendar_search_events",
+	"google_calendar_list_events",
+];
+
+/// Exact operation definitions supplied by the Deployment's MCP inventory.
+fn connector_aliases(agent: &QualifiedRef) -> impl Iterator<Item = &'static str> {
+	let groups: &[&[&str]] = match (agent.id.as_str(), agent.version.as_str()) {
+		(crate::tool::conductor::ID, crate::tool::conductor::VERSION) => {
+			&[SEARCH, REPOSITORIES, DRIVE, MAIL, CALENDAR]
+		}
+		("aidash.general-assistant", VERSION) => &[SEARCH, DRIVE],
+		("aidash.researcher", VERSION) => &[SEARCH, REPOSITORIES, DRIVE],
+		("aidash.developer" | "aidash.code-reviewer", VERSION) => &[REPOSITORIES],
+		("aidash.data-analyst" | "aidash.document-maker" | "aidash.writer-translator", VERSION) => {
+			&[DRIVE]
+		}
+		("aidash.secretary", VERSION) => &[
+			MAIL,
+			CALENDAR,
+			&["gmail_list_drafts", "gmail_get_draft", "gmail_create_draft"],
+		],
+		_ => &[],
+	};
+	groups.iter().flat_map(|group| group.iter().copied())
+}
+
+pub fn connector_targets(agent: &QualifiedRef) -> impl Iterator<Item = QualifiedRef> {
+	connector_aliases(agent).map(move |alias| QualifiedRef {
+		registry_deployment: agent.registry_deployment.clone(),
+		id: format!("aidash.preinstalled.{alias}"),
+		version: "1.0.0".into(),
+	})
+}
+
+fn optional_connector(agent: &QualifiedRef, target: &QualifiedRef) -> bool {
+	target.registry_deployment == agent.registry_deployment
+		&& target.version == "1.0.0"
+		&& target
+			.id
+			.strip_prefix("aidash.preinstalled.")
+			.is_some_and(|alias| connector_aliases(agent).any(|allowed| allowed == alias))
+}
+
 pub fn optional_tool(agent: &QualifiedRef, target: &QualifiedRef) -> bool {
-	optional_page(agent, target) || optional_sandbox_operation(agent, target).is_some()
+	optional_page(agent, target)
+		|| optional_connector(agent, target)
+		|| optional_sandbox_operation(agent, target).is_some()
 }
 
 /// Metadata can be pinned before Catalog Approval. Execution still requires it.
-pub fn optional_sandbox_operation<'a>(
+fn optional_sandbox_operation<'a>(
 	agent: &QualifiedRef,
 	target: &'a QualifiedRef,
 ) -> Option<&'a str> {

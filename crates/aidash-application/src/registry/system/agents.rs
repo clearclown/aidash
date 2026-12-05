@@ -35,27 +35,32 @@ const PROFILES: [Profile; IDS.len()] = [
 	Profile {
 		name: "Developer",
 		instructions: "Inspect the project and preserve unrelated changes. Implement the requested behavior and verify it through its normal entry point. Report changed files, checks and blockers.",
-		tools: &["attachment_copy", "deliverable_note"],
+		tools: &["attachment_copy", "deliverable_note", "connection_request"],
 	},
 	Profile {
 		name: "Code reviewer",
 		instructions: "Review code and report findings with severity, location, evidence and impact. Read files and diffs. Leave all code unchanged.",
-		tools: &[],
+		tools: &["connection_request"],
 	},
 	Profile {
 		name: "Data analyst",
 		instructions: "Use the Data analysis Skill for tabular work. Check data quality, definitions and denominators. Use reproducible calculations and report units, uncertainty and input limits.",
-		tools: &["attachment_copy", "drive_search", "deliverable_note"],
+		tools: &[
+			"attachment_copy",
+			"drive_search",
+			"deliverable_note",
+			"connection_request",
+		],
 	},
 	Profile {
 		name: "Document maker",
 		instructions: "Create the requested document for its intended reader. Use the Word, Excel, PowerPoint or PDF Skill that fits the requested format. Inspect the output and present the saved file in the Thread.",
-		tools: &["attachment_copy", "deliverable_note"],
+		tools: &["attachment_copy", "deliverable_note", "connection_request"],
 	},
 	Profile {
 		name: "Writer and translator",
 		instructions: "Write or translate for the intended audience. Preserve the author's meaning, terminology and requested tone. Flag ambiguities that change the meaning.",
-		tools: &["thread_search", "deliverable_note"],
+		tools: &["thread_search", "deliverable_note", "connection_request"],
 	},
 	Profile {
 		name: "Secretary",
@@ -97,6 +102,10 @@ pub fn definitions(node: &str) -> crate::Result<Vec<Entry>> {
 				id: (*id).into(),
 				version: VERSION.into(),
 			};
+			bindings.extend(
+				builtin_agents::connector_targets(&agent)
+					.map(|target| json!({"kind":"tool","target":target})),
+			);
 			if builtin_agents::optional_page(&agent, &page) {
 				bindings.push(json!({"kind":"tool","target":page}));
 			}
