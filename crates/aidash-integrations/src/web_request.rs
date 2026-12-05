@@ -1,5 +1,5 @@
 //! Credential-free Web requests with destination admission on every hop.
-use crate::{Error, Result, keyless::PublicDns, research::admit_public_url};
+use crate::{Error, Result, keyless::PublicDns, research::admit_public_http_url};
 use reqwest::{Client, Method, Response, StatusCode, Url, header};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -24,7 +24,7 @@ pub async fn send(
 		.map_err(crate::http_error)?;
 	let mut visited = BTreeSet::new();
 	loop {
-		admit_public_url(&url).map_err(|_| Error::Forbidden)?;
+		admit_public_http_url(&url, false).map_err(|_| Error::Forbidden)?;
 		url.set_fragment(None);
 		if !visited.insert((method.as_str().to_owned(), url.as_str().to_owned())) {
 			return Err(Error::Invalid("Web request redirect loop".into()));

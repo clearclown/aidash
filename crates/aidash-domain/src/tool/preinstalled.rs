@@ -57,7 +57,7 @@ impl ToolDescriptor {
 
 	/// Static effect where one definition exposes exactly one kind of operation.
 	pub fn preinstalled_effect(&self) -> Option<ToolEffect> {
-		if !self.is_preinstalled() {
+		if !self.is_preinstalled() || self.provider == WEB_REQUEST_PROVIDER {
 			return None;
 		}
 		Some(match (self.provider.as_str(), self.operation.as_str()) {
