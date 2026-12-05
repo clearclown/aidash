@@ -225,6 +225,17 @@ fn scripted_model_router(
 					}
 				}),
 			)
+			.route(
+				"/v1/embeddings",
+				http::Method::POST,
+				reply(|_: reinhardt::Request| async {
+					reinhardt::Response::ok().with_json(&json!({
+						"model":"fixture",
+						"data":[{"index":0,"embedding":[1.0,0.0,0.0]}],
+						"usage":{"prompt_tokens":1,"total_tokens":1}
+					})).unwrap()
+				}),
+			)
 			.into_server_router(),
 	)
 }
@@ -381,11 +392,14 @@ impl Batching {
 	}
 	/// Admit `task` to the batching Agent and return its Run.
 	async fn delegate(&self, task: Uuid) -> Run {
+		self.delegate_as(task, AGENT_VERSION).await
+	}
+	async fn delegate_as(&self, task: Uuid, version: &str) -> Run {
 		let (status, body) = common::post(
 			&self.app,
 			&self.token,
 			&format!("/api/tasks/{task}/delegate"),
-			json!({"node_id":self.f.config.deployment,"agent":{"id":"research","version":AGENT_VERSION}}),
+			json!({"node_id":self.f.config.deployment,"agent":{"id":"research","version":version}}),
 		)
 		.await;
 		assert_eq!(status, 200, "{body}");
@@ -1710,6 +1724,250 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 			.all(|unit| unit["id"] != fact_unit["id"]),
 		"{after}"
 	);
+	b.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn explicit_memory_tools_apply_node_and_source_authority_to_another_persons_memory(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	use aidash_domain::nodes::NodeName;
+	let b = Batching::new(runtime, scripted_model, 2).await;
+	let home = NodeName::derived("acme");
+	let (status, sibling) = common::administer_node(
+		&b.f,
+		"acme",
+		"/api/tenants/acme/nodes",
+		json!({"label":"Sibling"}),
+	)
+	.await;
+	assert_eq!(status, 201, "{sibling}");
+	let sibling = NodeName::parse(sibling["name"].as_str().unwrap()).unwrap();
+	let mut entry =
+		b.f.registry
+			.get(
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				"research",
+				AGENT_VERSION,
+			)
+			.await
+			.unwrap();
+	let reader_version = "1.0.2";
+	entry.version = reader_version.into();
+	entry.binding_normalization = None;
+	for name in ["memory_repl", "memory_semantic_search"] {
+		entry.config["bindings"].as_array_mut().unwrap().push(json!({
+			"kind":"tool","alias":name,"narrow":{},
+			"target":{"registry_deployment":b.f.config.deployment,"id":format!("aidash.{name}"),"version":"1.0.0"}
+		}));
+	}
+	let (status, registered) = common::post(&b.app, &b.token, "/api/registry", json!(entry)).await;
+	assert_eq!(status, 200, "{registered}");
+	let (status, approved) = common::post(
+		&b.app, &b.token, "/api/authorization/acme/catalog",
+		json!({"node":home,"entry":{"id":"research","version":reader_version},"expected_revision":0,"enabled":true}),
+	).await;
+	assert_eq!(status, 200, "{approved}");
+
+	let mut policy = common::policy(b.f.config.deployment.as_str());
+	policy["subjects"]["bob"] = json!({"kind":"user"});
+	policy["subjects"][aidash_server::domain::qualified_agent(
+		&b.f.config.deployment.node(home.clone()),
+		"research",
+		reader_version,
+	)] = json!({"kind":"agent","node":home});
+	common::replace_policy(&b.f.store, "acme", policy.clone()).await;
+	let bob = common::subject_credential(&b.f.store, "acme", "bob").await;
+	b.f.store.keyless.permit_origin_of(&b.provider.url).unwrap();
+	b.f.store
+		.keyless
+		.declare_hosted_origin_of(&b.provider.url)
+		.unwrap();
+	let actor = aidash_server::authorization::Authorization {
+		pool: b.f.store.pool.clone(),
+	}
+	.authenticate(&b.token)
+	.await
+	.unwrap();
+	let provider = json!({"id":"aidash.memory","version":"1.0.0"});
+	let shared_text = "I prefer weekly incident digests on Friday.";
+	let sibling_text = "The Sibling Node archives incident digests every Monday.";
+	let mut sources = Vec::new();
+	for (node, title, text, learning) in [
+		(&home, "Shared preference", shared_text, "preference"),
+		(
+			&home,
+			"Restricted source",
+			"The restricted digest password is violet.",
+			"fact",
+		),
+		(&sibling, "Sibling source", sibling_text, "fact"),
+	] {
+		let (status, opened) = common::post(
+			&b.app,
+			&bob,
+			"/api/threads",
+			json!({"title":title,"node":node}),
+		)
+		.await;
+		assert_eq!(status, 200, "{opened}");
+		let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+		let (status, posted) = common::post(
+			&b.app,
+			&bob,
+			&format!("/api/threads/{thread}/messages"),
+			json!({"content":text}),
+		)
+		.await;
+		assert_eq!(status, 200, "{posted}");
+		let bank = json!({"home":b.f.config.deployment.node(node.clone()),"tenant":"acme","workspace":thread});
+		let (status, configured) = common::post(&b.app, &b.token, &format!("/api/threads/{thread}/memory/operate"), json!({
+			"operation_id":Uuid::now_v7(),"provider":provider,"bank":bank,"action":{"action":"configure_bank","expected_revision":0}
+		})).await;
+		assert_eq!(status, 200, "{configured}");
+		aidash_server::semantic::service::configure(&b.f.store, &actor, thread, serde_json::from_value(json!({
+			"expected_revision":0,"spec":{
+				"embedding":{"provider":"openai_compatible","endpoint":format!("{}/v1", b.provider.url),"model":"fixture","model_version":"1","dimensions":3},
+				"vector":{"provider":"postgres","endpoint":"local"},"enabled":true,"auto_context":false,
+				"max_sources":64,"max_results":4,"max_result_tokens":8192,"max_input_bytes":16384
+			}
+		})).unwrap()).await.unwrap();
+		let unit = Uuid::now_v7();
+		let (status, stored) = common::post(&b.app, &b.token, &format!("/api/threads/{thread}/memory/units/mutate"), json!({
+			"operation_id":Uuid::now_v7(),"provider":provider,"bank":bank,"changes":[{
+				"operation":"add","id":unit,"content":{
+					"text":text,"kind":"world","learning":learning,"entities":[],"links":[],
+					"evidence":[{"kind":"message","id":posted["id"],"revision":1,"digest":aidash_domain::semantic::indexing::content_digest(text)}]
+				}
+			}]
+		})).await;
+		assert_eq!(status, 200, "{stored}");
+		sources.push((thread, unit));
+	}
+	let [
+		(shared_thread, shared),
+		(private_thread, _),
+		(sibling_thread, remote),
+	] = sources.as_slice()
+	else {
+		unreachable!("the fixture publishes three sources");
+	};
+	tokio::time::timeout(Duration::from_secs(15), async {
+		loop {
+			aidash_server::semantic::worker::sweep(&b.f.store)
+				.await
+				.unwrap();
+			let ready: i64 = sqlx::query_scalar(
+				"SELECT count(*) FROM semantic_entries WHERE id = ANY($1) AND state = 'READY'",
+			)
+			.bind(sources.iter().map(|(_, id)| *id).collect::<Vec<_>>())
+			.fetch_one(b.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+			if ready == 3 {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("all three Units must have real vector projections");
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"restricted-thread","effect":"deny","subjects":{"ids":["alice"]},
+		"actions":["thread.read"],"resources":{"kinds":["thread"],"ids":[private_thread]}
+	}));
+	common::replace_policy(&b.f.store, "acme", policy).await;
+	let reader = b
+		.delegate_as(
+			task_in_new_thread(
+				&b,
+				"Incident digests",
+				"Inspect incident digest preferences.",
+			)
+			.await,
+			reader_version,
+		)
+		.await;
+	let cases = [
+		(
+			"current",
+			None,
+			json!({"user":"bob","role":"author"}),
+			Some(shared),
+		),
+		(
+			"restricted",
+			None,
+			json!({"thread":private_thread,"user":"bob","role":"author"}),
+			None,
+		),
+		(
+			"other-author",
+			None,
+			json!({"thread":shared_thread,"user":"alice","role":"author"}),
+			None,
+		),
+		(
+			"sibling",
+			Some(&sibling),
+			json!({"thread":sibling_thread,"user":"bob","role":"author"}),
+			Some(remote),
+		),
+		(
+			"implicit-node",
+			None,
+			json!({"thread":sibling_thread,"user":"bob","role":"author"}),
+			None,
+		),
+	];
+	let mut expected = Vec::new();
+	for (label, node, source, unit) in cases {
+		let repl = format!("repl-{label}");
+		let semantic = format!("semantic-{label}");
+		b.script(&[
+			(
+				&repl,
+				"memory_repl",
+				json!({"node":node,"source":source,"code":"list()","max_tokens":8192}),
+			),
+			(
+				&semantic,
+				"memory_semantic_search",
+				json!({"node":node,"source":source,"text":"cadence","max_tokens":8192}),
+			),
+		]);
+		expected.extend([(repl, unit), (semantic, unit)]);
+	}
+	complete(&b.f, reader.id).await;
+	let completed = b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap();
+	assert!(
+		!start_recall_units(&completed).contains(shared),
+		"Bob's preference is not automatic for Alice"
+	);
+	let results = tool_events(&completed);
+	for (label, unit) in expected {
+		let (_, _, result) = results
+			.iter()
+			.find(|(id, _, _)| id == &label)
+			.unwrap_or_else(|| panic!("missing tool receipt {label}: {results:?}"));
+		assert_eq!(result["result"], "recall", "{label}: {result}");
+		if let Some(unit) = unit {
+			assert_eq!(result["value"]["status"], "ready", "{label}: {result}");
+			let ids: Vec<_> = result["value"]["units"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.map(|unit| unit["id"].clone())
+				.collect();
+			assert_eq!(ids, [json!(unit)], "{label}: {result}");
+		} else {
+			assert_eq!(result["value"]["status"], "empty", "{label}: {result}");
+		}
+	}
 	b.close().await;
 }
 
