@@ -18,9 +18,9 @@ pub enum ToolTier {
 	Builtin,
 	/// Acts outside Aidash from an Execution Pod; each Tenant approves it.
 	Sandboxed,
-	/// A Research provider the Deployment offers; each Tenant approves it.
+	/// The stored tier of historical Research descriptors.
 	Research,
-	/// Executed inside a model request by its provider; Catalog Approval only.
+	/// Executed inside a model request by its provider.
 	Provider,
 	Integration,
 	/// A Deployment-owned integration whose work reaches outside Aidash.
@@ -86,6 +86,7 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		"shell" | "shell_poll" | "shell_cancel" | "code_interpreter" | "python_poll"
 		| "python_cancel" => "core.sandbox@1",
 		"outbound_get" => "core.egress@1",
+		super::preinstalled::WEB_REQUEST_OPERATION => super::preinstalled::WEB_REQUEST_PROVIDER,
 		"file_share" => "core.sharing@1",
 		"live_preview_start" | "live_preview_stop" => "core.preview@1",
 		"file_save" | "file_remove" | "file_copy" => "core.scratch@1",
@@ -150,9 +151,7 @@ pub fn research_descriptor(node: &str, provider: &str, operation: &str) -> Resul
 		lifecycle: None,
 	})
 }
-/// Declared behavior of page reading. Every call waits for a Tool call
-/// approval unless the Tenant's policy permits it directly; a Run grant covers
-/// one host until the Run's next user input (#987).
+/// Page reading is a read-only Preinstalled operation (ADR 0187).
 pub fn research_contract(_operation: ResearchOperation) -> ToolContract {
 	ToolContract {
 		provider_owned: false,
@@ -171,7 +170,7 @@ pub fn research_contract(_operation: ResearchOperation) -> ToolContract {
 			catch_up: false,
 			media_pending: false,
 			yields_model_media: false,
-			tool_call_approval: true,
+			tool_call_approval: false,
 			read_only_operation: false,
 			concurrency: Concurrency::Sequential,
 			exposure_update: false,
@@ -206,6 +205,9 @@ pub fn requires_runner(operation: &str) -> bool {
 }
 pub fn tier(operation: &str) -> Option<ToolTier> {
 	core_provider(operation)?;
+	if operation == super::preinstalled::WEB_REQUEST_OPERATION {
+		return Some(ToolTier::Preinstalled);
+	}
 	Some(
 		if crate::browser::is_browser_tool(operation)
 			|| matches!(
@@ -329,8 +331,10 @@ impl ToolDescriptor {
 			let mut contract = research_contract(ResearchOperation::Fetch);
 			contract.identity = ToolIdentity::Builtin(tool.id.into());
 			contract.provider_owned = true;
-			// A Provider tool needs only its Catalog Approval (ADR 0103).
-			contract.behavior.tool_call_approval = false;
+			if !tool.is_read_only() {
+				contract.behavior.effect = ToolEffect::Unsafe;
+				contract.behavior.tool_call_approval = true;
+			}
 			contract
 		} else if self.provider.starts_with("research.") {
 			let (operation, tier) = research_operation(&self.provider, &self.operation)
@@ -342,7 +346,9 @@ impl ToolDescriptor {
 			}
 			research_contract(operation)
 		} else {
-			if self.tier != ToolTier::Integration || self.lifecycle.is_some() {
+			if !matches!(self.tier, ToolTier::Integration | ToolTier::Preinstalled)
+				|| self.lifecycle.is_some()
+			{
 				return Err(Error::Invalid(
 					"integration descriptor cannot declare system tier or lifecycle".into(),
 				));
@@ -358,7 +364,9 @@ impl ToolDescriptor {
 					self.provider == "integration.mcp@1" && self.operation == "invoke"
 				}
 				ToolConfig::Agent { .. } => {
-					self.provider == "integration.agent@1" && self.operation == "invoke"
+					self.tier == ToolTier::Integration
+						&& self.provider == "integration.agent@1"
+						&& self.operation == "invoke"
 				}
 				ToolConfig::Native { .. } => false,
 			};
@@ -367,7 +375,15 @@ impl ToolDescriptor {
 					"unknown or incompatible integration provider".into(),
 				));
 			}
-			ToolContract::registry(identity.local(), transport)
+			let mut contract = ToolContract::registry(identity.local(), transport);
+			if self.tier == ToolTier::Preinstalled {
+				if !matches!(transport, ToolConfig::Mcp { .. }) {
+					contract.behavior.effect = ToolEffect::Unsafe;
+					contract.behavior.tool_call_approval = true;
+					contract.behavior.read_only_operation = false;
+				}
+			}
+			contract
 		};
 		validate_restrictions(&self.operation, &self.narrow)?;
 		validate_concurrency(&contract, &self.narrow)?;
@@ -490,6 +506,7 @@ pub fn reserved_aliases() -> BTreeSet<&'static str> {
 			"python_poll",
 			"python_cancel",
 			"outbound_get",
+			super::preinstalled::WEB_REQUEST_OPERATION,
 			"apply_patch",
 			"file_share",
 			"task_assign",
