@@ -17,6 +17,7 @@ use aidash_domain::{
 use serde_json::json;
 pub mod conductor;
 pub mod configurator;
+mod preinstalled;
 
 /// Install each release-owned Agent as a Run-only subject. The Conductor borrows
 /// the requester's subject chain and has no roles or groups of its own.
@@ -506,6 +507,7 @@ pub fn legacy_fixed_goal_entries(
 /// Binding snapshots for built-in Memory.
 pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
 	let mut declared = entries(validation, node)?;
+	declared.extend(preinstalled::entries(node)?);
 	declared.extend(configurator::definitions(node)?);
 	declared.extend(conductor::definitions(node)?);
 	declared.push(tenant_default_embedding()?);
@@ -671,6 +673,7 @@ pub async fn seed(
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?)
 		.chain(offered)
+		.chain(preinstalled::entries(node)?)
 		.chain([tenant_default_embedding()?])
 		.chain(configurator::definitions(node)?)
 		.chain(conductor::definitions(node)?)

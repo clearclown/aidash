@@ -186,7 +186,10 @@ impl Providers {
 					.clone()
 					.ok_or_else(|| Error::Invalid("missing tool alias".into()))?,
 				config: transport,
-				transport: crate::bootstrap::tool_transport(&self.federation.store),
+				transport: crate::bootstrap::tool_transport(&self.federation.store)
+					.with_preinstalled(
+						descriptor.tier == aidash_domain::tool::providers::ToolTier::Preinstalled,
+					),
 			})
 		} else {
 			implementations
