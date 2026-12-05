@@ -741,9 +741,9 @@ pub(crate) fn routing_session(
 /// `reasoning` go only to OpenRouter. A Keyless (`openai_compatible`) endpoint
 /// receives only Chat Completions fields, with reasoning effort as the
 /// standard `reasoning_effort` (#1169).
-/// A closing request preserves its original prefix only when current routing
-/// and disclosure controls agree. Otherwise the caller's Journal reconstruction
-/// is sent using the ordinary provider path.
+/// Reuse a Closing Extraction prefix only when routing, disclosure, and
+/// reasoning settings match the Duty's request. Otherwise send the Journal
+/// reconstruction using the ordinary provider path.
 fn closing_replay(
 	config: &ModelConfig,
 	wire: aidash_domain::model::WireApi,
@@ -758,6 +758,8 @@ fn closing_replay(
 		"provider",
 		"transforms",
 		"plugins",
+		"reasoning",
+		"reasoning_effort",
 		"stream",
 		"stream_options",
 		"store",
