@@ -3819,10 +3819,11 @@ connection: None,
 						.into_iter().flatten()
 					{
 						match Box::pin(self.extract_external_agent_findings(run, token, visibility, &agent, exchange)).await {
-							Ok(Some(findings)) if !findings.items.is_empty() => {
+							Ok(Some(findings)) if !findings.items.is_empty()
+								&& output.get("findings_exchange_id").is_none() =>
+							{
 								output["findings"] = serde_json::to_value(findings)?;
 								output["findings_exchange_id"] = json!(exchange);
-								break;
 							}
 							Ok(_) => {}
 							Err(error @ (Error::Forbidden | Error::Unauthorized | Error::TransactionPending)) => return Err(error),
