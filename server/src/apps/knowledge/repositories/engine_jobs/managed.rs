@@ -21,6 +21,7 @@ pub(super) async fn schedule(store: &Store) -> Result<()> {
 					"message_cursor",
 					"drive_cursor",
 					"run_cursor",
+					"human_cursor",
 				]
 				.map(Alias::new),
 			)
@@ -132,6 +133,7 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 			.value(Alias::new("message_cursor"), discovered.message_cursor)
 			.value(Alias::new("drive_cursor"), discovered.drive_cursor)
 			.value(Alias::new("run_cursor"), discovered.run_cursor)
+			.value(Alias::new("human_cursor"), discovered.human_cursor)
 			.and_where(Expr::col("id").eq(row.try_get::<Uuid>("id")?))
 			.and_where(Expr::col("revision").eq(pin.revision))
 			.to_string(PostgresQueryBuilder),
@@ -142,6 +144,7 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 }
 
 enum Candidate {
+	HumanResponse(Uuid),
 	Message(Uuid),
 	File(FileEvidence),
 }
@@ -152,6 +155,7 @@ struct Discovery {
 	message_cursor: Option<Uuid>,
 	drive_cursor: Option<Uuid>,
 	run_cursor: Option<Uuid>,
+	human_cursor: Option<Uuid>,
 }
 
 async fn candidates(
@@ -160,6 +164,39 @@ async fn candidates(
 	duty_thread: Uuid,
 	row: &native::Row,
 ) -> Result<Discovery> {
+	let mut sources = Vec::new();
+	let mut human = Query::select();
+	human
+		.columns([("human_requests", "id"), ("human_requests", "thread_id")])
+		.from(Alias::new("human_requests"))
+		.inner_join(
+			Alias::new("threads"),
+			Expr::col(("threads", "id")).equals(("human_requests", "thread_id")),
+		)
+		.and_where(Expr::col(("threads", "node")).eq(node.as_str()))
+		.and_where(Expr::col(("threads", "deleted_at")).is_null())
+		.and_where(Expr::col(("human_requests", "answered_by")).is_not_null())
+		.and_where(Expr::col(("human_requests", "response")).is_not_null())
+		.and_where(Expr::col(("human_requests", "kind")).is_in([
+			"APPROVAL_REQUIRED",
+			"QUESTION",
+			"CONFIRMATION",
+			"INFORMATION_REQUEST",
+		]))
+		.order_by(("human_requests", "id"), Order::Asc)
+		.limit(PAGE);
+	if let Some(cursor) = row.try_get::<Option<Uuid>>("human_cursor")? {
+		human.and_where(Expr::col(("human_requests", "id")).gt(cursor));
+	}
+	let mut human_cursor = None;
+	for row in native::query(&human.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut *access.tx)
+		.await?
+	{
+		let id = row.try_get("id")?;
+		human_cursor = Some(id);
+		sources.push((row.try_get("thread_id")?, Candidate::HumanResponse(id)));
+	}
 	let mut messages = Query::select();
 	messages
 		.columns([("messages", "id"), ("messages", "thread_id")])
@@ -170,13 +207,16 @@ async fn candidates(
 		)
 		.and_where(Expr::col(("threads", "node")).eq(node.as_str()))
 		.and_where(Expr::col(("threads", "deleted_at")).is_null())
-		.and_where(Expr::col(("messages", "run_id")).is_null())
+		.cond_where(
+			reinhardt::query::Condition::any()
+				.add(Expr::col(("messages", "run_id")).is_null())
+				.add(Expr::col(("messages", "completion")).is_not_null()),
+		)
 		.order_by(("messages", "id"), Order::Asc)
 		.limit(PAGE);
 	if let Some(cursor) = row.try_get::<Option<Uuid>>("message_cursor")? {
 		messages.and_where(Expr::col(("messages", "id")).gt(cursor));
 	}
-	let mut sources = Vec::new();
 	let mut message_cursor = None;
 	for row in native::query(&messages.to_string(PostgresQueryBuilder))
 		.fetch_all(&mut *access.tx)
@@ -249,6 +289,7 @@ async fn candidates(
 		message_cursor,
 		drive_cursor,
 		run_cursor: runs.last().copied(),
+		human_cursor,
 		runs,
 	})
 }
@@ -286,6 +327,16 @@ async fn enqueue_source(
 			version: memory_defaults::VERSION.into(),
 		};
 		let source = match candidate {
+			Candidate::HumanResponse(id) => {
+				let (record, text) =
+					super::super::learning::human_response(&mut lease, thread, id).await?;
+				Evidence::HumanResponse {
+					id,
+					run_id: record.run_id,
+					revision: 1,
+					digest: aidash_domain::semantic::indexing::content_digest(&text),
+				}
+			}
 			Candidate::Message(id) => {
 				let mut disclosure = super::super::disclosure::Disclosure { lease: &mut lease };
 				let message = disclosure
@@ -295,10 +346,19 @@ async fn enqueue_source(
 				if !disclosure.message_visible(&message).await? {
 					return Err(Error::Forbidden);
 				}
-				Evidence::Message {
-					id,
-					revision: 1,
-					digest: aidash_domain::semantic::indexing::content_digest(&message.content),
+				if message.completion.is_some() {
+					let text = super::super::learning::deliverable_text(&message)?;
+					Evidence::Deliverable {
+						id,
+						revision: 1,
+						digest: aidash_domain::semantic::indexing::content_digest(&text),
+					}
+				} else {
+					Evidence::Message {
+						id,
+						revision: 1,
+						digest: aidash_domain::semantic::indexing::content_digest(&message.content),
+					}
 				}
 			}
 			Candidate::File(file) => Evidence::DriveFile { file },

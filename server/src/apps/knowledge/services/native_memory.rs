@@ -885,11 +885,6 @@ async fn run_shared_recall(
 	let mut candidates = Vec::new();
 	for bank in banks {
 		let foreign = bank != binding.bank;
-		let shared = super::super::repositories::sharing::node_published(
-			&bank,
-			&run.home_node,
-			&binding.bank.tenant,
-		);
 		let mut delivered = Vec::new();
 		let mut scores = HashMap::new();
 		let operation_id = if !foreign && start_keywords.is_none() && scope == SharingScope::Thread
@@ -934,9 +929,6 @@ async fn run_shared_recall(
 				candidates.extend(
 					units
 						.into_iter()
-						// A published preference needs an identified subject or a
-						// Node rule before it can become automatic context.
-						.filter(|unit| !shared || unit.content.learning != Learning::Preference)
 						.map(|unit| (scores.get(&unit.id).copied().unwrap_or_default(), unit)),
 				);
 				continue;
@@ -1018,7 +1010,22 @@ pub(crate) async fn run_hydrate(
 			Err(error) => return Err(error),
 		}
 	}
-	Ok(start_recall_content(&recalled))
+	let mut content = start_recall_content(&recalled);
+	let mut expired = Vec::new();
+	for unit in &recalled {
+		expired.extend(
+			super::super::repositories::memory_reads::expired_citations(
+				lease,
+				unit,
+				policy.bounds.max_graph_visits,
+			)
+			.await?,
+		);
+	}
+	if !expired.is_empty() {
+		content["expired_sources"] = serde_json::to_value(expired)?;
+	}
+	Ok(content)
 }
 
 /// One Run-start Unit under the Run's current authority and provenance.

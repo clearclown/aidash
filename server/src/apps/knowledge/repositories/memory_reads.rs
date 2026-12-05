@@ -50,6 +50,110 @@ async fn source_references(lease: &mut Lease<'_>, unit: &Unit, cap: usize) -> Re
 	})
 }
 
+/// A bare name remains ambiguous. Only an explicit Handle matching a known
+/// Tenant person establishes the Mentioned relation.
+fn mentions(text: &str, subject: &str) -> bool {
+	text.split(|ch: char| ch.is_whitespace() || "()[]{}<>,;!?、。！？".contains(ch))
+		.any(|part| {
+			part.strip_prefix('@').is_some_and(|handle| {
+				handle == subject || handle.strip_suffix('.').is_some_and(|name| name == subject)
+			})
+		})
+}
+
+async fn correction_runs(
+	lease: &mut Lease<'_>,
+	thread: Uuid,
+	message: Uuid,
+	cap: usize,
+) -> Result<Vec<Uuid>> {
+	let runs: Vec<RunMetadata> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("thread_id").eq(thread))
+			.and_where(
+				Expr::col("id").in_subquery(
+					Query::select()
+						.column(Alias::new("run_id"))
+						.from(Alias::new("run_inputs"))
+						.and_where(Expr::col("message_id").eq(message))
+						.to_owned(),
+				),
+			)
+			.limit(cap.saturating_add(1) as u64)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **lease.tx())
+	.await?;
+	if runs.len() > cap {
+		return Err(Error::Conflict(
+			"memory correction associations exceed their bound".into(),
+		));
+	}
+	let access = lease.access().ok_or(Error::Forbidden)?;
+	let mut visible = Vec::new();
+	for metadata in runs {
+		let id = metadata.id;
+		if Box::pin(access.run_visible(metadata)).await? {
+			visible.push(id);
+		}
+	}
+	Ok(visible)
+}
+
+/// Report a missing original only after the Unit has passed its retained
+/// provenance and current authority checks. This is delivery metadata.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ExpiredCitation {
+	pub unit: Uuid,
+	pub source: Evidence,
+}
+
+pub(crate) async fn expired_citations(
+	lease: &mut Lease<'_>,
+	unit: &Unit,
+	cap: usize,
+) -> Result<Vec<ExpiredCitation>> {
+	use reinhardt::query::Func;
+	let sources = source_references(lease, unit, cap).await?;
+	let mut expired = Vec::new();
+	for source in sources.evidence {
+		let Evidence::JournalRange {
+			run_id,
+			from_seq,
+			through_seq,
+		} = source
+		else {
+			continue;
+		};
+		let count: i64 = native::query_scalar(
+			&Query::select()
+				.expr(Func::count(Expr::col(ColumnRef::Asterisk).into()))
+				.from(Alias::new(
+					crate::apps::execution::repositories::context_journal::EVENTS,
+				))
+				.and_where(Expr::col("run_id").eq(run_id))
+				.and_where(Expr::col("seq").gte(from_seq as i64))
+				.and_where(Expr::col("seq").lte(through_seq as i64))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **lease.tx())
+		.await?;
+		if count as u64 != through_seq.saturating_sub(from_seq).saturating_add(1)
+			&& super::journal_proofs::load(lease, run_id, from_seq, through_seq)
+				.await?
+				.is_some()
+		{
+			expired.push(ExpiredCitation {
+				unit: unit.id,
+				source,
+			});
+		}
+	}
+	Ok(expired)
+}
+
 /// Association filters run on Units that passed the current provenance check.
 pub(super) async fn matches_filter(
 	lease: &mut Lease<'_>,
@@ -84,7 +188,7 @@ pub(super) async fn matches_filter(
 			Evidence::Run { id, .. } => {
 				runs.insert(id);
 			}
-			Evidence::Message { id, .. } => {
+			Evidence::Message { id, .. } | Evidence::Deliverable { id, .. } => {
 				let mut disclosure = super::disclosure::Disclosure { lease };
 				if let Some(message) = disclosure.message(id, unit.bank.thread).await? {
 					runs.extend(message.run_id);
@@ -93,6 +197,38 @@ pub(super) async fn matches_filter(
 					{
 						user_matches = true;
 					}
+					if filter.role.is_none_or(|role| role == UserRole::Mentioned)
+						&& filter
+							.user
+							.as_deref()
+							.is_some_and(|subject| mentions(&message.content, subject))
+					{
+						user_matches = true;
+					}
+					if filter.run.is_some()
+						|| (!user_matches
+							&& filter.role.is_none_or(|role| role == UserRole::Requester))
+					{
+						runs.extend(correction_runs(lease, unit.bank.thread, id, limit).await?);
+					}
+				}
+			}
+			Evidence::HumanResponse { id, run_id, .. } => {
+				let (record, text) =
+					super::learning::human_response(lease, unit.bank.thread, id).await?;
+				runs.insert(run_id);
+				if filter.role.is_none_or(|role| role == UserRole::Author)
+					&& filter.user.as_deref() == record.answered_by.as_deref()
+				{
+					user_matches = true;
+				}
+				if filter.role.is_none_or(|role| role == UserRole::Mentioned)
+					&& filter
+						.user
+						.as_deref()
+						.is_some_and(|subject| mentions(&text, subject))
+				{
+					user_matches = true;
 				}
 			}
 			Evidence::DriveFile { file } => {
@@ -707,3 +843,17 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 #[cfg(test)]
 #[path = "memory_reads/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod association_tests {
+	use super::mentions;
+
+	#[test]
+	fn a_mention_requires_an_exact_explicit_handle() {
+		assert!(mentions("Ask @alice、then review.", "alice"));
+		assert!(mentions("Ask @alice.", "alice"));
+		assert!(!mentions("Ask Alice.", "alice"));
+		assert!(!mentions("Ask @alice2.", "alice"));
+		assert!(!mentions("Email team@alice.", "alice"));
+	}
+}

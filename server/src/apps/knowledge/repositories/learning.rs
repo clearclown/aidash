@@ -330,6 +330,91 @@ mod offload_part_tests {
 	}
 }
 
+/// A Completion Message's text is visible under its normal source policy.
+pub(super) fn deliverable_text(message: &aidash_domain::Message) -> Result<String> {
+	let completion = message
+		.completion
+		.as_ref()
+		.ok_or_else(|| Error::Conflict("memory Deliverable source removed".into()))?;
+	if completion.outcome == Some(aidash_domain::goal::TaskOutcome::CouldNot) {
+		return Err(Error::Conflict(
+			"memory Deliverable has a failed outcome".into(),
+		));
+	}
+	Ok(serde_json::to_string(&json!({
+		"task_id": completion.task_id,
+		"outcome": completion.outcome,
+		"text": message.content,
+	}))?)
+}
+
+pub(super) async fn human_response(
+	lease: &mut Lease<'_>,
+	thread: uuid::Uuid,
+	id: uuid::Uuid,
+) -> Result<(aidash_domain::HumanRequest, String)> {
+	let record: aidash_domain::HumanRequest = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("human_requests"))
+			.and_where(Expr::col("id").eq(id))
+			.and_where(Expr::col("thread_id").eq(thread))
+			.lock(LockType::Share)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **lease.tx())
+	.await?
+	.ok_or_else(|| Error::Conflict("memory response source removed".into()))?;
+	let person = record.answered_by.as_deref().ok_or(Error::Forbidden)?;
+	let run: Run = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(record.run_id))
+			.and_where(Expr::col("thread_id").eq(thread))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut **lease.tx())
+	.await?;
+	let access = lease.access().ok_or(Error::Forbidden)?;
+	if !crate::apps::identity::repositories::approval_preferences::is_person(
+		&access.snapshot.bundle,
+		person,
+	) || !access.human_visible(&record).await?
+		|| !Box::pin(access.run_visible(&run)).await?
+	{
+		return Err(Error::Forbidden);
+	}
+	let response = record.response.as_ref().ok_or(Error::Forbidden)?;
+	let input = match record.kind.as_str() {
+		"APPROVAL_REQUIRED" => {
+			let approved = response
+				.get("approved")
+				.and_then(Value::as_bool)
+				.ok_or(Error::Forbidden)?;
+			let prompt: Value = serde_json::from_str(&record.prompt).unwrap_or_default();
+			let tool = prompt.get("tool").and_then(Value::as_str);
+			json!({
+				"kind": "historical_approval_decision",
+				"tool": tool,
+				"approved": approved,
+				"created_at": record.created_at,
+				"instruction": "Record this as a past decision. Current authorization is evaluated separately."
+			})
+		}
+		"QUESTION" | "CONFIRMATION" | "INFORMATION_REQUEST" => {
+			let answer = response
+				.as_str()
+				.or_else(|| response.get("text").and_then(Value::as_str))
+				.or_else(|| response.get("answer").and_then(Value::as_str))
+				.ok_or(Error::Forbidden)?;
+			json!({"kind":"human_feedback","question":record.prompt,"answer":answer})
+		}
+		_ => return Err(Error::Forbidden),
+	};
+	Ok((record, serde_json::to_string(&input)?))
+}
+
 /// Resolve the same revision the job selected. Preserve successful empty
 /// sources without sending an empty request to a provider.
 pub(crate) async fn versioned_text(
@@ -375,6 +460,53 @@ pub(crate) async fn versioned_text(
 			}
 			Ok(Some(message.content))
 		}
+		Evidence::Deliverable {
+			id,
+			revision,
+			digest,
+		} => {
+			let mut disclosure = super::disclosure::Disclosure { lease };
+			let message = disclosure
+				.message(*id, bank.thread)
+				.await?
+				.ok_or_else(|| Error::Conflict("memory Deliverable source removed".into()))?;
+			if !disclosure.message_visible(&message).await? {
+				return Err(Error::Forbidden);
+			}
+			let text = deliverable_text(&message)?;
+			if *revision != 1 || aidash_domain::semantic::indexing::content_digest(&text) != *digest
+			{
+				return Err(Error::Conflict("memory Deliverable source changed".into()));
+			}
+			if text.len() > max_bytes {
+				return Err(Error::Invalid(
+					"memory Deliverable exceeds its byte bound".into(),
+				));
+			}
+			Ok(Some(text))
+		}
+
+		Evidence::HumanResponse {
+			id,
+			run_id,
+			revision,
+			digest,
+		} => {
+			let (record, text) = human_response(lease, bank.thread, *id).await?;
+			if record.run_id != *run_id
+				|| *revision != 1
+				|| aidash_domain::semantic::indexing::content_digest(&text) != *digest
+			{
+				return Err(Error::Conflict("memory response source changed".into()));
+			}
+			if text.len() > max_bytes {
+				return Err(Error::Invalid(
+					"memory response exceeds its byte bound".into(),
+				));
+			}
+			Ok(Some(text))
+		}
+
 		Evidence::DriveFile { file } => {
 			let access = lease.access().ok_or(Error::Forbidden)?;
 			let node = access.thread_node(bank.thread).await?;

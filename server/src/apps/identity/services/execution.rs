@@ -1878,7 +1878,7 @@ impl WorkerAuthority {
 		query: aidash_domain::memory::SourceQuery,
 		mode: aidash_application::memory::SourceQueryMode,
 	) -> Result<(
-		crate::semantic::native_memory::Outcome,
+		serde_json::Value,
 		Vec<aidash_domain::unconfirmed::Unconfirmed>,
 	)> {
 		let mut outer = self.access.write().await;

@@ -944,7 +944,9 @@ pub(crate) async fn refresh_dependencies(
 					("unit", source, revision)
 				}
 				Evidence::Unit { id, revision, .. } => ("unit", *id, *revision),
-				Evidence::Message { id, revision, .. } => ("message", *id, *revision),
+				Evidence::Message { id, revision, .. }
+				| Evidence::Deliverable { id, revision, .. } => ("message", *id, *revision),
+				Evidence::HumanResponse { run_id, .. } => ("run", *run_id, 1),
 				Evidence::DriveFile { file } => ("artifact", file.entry_id, file.version),
 				Evidence::Run { id, revision, .. } => ("run", *id, *revision),
 			};

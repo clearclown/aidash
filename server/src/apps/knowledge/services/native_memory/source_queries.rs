@@ -26,7 +26,7 @@ pub(crate) async fn run_source_query(
 	key: &str,
 	query: SourceQuery,
 	mode: SourceQueryMode,
-) -> Result<Outcome> {
+) -> Result<serde_json::Value> {
 	if !run.is_local(store.deployment.as_str()) {
 		return Err(Error::Forbidden);
 	}
@@ -41,7 +41,7 @@ pub(crate) async fn run_source_query(
 	let policy = policy(lease, &binding.bank.tenant, &binding.provider).await?;
 	query.validate(&policy.bounds, mode == SourceQueryMode::Semantic)?;
 	if query.max_tokens == 0 {
-		return Ok(Outcome::Recall(Recall::NoSpace));
+		return Ok(serde_json::to_value(Outcome::Recall(Recall::NoSpace))?);
 	}
 
 	let origin = NodeAddress::parse(&binding.bank.home)?;
@@ -117,32 +117,43 @@ pub(crate) async fn run_source_query(
 
 	ranked.sort_by_key(|(rank, order, unit)| (!unit.deletion_marks.is_empty(), *rank, *order));
 	let mut selected: Vec<Unit> = Vec::new();
+	let mut expired = Vec::new();
+	let mut payload = serde_json::Value::Null;
 	for (_, _, unit) in ranked {
 		if selected.len() == policy.bounds.max_results {
 			break;
 		}
+		let prior_citations = expired.len();
+		expired.extend(
+			memory_reads::expired_citations(lease, &unit, policy.bounds.max_graph_visits).await?,
+		);
 		selected.push(unit);
-		if serde_json::to_vec(&Outcome::Recall(Recall::Ready {
+		let mut next = serde_json::to_value(Outcome::Recall(Recall::Ready {
 			units: selected.clone(),
-		}))?
-		.len() > query.max_tokens
-		{
+		}))?;
+		if !expired.is_empty() {
+			next["expired_sources"] = serde_json::to_value(&expired)?;
+		}
+		if serde_json::to_vec(&next)?.len() > query.max_tokens {
 			selected.pop();
+			expired.truncate(prior_citations);
 			no_space = true;
+		} else {
+			payload = next;
 		}
 	}
 	if !selected.is_empty() {
 		memory_reads::record(lease, run.id, &selected).await?;
-		return Ok(Outcome::Recall(Recall::Ready { units: selected }));
+		return Ok(payload);
 	}
 	if unavailable {
 		return Err(Error::SemanticUnavailable);
 	}
-	Ok(Outcome::Recall(if no_space {
+	Ok(serde_json::to_value(Outcome::Recall(if no_space {
 		Recall::NoSpace
 	} else {
 		Recall::Empty
-	}))
+	}))?)
 }
 
 async fn node_banks(

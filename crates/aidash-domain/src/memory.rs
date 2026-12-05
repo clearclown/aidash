@@ -221,6 +221,19 @@ pub enum Evidence {
 		revision: i64,
 		digest: String,
 	},
+	/// A Task's published Completion Message and its canonical outcome.
+	Deliverable {
+		id: Uuid,
+		revision: i64,
+		digest: String,
+	},
+	/// A person's response to a Run's approval, confirmation or feedback request.
+	HumanResponse {
+		id: Uuid,
+		run_id: Uuid,
+		revision: i64,
+		digest: String,
+	},
 	DriveFile {
 		file: crate::drive::FileEvidence,
 	},
@@ -239,7 +252,13 @@ pub enum Evidence {
 
 impl Evidence {
 	pub fn is_versioned_learning_source(&self) -> bool {
-		matches!(self, Self::Message { .. } | Self::DriveFile { .. })
+		matches!(
+			self,
+			Self::Message { .. }
+				| Self::Deliverable { .. }
+				| Self::HumanResponse { .. }
+				| Self::DriveFile { .. }
+		)
 	}
 }
 
@@ -381,7 +400,19 @@ impl Content {
 					id,
 					revision,
 					digest,
+				}
+				| Evidence::Deliverable {
+					id,
+					revision,
+					digest,
 				} => !id.is_nil() && *revision > 0 && !digest.is_empty(),
+
+				Evidence::HumanResponse {
+					id,
+					run_id,
+					revision,
+					digest,
+				} => !id.is_nil() && !run_id.is_nil() && *revision > 0 && !digest.is_empty(),
 				Evidence::DriveFile { file } => file.valid(),
 				Evidence::Run {
 					id,

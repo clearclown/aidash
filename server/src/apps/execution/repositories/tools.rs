@@ -598,10 +598,9 @@ impl ToolOperations for Operations {
 			.authority
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
-		let (outcome, left_out) = authority
+		let (mut result, left_out) = authority
 			.memory_query(&ctx.store, &ctx.run, key, query.clone(), mode)
 			.await?;
-		let mut result = json!(outcome);
 		aidash_domain::unconfirmed::attach(&mut result, left_out);
 		Ok(result)
 	}

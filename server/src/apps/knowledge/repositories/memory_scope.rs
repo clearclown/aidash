@@ -167,6 +167,39 @@ impl Scope<'_, '_> {
 				units = allowed;
 			}
 		}
+		if self.start_keyword_scores.is_some()
+			&& let Some(run) = self.models.run
+		{
+			let requester: Option<String> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("root_subject"))
+					.from(Alias::new("authorization_execution"))
+					.and_where(Expr::col("run_id").eq(run))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **self.lease.tx())
+			.await?;
+			let filter = SourceFilter {
+				user: requester.clone(),
+				..Default::default()
+			};
+			let mut applicable = Vec::with_capacity(units.len());
+			for unit in units {
+				let eligible = unit.content.learning != Learning::Preference
+					|| (requester.is_some()
+						&& super::memory_reads::matches_filter(
+							self.lease,
+							&unit,
+							&filter,
+							self.models.policy.bounds.max_graph_visits,
+						)
+						.await?);
+				if eligible {
+					applicable.push(unit);
+				}
+			}
+			units = applicable;
+		}
 		let graph = if let Some(role) = &self.models.policy.embedding {
 			let embedding: EmbeddingConfig =
 				serde_json::from_value(self.models.role(role, "embedding")?.config.clone())?;

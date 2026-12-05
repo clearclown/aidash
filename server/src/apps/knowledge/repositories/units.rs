@@ -343,6 +343,7 @@ pub(crate) fn sources_in_reader<'a>(
 			}
 			// A silent Node stops one piece of evidence, not the walk: the rest is
 			// judged too, so a unit another check refuses is not counted (#770).
+			let deliverable = matches!(&source, Evidence::Deliverable { .. });
 			let step: Result<()> = async {
 				match source {
 					Evidence::JournalRange {
@@ -495,6 +496,11 @@ pub(crate) fn sources_in_reader<'a>(
 						id,
 						revision,
 						digest,
+					}
+					| Evidence::Deliverable {
+						id,
+						revision,
+						digest,
 					} => {
 						let mut disclosure = super::disclosure::Disclosure { lease };
 						let message = disclosure.message(id, thread).await?.ok_or_else(|| {
@@ -504,11 +510,31 @@ pub(crate) fn sources_in_reader<'a>(
 							return Err(Error::Forbidden);
 						}
 						// Message bodies are immutable version 1; Run input sequence is tracked separately.
+						let text = if deliverable {
+							super::learning::deliverable_text(&message)?
+						} else {
+							message.content
+						};
 						if revision != 1
-							|| aidash_domain::semantic::indexing::content_digest(&message.content)
-								!= digest
+							|| aidash_domain::semantic::indexing::content_digest(&text) != digest
 						{
 							return Err(Error::Conflict("memory message source changed".into()));
+						}
+					}
+					Evidence::HumanResponse {
+						id,
+						run_id,
+						revision,
+						digest,
+					} => {
+						let (record, text) =
+							Box::pin(super::learning::human_response(lease, thread, id)).await?;
+						if record.run_id != run_id
+							|| revision != 1 || aidash_domain::semantic::indexing::content_digest(
+							&text,
+						) != digest
+						{
+							return Err(Error::Conflict("memory response source changed".into()));
 						}
 					}
 					Evidence::DriveFile { file } => {
