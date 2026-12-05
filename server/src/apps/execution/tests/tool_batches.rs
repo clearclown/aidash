@@ -1925,6 +1925,32 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 	.await
 	.unwrap();
 	let provider = json!({"id":"aidash.memory","version":"1.0.0"});
+	// These readable banks exceed the query's model-call allowance with Bob's bank.
+	// Each has no matching source and should require no embedding.
+	for _ in 0..4 {
+		let (status, opened) = common::post(
+			&b.app,
+			&b.token,
+			"/api/threads",
+			json!({"title":"Unrelated memory","node":home}),
+		)
+		.await;
+		assert_eq!(status, 200, "{opened}");
+		let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+		let bank = json!({"home":b.f.config.deployment.node(home.clone()),"tenant":"acme","workspace":thread});
+		let (status, configured) = common::post(
+			&b.app,
+			&b.token,
+			&format!("/api/threads/{thread}/memory/operate"),
+			json!({
+				"operation_id":Uuid::now_v7(),"provider":provider,"bank":bank,
+				"action":{"action":"configure_bank","expected_revision":0}
+			}),
+		)
+		.await;
+		assert_eq!(status, 200, "{configured}");
+	}
+
 	let shared_text = "I prefer weekly incident digests on Friday.";
 	let sibling_text = "The Sibling Node archives incident digests every Monday.";
 	let mut sources = Vec::new();

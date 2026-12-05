@@ -20,6 +20,14 @@ pub struct Learned {
 	pub dropped: usize,
 }
 
+/// An authority-checked bank snapshot filtered before query execution.
+pub struct SourceQueryCandidates<'query> {
+	query: &'query SourceQuery,
+	mode: SourceQueryMode,
+	units: Vec<Unit>,
+	authority_revision: String,
+}
+
 struct Budget(Allowance);
 impl Budget {
 	fn new(bounds: &Bounds) -> Self {
@@ -624,22 +632,18 @@ impl Engine<'_> {
 		)
 		.await
 	}
-	/// Explicit queries share authorization, provenance filtering and delivery.
-	/// Meaning queries require an available index and never call the keyword arm.
-	pub async fn query_sources(
+	/// Only visible facts that match the source selectors are eligible for a query.
+	pub async fn source_query_candidates<'query>(
 		&self,
 		scope: &mut dyn MemoryScope,
 		bank: &Bank,
-		query: &SourceQuery,
+		query: &'query SourceQuery,
 		mode: SourceQueryMode,
-	) -> Result<Recall> {
+	) -> Result<Option<SourceQueryCandidates<'query>>> {
 		self.validate()?;
 		let bounds = &self.policy.bounds;
 		query.validate(bounds, mode == SourceQueryMode::Semantic)?;
 		scope.authorize(bank, self.provider, "memory.read").await?;
-		if query.max_tokens == 0 {
-			return Ok(Recall::NoSpace);
-		}
 		let snapshot = match query.id {
 			Some(id) => scope.lookup_snapshot(bank, id, bounds.max_units).await?,
 			None => scope.recall_snapshot(bank, bounds.max_units).await?,
@@ -659,37 +663,66 @@ impl Engine<'_> {
 			.into_iter()
 			.filter(|unit| matched_ids.contains(&unit.id))
 			.collect();
+		if units.is_empty() {
+			return Ok(None);
+		}
+		Ok(Some(SourceQueryCandidates {
+			query,
+			mode,
+			units,
+			authority_revision: snapshot.authority_revision,
+		}))
+	}
+
+	/// Execute a query against the candidates admitted by the source selectors.
+	/// Meaning queries require an available index and never call the keyword arm.
+	pub async fn query_sources(
+		&self,
+		scope: &mut dyn MemoryScope,
+		bank: &Bank,
+		candidates: SourceQueryCandidates<'_>,
+	) -> Result<Recall> {
+		let SourceQueryCandidates {
+			query,
+			mode,
+			units,
+			authority_revision,
+		} = candidates;
+		let bounds = &self.policy.bounds;
+		scope.authorize(bank, self.provider, "memory.read").await?;
+		if query.max_tokens == 0 {
+			return Ok(Recall::NoSpace);
+		}
+		if units.iter().any(|unit| &unit.bank != bank) {
+			return Err(Error::Invalid("invalid memory source snapshot".into()));
+		}
 		let ids: Vec<_> = units.iter().map(|unit| unit.id).collect();
 		let limit = bounds.max_results;
-		let ranked = if ids.is_empty() {
-			vec![]
-		} else {
-			match mode {
-				SourceQueryMode::Lookup => match &query.text {
-					Some(text) => {
-						scope
-							.keyword(bank, KeywordQuery::Text(text), &ids, limit)
-							.await?
-					}
-					None => ids.iter().copied().take(limit).collect(),
-				},
-				SourceQueryMode::Semantic => {
-					let text = query.text.as_deref().expect("validated semantic query");
-					let allowance = Budget::new(bounds).allowance()?;
-					if let Some(model) = &self.policy.embedding {
-						scope
-							.semantic(bank, model, text, &ids, limit, allowance)
-							.await?
-							.output
-					} else if self.policy.thread_index_embedding {
-						scope
-							.thread_semantic(bank, text, &ids, limit, allowance)
-							.await?
-							.ok_or(Error::SemanticUnavailable)?
-							.output
-					} else {
-						return Err(Error::SemanticUnavailable);
-					}
+		let ranked = match mode {
+			SourceQueryMode::Lookup => match &query.text {
+				Some(text) => {
+					scope
+						.keyword(bank, KeywordQuery::Text(text), &ids, limit)
+						.await?
+				}
+				None => ids.iter().copied().take(limit).collect(),
+			},
+			SourceQueryMode::Semantic => {
+				let text = query.text.as_deref().expect("validated semantic query");
+				let allowance = Budget::new(bounds).allowance()?;
+				if let Some(model) = &self.policy.embedding {
+					scope
+						.semantic(bank, model, text, &ids, limit, allowance)
+						.await?
+						.output
+				} else if self.policy.thread_index_embedding {
+					scope
+						.thread_semantic(bank, text, &ids, limit, allowance)
+						.await?
+						.ok_or(Error::SemanticUnavailable)?
+						.output
+				} else {
+					return Err(Error::SemanticUnavailable);
 				}
 			}
 		};
@@ -715,9 +748,7 @@ impl Engine<'_> {
 			}
 		}
 		let evidence: Vec<_> = selected.iter().map(Unit::evidence).collect();
-		scope
-			.deliver(bank, &snapshot.authority_revision, &evidence)
-			.await?;
+		scope.deliver(bank, &authority_revision, &evidence).await?;
 		Ok(match (matched, selected.is_empty()) {
 			(false, _) => Recall::Empty,
 			(true, true) => Recall::NoSpace,

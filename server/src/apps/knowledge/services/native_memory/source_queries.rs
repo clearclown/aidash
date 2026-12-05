@@ -59,6 +59,7 @@ pub(crate) async fn run_source_query(
 			.thread
 			.is_none_or(|thread| thread == binding.bank.thread)
 	{
+		banks.retain(|bank| bank != &binding.bank);
 		banks.insert(0, binding.bank.clone());
 	}
 	let mut readable = Vec::new();
@@ -76,24 +77,81 @@ pub(crate) async fn run_source_query(
 		}
 	}
 
-	if mode == SourceQueryMode::Semantic && readable.len() > policy.bounds.max_model_calls {
+	let mut unavailable = false;
+	let cycle = retry_cycle(lease, Some(run.id)).await?;
+	let mut searchable = Vec::new();
+	for bank in readable {
+		let operation = request_id(
+			run.id,
+			&format!("source-query:{key}:{}:{:?}", bank.thread, bank.participant),
+		)?;
+		let prepared = async {
+			let models = query_models(
+				store, lease, &binding, &bank, &policy, run.id, cycle, operation, &query, mode,
+			)
+			.await?;
+			let engine = Engine {
+				provider: &binding.provider,
+				policy: &policy,
+				models: &models,
+			};
+			let candidates = engine
+				.source_query_candidates(
+					&mut Scope {
+						store,
+						lease,
+						models: &models,
+						delivered: &mut Vec::new(),
+						start_keyword_scores: None,
+					},
+					&bank,
+					&query,
+					mode,
+				)
+				.await?;
+			Ok::<_, Error>(candidates.map(|candidates| (models, candidates)))
+		}
+		.await;
+		match prepared {
+			Ok(Some((models, candidates))) => searchable.push((bank, models, candidates)),
+			Ok(None) => {}
+			Err(Error::SemanticUnavailable | Error::RemoteSemantic(_))
+				if mode == SourceQueryMode::Semantic =>
+			{
+				unavailable = true;
+			}
+			Err(Error::Forbidden | Error::Conflict(_)) if bank != binding.bank => {}
+			Err(error) => return Err(error),
+		}
+	}
+	// Source filtering is complete before embeddings can consume the shared allowance.
+	if mode == SourceQueryMode::Semantic && searchable.len() > policy.bounds.max_model_calls {
 		return Err(Error::Invalid(
 			"Memory Semantic Search exceeds its Node query allowance. Supply a Thread or Unit selector.".into(),
 		));
 	}
 	let mut ranked = Vec::new();
 	let mut no_space = false;
-	let mut unavailable = false;
-	let cycle = retry_cycle(lease, Some(run.id)).await?;
-	for (order, bank) in readable.iter().enumerate() {
-		let operation = request_id(
-			run.id,
-			&format!("source-query:{key}:{}:{:?}", bank.thread, bank.participant),
-		)?;
-		let selected = query_bank(
-			store, lease, &binding, bank, &policy, run.id, cycle, operation, &query, mode,
-		)
-		.await;
+	for (order, (bank, models, candidates)) in searchable.into_iter().enumerate() {
+		let engine = Engine {
+			provider: &binding.provider,
+			policy: &policy,
+			models: &models,
+		};
+		let selected = engine
+			.query_sources(
+				&mut Scope {
+					store,
+					lease,
+					models: &models,
+					delivered: &mut Vec::new(),
+					start_keyword_scores: None,
+				},
+				&bank,
+				candidates,
+			)
+			.await
+			.map_err(Error::from);
 		match selected {
 			Ok(Recall::Ready { units }) => {
 				ranked.extend(
@@ -110,7 +168,7 @@ pub(crate) async fn run_source_query(
 			{
 				unavailable = true;
 			}
-			Err(Error::Forbidden | Error::Conflict(_)) if bank != &binding.bank => {}
+			Err(Error::Forbidden | Error::Conflict(_)) if bank != binding.bank => {}
 			Err(error) => return Err(error),
 		}
 	}
@@ -252,7 +310,7 @@ async fn node_banks(
 }
 
 #[allow(clippy::too_many_arguments)] // Keep origin accounting and per-bank authority explicit.
-async fn query_bank(
+async fn query_models(
 	store: &Store,
 	lease: &mut Lease<'_>,
 	binding: &Binding,
@@ -263,7 +321,7 @@ async fn query_bank(
 	operation: Uuid,
 	query: &SourceQuery,
 	mode: SourceQueryMode,
-) -> Result<Recall> {
+) -> Result<Models> {
 	let digest = content_digest(&serde_json::to_string(&(
 		mode == SourceQueryMode::Semantic,
 		bank,
@@ -282,24 +340,5 @@ async fn query_bank(
 	.await?;
 	models.work_run = Some(run);
 	models.cycle = cycle;
-	let engine = Engine {
-		provider: &binding.provider,
-		policy,
-		models: &models,
-	};
-	engine
-		.query_sources(
-			&mut Scope {
-				store,
-				lease,
-				models: &models,
-				delivered: &mut Vec::new(),
-				start_keyword_scores: None,
-			},
-			bank,
-			query,
-			mode,
-		)
-		.await
-		.map_err(Into::into)
+	Ok(models)
 }

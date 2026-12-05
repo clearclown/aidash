@@ -642,15 +642,26 @@ async fn explicit_semantic_search_needs_an_index_while_lookup_can_return_the_sam
 		max_tokens: 4096,
 	};
 
+	let semantic_candidates = engine
+		.source_query_candidates(&mut scope, &initial.bank, &query, SourceQueryMode::Semantic)
+		.await
+		.unwrap()
+		.expect("the source selector matches the fact");
 	assert!(matches!(
 		engine
-			.query_sources(&mut scope, &initial.bank, &query, SourceQueryMode::Semantic)
+			.query_sources(&mut scope, &initial.bank, semantic_candidates)
 			.await,
 		Err(Error::SemanticUnavailable),
 	));
 	assert!(!scope.delivered);
+
+	let lookup_candidates = engine
+		.source_query_candidates(&mut scope, &initial.bank, &query, SourceQueryMode::Lookup)
+		.await
+		.unwrap()
+		.expect("the source selector matches the same fact");
 	let lookup = engine
-		.query_sources(&mut scope, &initial.bank, &query, SourceQueryMode::Lookup)
+		.query_sources(&mut scope, &initial.bank, lookup_candidates)
 		.await
 		.unwrap();
 	assert!(
@@ -658,12 +669,12 @@ async fn explicit_semantic_search_needs_an_index_while_lookup_can_return_the_sam
 	);
 
 	query.source.thread = Some(Uuid::from_u128(999));
-	assert_eq!(
+	assert!(
 		engine
-			.query_sources(&mut scope, &initial.bank, &query, SourceQueryMode::Lookup)
+			.source_query_candidates(&mut scope, &initial.bank, &query, SourceQueryMode::Lookup)
 			.await
-			.unwrap(),
-		Recall::Empty,
+			.unwrap()
+			.is_none()
 	);
 }
 
