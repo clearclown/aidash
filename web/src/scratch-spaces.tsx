@@ -43,6 +43,12 @@ import { NativeSelect } from "./components/ui/native-select";
 import { Textarea } from "./components/ui/textarea";
 import { Field } from "./ui";
 import { Hint, Notice } from "./components/patterns";
+import {
+  DefaultSpaceThreads,
+  SpaceThreads,
+  affectedLines,
+  useScratchThreads,
+} from "./scratch-threads";
 
 const gib = 1024 ** 3;
 const split = (value: string) =>
@@ -303,6 +309,12 @@ function Edit({
     settings.external_services.join("\n"),
   );
   const [member, setMember] = useState("");
+  const threads = useScratchThreads(space.id, !space.is_default);
+  const usingCards = threads.data?.pages.flatMap((page) => page.cards) ?? [];
+  const affected = (running: string[]) =>
+    space.is_default
+      ? ""
+      : affectedLines(t, usingCards, Boolean(threads.hasNextPage), running);
   const [error, setError] = useState<"save" | "conflict" | null>(null);
   const [saving, setSaving] = useState(false);
   const change = <K extends keyof Settings>(key: K, value: Settings[K]) =>
@@ -528,7 +540,10 @@ function Edit({
         {t("scratchSave")}
       </Button>
       {space.is_default ? (
-        <Hint>{t("scratchNodeVisibility")}</Hint>
+        <>
+          <Hint>{t("scratchNodeVisibility")}</Hint>
+          <DefaultSpaceThreads />
+        </>
       ) : (
         <>
           <div>
@@ -563,6 +578,7 @@ function Edit({
           >
             {t("scratchAdd")}
           </Button>
+          <SpaceThreads threads={threads} />
         </>
       )}
       <TaskLayers key={space.id} space={space.id} />
@@ -572,15 +588,19 @@ function Edit({
         onClick={() =>
           void act(async () => {
             const { running_tasks } = await scratchClear(space.id, {});
-            const tasks = running_tasks.length
-              ? `
+            // A named space names the Threads it holds (#724); the Node's
+            // space lists only the running Tasks, as before.
+            const tasks = space.is_default
+              ? running_tasks.length
+                ? `
 
 ${t("scratchRunningTasks")}
 ${running_tasks.join("\n")}`
-              : "";
+                : ""
+              : affected(running_tasks);
             if (
               window.confirm(
-                `${space.name} · ${t("scratchClearConfirm")}${tasks}`,
+                `${space.name} · ${t(space.is_default ? "scratchClearConfirm" : "scratchClearNamedConfirm")}${tasks}`,
               )
             )
               return scratchClear(space.id, { confirmed_tasks: running_tasks });
@@ -593,7 +613,12 @@ ${running_tasks.join("\n")}`
         <Button
           disabled={saving}
           onClick={() => {
-            if (window.confirm(`${space.name}: ${t("scratchDeleteConfirm")}`))
+            const running = threads.data?.pages[0]?.running_tasks ?? [];
+            if (
+              window.confirm(
+                `${space.name}: ${t("scratchDeleteConfirm")}${affected(running)}`,
+              )
+            )
               void act(() => scratchDelete(space.id));
           }}
         >

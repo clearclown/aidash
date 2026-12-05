@@ -90,6 +90,11 @@ async fn scratch_membership_controls_discovery_and_thread_selection(
 			"{listed}"
 		);
 		assert_json(guest.get(&path).await.unwrap(), expected_status);
+		// Only someone who may use the space learns which Threads use it (#724).
+		assert_json(
+			guest.get(&format!("{path}/threads")).await.unwrap(),
+			expected_status,
+		);
 		let created = assert_json(
 			guest
 				.post("/api/threads", &selection, "json")
@@ -99,6 +104,9 @@ async fn scratch_membership_controls_discovery_and_thread_selection(
 		);
 		if expected_status == 200 {
 			assert_eq!(&created["scratch_space_id"], id);
+			let listed = assert_json(owner.get(&format!("{path}/threads")).await.unwrap(), 200);
+			assert_eq!(listed["node_default"], false);
+			assert_eq!(listed["cards"][0]["thread_id"], created["id"], "{listed}");
 			assert_json(
 				guest.request(Method::DELETE, &path).send().await.unwrap(),
 				403,

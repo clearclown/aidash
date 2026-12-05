@@ -1,10 +1,14 @@
 //! Transactional, Tenant-authorized Scratch Space operations.
 use super::super::repositories::scratch::service_states;
 use super::super::{
-	repositories::scratch::{NativeScratchServices, ScratchAdapter, running_tasks_in_default},
+	repositories::scratch::{
+		NativeScratchServices, ScratchAdapter, duty_titles, running_tasks_in_default,
+		running_tasks_in_named,
+	},
 	serializers::scratch::{
-		ScratchClear, ScratchClearResult, ScratchCreate, ScratchLimits, ScratchSettingsUpdate,
-		ScratchView, SystemChangeRow, SystemChangeRun, SystemChangesPage,
+		ScratchCardDuty, ScratchClear, ScratchClearResult, ScratchCreate, ScratchLimits,
+		ScratchSettingsUpdate, ScratchThreadCard, ScratchThreads, ScratchThreadsQuery, ScratchView,
+		SystemChangeRow, SystemChangeRun, SystemChangesPage,
 	},
 };
 use crate::{
@@ -30,6 +34,7 @@ pub(crate) enum Operation {
 	List(NodeName),
 	Limits(NodeName),
 	Read(Uuid),
+	Threads(Uuid, ScratchThreadsQuery),
 	Settings(Uuid, ScratchSettingsUpdate),
 	AddMember(Uuid, String),
 	RemoveMember(Uuid, String),
@@ -49,6 +54,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 			| Operation::SystemChanges(_, _)
 			| Operation::List(_)
 			| Operation::Read(_)
+			| Operation::Threads(_, _)
 			| Operation::Limits(_)
 	);
 	let result: Result<Value> = async {
@@ -111,6 +117,46 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				let states = service_states(&f.store, scope.access, &space).await?;
 				serde_json::to_value(ScratchView::new(space, states))?
 			}
+			Operation::Threads(id, query) => {
+				let space = app::read(&mut scope, id, now).await?;
+				let threads = if space.is_default {
+					ScratchThreads {
+						node_default: true,
+						cards: Vec::new(),
+						next_cursor: None,
+						running_tasks: Vec::new(),
+					}
+				} else {
+					let (cards, next_cursor) = super::super::repositories::kanban::space_cards(
+						scope.access,
+						&space.node,
+						space.id,
+						query.before,
+					)
+					.await?;
+					let duties: Vec<Uuid> = cards.iter().filter_map(|(_, duty)| *duty).collect();
+					// Several Cards of one Duty share its title.
+					let titles = duty_titles(scope.access, &duties).await?;
+					ScratchThreads {
+						node_default: false,
+						cards: cards
+							.into_iter()
+							.map(|(card, duty)| ScratchThreadCard {
+								card,
+								duty: duty.and_then(|id| {
+									titles.get(&id).map(|title| ScratchCardDuty {
+										id,
+										title: title.clone(),
+									})
+								}),
+							})
+							.collect(),
+						next_cursor,
+						running_tasks: running_tasks_in_named(scope.access, &space).await?,
+					}
+				};
+				serde_json::to_value(threads)?
+			}
 			Operation::Settings(id, value) => {
 				app::update_settings(&mut scope, id, now, value.revision, value.settings).await?;
 				json!({"sent":true})
@@ -128,7 +174,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				let running_tasks = if space.is_default {
 					running_tasks_in_default(scope.access, &space).await?
 				} else {
-					Vec::new()
+					running_tasks_in_named(scope.access, &space).await?
 				};
 				let sent = if let Some(confirmed) = input.confirmed_tasks {
 					if confirmed != running_tasks {
