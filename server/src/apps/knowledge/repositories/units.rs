@@ -401,7 +401,11 @@ pub(crate) fn sources_in_reader<'a>(
 						if reader != Some(run_id) {
 							select.lock(LockType::KeyShare);
 						}
-						let run: aidash_domain::Run =
+						// Metadata only: a Run stored by an older build may not decode
+						// into the current `Run` context, and one unreadable provenance
+						// row must not make every recall unavailable. The check needs
+						// the Thread, the visibility and the phase, not the context.
+						let run: aidash_domain::RunMetadata =
 							crate::database::query_as(&select.to_string(PostgresQueryBuilder))
 								.fetch_optional(&mut **lease.tx())
 								.await?
@@ -419,10 +423,10 @@ pub(crate) fn sources_in_reader<'a>(
 						// An active Run's facts are available to that Run only. At a
 						// terminal state the same evidence becomes cross-Run memory.
 						let terminal = matches!(
-							run.state,
-							aidash_domain::run_state::RunState::Completed(_)
-								| aidash_domain::run_state::RunState::Failed(_)
-								| aidash_domain::run_state::RunState::Cancelled(_)
+							run.phase,
+							aidash_domain::RunPhase::Completed
+								| aidash_domain::RunPhase::Failed
+								| aidash_domain::RunPhase::Cancelled
 						);
 						if !run_memory_visible(reader, run_id, terminal) {
 							return Err(Error::Forbidden);

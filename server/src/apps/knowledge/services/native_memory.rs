@@ -807,14 +807,29 @@ async fn run_shared_recall(
 		.await?
 		.bounds;
 	let mut banks = vec![binding.bank.clone()];
-	let mut candidates_scope = Condition::any().add(
+	// Every Thread on this Node shares its published bank. The Tenant's
+	// `tenant_agent` scope adds the same logical Agent's private banks from
+	// other Threads, and only those: another Agent's private bank is neither
+	// readable nor safe to scan (its Run provenance is outside this Agent's
+	// authority). See `SharingScope::permits`.
+	let shared_banks = || {
 		Condition::all()
 			.add(Expr::col(("b", "home")).eq(binding.bank.home.as_str()))
-			.add(Expr::col(("b", "participant_id")).is_null()),
-	);
+			.add(Expr::col(("b", "participant_id")).is_null())
+	};
+	let mut candidates_scope = shared_banks();
 	if scope == SharingScope::TenantAgent {
-		candidates_scope =
-			candidates_scope.add(Expr::col(("b", "thread_id")).ne(Expr::value(run.thread_id)));
+		let agent_participants = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("memory_participants"))
+			.and_where(Expr::col("agent_id").eq(run.agent_id.as_str()))
+			.and_where(Expr::col("agent_version").eq(run.agent_version.as_str()))
+			.and_where(Expr::col("deleted").eq(false))
+			.to_owned();
+		let agent_banks = Condition::all()
+			.add(Expr::col(("b", "home")).eq(binding.bank.home.as_str()))
+			.add(Expr::col(("b", "participant_id")).in_subquery(agent_participants));
+		candidates_scope = Condition::any().add(shared_banks()).add(agent_banks);
 	}
 	let rows = native::query(
 		&Query::select()

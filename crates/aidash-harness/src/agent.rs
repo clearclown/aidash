@@ -1647,11 +1647,16 @@ impl<'a> Executor<'a> {
 							content: Some(memory.content),
 						}),
 						Ok(None) => {}
-						Err(_) => run.context.push(context::ContextEvent::MemoryRecall {
-							sources: vec![],
-							unavailable: true,
-							content: None,
-						}),
+						Err(error) => {
+							// The Journal records only "unavailable"; keep the cause
+							// in the server log so start recall is diagnosable.
+							tracing::warn!(run = %run.id, %error, "start memory recall failed");
+							run.context.push(context::ContextEvent::MemoryRecall {
+								sources: vec![],
+								unavailable: true,
+								content: None,
+							})
+						}
 					}
 				}
 				self.pin_plugin_tools(run, token, guard, visibility).await?;

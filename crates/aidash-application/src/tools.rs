@@ -103,9 +103,14 @@ fn builtin_memory(run: &Run) -> bool {
 
 fn memory_tool_result(run: &Run, result: Result<Value>) -> Result<Value> {
 	match result {
-		Err(_) if builtin_memory(run) => Ok(
-			json!({"error": {"kind": "memory_unavailable", "message": "The memory operation failed."}}),
-		),
+		Err(error) if builtin_memory(run) => {
+			// The model sees only the mapped, content-free error; keep the cause
+			// in the server log so an unavailable Built-in Memory is diagnosable.
+			tracing::warn!(run = %run.id, %error, "built-in memory operation failed");
+			Ok(
+				json!({"error": {"kind": "memory_unavailable", "message": "The memory operation failed."}}),
+			)
+		}
 		other => other,
 	}
 }
