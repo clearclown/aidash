@@ -89,6 +89,34 @@ async function setup(page: Page, actions: string[]) {
       return route.fulfill({ json: [] });
     if (path === "/api/tenants/alpha/org-chart")
       return route.fulfill({ json: emptyOrgChart });
+    if (path === "/api/tenants/alpha/execution-settings")
+      return route.fulfill({
+        json: {
+          lease_recovery_limit: 5,
+          archived_thread_retention_days: 30,
+          disabled_preinstalled_tools: [],
+          preinstalled_tools: [],
+          completion_attachment_files: 10,
+          completion_attachment_bytes: 10_000_000,
+          revision: 0,
+          updated_at: null,
+          updated_by: null,
+        },
+      });
+    if (path === "/api/tenants/alpha/embedding-settings")
+      return route.fulfill({
+        json: {
+          settings: {
+            active: { id: "openrouter/text-embedding-3-small", version: "1" },
+            pending: null,
+            revision: 0,
+          },
+          embeddings: [
+            { id: "openrouter/text-embedding-3-small", version: "1" },
+          ],
+          estimate: null,
+        },
+      });
     return route.fulfill({ json: [] });
   });
   await routeTenantActions(page, actions, {

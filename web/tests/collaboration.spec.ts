@@ -4395,44 +4395,48 @@ test("MCP_CONNECTION human requests support inline Connect and API key entry in 
     subject: true,
     tenantActions: ["tenant.update", "secret.manage"],
   });
-  await page.route("**/api/state**", async (route) => {
-    const response = await route.fetch();
-    const state = await response.json();
-    state.human_requests = [
-      {
-        ...state.human_requests[0],
-        id: "conn-req-1",
-        kind: "MCP_CONNECTION",
-        prompt: JSON.stringify({
-          resource: "https://mcp.exa.ai/mcp",
-          scopes: [],
-          reason: "missing",
-          tool: "exa_search",
-          key: "exa_mcp_key",
-          message:
-            "Connect to https://mcp.exa.ai/mcp or enter an API key to continue this task.",
-        }),
-        response: null,
+  const state = fixture();
+  await page.route("**/api/state**", (route) =>
+    route.fulfill({
+      json: {
+        ...state,
+        access: { kind: "subject", tenant: "acme", subject: "alice" },
+        human_requests: [
+          {
+            ...state.human_requests[0],
+            id: "conn-req-1",
+            kind: "MCP_CONNECTION",
+            prompt: JSON.stringify({
+              resource: "https://mcp.exa.ai/mcp",
+              scopes: [],
+              reason: "missing",
+              tool: "exa_search",
+              key: "exa_mcp_key",
+              message:
+                "Connect to https://mcp.exa.ai/mcp or enter an API key to continue this task.",
+            }),
+            response: null,
+          },
+          {
+            ...state.human_requests[0],
+            id: "conn-req-2",
+            kind: "MCP_CONNECTION",
+            prompt: JSON.stringify({
+              resource: "https://api.githubcopilot.com/mcp/",
+              scopes: [],
+              reason: "missing",
+              tool: "github_search_repositories",
+              key: "github_mcp_token",
+              secret_owner: "personal",
+              message:
+                "Connect to https://api.githubcopilot.com/mcp/ or enter an API key to continue this task.",
+            }),
+            response: null,
+          },
+        ],
       },
-      {
-        ...state.human_requests[0],
-        id: "conn-req-2",
-        kind: "MCP_CONNECTION",
-        prompt: JSON.stringify({
-          resource: "https://api.githubcopilot.com/mcp/",
-          scopes: [],
-          reason: "missing",
-          tool: "github_search_repositories",
-          key: "github_mcp_token",
-          secret_owner: "personal",
-          message:
-            "Connect to https://api.githubcopilot.com/mcp/ or enter an API key to continue this task.",
-        }),
-        response: null,
-      },
-    ];
-    await route.fulfill({ json: state });
-  });
+    }),
+  );
   const secretPuts: { path: string; body: unknown }[] = [];
   await page.route("**/api/tenants/acme/secrets/**", async (route) => {
     if (route.request().method() === "GET") {
@@ -4483,7 +4487,9 @@ test("MCP_CONNECTION human requests support inline Connect and API key entry in 
     .locator("article")
     .filter({ hasText: "https://api.githubcopilot.com/mcp/" })
     .first();
-  await githubCard.getByRole("button", { name: "Answer" }).click();
+  await githubCard
+    .getByRole("button", { name: "Respond or request changes" })
+    .click();
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("button", { name: "Enter API key" }).click();
   await expect(dialog.getByLabel("Key owner")).toHaveCount(0);
