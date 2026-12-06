@@ -712,11 +712,13 @@ impl RunnerHttp {
 		self.at_placement("/v2/layer/checkpoint", &json!({"stint_id":stint}), binding)
 			.await
 	}
+	/// Prune the Folded Layer's regenerable bytes. `false` reports that the
+	/// Layer volume is already gone, so there is nothing left to retain.
 	pub async fn prune_layer(
 		&self,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 		receipt: &Value,
-	) -> Result<()> {
+	) -> Result<bool> {
 		use base64::{Engine as _, engine::general_purpose::STANDARD};
 		use sha2::{Digest as _, Sha256};
 		let bytes = serde_json::to_vec(receipt).map_err(aidash_application::Error::from)?;
@@ -727,9 +729,16 @@ impl RunnerHttp {
                 &json!({"digest": digest, "offset":offset, "data":STANDARD.encode(chunk),"complete":chunk.is_empty()}),binding).await?;
 			offset += chunk.len();
 		}
-		self.at_placement("/v2/layer/prune", &json!({"digest": digest}), binding)
-			.await?;
-		Ok(())
+		match self
+			.at_placement("/v2/layer/prune", &json!({"digest": digest}), binding)
+			.await
+		{
+			Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::LayerGone,
+				..
+			}) => Ok(false),
+			result => result.map(|_| true),
+		}
 	}
 
 	pub async fn quiesce_layer(

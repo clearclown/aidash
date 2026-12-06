@@ -175,6 +175,14 @@ def archive_command(controller, name, stint, action="read-layer"):
     reader = 'layer-read-' + stint
     claim = controller.config['claim_name']
     config = controller.config
+    if controller._get('pvc', claim) is None:
+        # The Layer bytes are already gone (for example an operator deleted the
+        # claim). A reader on the missing claim would stay Pending forever and
+        # make the caller retry the same prune; report the loss as its own code.
+        from execution_pod import ExecutionPodError
+        if controller._get('pod', reader):
+            backend.kube(['delete', 'pod', reader, '--ignore-not-found', '--wait=false'])
+        raise ExecutionPodError('layer_gone', 'Task Layer volume no longer exists')
     spec = {
         'apiVersion': 'v1',
         'kind': 'Pod',
@@ -369,15 +377,27 @@ def prune_layer(volume, receipt):
 
 
 def offline_operation(controller, route, request):
+    backend = controller.backend
+    binding = backend.binding
+    action = 'prune-layer' if route == '/v2/layer/prune' else 'usage-layer'
+    ident = str(uuid5(UUID(binding['layer_id']), action + str(binding['task_generation'])))
+    try:
+        return _offline_operation(controller, backend, action, ident, request)
+    except Exception as error:
+        from execution_pod import ExecutionPodError
+        # The volume is gone, so it holds no bytes; usage is zero rather than stale.
+        if action == 'usage-layer' and isinstance(error, ExecutionPodError) and error.code == 'layer_gone':
+            return {'bytes': 0}
+        raise
+
+
+def _offline_operation(controller, backend, action, ident, request):
     from control import scratch_resource_name
     from base_transfer import active_transfer
     from node_cache import digest
 
-    backend = controller.backend
     binding = backend.binding
     name = scratch_resource_name(request['scratch_space_id'])
-    action = 'prune-layer' if route == '/v2/layer/prune' else 'usage-layer'
-    ident = str(uuid5(UUID(binding['layer_id']), action + str(binding['task_generation'])))
     with archive_command(controller, name, ident, action) as (args, _):
         if action == 'prune-layer':
             folder = backend.runner.task_pods.staging(binding)

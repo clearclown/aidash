@@ -141,10 +141,30 @@ async fn prune(store: &Store, tx: &mut Transaction, id: Uuid) -> Result<()> {
 			.map(|r| r.0)
 			.unwrap_or_else(|| serde_json::json!({}))
 	};
-	crate::bootstrap::operation_runner(store)?
+	let pruned = crate::bootstrap::operation_runner(store)?
 		.prune_layer(&binding, &receipt)
 		.await
 		.map_err(|e| Error::External(e.to_string()))?;
+	// The Layer volume is gone, so there is no private data left to carry into a
+	// replacement checkpoint. Retire the generation and drop the archive records:
+	// retrying instead would fail on every pass and, because deliver() takes the
+	// oldest Layer, block every other Layer's cleanup.
+	if !pruned {
+		for event in events {
+			LayerCheckpoint::objects()
+				.delete_with_executor(&mut **tx, event.id)
+				.await
+				.map_err(DbError::from)?;
+		}
+		layer.stint_delta = None;
+		layer.pruned_generation = Some(layer.task_generation);
+		layer.prune_retry_at = None;
+		TaskLayer::objects()
+			.save_with_executor(&mut **tx, &layer)
+			.await
+			.map_err(DbError::from)?;
+		return Ok(());
+	}
 	// Replace the old archive with a checkpoint of the remaining private data.
 	events.sort_by_key(|e| (e.ended_at, e.id));
 	if let Some(mut last) = events.pop() {
