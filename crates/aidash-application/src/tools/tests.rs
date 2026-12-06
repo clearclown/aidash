@@ -1645,3 +1645,30 @@ async fn setting_request_only_admits_valid_forms_from_the_configurator(mut fixtu
 	assert_eq!(inputs[0].1["kind"], "SETTING_REQUEST");
 	assert_eq!(inputs[0].1["prompt"], form);
 }
+
+#[rstest]
+#[case::omitted(json!({}), None)]
+#[case::matching(json!({"expected_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}), None)]
+#[case::matching_with_prefix(json!({"expected_sha256":"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}), None)]
+#[case::different(json!({"expected_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}), Some("ATTACHMENT_DIGEST_MISMATCH"))]
+#[case::not_a_digest(json!({"expected_sha256":"not-a-digest"}), Some("expected_sha256 must be a SHA-256 digest"))]
+fn attachment_copy_checks_an_optional_expected_digest(
+	#[case] input: Value,
+	#[case] refusal: Option<&str>,
+) {
+	let actual = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+	let result = attachment_copy_digest(&input, actual);
+	match refusal {
+		None => result.unwrap(),
+		Some(refusal) => {
+			let message = result.unwrap_err().to_string();
+			assert!(message.contains(refusal), "{message}");
+		}
+	}
+	let tool = builtins().remove("attachment_copy").unwrap();
+	assert!(
+		tool.schema["properties"]["expected_sha256"].is_object(),
+		"{}",
+		tool.schema
+	);
+}

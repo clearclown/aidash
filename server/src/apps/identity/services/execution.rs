@@ -1031,6 +1031,11 @@ impl WorkerAuthority {
 						.tool_thread_record(run.thread_id, source_thread, "attachment", attachment_id)
 						.await?,
 				};
+				// The recipient may require the exact bytes the sender named (#1341).
+				aidash_application::tools::attachment_copy_digest(
+					&input,
+					record["sha256"].as_str().unwrap_or_default(),
+				)?;
 				// A copy can be the Task's first Pod use, so it places the Task Pod.
 				let pod = pods::tool_context(store, access, &metadata)
 					.await?

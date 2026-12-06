@@ -260,18 +260,25 @@ pub(super) async fn conduct(
 				.recipient
 				.as_ref()
 				.and_then(|id| state.runtime.members.get_mut(id))
-				.filter(|member| member.run.is_some())
 			{
-				let worker_task = goals::task(&mut **access.tx, member.task, false).await?;
-				super::require_handoff_reads(
-					access,
-					&run.metadata(),
-					&member.agent,
-					&node,
-					&worker_task,
-				)
-				.await?;
-				if let Some(handoff) = received.as_ref().filter(|route| !route.inputs.is_empty()) {
+				// Every local Entry Point repeats a local Conductor's reads, whether
+				// its Run already started or starts with this delivery (ADR 0187). A
+				// remote Conductor's sources are checked at its own Home.
+				if member.run.is_some() || run.is_local(f.config.deployment.as_str()) {
+					let worker_task = goals::task(&mut **access.tx, member.task, false).await?;
+					super::require_handoff_reads(
+						access,
+						&run.metadata(),
+						&member.agent,
+						&node,
+						&worker_task,
+					)
+					.await?;
+				}
+				if member.run.is_some()
+					&& let Some(handoff) =
+						received.as_ref().filter(|route| !route.inputs.is_empty())
+				{
 					member.receives_node_inputs = true;
 					for result in &handoff.inputs {
 						use std::fmt::Write as _;

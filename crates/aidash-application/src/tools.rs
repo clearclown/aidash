@@ -1241,8 +1241,8 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "attachment_copy",
 			contract: aidash_domain::tool::builtin_contract("attachment_copy")
 				.expect("declared builtin"),
-			description: "Copy a Thread Attachment into the Scratch Space if all readers can read the source. Provide a path relative to the Scratch Space root, or omit the path to use the attachment filename in the Thread folder.",
-			schema: json!({"type":"object","required":["id","idempotency_key"],"properties":{"id":string,"path":string,"idempotency_key":string},"additionalProperties":false}),
+			description: "Copy a Thread Attachment into the Scratch Space if all readers can read the source. Provide a path relative to the Scratch Space root, or omit the path to use the attachment filename in the Thread folder. Pass expected_sha256 to refuse a copy whose stored bytes do not match the digest the sender reported.",
+			schema: json!({"type":"object","required":["id","idempotency_key"],"properties":{"id":string,"path":string,"idempotency_key":string,"expected_sha256":{"type":"string","pattern":"^(sha256:)?[0-9a-fA-F]{64}$","description":"The SHA-256 digest the recipient expects. The copy fails on a mismatch."}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "workspace_wait",
@@ -1447,4 +1447,27 @@ mod tests;
 /// Validate a primitive elicitation form answer through the tool argument validator.
 pub fn validate_form_answer(schema: &Value, content: &Value) -> Result<()> {
 	validate_arguments(schema, content)
+}
+
+/// Check the optional `expected_sha256` of `attachment_copy` against the stored digest.
+///
+/// Omitted leaves the existing copy behaviour unchanged. Supplied, it must be the
+/// attachment's SHA-256 in hexadecimal, optionally prefixed with `sha256:`; a
+/// different digest is refused before anything is written.
+pub fn attachment_copy_digest(input: &Value, actual: &str) -> Result<()> {
+	let Some(expected) = input.get("expected_sha256").and_then(Value::as_str) else {
+		return Ok(());
+	};
+	let expected = expected.strip_prefix("sha256:").unwrap_or(expected);
+	if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+		return Err(Error::Invalid(
+			"expected_sha256 must be a SHA-256 digest in hexadecimal".into(),
+		));
+	}
+	if !actual.eq_ignore_ascii_case(expected) {
+		return Err(Error::Invalid(format!(
+			"ATTACHMENT_DIGEST_MISMATCH: the attachment is {actual}, not {expected}"
+		)));
+	}
+	Ok(())
 }

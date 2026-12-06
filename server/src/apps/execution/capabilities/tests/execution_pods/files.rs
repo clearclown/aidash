@@ -129,6 +129,36 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	let mut policy = serde_json::from_value(p.policy.clone()).unwrap();
 	aidash_application::registry::system::install_subjects(&mut policy, &address);
 	common::replace_policy(&p.f.store, "acme", json!(policy)).await;
+	// The Conductor discovers Agents on a sibling Node that the worker may also
+	// discover: the handoff inherits that read and the worker repeats it (#1331).
+	let (status, sibling) = common::BrowserMapping::new(&p.f, "acme", "alice")
+		.await
+		.send(
+			"POST",
+			"/api/tenants/acme/nodes",
+			json!({"label":"Sibling"}),
+		)
+		.await;
+	assert_eq!(status, 201, "{sibling}");
+	let sibling_name =
+		aidash_domain::nodes::NodeName::parse(sibling["name"].as_str().unwrap()).unwrap();
+	aidash_server::authorization::Authorization {
+		pool: p.f.store.pool.clone(),
+	}
+	.set_catalog(
+		"acme",
+		&sibling_name,
+		&aidash_domain::registry::EntityRef {
+			id: "research".into(),
+			version: "1.1.0".into(),
+		},
+		0,
+		true,
+		"fixture",
+	)
+	.await
+	.unwrap();
+	let sibling_address = sibling["address"].clone();
 	let participants = ["hub", "first", "second"].map(|id| {
 		json!({
 			"id":id,"agent":"research@1.1.0","role":id,"why":"Independent artifact production"
@@ -156,7 +186,7 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	assert_eq!(status, 200, "{opened}");
 	let root: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
 	p.runner.script([
-		call("agent_discover", json!({})),
+		call("agent_discover", json!({"node": sibling_address})),
 		call(
 			"goal_propose",
 			json!({"goal":"Collect both original files."}),
@@ -206,6 +236,25 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			.any(|run| run.recovery.team_wait && run.agent_id == aidash_domain::tool::conductor::ID)
 	})
 	.await;
+	let conductor =
+		p.f.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.thread_id == root && run.agent_id == aidash_domain::tool::conductor::ID)
+			.expect("root Conductor");
+	let discovered: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM authorization_run_remote_reads WHERE run_id = $1 AND same_tenant",
+	)
+	.bind(conductor.id)
+	.fetch_one(p.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(
+		discovered > 0,
+		"the Conductor did not record its sibling discovery"
+	);
 	let (hub_run, hub_thread): (Uuid, Uuid) = sqlx::query_as(
 		"SELECT r.id, t.thread_id FROM tasks t JOIN task_executions r ON r.task_id = t.id WHERE t.title = 'hub'",
 	)
@@ -291,6 +340,22 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		.operation_until(&command["operation_id"], "completed")
 		.await;
 	assert_eq!(result["exit_code"], 0, "{result}");
+	let first_run: Uuid = sqlx::query_scalar(
+		"SELECT r.id FROM tasks t JOIN task_executions r ON r.task_id = t.id WHERE t.title = 'first'",
+	)
+	.fetch_one(p.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let revoked: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM egress_run_revocations WHERE run_id = $1")
+			.bind(first_run)
+			.fetch_one(p.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(
+		revoked, 0,
+		"the compatible worker's Shell was revoked after the handoff"
+	);
 	let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
 	let root = runs
 		.iter()
@@ -340,5 +405,295 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			tokio::time::sleep(Duration::from_millis(100)).await;
 		}
 	}
+	p.close().await;
+}
+
+/// The capability alias the deferred catalog gives a bound Skill.
+fn skill_capability_alias(deployment: &str, id: &str, version: &str) -> String {
+	use sha2::{Digest, Sha256};
+	let identity = aidash_domain::exposure::CapabilityIdentity::Registry(
+		aidash_domain::registry::bindings::QualifiedRef {
+			registry_deployment: deployment.to_owned(),
+			id: id.to_owned(),
+			version: version.to_owned(),
+		},
+	);
+	let stem: String = id
+		.chars()
+		.map(|c| match c.to_ascii_lowercase() {
+			c @ ('a'..='z' | '0'..='9' | '_') => c,
+			_ => '_',
+		})
+		.take(40)
+		.collect();
+	let hash = format!("{:x}", Sha256::digest(identity.to_string().as_bytes()));
+	format!("skill_{stem}_{}", &hash[..8])
+}
+
+/// The digest a bound definition's Binding snapshot records.
+fn definition_digest(entry: &Value) -> String {
+	let entry: aidash_domain::registry::Entry = serde_json::from_value(entry.clone()).unwrap();
+	aidash_domain::registry::rules::digest(&serde_json::to_value(entry).unwrap())
+}
+
+/// Wait for `agent` to record a `name` Tool result, ticking the harness.
+async fn participant_tool_result(
+	p: &Pod,
+	harness: &aidash_server::harness::Harness,
+	agent: &str,
+	name: &str,
+) -> Value {
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+	loop {
+		let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+		if let Some(run) = runs.iter().find(|run| run.agent_id == agent)
+			&& let Some((_, result)) = tool_results(run)
+				.into_iter()
+				.find(|(called, _)| called == name)
+		{
+			return result;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"{agent} never completed {name}: {:?}",
+			runs.iter()
+				.map(|run| (&run.agent_id, run.phase(), &run.error))
+				.collect::<Vec<_>>()
+		);
+		if !harness.worker_once().await.unwrap() {
+			tokio::time::sleep(Duration::from_millis(30)).await;
+		}
+	}
+}
+
+/// Run a conducted Skill-authoring Participant whose Agent version binds Shell,
+/// file reads and (when `bind_skill`) one Registry Skill, then drive its three
+/// capability calls (#1339). Returns the bound Skill's alias and digest.
+async fn conducted_skill_author(
+	p: &Pod,
+	bind_skill: bool,
+) -> (String, String, aidash_server::harness::Harness) {
+	let address =
+		aidash_domain::nodes::NodeAddress::derived(p.f.config.deployment.as_str(), "acme");
+	let mut policy: aidash_domain::policy::PolicyBundle =
+		serde_json::from_value(p.policy.clone()).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &address);
+	policy.subjects.insert(
+		aidash_server::domain::qualified_agent(&address, "skill-author", "1.0.0"),
+		aidash_domain::policy::Subject {
+			kind: aidash_domain::policy::SubjectKind::Agent,
+			node: Some(address.node.clone()),
+			groups: Default::default(),
+			roles: Default::default(),
+			enabled: true,
+			delegated_by: None,
+			attributes: json!({}),
+		},
+	);
+	common::replace_policy(&p.f.store, "acme", json!(policy)).await;
+	let skill = |id: &str, name: &str| {
+		json!({
+			"id":id,"version":"1.0.0","kind":"skill","name":{"en":name},
+			"description":{"en":"Prepare the requested document."},"schema":{},
+			"config":{"instructions":"Check the supporting file before drafting.",
+				"files":[{"path":"references/checklist.md","content":"Check both editions against the signed report."}]}
+		})
+	};
+	let guide = skill("author-guide", "Author guide");
+	let alias = skill_capability_alias(p.f.config.deployment.as_str(), "author-guide", "1.0.0");
+	let digest = definition_digest(&guide);
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut author =
+		p.f.registry
+			.get(&tenant, "research", "1.0.0")
+			.await
+			.unwrap();
+	author.id = "skill-author".into();
+	author.version = "1.0.0".into();
+	author.binding_normalization = None;
+	let mut bindings = vec![json!({
+		"kind":"tool",
+		"target":{"registry_deployment":p.f.config.deployment,"id":"aidash.shell","version":"1.1.0"},
+		"alias":"shell","narrow":{}
+	})];
+	if bind_skill {
+		bindings.insert(
+			0,
+			json!({
+				"kind":"skill",
+				"target":{"registry_deployment":p.f.config.deployment,"id":"author-guide","version":"1.0.0"},
+				"narrow":{}
+			}),
+		);
+	}
+	author.config["bindings"] = json!(bindings);
+	// Ordinary tools are Shell and file reads; the Skill-support tools a bound
+	// Skill needs stay, and the Exposure tools are required and cannot be removed.
+	author.config["remove_default"] = json!(
+		aidash_domain::exposure::ExposurePolicy::Deferred(Default::default())
+			.default_tools()
+			.into_iter()
+			.filter(|name| !matches!(*name, "file_read" | "skill_asset_read"))
+			.collect::<Vec<_>>()
+	);
+	author.config["exposure"] = json!({
+		"version":"deferred@1","metadata_bytes":12288,"schema_bytes":12288,"skill_bytes":12288
+	});
+	for entry in [
+		guide,
+		skill("unrelated-guide", "Unrelated guide"),
+		json!(author),
+	] {
+		let (status, registered) = p.post("/api/registry", entry.clone()).await;
+		assert_eq!(status, 200, "{registered}");
+		let (status, approved) = p
+			.post(
+				"/api/authorization/acme/catalog/approvals",
+				json!({"node":address.node,"approvals":[{"entry":{"id":entry["id"],"version":entry["version"]},"expected_revision":0,"enabled":true}]}),
+			)
+			.await;
+		assert_eq!(status, 200, "{approved}");
+	}
+	let doc = json!({
+		"participants":[{"id":"worker","agent":"skill-author@1.0.0","role":"Read the authoring instructions","why":"standard"}],
+		"shape":{"one":"worker","why":"standard"},"threads":[],
+		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"
+	});
+	let (status, opened) = p
+		.post(
+			"/api/threads",
+			json!({
+				"request":"Read the authoring instructions and checklist.",
+				"node":address.node,
+				"task_model":{"model":{"id":"model","version":"1.0.0"}}
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{opened}");
+	p.runner.script([
+		call("agent_discover", json!({})),
+		call(
+			"goal_propose",
+			json!({"goal":"Read the authoring instructions and checklist."}),
+		),
+		call("topology_apply", json!({"document":doc.to_string()})),
+		call(
+			"work_handoff",
+			json!({"instruction":"Read your Skill and its checklist."}),
+		),
+		call("capability_search", json!({"query":"author guide"})),
+		call("capability_load", json!({"alias":alias,"digest":digest})),
+		call(
+			"skill_asset_read",
+			json!({"alias":alias,"digest":digest,"path":"references/checklist.md"}),
+		),
+	]);
+	let harness = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+	loop {
+		let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+		if runs
+			.iter()
+			.any(|run| run.agent_id == aidash_domain::tool::conductor::ID && run.recovery.team_wait)
+		{
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"Conducted Runs stalled: {:?}",
+			runs.iter()
+				.map(|run| (&run.agent_id, run.phase(), &run.error))
+				.collect::<Vec<_>>()
+		);
+		if !harness.worker_once().await.unwrap() {
+			tokio::time::sleep(Duration::from_millis(30)).await;
+		}
+	}
+	(alias, digest, harness)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conducted_skill_author_limited_to_shell_and_reads_loads_its_skill(#[future] pod: Pod) {
+	let p = pod.await;
+	let _capabilities = CapabilityWorker::start(&p);
+	let (alias, digest, harness) = conducted_skill_author(&p, true).await;
+	let search = participant_tool_result(&p, &harness, "skill-author", "capability_search").await;
+	let found = search["results"].as_array().expect("capability results");
+	assert!(
+		!found
+			.iter()
+			.any(|result| result["name"] == "Unrelated guide"),
+		"{search}"
+	);
+	let guide = found
+		.iter()
+		.find(|result| result["name"] == "Author guide")
+		.unwrap_or_else(|| panic!("Missing bound Skill in {search}"));
+	assert_eq!(guide["alias"], alias, "{search}");
+	assert_eq!(guide["digest"], digest, "{search}");
+	let loaded = participant_tool_result(&p, &harness, "skill-author", "capability_load").await;
+	assert_eq!(loaded["status"], "loaded", "{loaded}");
+	let asset = participant_tool_result(&p, &harness, "skill-author", "skill_asset_read").await;
+	assert_eq!(
+		asset["content"], "Check both editions against the signed report.",
+		"{asset}"
+	);
+	// The request that carried the loaded Skill offered Shell and file reads but
+	// none of the default tools the Agent version removed.
+	let requests = p.runner.lock().model_requests.clone();
+	let loaded_request = requests
+		.iter()
+		.find(|request| {
+			request["messages"]
+				.to_string()
+				.contains("Check the supporting file before drafting.")
+		})
+		.unwrap_or_else(|| panic!("the loaded Skill never reached a request: {requests:?}"));
+	let tools = loaded_request["tools"].to_string();
+	assert!(tools.contains("shell"), "{loaded_request}");
+	assert!(tools.contains("file_read"), "{loaded_request}");
+	assert!(tools.contains("skill_asset_read"), "{loaded_request}");
+	for removed in [
+		"file_search",
+		"drive_search",
+		"attachment_copy",
+		"task_create",
+		"agent_discover",
+		"thread_observe",
+	] {
+		assert!(
+			!tools.contains(&format!("\"{removed}\"")),
+			"{removed} was offered: {loaded_request}"
+		);
+	}
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conducted_participant_without_the_skill_binding_cannot_load_it(#[future] pod: Pod) {
+	let p = pod.await;
+	let _capabilities = CapabilityWorker::start(&p);
+	let (alias, digest, harness) = conducted_skill_author(&p, false).await;
+	let search = participant_tool_result(&p, &harness, "skill-author", "capability_search").await;
+	let found = search["results"].as_array().expect("capability results");
+	assert!(
+		!found.iter().any(|result| result["kind"] == "skill"),
+		"an unbound Skill was discovered: {search}"
+	);
+	assert!(
+		!found.iter().any(|result| result["name"] == "Author guide"),
+		"{search}"
+	);
+	// The encoded alias and digest name a Skill that the Agent did not bind, so
+	// the catalog cannot load it either.
+	let refused = participant_tool_result(&p, &harness, "skill-author", "capability_load").await;
+	assert!(
+		refused["error"].is_string() || refused["status"] != "loaded",
+		"an unbound Skill loaded: {refused}"
+	);
 	p.close().await;
 }

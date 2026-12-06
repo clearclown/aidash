@@ -12,13 +12,23 @@ The host checks permission for both the Thread exchange and the Drive copy befor
 
 The Participant chooses which other by-products to publish, such as a source ledger, a validation log or a reusable script. A Task can require named by-products in its completion criteria. Temporary files and regenerable caches follow normal Task Layer handling.
 
-Successful Root Task completion requires the exchanged file copies and required by-products to be recorded in Node Drive. If the original destination becomes unavailable, the publisher can use another authorized destination under the existing Drive rules.
+Successful Root Task completion checks the by-products a Task declares in
+`required_byproducts`: each named file must exist in the Root Task's Node Drive
+`byproducts` folder and be written by one of that Task's Participant Tasks. An
+exchange copy is not part of that check. The host queues exchange copies under
+the Root Task's `exchanges` folder when a message carries files; a pending or
+failed copy is reported and retried against the same attachment and digest, but
+it does not block completion, because the recipient already holds the Thread
+Attachment. If the original destination becomes unavailable, the publisher can
+use another authorized destination under the existing Drive rules.
 
 For a file exchange, include local Task Layer paths in `files` on `ask`, `pass`,
 `work_return` or `write_note`. An intended recipient receives attachment IDs and
 SHA-256 digests in its Thread. Call `attachment_copy` with the attachment ID to
 import it into the receiver's Task Layer. Its response contains the local path,
-the byte count and the digest.
+the byte count and the digest. Pass `expected_sha256` to make the copy fail
+unless the attachment has that digest; the recipient can then reject bytes that
+do not match what the sender reported.
 
 The default archive paths are `private/<requester>/tasks/<root-task>/exchanges`
 for exchanges and `private/<requester>/tasks/<root-task>/byproducts` for other
