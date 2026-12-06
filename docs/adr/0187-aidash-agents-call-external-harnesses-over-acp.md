@@ -6,7 +6,7 @@ status: accepted
 
 Aidash provides one Preinstalled tool for delegating work to Claude Code, Codex and Antigravity over the Agent Client Protocol. The tool starts disabled for every Agent. Calling it requires both enabling it for that Agent and an explicit direction to delegate the work, either from the requester in the Thread or from an applicable Agent Instruction. The Aidash harness directs the work and uses the result to complete the Task.
 
-The external harness runs in an Aidash-managed environment dedicated to the person. The person signs in through the product's own OAuth flow in their own real browser (RFC 8252) to use their subscription allowance. Aidash captures the vendor authorization URL produced by the adapter inside the isolated sign-in Pod and relays only the single-use PKCE loopback callback back to the Pod's loopback listener (following ADR 0031), with no VNC desktop, no Pod-hosted Chromium, no Pod ingress, and no stdin code-pasting. Compatibility for each product requires checking that its ACP agent completes sign-in in that environment and can return the requested work.
+The external harness runs in an Aidash-managed environment dedicated to the person. For Codex, Antigravity, and Claude Code on `SelfHosted` deployments, the person signs in through the product's own OAuth flow in their own real browser (RFC 8252) to use their subscription allowance. Aidash captures the vendor authorization URL produced by the adapter inside the isolated sign-in Pod and relays only the single-use PKCE loopback callback back to the Pod's loopback listener (following ADR 0031), with no VNC desktop, no Pod-hosted Chromium, no Pod ingress, and no stdin code-pasting. On `Cloud` and `Dedicated` deployments, Claude Code runs strictly in API-key Gateway mode (`claude-agent-acp --hide-claude-auth`) backed by the Tenant Secret `anthropic_api_key` (personal secret of the Run's requester preferred, tenant-shared fallback, sealed to host `api.anthropic.com`), proxied through Aidash's per-operation Egress Gateway and Tenant Secret Broker with fresh capability tokens per request; subscription OAuth sign-in is disabled for Claude Code on `Cloud` and `Dedicated`, and raw API keys never enter the ACP Pod. Compatibility for each product requires checking that its ACP agent completes sign-in or gateway authentication in that environment and can return the requested work.
 
 A Duty follows the same enablement and instruction rules when using its requester's signed-in harness in their absence. If sign-in expires, the requester receives an External Agent sign-in request in the Thread and the work can resume after sign-in. A successor who takes over a Duty connects their own account.
 
@@ -116,7 +116,8 @@ point to begin the person's sign-in. After a prompt is queued, a disconnect or
 timeout leaves its outcome unknown and requires reconciliation.
 
 The login check first inspects the adapter's advertised methods without
-creating a session. The account sign-in job chooses ChatGPT for Codex, the
+creating a session. On `SelfHosted` deployments (and for Codex and Antigravity
+across all offerings), the account sign-in job chooses ChatGPT for Codex, the
 personal Google account method for Antigravity, and the non-interactive
 `claude-agent-acp --cli auth login --claudeai` loopback flow for Claude Code.
 The ACP job reports method identifiers and transport types. For a sign-in, the
@@ -125,9 +126,18 @@ supervisor sets `AIDASH_ACP_AUTH_CHALLENGE_FILE` and `AIDASH_ACP_AUTH_HARNESS`
 validates the vendor's HTTPS authorization URL and loopback `redirect_uri` and
 records the pending OAuth challenge without starting X11, Chromium, VNC, or a
 terminal. The worker passes these settings only to sign-in processes. Before
-prompting Claude, the worker also checks the native account status in the
-isolated profile. A reported sign-out starts the sign-in flow before the worker
-queues the prompt. Authentication payloads stay out of the Task history.
+prompting Claude on `SelfHosted`, the worker also checks the native account status in the
+isolated profile; a reported sign-out starts the sign-in flow before the worker
+queues the prompt. On `Cloud` and `Dedicated` deployments, Claude Code runs with
+`--hide-claude-auth` and points `ANTHROPIC_BASE_URL` at Aidash's cluster-internal
+per-operation Egress Gateway (`/v3/external-agent-gateway/<operation_id>`) using
+a short-lived HMAC-signed gateway header (`x-aidash-external-agent-gateway`). The
+Egress Gateway verifies that the operation is active, resolves the requester's
+or Tenant's `anthropic_api_key` Tenant Secret (`SecretOwner::Any`, sealed to
+`api.anthropic.com`), and streams requests through the Tenant Secret Broker
+with a fresh short-lived Capability Token per request so raw API keys never enter
+the ACP Pod, Runner journals, Operation input/result JSON, or Task history.
+Authentication payloads stay out of the Task history.
 
 The job receives only the selected file versions. Aidash stages their bytes in
 a private workspace and checks the digests before opening the ACP turn. After
@@ -136,9 +146,13 @@ collected bytes and saves them under `external-agent/<operation-id>/` in the
 Run's Scratch Space before acknowledging the Runner. The result includes each
 saved path, SHA-256 digest, and size.
 
-A request that needs authentication opens a separate sign-in Pod with the same
-account profile, an empty work directory, and no Pod ingress (Preview is not
-required). The Thread displays an `EXTERNAL_AGENT_SIGN_IN` request whose public
+A request that needs OAuth authentication (Codex and Antigravity across all
+offerings, and Claude Code on `SelfHosted`) opens a separate sign-in Pod with the
+same account profile, an empty work directory, and no Pod ingress (Preview is
+not required). On `Cloud` and `Dedicated` deployments, Claude Code never opens
+an `EXTERNAL_AGENT_SIGN_IN` request or sign-in Pod; missing or invalid
+`anthropic_api_key` Tenant Secrets fail cleanly with `anthropic_api_key_required`
+or `anthropic_api_key_rejected`. The Thread displays an `EXTERNAL_AGENT_SIGN_IN` request whose public
 prompt contains only non-secret routing metadata; only the Run's requester may
 fetch the live authorization URL or submit its single-use callback. In Aidash
 Desktop, a one-use loopback listener binds the challenge's port on `127.0.0.1`
@@ -158,9 +172,12 @@ can be added without changing the boundary.
 
 Claude's ACP adapter uses the Claude Agent SDK. Anthropic distinguishes a
 person signing in to the unmodified Claude Code binary from a hosted product
-using the SDK with that person's subscription. Confirm which conditions apply
-to the Aidash deployment before testing a subscription-backed prompt through
-that adapter. See [Claude Code authentication and credential use](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use).
+using the SDK with that person's subscription. For that reason, `Cloud` and
+`Dedicated` deployments disable subscription OAuth for Claude Code and require
+API-key Gateway mode backed by the Tenant Secret `anthropic_api_key`; only
+`SelfHosted` deployments permit `claude-ai-login` subscription OAuth. Confirm
+which conditions apply to the Aidash deployment before testing a
+subscription-backed prompt through that adapter. See [Claude Code authentication and credential use](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use).
 
 The worker image builds from `runner/acp.Dockerfile` for Linux amd64 and arm64.
 It includes the pinned Claude and Codex adapters, the verified Antigravity

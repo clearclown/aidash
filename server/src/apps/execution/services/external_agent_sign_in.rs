@@ -4,7 +4,7 @@ use aidash_application::ports::{
 	authorization::ExecutionGrantRepository as _, capabilities::runner::RunnerTransport as _,
 };
 use aidash_domain::external_agent::{
-	JOBS_PATH, SIGN_IN_REQUEST_KIND, SIGN_IN_SECONDS, TOOL,
+	ClaudeAuthMode, Harness, JOBS_PATH, SIGN_IN_REQUEST_KIND, SIGN_IN_SECONDS, TOOL,
 	sign_in::{Challenge, validate_callback_url, validate_challenge},
 };
 use chrono::{Duration, Utc};
@@ -63,6 +63,7 @@ async fn authorize_request(
 			return Err(Error::Conflict("EXTERNAL_AGENT_SIGN_IN_EXPIRED".into()));
 		}
 		let facts = human_interaction::external_agent_sign_in(&row.prompt)?;
+		require_sign_in_allowed(facts.harness, runtime.store.offering)?;
 		if facts.run_id != row.run_id.to_string() {
 			return Err(Error::Forbidden);
 		}
@@ -144,4 +145,41 @@ pub(crate) async fn deliver_callback(
 			_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),
 		})?;
 	Ok(CallbackAccepted { accepted: true })
+}
+
+pub(crate) fn require_sign_in_allowed(
+	harness: Harness,
+	offering: aidash_domain::offering::Offering,
+) -> Result<()> {
+	if harness == Harness::ClaudeCode
+		&& ClaudeAuthMode::for_offering(offering) == ClaudeAuthMode::ApiKeyGateway
+	{
+		return Err(Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()));
+	}
+	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::require_sign_in_allowed;
+	use aidash_domain::{external_agent::Harness, offering::Offering};
+	use rstest::rstest;
+
+	#[rstest]
+	#[case(Harness::ClaudeCode, Offering::SelfHosted, true)]
+	#[case(Harness::ClaudeCode, Offering::Cloud, false)]
+	#[case(Harness::ClaudeCode, Offering::Dedicated, false)]
+	#[case(Harness::Codex, Offering::SelfHosted, true)]
+	#[case(Harness::Codex, Offering::Cloud, true)]
+	#[case(Harness::Codex, Offering::Dedicated, true)]
+	#[case(Harness::Antigravity, Offering::SelfHosted, true)]
+	#[case(Harness::Antigravity, Offering::Cloud, true)]
+	#[case(Harness::Antigravity, Offering::Dedicated, true)]
+	fn claude_oauth_sign_in_is_refused_on_cloud_and_dedicated(
+		#[case] harness: Harness,
+		#[case] offering: Offering,
+		#[case] allowed: bool,
+	) {
+		assert_eq!(require_sign_in_allowed(harness, offering).is_ok(), allowed);
+	}
 }

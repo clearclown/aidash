@@ -86,6 +86,7 @@ pub struct Store {
 	pub(crate) scratch_upload_pool: Pool,
 	pub(crate) scratch_upload_slots: std::sync::Arc<tokio::sync::Semaphore>,
 	pub deployment: aidash_domain::nodes::DeploymentId,
+	pub offering: aidash_domain::offering::Offering,
 	pub semantic_client: reqwest::Client,
 	/// Model and embedding clients: `semantic_client` for Provider Catalog
 	/// endpoints and permitted private origins, a public-only one for every
@@ -613,6 +614,7 @@ impl Store {
 			scratch_upload_pool,
 			scratch_upload_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(SCRATCH_UPLOADS)),
 			deployment,
+			offering: aidash_domain::offering::Offering::SelfHosted,
 			semantic_client: provider_clients.direct.clone(),
 			provider_clients,
 			plugin_sessions: plugin_sessions(&keyless, &tool_clients),
@@ -694,6 +696,10 @@ impl Store {
 		floor: aidash_domain::data_protection::Floor,
 	) -> Self {
 		self.data_protection_floor = floor;
+		self
+	}
+	pub fn with_offering(mut self, offering: aidash_domain::offering::Offering) -> Self {
+		self.offering = offering;
 		self
 	}
 	pub fn with_capacity(mut self, capacity: aidash_domain::capacity::DeploymentCapacity) -> Self {
@@ -802,6 +808,7 @@ impl Store {
 			scratch_upload_pool: self.scratch_upload_pool.clone(),
 			scratch_upload_slots: self.scratch_upload_slots.clone(),
 			deployment: self.deployment.clone(),
+			offering: self.offering,
 			semantic_client: self.semantic_client.clone(),
 			provider_clients: self.provider_clients.clone(),
 			tool_clients: self.tool_clients.clone(),
@@ -881,6 +888,7 @@ impl Store {
 				.with_memory_recovery(self.control_pool.memory_recovery())
 				.with_dashboard_policy(self.control_pool.dashboard_policy()),
 			deployment: self.deployment.clone(),
+			offering: self.offering,
 			semantic_client: self.semantic_client.clone(),
 			provider_clients: self.provider_clients.clone(),
 			tool_clients: self.tool_clients.clone(),

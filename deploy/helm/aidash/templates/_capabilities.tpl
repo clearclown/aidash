@@ -115,8 +115,18 @@ install limits may not exceed maximum_seconds. */ -}}
 {{- $e := .Values.execution.egress -}}
 {{- if not (regexMatch "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$" $e.clusterIP) -}}{{ fail "execution.egress.clusterIP must be a reserved internal IPv4 Service IP" }}{{- end -}}
 {{- if not .Values.execution.runner.enabled -}}{{ fail "execution.egress requires execution.runner.enabled" }}{{- end -}}
+{{- $tenantGroups := include "aidash.egressTenantGroups" . | fromJson -}}
+{{- $tenantEndpoints := dict -}}
+{{- range $name, $group := $e.ipGroups -}}
+  {{- $groupEndpoint := printf "http://%s:%d" $group.clusterIP (int $e.port) -}}
+  {{- range $tenant := $group.tenants -}}
+    {{- $_ := set $tenantEndpoints $tenant $groupEndpoint -}}
+  {{- end -}}
+{{- end -}}
 {{- toJson (dict "listen" (printf "0.0.0.0:%d" (int $e.port)) "namespace" .Release.Namespace
   "pod_selector" (include "aidash.egressSelector" . | fromJson) "limits" $e.limits
   "in_process" false "memory_limit_bytes" 2147483648
-  "tenant_groups" (include "aidash.egressTenantGroups" . | fromJson)) -}}
+  "endpoint" (printf "http://%s:%d" $e.clusterIP (int $e.port))
+  "tenant_endpoints" $tenantEndpoints
+  "tenant_groups" $tenantGroups) -}}
 {{- end -}}

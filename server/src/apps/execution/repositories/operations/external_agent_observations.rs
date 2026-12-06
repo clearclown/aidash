@@ -20,6 +20,9 @@ pub(super) fn phase(operation: &Snapshot) -> &'static str {
 			Some("allowance_exhausted") => "allowance_exhausted",
 			Some("authenticated") => "signed_in",
 			Some("authentication_required") => "sign_in_required",
+			Some("anthropic_api_key_required" | "anthropic_api_key_rejected") => {
+				"anthropic_api_key_required"
+			}
 			_ => "failed",
 		},
 		_ => "unreported",
@@ -95,7 +98,11 @@ impl Transition {
 			"completed" => "completed",
 			"interrupted" => "interrupted",
 			"unknown" => "unknown",
-			"failed" | "allowance_exhausted" | "sign_in_required" | "signed_in" => "failed",
+			"failed"
+			| "allowance_exhausted"
+			| "sign_in_required"
+			| "signed_in"
+			| "anthropic_api_key_required" => "failed",
 			_ => return,
 		};
 		let model = aidash_application::external_agent::metric_model_family(self.model.as_deref());

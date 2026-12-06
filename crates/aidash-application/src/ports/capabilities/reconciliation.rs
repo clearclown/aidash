@@ -78,5 +78,14 @@ pub trait OperationReconciliationScope: Send {
 	async fn external_agent_sign_in_declined(&mut self, _request: Uuid) -> Result<bool> {
 		Ok(false)
 	}
+	fn external_agent_claude_auth_mode(&self) -> aidash_domain::external_agent::ClaudeAuthMode {
+		aidash_domain::external_agent::ClaudeAuthMode::SubscriptionOAuth
+	}
+	async fn external_agent_claude_gateway(
+		&mut self,
+		_operation: Uuid,
+	) -> Result<Option<crate::external_agent::ExternalAgentGateway>> {
+		Ok(None)
+	}
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
 }

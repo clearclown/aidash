@@ -394,3 +394,134 @@ def test_files_are_verified_before_dispatch_and_artifacts_remain_until_ack(runne
     assert base64.b64decode(request('GET', url)[1]['data']) == result[3:]
     assert request('POST', path + '/ack')[0] == 200
     assert request('GET', url)[0] == 404
+
+
+def test_claude_gateway_is_transient_in_memory_and_enforces_origin_and_network_policy(tmp_path: Path):
+    kube = Kubernetes(tmp_path)
+    profile = {
+        **PROFILE,
+        'gateway_ip': '10.96.0.90',
+        'gateway_port': 8950,
+        'gateway_origin': 'http://10.96.0.90:8950',
+        'extra_gateways': [{'ip': '10.96.0.91', 'port': 8950, 'origin': 'http://10.96.0.91:8950'}],
+    }
+    jobs = ExternalAgentJobs(kube, profile)
+    assert kube.policies[0]['spec']['egress'] == [
+        {'to': [{'ipBlock': {'cidr': '192.0.2.20/32'}}], 'ports': [{'protocol': 'TCP', 'port': 3128}]},
+        {'to': [{'ipBlock': {'cidr': '10.96.0.90/32'}}], 'ports': [{'protocol': 'TCP', 'port': 8950}]},
+        {'to': [{'ipBlock': {'cidr': '10.96.0.91/32'}}], 'ports': [{'protocol': 'TCP', 'port': 8950}]},
+    ]
+    kube.external_agent_jobs = jobs
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        server.runner = kube
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def request(method, path, body=None):
+            headers = {'Authorization': 'Bearer ' + kube.token}
+            if body is not None:
+                headers['Content-Type'] = 'application/json'
+            conn = HTTPConnection('127.0.0.1', server.server_port, timeout=4)
+            try:
+                conn.request(method, '/v3/external-agent-jobs' + path,
+                             None if body is None else json.dumps(body), headers)
+                response = conn.getresponse()
+                return response.status, json.loads(response.read())
+            finally:
+                conn.close()
+
+        try:
+            operation = str(uuid4())
+            gateway = {
+                'base_url': f'http://10.96.0.90:8950/v3/external-agent-gateway/{operation}',
+                'headers': {'x-aidash-external-agent-gateway': 'ephemeral-hmac-token-1'},
+            }
+            item = {
+                'operation_id': operation,
+                'profile_id': 'b' * 64,
+                'job': {
+                    'harness': 'claude_code',
+                    'timeout_seconds': 5,
+                    'request': {'operation': 'prompt', 'text': 'Use gateway'},
+                    'gateway': gateway,
+                },
+            }
+            # Disallowed harnesses, operations, and origins are rejected.
+            bad_harness = {**item, 'operation_id': str(uuid4()), 'job': {**item['job'], 'harness': 'codex'}}
+            assert request('POST', '', bad_harness)[0] == 400
+            bad_op = {**item, 'operation_id': str(uuid4()),
+                      'job': {**item['job'], 'request': {'operation': 'authenticate'}}}
+            assert request('POST', '', bad_op)[0] == 400
+            bad_origin = {**item, 'operation_id': str(uuid4()),
+                          'job': {**item['job'], 'gateway': {**gateway, 'base_url': 'http://10.96.0.99:8950/v3/x'}}}
+            assert request('POST', '', bad_origin)[0] == 400
+            bad_headers = {**item, 'operation_id': str(uuid4()),
+                           'job': {**item['job'], 'gateway': {**gateway, 'headers': {'bad\nheader': 'x'}}}}
+            assert request('POST', '', bad_headers)[0] == 400
+
+            assert request('POST', '', item)[0] == 200
+            settled = terminal(lambda: request('GET', '/' + operation)[1])
+            assert settled['status'] == 'completed'
+            assert kube.executions[0][1]['gateway'] == gateway
+
+            # Journal file on disk must never contain gateway object, header name, or token.
+            journal_text = (tmp_path / 'external-agent-jobs' / f'{operation}.json').read_text(encoding='utf-8')
+            assert 'ephemeral-hmac-token-1' not in journal_text
+            assert 'x-aidash-external-agent-gateway' not in journal_text
+            assert '"gateway"' not in journal_text
+            assert not jobs.transient_gateways
+
+            # Idempotent retry with a freshly minted token returns the same settled job without 409.
+            refreshed = {**item, 'job': {**item['job'], 'gateway': {
+                **gateway, 'headers': {'x-aidash-external-agent-gateway': 'ephemeral-hmac-token-2'},
+            }}}
+            assert request('POST', '', refreshed) == (200, settled)
+
+            # Removing gateway on retry changes requires_gateway and conflicts with 409.
+            without_gateway = {**item, 'job': {k: v for k, v in item['job'].items() if k != 'gateway'}}
+            assert request('POST', '', without_gateway)[0] == 409
+
+            # Dedicated IP-group origin in extra_gateways is also admitted.
+            dedicated_op = str(uuid4())
+            dedicated_item = {
+                'operation_id': dedicated_op,
+                'profile_id': 'b' * 64,
+                'job': {
+                    'harness': 'claude_code',
+                    'timeout_seconds': 5,
+                    'request': {'operation': 'prompt', 'text': 'Use dedicated gateway'},
+                    'gateway': {
+                        'base_url': f'http://10.96.0.91:8950/v3/external-agent-gateway/{dedicated_op}',
+                        'headers': {'x-aidash-external-agent-gateway': 'dedicated-token'},
+                    },
+                },
+            }
+            assert request('POST', '', dedicated_item)[0] == 200
+            assert terminal(lambda: request('GET', '/' + dedicated_op)[1])['status'] == 'completed'
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+
+
+def test_restart_fails_unstarted_gateway_job_cleanly_without_creating_pod(tmp_path: Path):
+    kube = Kubernetes(tmp_path)
+    operation = str(uuid4())
+    directory = tmp_path / 'external-agent-jobs'
+    directory.mkdir()
+    save(directory / f'{operation}.json', {
+        'operation_id': operation,
+        'profile': 'c' * 64,
+        'digest': 'd' * 64,
+        'status': 'accepted',
+        'requires_gateway': True,
+        'job': {'harness': 'claude_code', 'timeout_seconds': 5,
+                'request': {'operation': 'prompt', 'text': 'Use gateway'}},
+        'image': PROFILE['image'],
+        'cancel': False,
+        'accepted_at': 1.0,
+    })
+    jobs = ExternalAgentJobs(kube, PROFILE)
+    settled = terminal(lambda: jobs.status(operation))
+    assert settled['status'] == 'failed'
+    assert not kube.pods and not kube.executions

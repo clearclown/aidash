@@ -32,6 +32,8 @@ struct Trace {
 	failure: Option<(String, bool)>,
 	/// Request bodies sent to the runner.
 	bodies: Vec<Value>,
+	claude_auth_mode: aidash_domain::external_agent::ClaudeAuthMode,
+	claude_gateway: Option<Result<Option<crate::external_agent::ExternalAgentGateway>>>,
 }
 #[derive(Clone)]
 struct Repository(Arc<Mutex<Trace>>);
@@ -113,6 +115,8 @@ fn repository() -> Repository {
 		commit: false,
 		failure: None,
 		bodies: vec![],
+		claude_auth_mode: aidash_domain::external_agent::ClaudeAuthMode::SubscriptionOAuth,
+		claude_gateway: None,
 	})))
 }
 impl Repository {
@@ -289,6 +293,22 @@ impl OperationReconciliationScope for Scope {
 		assert_eq!(request, Uuid::from_u128(88));
 		assert!(done);
 		self.0.call("close_external_agent_sign_in")
+	}
+	fn external_agent_claude_auth_mode(&self) -> aidash_domain::external_agent::ClaudeAuthMode {
+		self.0.0.lock().unwrap().claude_auth_mode
+	}
+	async fn external_agent_claude_gateway(
+		&mut self,
+		operation: Uuid,
+	) -> Result<Option<crate::external_agent::ExternalAgentGateway>> {
+		assert_eq!(operation, Uuid::from_u128(1));
+		self.0.call("external_agent_claude_gateway")?;
+		let trace = self.0.0.lock().unwrap();
+		match &trace.claude_gateway {
+			Some(Ok(gateway)) => Ok(gateway.clone()),
+			Some(Err(error)) => Err(Error::Invalid(error.to_string())),
+			None => Ok(None),
+		}
 	}
 	async fn event(&mut self, data: Value) -> Result<()> {
 		self.0.call("event")?;
@@ -1262,4 +1282,143 @@ async fn external_agent_cancels_staging_when_source_bytes_no_longer_match(reposi
 			.contains(&format!("request:POST:{JOBS_PATH}/{id}/start"))
 	);
 	assert_eq!(trace.saved.last().unwrap().result["error"], "FILE_CHANGED");
+}
+
+#[rstest]
+#[tokio::test]
+async fn claude_api_key_gateway_attaches_transiently_without_persisting_in_input(
+	repository: Repository,
+) {
+	use aidash_domain::external_agent::{ClaudeAuthMode, GATEWAY_HEADER, JOBS_PATH, TOOL};
+	let id = Uuid::from_u128(1);
+	let gateway = crate::external_agent::ExternalAgentGateway {
+		base_url: format!("http://10.0.0.5:8950/v3/external-agent-gateway/{id}"),
+		headers: [(GATEWAY_HEADER.into(), "hmac-token-123".into())].into(),
+	};
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.claude_auth_mode = ClaudeAuthMode::ApiKeyGateway;
+		trace.claude_gateway = Some(Ok(Some(gateway.clone())));
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "submitted".into();
+		trace.operation.result = json!({"dispatch_pending":true});
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code",
+			"timeout_seconds":600,"request":{"operation":"prompt","text":"Draft deck"}}});
+		trace.observed = json!({"operation_id":id,"status":"accepted"});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert!(trace.calls.contains(&format!("request:POST:{JOBS_PATH}")));
+	assert_eq!(trace.bodies.len(), 1);
+	assert_eq!(
+		trace.bodies[0]["job"]["gateway"]["base_url"],
+		gateway.base_url
+	);
+	assert_eq!(
+		trace.bodies[0]["job"]["gateway"]["headers"][GATEWAY_HEADER],
+		"hmac-token-123"
+	);
+	let saved = trace.saved.last().unwrap();
+	assert_eq!(saved.state, "running");
+	assert!(saved.input["job"].get("gateway").is_none());
+	assert!(saved.result.get("gateway").is_none());
+	assert!(!format!("{gateway:?}").contains("hmac-token-123"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn claude_api_key_gateway_fails_fast_when_secret_unavailable_without_spawning_pod(
+	repository: Repository,
+) {
+	use aidash_domain::external_agent::{ClaudeAuthMode, JOBS_PATH, TOOL};
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.claude_auth_mode = ClaudeAuthMode::ApiKeyGateway;
+		trace.claude_gateway = Some(Err(Error::Invalid(
+			aidash_domain::tenant_secrets::UNAVAILABLE.into(),
+		)));
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "submitted".into();
+		trace.operation.result = json!({"dispatch_pending":true});
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code",
+			"timeout_seconds":600,"request":{"operation":"prompt","text":"Draft deck"}}});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert!(!trace.calls.contains(&format!("request:POST:{JOBS_PATH}")));
+	assert!(trace.bodies.is_empty());
+	assert!(
+		!trace
+			.calls
+			.iter()
+			.any(|c| c == "open_external_agent_sign_in")
+	);
+	let saved = trace.saved.last().unwrap();
+	assert_eq!(saved.state, "failed");
+	assert_eq!(saved.result["status"], "anthropic_api_key_required");
+}
+
+#[rstest]
+#[case(false, "anthropic_api_key_required")]
+#[case(true, "anthropic_api_key_rejected")]
+#[tokio::test]
+async fn claude_api_key_gateway_never_enters_oauth_login_on_authentication_required(
+	repository: Repository,
+	#[case] prompt_queued: bool,
+	#[case] expected_status: &str,
+) {
+	use aidash_domain::external_agent::{ClaudeAuthMode, TOOL};
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.health["sign_in"] = json!(true);
+		trace.capabilities.external_agent = true;
+		trace.claude_auth_mode = ClaudeAuthMode::ApiKeyGateway;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "running".into();
+		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"claude_code"}});
+		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
+			"status":"failed","reason":"authentication_required","prompt_queued":prompt_queued,
+			"history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	let saved = trace.saved.last().unwrap();
+	assert_eq!(saved.state, "failed");
+	assert_eq!(saved.result["status"], expected_status);
+	assert!(saved.result.get("login").is_none());
+	assert!(
+		!trace
+			.calls
+			.iter()
+			.any(|c| c == "open_external_agent_sign_in")
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn claude_subscription_oauth_preserves_sign_in_when_mode_is_subscription_oauth(
+	repository: Repository,
+) {
+	use aidash_domain::external_agent::{ClaudeAuthMode, TOOL};
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.health["sign_in"] = json!(true);
+		trace.capabilities.external_agent = true;
+		trace.claude_auth_mode = ClaudeAuthMode::SubscriptionOAuth;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "running".into();
+		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"claude_code"}});
+		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
+			"status":"failed","reason":"authentication_required","prompt_queued":false,
+			"history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	let saved = trace.saved.last().unwrap();
+	assert_eq!(saved.state, "running");
+	assert!(crate::external_agent::login_job(&saved.result).is_some());
 }

@@ -9,11 +9,13 @@ use crate::{
 use aidash_domain::{
 	RunControl, RunMetadata,
 	capabilities::operations::reconciliation::Snapshot,
-	external_agent::{Delegation, JOBS_PATH, TOOL},
+	external_agent::{ClaudeAuthMode, Delegation, Harness, JOBS_PATH, TOOL},
 	registry::rules::digest,
+	tenant_secrets::UNAVAILABLE,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(super) mod files;
@@ -23,6 +25,29 @@ pub use files::{ResolvedMaterial, TransferFile};
 pub use login::job as login_job;
 pub use replay::job as replay_job;
 pub use replay::replayed_records;
+
+/// Transient per-operation Egress Gateway endpoint + token injected into the
+/// Runner job payload for Claude Code in `ApiKeyGateway` mode. Never persisted
+/// in PostgreSQL or included in `Debug` logs.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ExternalAgentGateway {
+	pub base_url: String,
+	pub headers: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for ExternalAgentGateway {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let redacted: BTreeMap<&str, &str> = self
+			.headers
+			.keys()
+			.map(|key| (key.as_str(), "[redacted]"))
+			.collect();
+		f.debug_struct("ExternalAgentGateway")
+			.field("base_url", &self.base_url)
+			.field("headers", &redacted)
+			.finish()
+	}
+}
 
 /// A settled exchange from the current Run and external account.
 pub struct Continuation {
@@ -418,6 +443,22 @@ pub(crate) async fn reconcile(
 			serde_json::from_value(operation.input["materials"].clone())?
 		};
 		let mut body = json!({"operation_id":id,"profile_id":operation.input["profile_id"],"job":operation.input["job"]});
+		if api_key_gateway_active(scope, &operation) {
+			match scope.external_agent_claude_gateway(id).await {
+				Ok(Some(gateway)) => {
+					body["job"]["gateway"] = serde_json::to_value(gateway)?;
+				}
+				Ok(None) => {
+					api_key_required(&mut operation);
+					return persist(scope, &operation, &before).await;
+				}
+				Err(ref error) if is_secret_unavailable(error) => {
+					api_key_required(&mut operation);
+					return persist(scope, &operation, &before).await;
+				}
+				Err(error) => return Err(error),
+			}
+		}
 		if !materials.is_empty() {
 			body["files"] = json!(materials.iter().map(|item| &item.file).collect::<Vec<_>>());
 		}
@@ -482,7 +523,22 @@ pub(crate) async fn reconcile(
 				&& disconnected
 				&& result["status"] == "uncertain"
 				&& replay::start(&mut result, reply.session.as_deref())?;
+			let claude_api_key_gateway = api_key_gateway_active(scope, &operation);
 			operation.state = match result["status"].as_str() {
+				Some("authentication_required") if claude_api_key_gateway => {
+					let missing = !reply.prompt_queued;
+					result["status"] = json!(if missing {
+						"anthropic_api_key_required"
+					} else {
+						"anthropic_api_key_rejected"
+					});
+					result["message"] = json!(if missing {
+						"Claude Code requires an active Tenant Secret named 'anthropic_api_key' permitting api.anthropic.com."
+					} else {
+						"Anthropic rejected the configured 'anthropic_api_key' Tenant Secret. Update the secret and try again."
+					});
+					"failed"
+				}
 				Some("authentication_required")
 					if !cancelling
 						&& scope.request("GET", JOBS_PATH, None).await?["sign_in"] == true =>
@@ -586,6 +642,32 @@ fn settled(operation: &mut Snapshot, status: &str, confirmed: bool) {
 	operation.state = status.into();
 	operation.result = json!({"termination_confirmed": confirmed, "runner_acknowledged": !confirmed || operation.runner_instance.is_none(),
 		"effects_may_have_occurred": status == "uncertain"});
+}
+
+pub(super) fn api_key_gateway_active(
+	scope: &dyn OperationReconciliationScope,
+	operation: &Snapshot,
+) -> bool {
+	serde_json::from_value::<Harness>(operation.input["job"]["harness"].clone()).ok()
+		== Some(Harness::ClaudeCode)
+		&& scope.external_agent_claude_auth_mode() == ClaudeAuthMode::ApiKeyGateway
+}
+
+pub(super) fn is_secret_unavailable(error: &Error) -> bool {
+	matches!(error, Error::Invalid(message) if message == UNAVAILABLE)
+		|| crate::tenant_secrets::personal_error_value(error).is_some()
+}
+
+fn api_key_required(operation: &mut Snapshot) {
+	operation.state = "failed".into();
+	operation.result = json!({
+		"status": "anthropic_api_key_required",
+		"harness": operation.input["job"]["harness"],
+		"termination_confirmed": true,
+		"runner_acknowledged": true,
+		"effects_may_have_occurred": false,
+		"message": "Claude Code requires an active Tenant Secret named 'anthropic_api_key' permitting api.anthropic.com.",
+	});
 }
 
 pub async fn cancel(

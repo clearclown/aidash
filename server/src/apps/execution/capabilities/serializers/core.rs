@@ -100,6 +100,12 @@ pub struct EgressSettings {
 	pub namespace: Option<String>,
 	#[serde(default)]
 	pub pod_selector: std::collections::BTreeMap<String, String>,
+	/// Cluster-internal origin (`http://<clusterIP>:<port>`) when running out-of-process.
+	#[serde(default)]
+	pub endpoint: Option<String>,
+	/// Optional per-Tenant gateway origins when dedicated Egress IP groups are configured.
+	#[serde(default)]
+	pub tenant_endpoints: std::collections::HashMap<String, String>,
 	pub listen: std::net::SocketAddr,
 	#[serde(default = "default_egress_in_process")]
 	pub in_process: bool,

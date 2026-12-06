@@ -88,9 +88,19 @@ impl Replay {
 		} else {
 			// The original exchange was committed before retiring its receipt.
 			acknowledge(scope, operation.id).await?;
-			let body = json!({"operation_id":self.job_id,"profile_id":operation.input["profile_id"],
+			let mut body = json!({"operation_id":self.job_id,"profile_id":operation.input["profile_id"],
 				"job":{"harness":operation.input["job"]["harness"],"timeout_seconds":45,
 					"request":{"operation":"recover_history","session": self.session}}});
+			if super::api_key_gateway_active(scope, operation) {
+				match scope.external_agent_claude_gateway(operation.id).await {
+					Ok(Some(gateway)) => {
+						body["job"]["gateway"] = serde_json::to_value(gateway)?;
+					}
+					Ok(None) => {}
+					Err(ref error) if super::is_secret_unavailable(error) => {}
+					Err(error) => return Err(error),
+				}
+			}
 			scope.request("POST", JOBS_PATH, Some(body)).await?
 		};
 		let observed = verify_observation(self.job_id, observed)?;

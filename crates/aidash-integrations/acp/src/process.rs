@@ -14,9 +14,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::{process::Command, time::Instant};
 
+pub use crate::GatewayConfig;
 use crate::{
 	AuthenticationMethod, CancellationToken, ExternalAgentRecord, Outcome, Request, StopReason,
-	TurnError, TurnEvent, capture::CapturedHistory, exchange,
+	TurnError, TurnEvent, capture::CapturedHistory, exchange_with_gateway,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -60,6 +61,8 @@ pub struct Job {
 	/// The supervisor enforces its own independent deadline for the job.
 	pub timeout_seconds: u64,
 	pub request: JobRequest,
+	#[serde(default)]
+	pub gateway: Option<GatewayConfig>,
 }
 
 #[derive(Deserialize)]
@@ -214,6 +217,8 @@ pub enum ProcessError {
 	InvalidDeadline,
 	#[error("ACP mounts must be three separate absolute directories")]
 	InvalidMounts,
+	#[error("invalid ACP gateway configuration")]
+	InvalidGateway,
 	#[error("could not launch the configured ACP adapter")]
 	Launch(#[source] io::Error),
 }
@@ -238,6 +243,11 @@ pub async fn run_observed(
 	if !matches!(job.timeout_seconds, 1..=3_600) {
 		return Err(ProcessError::InvalidDeadline);
 	}
+	let gateway_host = job
+		.gateway
+		.as_ref()
+		.map(|gateway| gateway.validate().map_err(|_| ProcessError::InvalidGateway))
+		.transpose()?;
 	let (adapters, profile, work) = directories(mounts)?;
 	let history = Arc::new(CapturedHistory::default());
 	let mut progress = Progress::default();
@@ -248,7 +258,11 @@ pub async fn run_observed(
 	let progress = Arc::new(Mutex::new(progress));
 	let timeout = Duration::from_secs(job.timeout_seconds);
 	let deadline = Instant::now() + timeout;
+	let gateway_rejected = job.gateway.is_some()
+		&& (job.harness != Harness::ClaudeCode || matches!(job.request, JobRequest::Authenticate));
 	let requires_login = !cancel.is_cancelled()
+		&& !gateway_rejected
+		&& job.gateway.is_none()
 		&& job.harness == Harness::ClaudeCode
 		&& matches!(job.request, JobRequest::Prompt { .. })
 		&& claude_login_required(
@@ -261,6 +275,8 @@ pub async fn run_observed(
 		.await;
 	let result = if cancel.is_cancelled() {
 		Err(TurnError::CancelledBeforePrompt)
+	} else if gateway_rejected {
+		Err(TurnError::AuthenticationUnavailable)
 	} else if requires_login {
 		Err(TurnError::AuthenticationRequired)
 	} else if job.harness == Harness::ClaudeCode && matches!(job.request, JobRequest::Authenticate)
@@ -276,30 +292,44 @@ pub async fn run_observed(
 		)
 		.await?
 	} else {
-		let (program, args) = job.harness.command();
+		let (program, default_args) = job.harness.command();
+		let args: &[&str] = if job.harness == Harness::ClaudeCode && job.gateway.is_some() {
+			&["--hide-claude-auth"]
+		} else {
+			default_args
+		};
 		let auth = match job.request {
 			JobRequest::Authenticate => mounts
 				.authentication_challenge_file
 				.map(|file| (job.harness, file)),
 			_ => None,
 		};
-		let mut child = command(&adapters, &profile, &work, program, auth, mounts.proxy)
-			.args(args)
-			.stdin(Stdio::piped())
-			.stdout(Stdio::piped())
-			.stderr(Stdio::null())
-			.kill_on_drop(true)
-			.spawn()
-			.map_err(ProcessError::Launch)?;
+		let mut child = command(
+			&adapters,
+			&profile,
+			&work,
+			program,
+			auth,
+			mounts.proxy,
+			gateway_host.as_deref(),
+		)
+		.args(args)
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::null())
+		.kill_on_drop(true)
+		.spawn()
+		.map_err(ProcessError::Launch)?;
 		let stdin = child.stdin.take().expect("piped adapter stdin");
 		let stdout = child.stdout.take().expect("piped adapter stdout");
 		let observed_history = Arc::clone(&history);
 		let observed_progress = Arc::clone(&progress);
-		let result = exchange(
+		let result = exchange_with_gateway(
 			stdin,
 			stdout,
 			work,
 			job.request.into_request(job.harness),
+			job.gateway,
 			deadline.saturating_duration_since(Instant::now()),
 			cancel,
 			move |event| {
@@ -355,7 +385,7 @@ async fn claude_login_required(
 	}
 
 	let (program, _) = Harness::ClaudeCode.command();
-	let mut status = command(adapters, profile, profile, program, None, proxy);
+	let mut status = command(adapters, profile, profile, program, None, proxy, None);
 	status
 		.args(["--cli", "auth", "status", "--json"])
 		.stdin(Stdio::null())
@@ -393,6 +423,7 @@ async fn claude_account_login(
 		program,
 		Some((Harness::ClaudeCode, challenge_file)),
 		proxy,
+		None,
 	)
 	.args(["--cli", "auth", "login", "--claudeai"])
 	.stdin(Stdio::null())
@@ -424,16 +455,27 @@ fn command(
 	program: &str,
 	auth: Option<(Harness, &Path)>,
 	proxy: Option<SocketAddr>,
+	gateway_host: Option<&str>,
 ) -> Command {
 	let mut command = Command::new(adapters.join(program));
 	command.env_clear().env("HOME", profile).current_dir(work);
+	let no_proxy = match gateway_host {
+		Some(host)
+			if !host.eq_ignore_ascii_case("localhost") && host != "127.0.0.1" && host != "::1" =>
+		{
+			format!("localhost,127.0.0.1,::1,{host}")
+		}
+		_ => "localhost,127.0.0.1,::1".to_owned(),
+	};
 	if let Some(proxy) = proxy {
 		let endpoint = format!("http://{proxy}");
 		command
 			.env("HTTPS_PROXY", &endpoint)
 			.env("HTTP_PROXY", endpoint)
-			.env("NO_PROXY", "localhost,127.0.0.1,::1")
+			.env("NO_PROXY", &no_proxy)
 			.env("NODE_USE_ENV_PROXY", "1");
+	} else if gateway_host.is_some() {
+		command.env("NO_PROXY", &no_proxy);
 	}
 	let mut path = OsString::new();
 	if let Some((harness, challenge_file)) = auth {

@@ -24,7 +24,16 @@ fn run(root: &Path, harness: &str) -> Value {
 }
 
 fn run_job(root: &Path, harness: &str, request: Value) -> Value {
-	let output = spawn_job(root, harness, request, false)
+	run_job_with_gateway(root, harness, request, None)
+}
+
+fn run_job_with_gateway(
+	root: &Path,
+	harness: &str,
+	request: Value,
+	gateway: Option<Value>,
+) -> Value {
+	let output = spawn_job_with_gateway(root, harness, request, gateway, false)
 		.wait_with_output()
 		.unwrap();
 	assert!(output.status.success());
@@ -32,6 +41,16 @@ fn run_job(root: &Path, harness: &str, request: Value) -> Value {
 }
 
 fn spawn_job(root: &Path, harness: &str, request: Value, stream: bool) -> Child {
+	spawn_job_with_gateway(root, harness, request, None, stream)
+}
+
+fn spawn_job_with_gateway(
+	root: &Path,
+	harness: &str,
+	request: Value,
+	gateway: Option<Value>,
+	stream: bool,
+) -> Child {
 	let mut child = Command::new(env!("CARGO_BIN_EXE_aidash-acp"))
 		.args([
 			root.join("adapters"),
@@ -52,15 +71,15 @@ fn spawn_job(root: &Path, harness: &str, request: Value, stream: bool) -> Child 
 		.unwrap();
 	{
 		let mut input = child.stdin.take().unwrap();
-		serde_json::to_writer(
-			&mut input,
-			&json!({
-				"harness": harness,
-				"timeout_seconds": 5,
-				"request": request
-			}),
-		)
-		.unwrap();
+		let mut payload = json!({
+			"harness": harness,
+			"timeout_seconds": 5,
+			"request": request
+		});
+		if let Some(gateway) = gateway {
+			payload["gateway"] = gateway;
+		}
+		serde_json::to_writer(&mut input, &payload).unwrap();
 		input.flush().unwrap();
 	}
 	child
@@ -367,4 +386,101 @@ for line in sys.stdin:
 		assert_eq!(result["records"], json!([]));
 		assert_eq!(result["prompt_queued"], false);
 	}
+}
+
+#[test]
+fn claude_gateway_mode_hides_auth_authenticates_and_redacts_headers() {
+	let root = tempfile::tempdir().unwrap();
+	for dir in ["adapters", "profile", "work"] {
+		fs::create_dir(root.path().join(dir)).unwrap();
+	}
+	fixture(
+		&root.path().join("adapters/claude-agent-acp"),
+		r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+assert sys.argv[1:] == ["--hide-claude-auth"]
+assert Path.cwd().name == "work"
+assert os.environ["NO_PROXY"] == "localhost,127.0.0.1,::1,10.96.0.90"
+
+initialize = json.loads(input())
+assert initialize["method"] == "initialize"
+assert initialize["params"]["clientCapabilities"]["auth"]["_meta"] == {"gateway": True}
+print(json.dumps({"jsonrpc": "2.0", "id": initialize["id"], "result": {"protocolVersion": 1}}), flush=True)
+
+auth = json.loads(input())
+assert auth["method"] == "authenticate"
+assert auth["params"] == {
+    "methodId": "gateway",
+    "_meta": {
+        "gateway": {
+            "baseUrl": "http://10.96.0.90:8950/v3/external-agent-gateway/op-123",
+            "headers": {"x-aidash-external-agent-gateway": "secret-gateway-token"},
+        }
+    },
+}
+print(json.dumps({"jsonrpc": "2.0", "id": auth["id"], "result": {}}), flush=True)
+
+session = json.loads(input())
+assert session["method"] == "session/new"
+print(json.dumps({"jsonrpc": "2.0", "id": session["id"], "result": {"sessionId": "gw-session"}}), flush=True)
+
+prompt = json.loads(input())
+assert prompt["method"] == "session/prompt"
+print(json.dumps({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "end_turn"}}), flush=True)
+sys.stdin.read()
+"#,
+	);
+	let gateway = json!({
+		"base_url": "http://10.96.0.90:8950/v3/external-agent-gateway/op-123",
+		"headers": {"x-aidash-external-agent-gateway": "secret-gateway-token"},
+	});
+	let result = run_job_with_gateway(
+		root.path(),
+		"claude_code",
+		json!({"operation": "prompt", "text": "Draft slides"}),
+		Some(gateway.clone()),
+	);
+	assert_eq!(result["status"], "stopped");
+	assert_eq!(result["reason"], "end_turn");
+	assert_eq!(result["session"], "gw-session");
+	assert_eq!(result["prompt_queued"], true);
+	assert_eq!(result["records"].as_array().unwrap().len(), 2);
+	let serialized = result.to_string();
+	assert!(!serialized.contains("secret-gateway-token"));
+	assert!(!serialized.contains("x-aidash-external-agent-gateway"));
+
+	let auth_rejected = run_job_with_gateway(
+		root.path(),
+		"claude_code",
+		json!({"operation": "authenticate"}),
+		Some(gateway.clone()),
+	);
+	assert_eq!(auth_rejected["status"], "failed");
+	assert_eq!(auth_rejected["reason"], "authentication_unavailable");
+
+	let wrong_harness = run_job_with_gateway(
+		root.path(),
+		"codex",
+		json!({"operation": "prompt", "text": "Draft slides"}),
+		Some(gateway),
+	);
+	assert_eq!(wrong_harness["status"], "failed");
+	assert_eq!(wrong_harness["reason"], "authentication_unavailable");
+}
+
+#[test]
+fn gateway_config_debug_redacts_header_values() {
+	let config = aidash_acp::GatewayConfig {
+		base_url: "http://10.96.0.90:8950/v3/external-agent-gateway/op-1".into(),
+		headers: std::collections::BTreeMap::from([(
+			"x-aidash-external-agent-gateway".into(),
+			"top-secret-token".into(),
+		)]),
+	};
+	let debug = format!("{config:?}");
+	assert!(debug.contains("x-aidash-external-agent-gateway"));
+	assert!(debug.contains("<redacted>"));
+	assert!(!debug.contains("top-secret-token"));
 }

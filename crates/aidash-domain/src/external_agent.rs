@@ -19,6 +19,35 @@ pub const SIGN_IN_REQUEST_KIND: &str = "EXTERNAL_AGENT_SIGN_IN";
 /// How long an External Agent sign-in waits for the requester, matching Browser Handover.
 pub const SIGN_IN_SECONDS: i64 = 1800;
 
+/// Tenant Secret name used by Claude Code in API-key Gateway mode (Cloud / Dedicated).
+pub const CLAUDE_API_KEY_SECRET: &str = "anthropic_api_key";
+/// Upstream origin sealed onto `anthropic_api_key` Tenant Secrets.
+pub const CLAUDE_API_ORIGIN: &str = "https://api.anthropic.com";
+/// Cluster-internal Egress Gateway header carrying the HMAC-signed per-operation token.
+pub const GATEWAY_HEADER: &str = "x-aidash-external-agent-gateway";
+/// Cluster-internal Egress Gateway path prefix for per-operation Claude API requests.
+pub const GATEWAY_PATH_PREFIX: &str = "/v3/external-agent-gateway/";
+
+/// How Claude Code authenticates in the current Deployment Offering (ADR 0187).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeAuthMode {
+	SubscriptionOAuth,
+	ApiKeyGateway,
+}
+
+impl ClaudeAuthMode {
+	/// Selects the Claude Code authentication policy for `offering`.
+	pub const fn for_offering(offering: crate::offering::Offering) -> Self {
+		match offering {
+			crate::offering::Offering::SelfHosted => Self::SubscriptionOAuth,
+			crate::offering::Offering::Cloud | crate::offering::Offering::Dedicated => {
+				Self::ApiKeyGateway
+			}
+		}
+	}
+}
+
 /// The fixed set of account-backed harnesses supported by this tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -73,4 +102,33 @@ pub struct Delegation {
 	pub prompt: String,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub materials: Vec<Material>,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{
+		CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, ClaudeAuthMode, GATEWAY_HEADER,
+		GATEWAY_PATH_PREFIX,
+	};
+	use crate::offering::Offering;
+	use rstest::rstest;
+
+	#[rstest]
+	#[case(Offering::SelfHosted, ClaudeAuthMode::SubscriptionOAuth)]
+	#[case(Offering::Cloud, ClaudeAuthMode::ApiKeyGateway)]
+	#[case(Offering::Dedicated, ClaudeAuthMode::ApiKeyGateway)]
+	fn claude_auth_mode_follows_offering_policy(
+		#[case] offering: Offering,
+		#[case] expected: ClaudeAuthMode,
+	) {
+		assert_eq!(ClaudeAuthMode::for_offering(offering), expected);
+	}
+
+	#[test]
+	fn claude_gateway_constants_match_contract() {
+		assert_eq!(CLAUDE_API_KEY_SECRET, "anthropic_api_key");
+		assert_eq!(CLAUDE_API_ORIGIN, "https://api.anthropic.com");
+		assert_eq!(GATEWAY_HEADER, "x-aidash-external-agent-gateway");
+		assert_eq!(GATEWAY_PATH_PREFIX, "/v3/external-agent-gateway/");
+	}
 }

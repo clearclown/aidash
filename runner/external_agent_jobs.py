@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from urllib.parse import urlsplit
 
 import external_agent_files as files
 from runner_journal import Rejected, identity, save, sync_directory
@@ -84,7 +85,66 @@ def read_history_stream(stream):
     return records, None
 
 
-def validate_request(request):
+HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$")
+
+
+def _has_control_or_whitespace(value):
+    return any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in value)
+
+
+def _has_control(value):
+    return any(ord(ch) <= 0x1f or ord(ch) == 0x7f for ch in value)
+
+
+def _validate_http_url(url, *, allow_path=True):
+    if not isinstance(url, str) or not 0 < len(url) <= 2048 or _has_control_or_whitespace(url):
+        return None
+    parsed = urlsplit(url)
+    if (parsed.scheme not in ('http', 'https')
+            or parsed.username is not None
+            or parsed.password is not None
+            or not parsed.hostname
+            or parsed.fragment):
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and not 1 <= port <= 65535:
+        return None
+    if not allow_path and (parsed.path not in ('', '/') or parsed.query):
+        return None
+    return parsed
+
+
+def _validate_endpoint(ip_value, port_value, label):
+    address = ip_address(ip_value)
+    if (type(port_value) is not int or not 1 <= port_value <= 65535 or address.is_loopback
+            or address.is_unspecified or address.is_multicast or address.is_link_local):
+        raise ValueError(f'invalid External Agent {label} address')
+    return address, port_value
+
+
+def _validate_gateway(gateway, gateway_origin=None):
+    if not isinstance(gateway, dict) or gateway.keys() != {'base_url', 'headers'}:
+        raise Rejected(400, 'invalid External Agent gateway')
+    base_url = gateway['base_url']
+    if _validate_http_url(base_url) is None:
+        raise Rejected(400, 'invalid External Agent gateway base_url')
+    if gateway_origin:
+        origins = [gateway_origin] if isinstance(gateway_origin, str) else list(gateway_origin)
+        if origins and not any(base_url.startswith(origin.rstrip('/') + '/') for origin in origins):
+            raise Rejected(400, 'External Agent gateway base_url outside configured origin')
+    headers = gateway['headers']
+    if not isinstance(headers, dict) or not 1 <= len(headers) <= 8:
+        raise Rejected(400, 'invalid External Agent gateway headers')
+    for name, value in headers.items():
+        if (not isinstance(name, str) or not HEADER_NAME_RE.fullmatch(name)
+                or not isinstance(value, str) or len(value) > 4096 or _has_control(value)):
+            raise Rejected(400, 'invalid External Agent gateway header entry')
+
+
+def validate_request(request, gateway_origin=None):
     if not isinstance(request, dict) or request.keys() not in ({'operation_id', 'profile_id', 'job'}, {'operation_id', 'profile_id', 'job', 'files'}):
         raise Rejected(400, 'invalid External Agent job')
     if not isinstance(request['operation_id'], str):
@@ -94,7 +154,7 @@ def validate_request(request):
     job = request['job']
     if not isinstance(profile, str) or not re.fullmatch('[0-9a-f]{64}', profile):
         raise Rejected(400, 'invalid External Agent profile')
-    if not isinstance(job, dict) or job.keys() != {'harness', 'timeout_seconds', 'request'}:
+    if not isinstance(job, dict) or job.keys() not in ({'harness', 'timeout_seconds', 'request'}, {'harness', 'timeout_seconds', 'request', 'gateway'}):
         raise Rejected(400, 'invalid ACP job')
     harness, seconds, call = job['harness'], job['timeout_seconds'], job['request']
     if not isinstance(harness, str) or harness not in HARNESS or type(seconds) is not int or not 1 <= seconds <= 3600:
@@ -113,6 +173,10 @@ def validate_request(request):
             or call['operation'] == 'recover_history' and not isinstance(call.get('session'), str)
             or any(call.get(field) is not None and not isinstance(call[field], str) for field in ('model', 'session'))):
         raise Rejected(400, 'invalid ACP operation parameters')
+    if 'gateway' in job:
+        if harness != 'claude_code' or call['operation'] not in ('prompt', 'recover_history'):
+            raise Rejected(400, 'gateway is only supported for Claude Code prompt and history jobs')
+        _validate_gateway(job['gateway'], gateway_origin=gateway_origin)
     if len(worker_input(job)) > MAX_REQUEST:
         raise Rejected(413, 'ACP job size limit')
     selected = request.get('files', [])
@@ -134,26 +198,47 @@ class ExternalAgentJobs:
         self.storage_class = profile['storage_class']
         if not re.fullmatch(r'[^\s]+@sha256:[0-9a-f]{64}', self.image) or not self.storage_class:
             raise ValueError('External Agent image must be digest pinned and have a CSI storage class')
-        address = ip_address(profile['proxy_ip'])
-        port = profile['proxy_port']
-        if (type(port) is not int or not 1 <= port <= 65535 or address.is_loopback
-                or address.is_unspecified or address.is_multicast or address.is_link_local):
-            raise ValueError('invalid External Agent proxy address')
+        address, port = _validate_endpoint(profile['proxy_ip'], profile['proxy_port'], 'proxy')
         self.proxy = f'http://{address if address.version == 4 else f"[{address}]"}:{port}'
+        gateway_endpoints = []
+        gateway_origins = []
+        if profile.get('gateway_ip') is not None or profile.get('gateway_port') is not None:
+            gateway_endpoints.append(_validate_endpoint(profile.get('gateway_ip'), profile.get('gateway_port'), 'gateway'))
+        gateway_origin = profile.get('gateway_origin')
+        if gateway_origin is not None:
+            if _validate_http_url(gateway_origin, allow_path=False) is None:
+                raise ValueError('invalid External Agent gateway origin')
+            gateway_origins.append(gateway_origin.rstrip('/'))
+        extra_gateways = profile.get('extra_gateways') or []
+        if not isinstance(extra_gateways, list):
+            raise ValueError('invalid External Agent extra_gateways')
+        for entry in extra_gateways:
+            if not isinstance(entry, dict) or entry.keys() != {'ip', 'port', 'origin'}:
+                raise ValueError('invalid External Agent extra gateway entry')
+            gateway_endpoints.append(_validate_endpoint(entry['ip'], entry['port'], 'gateway'))
+            if _validate_http_url(entry['origin'], allow_path=False) is None:
+                raise ValueError('invalid External Agent gateway origin')
+            gateway_origins.append(entry['origin'].rstrip('/'))
+        self.gateway_origins = tuple(dict.fromkeys(gateway_origins))
         self.lock = threading.RLock()
         self.active = set()
         self.profile_owners = {}
         self.profile_queue = {}
         self.pending = set()
+        self.transient_gateways = {}
         self.last_completed = 0
+        egress_rules = [{'to': [{'ipBlock': {'cidr': str(ip_network(address))}}],
+                         'ports': [{'protocol': 'TCP', 'port': port}]}]
+        for gw_address, gw_port in dict.fromkeys(gateway_endpoints):
+            egress_rules.append({'to': [{'ipBlock': {'cidr': str(ip_network(gw_address))}}],
+                                 'ports': [{'protocol': 'TCP', 'port': gw_port}]})
         policy = {
             'apiVersion': 'networking.k8s.io/v1', 'kind': 'NetworkPolicy',
             'metadata': {'name': 'aidash-external-agent-egress'},
             'spec': {
                 'podSelector': {'matchLabels': {LABEL: 'true'}},
                 'policyTypes': ['Ingress', 'Egress'], 'ingress': [],
-                'egress': [{'to': [{'ipBlock': {'cidr': str(ip_network(address))}}],
-                            'ports': [{'protocol': 'TCP', 'port': port}]}],
+                'egress': egress_rules,
             },
         }
         runner.kube(['apply', '-f', '-'], canonical(policy))
@@ -185,13 +270,18 @@ class ExternalAgentJobs:
         return {key: record[key] for key in ('operation_id', 'status', 'reply', 'error', 'artifacts', 'artifacts_error') if key in record}
 
     def accept(self, request):
-        operation, profile = validate_request(request)
-        digest = hashlib.sha256(canonical(request)).hexdigest()
+        operation, profile = validate_request(request, gateway_origin=self.gateway_origins)
+        gateway = request['job'].get('gateway')
+        sanitized_job = {key: value for key, value in request['job'].items() if key != 'gateway'}
+        digest_payload = {**request, 'job': sanitized_job, 'requires_gateway': gateway is not None}
+        digest = hashlib.sha256(canonical(digest_payload)).hexdigest()
         with self.lock:
             if (self.root / (operation + '.json')).exists():
                 record = self.read(operation)
                 if record['digest'] is not None and record['digest'] != digest:
                     raise Rejected(409, 'External Agent job already names a different request')
+                if gateway is not None and record['status'] in ('accepted', 'awaiting_files'):
+                    self.transient_gateways.setdefault(operation, gateway)
                 if record['status'] not in TERMINAL and record['status'] != 'awaiting_files':
                     self.start(record)
                 return self.public(record)
@@ -202,7 +292,10 @@ class ExternalAgentJobs:
                 self.runner.require_disk(sum(entry['size'] for entry in selected))
             record = {'operation_id': operation, 'profile': profile, 'digest': digest,
                       'status': 'awaiting_files' if selected else 'accepted',
-                      'job': request['job'], 'image': self.image, 'cancel': False, 'accepted_at': time.time()}
+                      'job': sanitized_job, 'image': self.image, 'cancel': False, 'accepted_at': time.time()}
+            if gateway is not None:
+                record['requires_gateway'] = True
+                self.transient_gateways[operation] = gateway
             if selected:
                 record['files'] = selected
             self.write(record)
@@ -379,6 +472,7 @@ class ExternalAgentJobs:
             if (record['status'] == 'awaiting_files'
                     or record['status'] == 'accepted' and self.profile_owners.get(record['profile']) != operation):
                 self.remove_queued(record['profile'], operation)
+                self.transient_gateways.pop(operation, None)
                 record.update(status='cancelled', cancel=True, finished_at=time.time())
                 record.pop('job', None)
                 record.pop('screen_token', None)
@@ -551,6 +645,10 @@ class ExternalAgentJobs:
 
     def dispatch(self, record):
         operation = record['operation_id']
+        with self.lock:
+            gateway = self.transient_gateways.get(operation)
+        if record.get('requires_gateway') and gateway is None:
+            return {'status': 'failed', 'error': 'External Agent gateway credentials unavailable'}
         name = self.pod_name(operation)
         self.ensure_profile(record['profile'])
         self.runner.kube(['create', '-f', '-'], canonical(self.manifest(record)))
@@ -566,7 +664,9 @@ class ExternalAgentJobs:
             record['status'] = 'dispatching'
             self.write(record)
         command = ['exec', '-i', name, '-c', 'acp', '--']
-        job = record['job']
+        job = dict(record['job'])
+        if gateway is not None:
+            job['gateway'] = gateway
         request = job
         if job['request']['operation'] == 'authenticate':
             command += ['/usr/bin/python3', SIGN_IN_SCRIPT]
@@ -672,6 +772,7 @@ class ExternalAgentJobs:
                 settled = True
         finally:
             with self.lock:
+                self.transient_gateways.pop(operation, None)
                 self.active.discard(operation)
                 if settled:
                     del self.profile_owners[profile]

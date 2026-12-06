@@ -1,8 +1,9 @@
 //! ACP v1 over caller-owned streams. The caller owns isolation and process lifetime.
 
 use std::{
-	collections::HashSet,
-	io,
+	collections::{BTreeMap, HashSet},
+	fmt, io,
+	net::Ipv6Addr,
 	path::PathBuf,
 	sync::{
 		Arc, Mutex, OnceLock,
@@ -149,6 +150,125 @@ pub enum AuthenticationFlow {
 	Terminal,
 }
 
+/// Internal HTTP gateway configuration for Enterprise Claude Code jobs.
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayConfig {
+	pub base_url: String,
+	pub headers: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for GatewayConfig {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let redacted: BTreeMap<&str, &str> = self
+			.headers
+			.keys()
+			.map(|key| (key.as_str(), "<redacted>"))
+			.collect();
+		formatter
+			.debug_struct("GatewayConfig")
+			.field("base_url", &self.base_url)
+			.field("headers", &redacted)
+			.finish()
+	}
+}
+
+impl GatewayConfig {
+	/// Validate URL and header constraints and return the host for `NO_PROXY`.
+	pub fn validate(&self) -> Result<String, &'static str> {
+		if self.base_url.is_empty()
+			|| self.base_url.len() > 2048
+			|| self
+				.base_url
+				.chars()
+				.any(|ch| ch.is_control() || ch.is_whitespace())
+		{
+			return Err("invalid gateway base_url");
+		}
+		let rest = self
+			.base_url
+			.strip_prefix("http://")
+			.or_else(|| self.base_url.strip_prefix("https://"))
+			.ok_or("gateway base_url must use http:// or https://")?;
+		let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+		let authority = &rest[..authority_end];
+		let suffix = &rest[authority_end..];
+		if authority.is_empty() || authority.contains('@') || suffix.starts_with(['?', '#']) {
+			return Err("invalid gateway base_url authority");
+		}
+		let host = if let Some(after_open) = authority.strip_prefix('[') {
+			let close = after_open
+				.find(']')
+				.ok_or("invalid IPv6 host in gateway base_url")?;
+			let ipv6 = &after_open[..close];
+			ipv6.parse::<Ipv6Addr>()
+				.map_err(|_| "invalid IPv6 host in gateway base_url")?;
+			let tail = &after_open[close + 1..];
+			if !tail.is_empty() {
+				let port_str = tail
+					.strip_prefix(':')
+					.ok_or("invalid port in gateway base_url")?;
+				let port: u16 = port_str
+					.parse()
+					.map_err(|_| "invalid port in gateway base_url")?;
+				if port == 0 {
+					return Err("invalid port in gateway base_url");
+				}
+			}
+			ipv6.to_owned()
+		} else {
+			let (host_part, port_part) = match authority.rsplit_once(':') {
+				Some((h, p)) => (h, Some(p)),
+				None => (authority, None),
+			};
+			if host_part.is_empty()
+				|| host_part.contains(':')
+				|| !host_part
+					.bytes()
+					.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+			{
+				return Err("invalid host in gateway base_url");
+			}
+			if let Some(port_str) = port_part {
+				let port: u16 = port_str
+					.parse()
+					.map_err(|_| "invalid port in gateway base_url")?;
+				if port == 0 {
+					return Err("invalid port in gateway base_url");
+				}
+			}
+			host_part.to_owned()
+		};
+		if self.headers.is_empty() || self.headers.len() > 8 {
+			return Err("gateway headers must contain 1..=8 entries");
+		}
+		for (name, value) in &self.headers {
+			if name.is_empty() || name.len() > 128 || !is_valid_header_name(name) {
+				return Err("invalid gateway header name");
+			}
+			if value.len() > 4096 || value.chars().any(char::is_control) {
+				return Err("invalid gateway header value");
+			}
+		}
+		Ok(host)
+	}
+}
+
+fn is_valid_header_name(name: &str) -> bool {
+	name.bytes().all(|b| {
+		b.is_ascii_alphanumeric()
+			|| matches!(
+				b,
+				b'!' | b'#'
+					| b'$' | b'%' | b'&'
+					| b'\'' | b'*' | b'+'
+					| b'-' | b'.' | b'^'
+					| b'_' | b'`' | b'|'
+					| b'~'
+			)
+	})
+}
+
 pub enum Request {
 	/// Report the methods advertised at initialization without opening a session.
 	InspectAuthentication,
@@ -240,6 +360,32 @@ pub async fn exchange(
 	agent_stdout: impl AsyncRead + Send + Unpin + 'static,
 	cwd: PathBuf,
 	request: Request,
+	timeout: Duration,
+	cancel: CancellationToken,
+	observe: impl Fn(TurnEvent) + Send + Sync + 'static,
+) -> Result<Outcome, TurnError> {
+	exchange_with_gateway(
+		agent_stdin,
+		agent_stdout,
+		cwd,
+		request,
+		None,
+		timeout,
+		cancel,
+		observe,
+	)
+	.await
+}
+
+/// Exchanges one prompt or restores its history, authenticating via an internal
+/// gateway when provided.
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_with_gateway(
+	agent_stdin: impl AsyncWrite + Send + Unpin + 'static,
+	agent_stdout: impl AsyncRead + Send + Unpin + 'static,
+	cwd: PathBuf,
+	request: Request,
+	gateway: Option<GatewayConfig>,
 	timeout: Duration,
 	cancel: CancellationToken,
 	observe: impl Fn(TurnEvent) + Send + Sync + 'static,
@@ -375,6 +521,7 @@ pub async fn exchange(
 			&connection,
 			cwd,
 			request,
+			gateway,
 			&observations.session,
 			&observations.replay,
 			&observations.observe,
@@ -456,19 +603,26 @@ async fn setup(
 	connection: &ConnectionTo<Agent>,
 	cwd: PathBuf,
 	request: Request,
+	gateway: Option<GatewayConfig>,
 	session: &OnceLock<SessionId>,
 	replay: &AtomicBool,
 	observe: &(impl Fn(TurnEvent) + Sync),
 ) -> Result<Prepared, TurnError> {
 	let client_info = Implementation::new("aidash", env!("CARGO_PKG_VERSION")).title("Aidash");
+	let mut auth_capabilities = AuthCapabilities::new().terminal(matches!(
+		request,
+		Request::InspectAuthentication | Request::Authenticate { .. }
+	));
+	if gateway.is_some() {
+		let mut meta = serde_json::Map::new();
+		meta.insert("gateway".into(), serde_json::Value::Bool(true));
+		auth_capabilities = auth_capabilities.meta(meta);
+	}
 	let capabilities = ClientCapabilities::new()
 		.plan(PlanCapabilities::new())
 		.subagents(SubagentCapabilities::new())
 		.session(ClientSessionCapabilities::new().compaction(CompactionCapabilities::new()))
-		.auth(AuthCapabilities::new().terminal(matches!(
-			request,
-			Request::InspectAuthentication | Request::Authenticate { .. }
-		)));
+		.auth(auth_capabilities);
 	let initialized = connection
 		.send_request(
 			InitializeRequest::new(ProtocolVersion::V1)
@@ -538,6 +692,25 @@ async fn setup(
 		} => (session, Some((text, model))),
 		Request::RecoverHistory { session } => (Some(session), None),
 	};
+	if let Some(gateway) = gateway {
+		let mut gateway_meta = serde_json::Map::new();
+		gateway_meta.insert(
+			"baseUrl".into(),
+			serde_json::Value::String(gateway.base_url),
+		);
+		let headers = gateway
+			.headers
+			.into_iter()
+			.map(|(k, v)| (k, serde_json::Value::String(v)))
+			.collect();
+		gateway_meta.insert("headers".into(), serde_json::Value::Object(headers));
+		let mut meta = serde_json::Map::new();
+		meta.insert("gateway".into(), serde_json::Value::Object(gateway_meta));
+		connection
+			.send_request(AuthenticateRequest::new("gateway").meta(meta))
+			.block_task()
+			.await?;
+	}
 	let (id, options) = if let Some(id) = existing {
 		session.get_or_init(|| id.clone());
 		let options = restore(
