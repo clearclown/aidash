@@ -42,7 +42,7 @@ fn tool_aliases(run: &Run) -> BTreeSet<&str> {
 }
 
 pub(super) struct RunSources {
-	aliases: BTreeSet<String>,
+	pub(super) aliases: BTreeSet<String>,
 	pub has_external_invocation: bool,
 }
 

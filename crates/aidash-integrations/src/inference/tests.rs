@@ -1998,3 +1998,112 @@ fn a_size_refusal_from_a_stream_or_a_plan_is_named_at_the_provider() {
 		Error::ProviderRejected { reason, .. } if reason == "upstream rejected the request"
 	));
 }
+
+/// #1205 decision 3: when the retained prefix is gone, the Journal rebuild
+/// carries the system prompt, tool definitions, messages and the one appended
+/// instruction, and it is sent without a cache hit.
+#[test]
+fn journal_rebuild_carries_the_prefix_without_a_cache_hit() {
+	use aidash_domain::{memory::closing::ReplayRequest, model::WireApi};
+
+	struct Rebuilt(ReplayRequest);
+
+	impl InferenceProgressSink for Rebuilt {
+		fn offer(&self, _: aidash_domain::provider::progress::InferenceProgress) {}
+
+		fn rebuilt_request(
+			&self,
+			_: WireApi,
+			_: &str,
+			_: &str,
+		) -> aidash_application::Result<Option<ReplayRequest>> {
+			Ok(Some(self.0.clone()))
+		}
+	}
+
+	let config: ModelConfig = serde_json::from_value(json!({
+		"provider": "openrouter",
+		"model_id": "fixture",
+		"endpoint": "https://openrouter.ai/api/v1",
+		"context_window": 62000,
+		"provider_max_output_tokens": 1024,
+		"modalities": ["text"],
+		"cost": {},
+		"reasoning_effort": "low"
+	}))
+	.unwrap();
+	let request = ModelRequest {
+		instructions: "the original system prompt".into(),
+		context: aidash_domain::provider::ModelContext::native_data(&json!({"task":"journal"})),
+		tools: vec![aidash_domain::provider::ToolSpec {
+			name: "file_read".into(),
+			description: "Read a file".into(),
+			parameters: json!({"type":"object"}),
+		}],
+		response_format: Some(aidash_domain::memory::closing::Answer::response_format()),
+		..Default::default()
+	};
+	for wire in [WireApi::Chat, WireApi::Responses] {
+		let mut config = config.clone();
+		if wire == WireApi::Responses {
+			config.wire_api = Some(WireApi::Responses);
+		}
+		let body = rebuilt_closing_body(&config, &request, "extract facts").unwrap();
+		assert_eq!(body["model"], "fixture", "{wire:?}");
+		assert!(body.get("prompt_cache_key").is_none(), "{wire:?}");
+		let messages = body["messages"]
+			.as_array()
+			.or_else(|| body["input"].as_array())
+			.expect("messages");
+		let carries = |needle: &str| {
+			messages.iter().any(|message| {
+				message["content"]
+					.as_str()
+					.is_some_and(|content| content.contains(needle))
+					|| message["content"].as_array().is_some_and(|blocks| {
+						blocks.iter().any(|block| {
+							block["text"]
+								.as_str()
+								.is_some_and(|text| text.contains(needle))
+						})
+					})
+			})
+		};
+		assert!(carries("the original system prompt"), "{wire:?} {body}");
+		let tool_names = body["tools"]
+			.as_array()
+			.expect("tools")
+			.iter()
+			.flat_map(|tool| match tool["tools"].as_array() {
+				Some(inner) => inner
+					.iter()
+					.filter_map(|inner| inner["name"].as_str())
+					.collect::<Vec<_>>(),
+				None => vec![
+					tool["function"]["name"]
+						.as_str()
+						.or_else(|| tool["name"].as_str())
+						.unwrap_or_default(),
+				],
+			})
+			.collect::<Vec<_>>();
+		assert!(tool_names.contains(&"file_read"), "{wire:?} {body}");
+		assert!(body["response_format"].is_object() || body["text"]["format"].is_object());
+		assert!(carries("extract facts"), "{wire:?} {body}");
+		let fallback = json!({"model":"fixture","reasoning_effort":"low"});
+		let actual = closing_replay(
+			&config,
+			wire,
+			fallback.clone(),
+			Some("run-session".into()),
+			&Rebuilt(ReplayRequest {
+				body: body.clone(),
+				session: None,
+			}),
+		)
+		.unwrap();
+		assert_eq!(actual.1, None, "{wire:?}");
+		assert_eq!(actual.0["reasoning_effort"], "low", "{wire:?}");
+		assert!(actual.0.get("prompt_cache_key").is_none(), "{wire:?}");
+	}
+}

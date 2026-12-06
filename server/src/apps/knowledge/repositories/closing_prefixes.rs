@@ -1,6 +1,12 @@
 //! Short-lived provider request capture for the last accepted inference.
 use crate::{Result, database::native, store::RunStore};
-use aidash_domain::{memory::closing::WireRequest, provider::progress::InferenceAttemptId};
+use aidash_domain::{
+	Run,
+	memory::closing::WireRequest,
+	model::ModelConfig,
+	provider::progress::InferenceAttemptId,
+	provider::{InputFormat, ModelContext, ModelRequest, ToolSpec},
+};
 use chrono::{Duration, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
@@ -165,6 +171,89 @@ pub(crate) async fn load(
 	.await
 }
 
+/// Rebuild the equivalent final request from the Run's retained Journal when
+/// the exact wire record is gone (#1205 decision 3). The system prompt comes
+/// from the pinned Harness Contract and Standing Instructions, the tool
+/// definitions from the admitted Binding snapshot, and the messages from the
+/// Context Journal. No salt or prompt-cache session is added, so the caller
+/// sends it without a cache hit.
+pub(crate) fn rebuild_request(run: &Run, config: &ModelConfig) -> Result<Option<ModelRequest>> {
+	rebuild_from_context(&run.context, config)
+}
+
+fn rebuild_from_context(
+	context: &aidash_domain::context::Context,
+	config: &ModelConfig,
+) -> Result<Option<ModelRequest>> {
+	let Some(snapshot) = &context.binding_snapshot else {
+		return Ok(None);
+	};
+	let Some(agent) = snapshot
+		.definitions
+		.iter()
+		.find(|definition| definition.identity == snapshot.agent)
+	else {
+		return Ok(None);
+	};
+	let Ok(bindings) = serde_json::from_value::<aidash_domain::registry::bindings::AgentBindings>(
+		agent.definition.config.clone(),
+	) else {
+		return Ok(None);
+	};
+	// A retired pin cannot render the original header; leave the ordinary
+	// request to run instead of guessing.
+	let Ok(contract) = aidash_domain::registry::execution_contract(
+		bindings.projection_version,
+		bindings.harness_contract,
+	) else {
+		return Ok(None);
+	};
+	let standing = context.standing_instructions.clone().unwrap_or_default();
+	let instructions = aidash_domain::harness_contract::system_text(
+		contract,
+		&standing,
+		&bindings.instructions,
+		&[],
+		"",
+	);
+	let mut tools = Vec::new();
+	for binding in &snapshot.bindings {
+		if binding.excluded_reason.is_some() || binding.definition.kind != "tool" {
+			continue;
+		}
+		let Some(alias) = &binding.alias else {
+			continue;
+		};
+		tools.push(ToolSpec {
+			name: alias.clone(),
+			description: binding
+				.definition
+				.description
+				.get("en")
+				.cloned()
+				.unwrap_or_default(),
+			parameters: binding.definition.schema.clone(),
+		});
+	}
+	let mut request = ModelRequest {
+		instructions,
+		context: ModelContext::Native(aidash_domain::projection::native::native_context(
+			context,
+			&serde_json::Value::Null,
+		)),
+		tools,
+		max_output_tokens: config.provider_max_output_tokens,
+		response_format: Some(aidash_domain::memory::closing::Answer::response_format()),
+		input_format: InputFormat::for_model(config),
+		..Default::default()
+	};
+	request.fit_output(
+		config.context_window,
+		config.provider_max_output_tokens as usize,
+	)?;
+	Ok(Some(request))
+}
+
 pub(crate) async fn discard(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<()> {
 	native::query(
 		&Query::delete()
@@ -226,4 +315,149 @@ pub(crate) async fn prune(store: &crate::store::Store) -> Result<()> {
 	.execute(store.pool.in_scope(&scope))
 	.await?;
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::{
+		context::{Context, ContextEvent, HistoryEntry},
+		provider::ToolCall,
+		registry::{
+			Entry,
+			bindings::{
+				BindingOrigin, BindingSnapshot, Narrowing, QualifiedRef, ResolvedBinding,
+				ResolvedDefinition,
+			},
+		},
+		standing_instructions::StandingInstructions,
+	};
+	use serde_json::json;
+
+	fn entry(id: &str, kind: &str, config: serde_json::Value) -> Entry {
+		serde_json::from_value(json!({
+			"id": id,
+			"version": "1.0.0",
+			"kind": kind,
+			"name": {"en": id},
+			"description": {"en": "Fixture"},
+			"schema": {"type": "object"},
+			"config": config
+		}))
+		.unwrap()
+	}
+
+	fn reference(id: &str) -> QualifiedRef {
+		QualifiedRef {
+			registry_deployment: "aidash://local".into(),
+			id: id.into(),
+			version: "1.0.0".into(),
+		}
+	}
+
+	fn snapshot() -> BindingSnapshot {
+		let agent = reference("agent");
+		BindingSnapshot {
+			task_model: None,
+			schema_version: 1,
+			agent: agent.clone(),
+			remote: false,
+			bindings: vec![ResolvedBinding {
+				identity: reference("file_read"),
+				definition: entry("file_read", "tool", json!({})),
+				digest: "tool-digest".into(),
+				origin: BindingOrigin::Explicit,
+				alias: Some("file_read".into()),
+				narrow: Narrowing::default(),
+				installation: None,
+				provider_contract_digest: None,
+				provider_implementation: None,
+				excluded_reason: None,
+			}],
+			definitions: vec![ResolvedDefinition {
+				identity: agent,
+				definition: entry(
+					"agent",
+					"agent",
+					json!({
+						"model": {"id": "fixture", "version": "1.0.0"},
+						"instructions": "Do the task.",
+						"bindings": [],
+						"remove_default": []
+					}),
+				),
+				digest: "agent-digest".into(),
+			}],
+			agent_plugins: vec![],
+		}
+	}
+
+	/// #1205 decision 3: the Journal rebuild restores the system prompt, the
+	/// tool definitions and the messages the retained prefix would have held.
+	#[test]
+	fn rebuild_restores_the_request_from_the_retained_journal() {
+		let context = Context {
+			binding_snapshot: Some(Box::new(snapshot())),
+			standing_instructions: Some(StandingInstructions {
+				tenant: "Tenant rule".into(),
+				..Default::default()
+			}),
+			history: vec![
+				HistoryEntry::new(
+					1,
+					ContextEvent::tool(
+						ToolCall {
+							id: "read-1".into(),
+							name: "file_read".into(),
+							arguments: json!({}),
+						},
+						json!({"text": "the retained fact"}),
+					),
+				),
+				HistoryEntry::new(
+					2,
+					ContextEvent::Assistant {
+						provider_activity: vec![],
+						epoch: 1,
+						text: "the final answer".into(),
+						calls: vec![],
+						reasoning: None,
+					},
+				),
+			],
+			..Default::default()
+		};
+		let config: ModelConfig = serde_json::from_value(json!({
+			"provider": "openrouter",
+			"model_id": "fixture",
+			"endpoint": "https://openrouter.ai/api/v1",
+			"context_window": 62000,
+			"provider_max_output_tokens": 1024,
+			"modalities": ["text"],
+			"cost": {}
+		}))
+		.unwrap();
+		let request = rebuild_from_context(&context, &config)
+			.unwrap()
+			.expect("a retained snapshot rebuilds the request");
+		assert!(request.instructions.contains("# Tenant instructions"));
+		assert!(request.instructions.contains("Tenant rule"));
+		assert!(request.instructions.contains("Do the task."));
+		assert_eq!(request.tools.len(), 1);
+		assert_eq!(request.tools[0].name, "file_read");
+		assert!(request.max_output_tokens > 0);
+		assert!(request.response_format.is_some());
+		let body = request.input_body();
+		let messages = body["messages"].as_array().unwrap();
+		assert!(messages.iter().any(|message| {
+			message["content"]
+				.as_str()
+				.is_some_and(|content| content.contains("the retained fact"))
+		}));
+		assert!(messages.iter().any(|message| {
+			message["content"]
+				.as_str()
+				.is_some_and(|content| content.contains("the final answer"))
+		}));
+	}
 }

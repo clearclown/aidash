@@ -165,17 +165,30 @@ pub(super) async fn eligible(
 		));
 	}
 	let sources = external_memory::RunSources::load(lease, run).await?;
-	let mut external = sources.has_external_invocation;
+	// A Model Turn depends on an excluded result only when its calls name one
+	// (#1205 decision 7). The final answer therefore stays eligible unless it
+	// cites a result offload-time extraction must not learn from.
+	let mut external_calls = std::collections::BTreeSet::new();
+	for row in &rows {
+		let event: ContextEvent = row.try_get("event")?;
+		if let ContextEvent::Tool { call, .. } = &event
+			&& sources.is_external(&event)
+		{
+			external_calls.insert(call.id.clone());
+		}
+	}
 	let mut eligible = Vec::new();
 	let mut start = from;
 	for row in rows {
 		let seq = row.try_get::<i64>("seq")? as u64;
 		let event: ContextEvent = row.try_get("event")?;
 		let connected_tool = sources.is_external(&event);
-		external |= connected_tool;
-		if seq >= from
-			&& (connected_tool || (external && matches!(event, ContextEvent::Assistant { .. })))
-		{
+		let cites_excluded = matches!(
+			&event,
+			ContextEvent::Assistant { calls, .. }
+				if calls.iter().any(|id| external_calls.contains(id))
+		);
+		if seq >= from && (connected_tool || cites_excluded) {
 			if start < seq {
 				eligible.push(start..=seq - 1);
 			}
@@ -305,7 +318,7 @@ async fn enqueue_range(
 
 #[cfg(test)]
 mod tests {
-	use super::{super::external_memory, *};
+	use super::*;
 	use std::sync::Mutex;
 
 	#[derive(Default)]

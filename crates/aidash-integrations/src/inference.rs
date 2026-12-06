@@ -742,8 +742,9 @@ pub(crate) fn routing_session(
 /// receives only Chat Completions fields, with reasoning effort as the
 /// standard `reasoning_effort` (#1169).
 /// Reuse a Closing Extraction prefix only when routing, disclosure, and
-/// reasoning settings match the Duty's request. Otherwise send the Journal
-/// reconstruction using the ordinary provider path.
+/// reasoning settings match the Duty's request. Otherwise send the request
+/// rebuilt from the Journal, and fall back to the ordinary provider path only
+/// when no rebuild is available (#1205 decisions 3 and the reasoning question).
 fn closing_replay(
 	config: &ModelConfig,
 	wire: aidash_domain::model::WireApi,
@@ -752,7 +753,10 @@ fn closing_replay(
 	progress: &dyn InferenceProgressSink,
 ) -> Result<(Value, Option<String>)> {
 	let Some(replay) = progress.replay_request(wire, &config.provider, &config.model_id)? else {
-		return Ok((fallback, session));
+		return match progress.rebuilt_request(wire, &config.provider, &config.model_id)? {
+			Some(rebuilt) => Ok((rebuilt_body(rebuilt.body, &fallback), None)),
+			None => Ok((fallback, session)),
+		};
 	};
 	let same_requirements = [
 		"provider",
@@ -781,9 +785,76 @@ fn closing_replay(
 				.is_none_or(|value| value <= u64::from(config.provider_max_output_tokens))
 		});
 	if !same_requirements || !local_tools || !within_output_bound {
-		return Ok((fallback, session));
+		return match progress.rebuilt_request(wire, &config.provider, &config.model_id)? {
+			Some(rebuilt) => Ok((rebuilt_body(rebuilt.body, &fallback), None)),
+			None => Ok((fallback, session)),
+		};
 	}
 	Ok((replay.body, replay.session))
+}
+
+/// A request rebuilt from the retained Journal. It carries the original
+/// system prompt, tool definitions, messages and structured output, but no
+/// salt and no prompt-cache session, so it is sent without a cache hit
+/// (#1205 decision 3). Route controls still come from the request built for
+/// this call, which the provider requires.
+fn rebuilt_body(mut rebuilt: Value, fallback: &Value) -> Value {
+	for field in [
+		"model",
+		"max_tokens",
+		"max_completion_tokens",
+		"max_output_tokens",
+		"provider",
+		"transforms",
+		"plugins",
+		"reasoning",
+		"reasoning_effort",
+		"stream",
+		"stream_options",
+		"store",
+	] {
+		if let Some(value) = fallback.get(field) {
+			rebuilt[field] = value.clone();
+		}
+	}
+	rebuilt
+}
+
+/// Render the Closing Extraction request rebuilt from the Run's Journal. The
+/// returned body is complete: it holds the system prompt and its salt-free
+/// system text, every tool definition, the Journal messages and the appended
+/// extraction instruction. The caller sends it without a cache session.
+pub fn rebuilt_closing_body(
+	config: &ModelConfig,
+	request: &ModelRequest,
+	instruction: &str,
+) -> Result<Value> {
+	let mut body = match aidash_domain::provider::InputFormat::for_model(config) {
+		aidash_domain::provider::InputFormat::Chat => request_body(
+			config,
+			request,
+			vec![],
+			None,
+			None,
+			aidash_domain::data_protection::Requirement::None,
+		),
+		aidash_domain::provider::InputFormat::Responses => {
+			responses::request_body(config, request, None, None)?
+		}
+	};
+	let (field, appended) = if body["messages"].is_array() {
+		("messages", json!({"role":"user","content":instruction}))
+	} else {
+		(
+			"input",
+			json!({"role":"user","content":[{"type":"input_text","text":instruction}]}),
+		)
+	};
+	let items = body[field]
+		.as_array_mut()
+		.ok_or_else(|| Error::Invalid("rebuilt request has no messages".into()))?;
+	items.push(appended);
+	Ok(body)
 }
 
 fn request_body(

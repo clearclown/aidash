@@ -8,9 +8,51 @@ use aidash_domain::{
 	run_state::RunState,
 };
 use serde_json::json;
-use std::ops::RangeInclusive;
+use std::{collections::BTreeSet, ops::RangeInclusive};
 
 const MAX_EVENTS: u64 = 10_000;
+
+/// The calls of results Closing Extraction must not learn from. They are the
+/// only results a Model Turn can "cite" in the Journal, so a final answer that
+/// names none stays a source (#1205 decision 7).
+fn excluded_calls(
+	entries: &[HistoryEntry],
+	sources: &external_memory::RunSources,
+) -> BTreeSet<String> {
+	entries
+		.iter()
+		.filter_map(|entry| match &entry.event {
+			ContextEvent::Tool { call, .. } if sources.is_external(&entry.event) => {
+				Some(call.id.clone())
+			}
+			_ => None,
+		})
+		.collect()
+}
+
+fn cites_excluded(calls: &[String], excluded: &BTreeSet<String>) -> bool {
+	calls.iter().any(|id| excluded.contains(id))
+}
+
+/// Drop the results Closing Extraction must not learn from. A Model Turn is
+/// dropped only when it names one of them; the final answer therefore stays
+/// unless it depends on an excluded result (#1205 decision 7).
+fn retain_eligible(
+	entries: Vec<HistoryEntry>,
+	sources: &external_memory::RunSources,
+) -> Vec<HistoryEntry> {
+	let excluded = excluded_calls(&entries, sources);
+	entries
+		.into_iter()
+		.filter(|entry| {
+			!sources.is_external(&entry.event)
+				&& !matches!(
+					&entry.event,
+					ContextEvent::Assistant { calls, .. } if cites_excluded(calls, &excluded)
+				)
+		})
+		.collect()
+}
 
 pub(crate) fn terminal(run: &Run) -> bool {
 	matches!(run.state, RunState::Completed(_) | RunState::Failed(_))
@@ -56,16 +98,9 @@ pub(super) async fn eligible(
 		.await?
 		.ok_or(Error::Forbidden)?;
 	let coverage = offloads::completed(lease, bank_id, provider, run.id).await?;
-	let mut entries = events(lease, run.id).await?;
+	let entries = events(lease, run.id).await?;
 	let sources = external_memory::RunSources::load(lease, run).await?;
-	let contains_external = sources.has_external_invocation
-		|| entries
-			.iter()
-			.any(|entry| sources.is_external(&entry.event));
-	entries.retain(|entry| {
-		!sources.is_external(&entry.event)
-			&& !(contains_external && matches!(entry.event, ContextEvent::Assistant { .. }))
-	});
+	let entries = retain_eligible(entries, &sources);
 	Ok(closing::eligible_ranges(&entries, &coverage)
 		.into_iter()
 		.map(|range| Citation {
@@ -122,6 +157,7 @@ pub(super) async fn learn(
 	}
 	let entries = events(scope.lease, run).await?;
 	let sources = external_memory::RunSources::load(scope.lease, &record).await?;
+	let excluded = excluded_calls(&entries, &sources);
 	let contains_external = sources.has_external_invocation
 		|| entries
 			.iter()
@@ -138,8 +174,10 @@ pub(super) async fn learn(
 		.filter(|entry| ranges.iter().any(|range| range.contains(&entry.seq)))
 	{
 		if sources.is_external(&entry.event)
-			|| (contains_external && matches!(entry.event, ContextEvent::Assistant { .. }))
-		{
+			|| matches!(
+				&entry.event,
+				ContextEvent::Assistant { calls, .. } if cites_excluded(calls, &excluded)
+			) {
 			return Err(Error::Forbidden);
 		}
 		match &entry.event {
@@ -170,6 +208,9 @@ pub(super) async fn learn(
 	let replay = super::super::closing_prefixes::load(scope.lease, run)
 		.await?
 		.filter(|replay| !contains_external && replay.has_tool_results(&tool_ids));
+	// The rebuild is also the path when a retained prefix is unusable, such as
+	// a route or reasoning setting that differs from the Duty's request.
+	let rebuild = Some(&record);
 	let format = Answer::response_format();
 	let mut previous = Vec::<String>::new();
 	let mut dropped = 0_usize;
@@ -190,6 +231,7 @@ pub(super) async fn learn(
 			.closing(
 				json!({"guidance":guidance,"eligible_journal":evidence}),
 				replay.as_ref(),
+				rebuild,
 				&append,
 				Allowance {
 					calls: calls - call,
@@ -448,4 +490,74 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 		None,
 	)
 	.await
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::provider::ToolCall;
+	use serde_json::json;
+
+	fn tool(seq: u64, id: &str, name: &str) -> HistoryEntry {
+		HistoryEntry::new(
+			seq,
+			ContextEvent::tool(
+				ToolCall {
+					id: id.into(),
+					name: name.into(),
+					arguments: json!({}),
+				},
+				json!({"text": "a result"}),
+			),
+		)
+	}
+
+	fn assistant(seq: u64, calls: &[&str], text: &str) -> HistoryEntry {
+		HistoryEntry::new(
+			seq,
+			ContextEvent::Assistant {
+				provider_activity: vec![],
+				epoch: 1,
+				text: text.into(),
+				calls: calls.iter().map(|id| (*id).to_owned()).collect(),
+				reasoning: None,
+			},
+		)
+	}
+
+	fn sources(aliases: &[&str]) -> external_memory::RunSources {
+		external_memory::RunSources {
+			aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+			has_external_invocation: true,
+		}
+	}
+
+	/// Decision 6 excludes the external result; Decision 7 keeps the final
+	/// answer unless it names that result (#1205).
+	#[test]
+	fn the_final_answer_survives_an_external_invocation_it_does_not_cite() {
+		let entries = vec![
+			tool(1, "plugin-1", "plugin_read"),
+			assistant(2, &["plugin-1"], "the external result"),
+			tool(3, "native-1", "file_read"),
+			assistant(4, &[], "the final answer"),
+		];
+		let kept = retain_eligible(entries, &sources(&["plugin_read"]));
+		assert_eq!(
+			kept.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+			[3, 4]
+		);
+	}
+
+	#[test]
+	fn a_model_turn_that_cites_an_excluded_result_is_dropped() {
+		let excluded = BTreeSet::from(["plugin-1".to_owned()]);
+		assert!(cites_excluded(&["plugin-1".to_owned()], &excluded));
+		assert!(!cites_excluded(&[], &excluded));
+		let entries = vec![
+			tool(1, "plugin-1", "plugin_read"),
+			assistant(2, &["plugin-1"], "the external result"),
+		];
+		assert!(retain_eligible(entries, &sources(&["plugin_read"])).is_empty());
+	}
 }

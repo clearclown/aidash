@@ -104,6 +104,7 @@ impl WireRequest {
 	}
 }
 
+#[derive(Clone)]
 pub struct ReplayRequest {
 	pub body: serde_json::Value,
 	pub session: Option<String>,

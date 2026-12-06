@@ -28,6 +28,30 @@ Built-in Memory currently learns principally from Context Journal ranges that a 
 
 The old same-Agent scope limits reuse of knowledge from shared work. A single Tenant-wide audience would let a reader infer content from restricted sources. Tenant-wide storage with Node sharing and source-level restrictions makes public work reusable while retaining the access boundaries for private work. Assigning each Duty a Requester keeps model access and spending attributable when ingestion happens after a Run or without one.
 
+## Closing Extraction resolutions (#1205)
+
+The four questions #1205 left open are settled here. The amendment to
+[ADR 0126](0126-every-agent-has-a-built-in-memory-on-its-own-model-admitted-without-a-person.md)
+records the behaviour they describe.
+
+- **Reasoning setting.** The extraction call uses the Duty model's configured
+  reasoning setting, not the original Run's. A retained prefix is replayed only
+  when its `reasoning` and `reasoning_effort` bytes equal the Duty request's;
+  otherwise the Journal rebuild is sent. Reusing a Run's high reasoning would
+  change the cost and the output format the extraction contract expects.
+- **Offload-time replay.** Offload-time extraction does not replay anything. It
+  keeps a fresh extraction request with the guidance context because it runs while
+  the Run is still active and has no settled final request. Only Closing
+  Extraction replays.
+- **A `FAILED` Run's replay.** Closing Extraction replays the Run's last accepted
+  inference request: the accepted attempt with the highest `first_seq`. A
+  rejected, aborted or partially streamed attempt is never replayed, because its
+  prefix was not accepted and its result is not in the Journal.
+- **Truncated output.** A truncated extraction output is not retried with fewer
+  facts. The only continuation is the `more` flag: the same prefix is replayed
+  with the next call's guidance, up to four calls. This keeps the facts the model
+  already returned and avoids a second, smaller attempt that could drop them.
+
 ## Acceptance
 
 Show a deferred approval in the enable flow, prove it grants no execution and check authorization again after approval. Demonstrate a system-registered Duty learning from a Drive Version with no originating Run. Verify that user or provider revocation prevents subsequent calls and that a retry does not create a second charge. Cover a Node-shared source, a private source, an explicitly selected cross-Node lookup and a preference tied to a different user through both query tools.

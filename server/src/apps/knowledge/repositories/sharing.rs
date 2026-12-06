@@ -203,6 +203,7 @@ pub(crate) async fn agent_unit(
 
 #[cfg(test)]
 mod tests {
+	use super::super::access::Lease;
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use crate::apps::knowledge::repositories::fixture::{bounds, setup};

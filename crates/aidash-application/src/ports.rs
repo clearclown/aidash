@@ -71,6 +71,17 @@ pub trait InferenceProgressSink: Send + Sync {
 	) -> Result<Option<aidash_domain::memory::closing::ReplayRequest>> {
 		Ok(None)
 	}
+	/// A complete request rebuilt from the retained Journal when the exact
+	/// prefix record is gone. It is sent without a cache hit, so it carries no
+	/// prompt-cache session.
+	fn rebuilt_request(
+		&self,
+		_wire: aidash_domain::model::WireApi,
+		_provider: &str,
+		_model: &str,
+	) -> Result<Option<aidash_domain::memory::closing::ReplayRequest>> {
+		Ok(None)
+	}
 }
 
 /// Sink for callers that do not display progress.
