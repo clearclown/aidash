@@ -35,7 +35,16 @@ export function ExecutionSettings({
     queryFn: () => tenantExecutionSettings(encodeURIComponent(tenant)),
     retry: false,
   });
-  const current = !query.isError ? query.data : undefined;
+  // An older server may answer without the Preinstalled tool lists (#1359);
+  // default them so the rest of the panel still works.
+  const current = !query.isError
+    ? query.data && {
+        ...query.data,
+        disabled_preinstalled_tools:
+          query.data.disabled_preinstalled_tools ?? [],
+        preinstalled_tools: query.data.preinstalled_tools ?? [],
+      }
+    : undefined;
   return (
     <Panel title={t("executionSettings")}>
       <Hint>{t("leaseRecoveryLimitHelp")}</Hint>

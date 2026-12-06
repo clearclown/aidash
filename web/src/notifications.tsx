@@ -38,6 +38,7 @@ import {
 } from "./tenant-administration";
 import type { ApprovalCard } from "./generated/models";
 import { ConnectionRequestActions } from "./connections/connection-actions";
+import { apiFetch } from "./transport";
 import { approvalNotice } from "./approval-notice";
 import { connectionAction } from "./notifications/connection";
 import type { Locale } from "./ui";
