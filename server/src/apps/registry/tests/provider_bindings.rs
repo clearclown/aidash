@@ -508,7 +508,7 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 	// subnode_task gained its Goal and Task Model fields (#1020, #1154).
 	for (operation, version) in [
 		("subnode_task", "1.4.0"),
-		("memory_mutate", "1.1.0"),
+		("memory_mutate", "1.2.0"),
 		("workspace_message", "1.2.0"),
 		("workspace_search", "1.2.0"),
 	] {
