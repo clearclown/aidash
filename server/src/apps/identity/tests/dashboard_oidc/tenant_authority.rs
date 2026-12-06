@@ -3105,16 +3105,40 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 ) {
 	use aidash_domain::role_prompts::{Pinned, Position, Requester};
 
+	use aidash_server::federation::Federation;
+	use reinhardt::Injectable;
+
 	let t = Team::new(runtime).await;
 	t.d.federation.store.set_role_prompts(true);
-	let path = format!("/api/tenants/{}/configurator-thread", t.tenant);
+	let f = Federation::inject(&t.d.app.context).await.unwrap();
+	let tenant = aidash_domain::tenancy::TenantName::new(&t.tenant).unwrap();
+	let entry: aidash_server::registry::Entry = serde_json::from_value(json!({
+		"id":"role-prompt-test-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Role prompt model"},"description":{"en":"Role prompt fixture"},
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"https://model.example/v1",
+			"context_window":131072,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
+	}))
+	.unwrap();
+	let model = json!({"id":entry.id,"version":entry.version});
+	f.registry.register(&tenant, entry).await.unwrap();
+	let (status, approval) = t
+		.alice(
+			"POST",
+			"/catalog",
+			json!({
+				"node":t.node,"entry":model,"scope":"deployment","enabled":true,"expected_revision":0
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{approval}");
+	let path = format!("/api/tenants/{}/configurator/threads", t.tenant);
 	let (status, opened) =
 		t.d.as_person(
 			&t.alice,
 			"POST",
 			&path,
 			Some(&t.alice_context),
-			json!({"request": "Check tenant settings"}),
+			json!({"request": "Check tenant settings", "task_model": {"model": model}}),
 		)
 		.await;
 	assert_eq!(status, 200, "{opened}");
