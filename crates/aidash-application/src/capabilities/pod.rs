@@ -676,6 +676,24 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 						code: ExecutionPodErrorCode::NodeCacheFull,
 						..
 					} => waiting_for_capacity(repository, &operation, "node cache full").await,
+					// A pre-dispatch admission refusal is definite: the command never
+					// reached the Runner, so it is never sent again. Ending the operation
+					// with the Runner's code tells the Agent now. Waiting instead would
+					// leave the row pending with only a sweep warning, because no sweep
+					// records an outage for a command that was never admitted.
+					ExecutionPodError::Remote { code, message }
+						if code == ExecutionPodErrorCode::AdmissionFailed =>
+					{
+						repository
+							.save(
+								operation.id,
+								"prepared",
+								"failed",
+								&refused(&operation, &code.to_string(), &message),
+							)
+							.await
+							.map(|_| ())
+					}
 					ExecutionPodError::Remote { code, message }
 						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
 					{
