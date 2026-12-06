@@ -50,16 +50,24 @@ impl Need {
 					aidash_domain::tenant_secrets::definition_target(&binding.definition)?;
 				let resource =
 					aidash_domain::oauth_connections::canonical_resource(&endpoint).ok()?;
-				(resource == self.resource).then_some(name)
+				(resource == self.resource).then_some((
+					name,
+					aidash_domain::tenant_secrets::definition_personal_only(&binding.definition),
+				))
 			})
 		});
-		let Some(key) = key else { return self.prompt() };
-		json!({
+		let Some((key, personal_only)) = key else {
+			return self.prompt();
+		};
+		let mut payload = json!({
 			"resource":self.resource,"scopes":self.scopes,"reason":self.reason,"tool":self.tool,
 			"key":key,
 			"message":format!("Connect to {} or enter an API key to continue this task.",self.resource)
-		})
-		.to_string()
+		});
+		if personal_only {
+			payload["secret_owner"] = json!("personal");
+		}
+		payload.to_string()
 	}
 }
 #[derive(Debug, Clone, Copy)]

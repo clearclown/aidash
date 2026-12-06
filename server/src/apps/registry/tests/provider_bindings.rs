@@ -803,3 +803,54 @@ async fn restart_seed_retains_definitions_during_pending_transaction_recovery(
 		.unwrap();
 	assert_eq!(retained.transaction_id, gate.transaction_id);
 }
+
+#[rstest]
+#[tokio::test]
+async fn seed_system_reinstalls_missing_builtin_agent_subjects_when_configurator_unchanged(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_server::apps::identity::models::AuthorizationBundle;
+	use aidash_server::database::native::OrmExecutor as _;
+
+	let database = database.await;
+	let registry = registry(&database).await;
+	registry.seed_system().await.unwrap();
+
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut conn = database.lease.handle();
+	let snapshot = AuthorizationBundle::lock_snapshot(&mut conn, tenant.as_str(), false)
+		.await
+		.unwrap();
+	let missing_subject = snapshot
+		.bundle
+		.subjects
+		.keys()
+		.find(|subject| subject.contains("/agents/aidash.secretary@"))
+		.cloned()
+		.expect("secretary built-in subject installed");
+	let mut edited = snapshot.bundle.clone();
+	edited.subjects.remove(&missing_subject);
+	AuthorizationBundle::replace(
+		&mut conn,
+		tenant.as_str(),
+		snapshot.revision,
+		serde_json::to_value(edited).unwrap(),
+		"upgrade-test",
+		None,
+	)
+	.await
+	.unwrap();
+	drop(conn);
+
+	// Configurator and Conductor subjects are still present, yet seed_system must detect
+	// and reinstall the missing built-in worker subject.
+	registry.seed_system().await.unwrap();
+	let mut conn = database.lease.handle();
+	let after = AuthorizationBundle::lock_snapshot(&mut conn, tenant.as_str(), false)
+		.await
+		.unwrap();
+	assert!(
+		after.bundle.subjects.contains_key(&missing_subject),
+		"missing built-in agent subject {missing_subject} should be reinstalled"
+	);
+}

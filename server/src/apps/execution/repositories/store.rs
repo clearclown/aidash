@@ -160,6 +160,7 @@ pub struct Store {
 	/// them again (#770). Shared by every clone of this Store.
 	pub(crate) silent_nodes:
 		std::sync::Arc<crate::apps::federation::remote::services::wire::SilentNodes>,
+	pub(crate) role_prompts: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Scratch Space uploads running at once, each on its own connection.
@@ -657,6 +658,9 @@ impl Store {
 			in_process: Default::default(),
 			grant_peer_cache: Default::default(),
 			silent_nodes: Default::default(),
+			role_prompts: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+				role_prompts_enabled(),
+			)),
 		}
 		.with_memory_recovery(memory_recovery))
 	}
@@ -835,6 +839,7 @@ impl Store {
 			in_process: self.in_process.clone(),
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
+			role_prompts: self.role_prompts.clone(),
 		})
 	}
 
@@ -913,6 +918,7 @@ impl Store {
 			in_process: self.in_process.clone(),
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
+			role_prompts: self.role_prompts.clone(),
 		})
 	}
 	pub async fn event(
@@ -1684,7 +1690,9 @@ impl Store {
 				Requester::PersonDirect
 			};
 			let context = crate::context::Context {
-				role_prompt: role_prompts_enabled()
+				role_prompt: self
+					.role_prompts
+					.load(std::sync::atomic::Ordering::Relaxed)
 					.then(|| Pinned::new(requester, Position::for_agent(&agent.id))),
 				binding_snapshot: Some(Box::new(snapshot)),
 				standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),

@@ -67,7 +67,15 @@ impl TenantAdministrations {
 					tx, &tenant, file,
 				)
 				.await?;
-				Ok(TenantExecutionSettings::from_stored(settings, limits, file))
+				let preinstalled_tools = crate::bootstrap::preinstalled_tool_options(
+					self.runtime.store.deployment.as_str(),
+				)?;
+				Ok(TenantExecutionSettings::from_stored(
+					settings,
+					limits,
+					file,
+					preinstalled_tools,
+				))
 			})
 			.await;
 		self.finish(&administrator, result).await

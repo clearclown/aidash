@@ -36,16 +36,32 @@ struct Operation {
 
 pub(super) fn entries(node: &str) -> Result<Vec<Entry>> {
 	let mut entries = Vec::new();
-	for (endpoint, secret, operations) in [
-		(EXA, Some("exa_mcp_key"), exa()),
-		(PARALLEL, Some("parallel_mcp_key"), parallel()),
-		(PERPLEXITY, Some("perplexity_mcp_key"), perplexity()),
-		(GITHUB, Some("github_mcp_token"), github()),
-		(DRIVE, None, drive()),
-		(GMAIL, None, gmail()),
-		(CALENDAR, None, calendar()),
-		(SLACK, None, slack()),
-		(NOTION, None, notion()),
+	for (endpoint, secret, secret_owner, operations) in [
+		(EXA, Some("exa_mcp_key"), SecretOwner::Any, exa()),
+		(
+			PARALLEL,
+			Some("parallel_mcp_key"),
+			SecretOwner::Any,
+			parallel(),
+		),
+		(
+			PERPLEXITY,
+			Some("perplexity_mcp_key"),
+			SecretOwner::Any,
+			perplexity(),
+		),
+		// GitHub PATs grant repository access for one person rather than a shared Tenant slot.
+		(
+			GITHUB,
+			Some("github_mcp_token"),
+			SecretOwner::Personal,
+			github(),
+		),
+		(DRIVE, None, SecretOwner::Any, drive()),
+		(GMAIL, None, SecretOwner::Any, gmail()),
+		(CALENDAR, None, SecretOwner::Any, calendar()),
+		(SLACK, None, SecretOwner::Any, slack()),
+		(NOTION, None, SecretOwner::Any, notion()),
 	] {
 		for operation in operations {
 			let descriptor = ToolDescriptor {
@@ -66,7 +82,7 @@ pub(super) fn entries(node: &str) -> Result<Vec<Entry>> {
 					.into(),
 					idempotency_argument: None,
 					secret: secret.map(str::to_owned),
-					secret_owner: SecretOwner::Any,
+					secret_owner,
 					scopes: (!operation.scopes.is_empty()).then(|| {
 						operation
 							.scopes

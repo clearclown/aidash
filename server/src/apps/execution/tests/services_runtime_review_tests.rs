@@ -124,5 +124,6 @@ async fn interruption_store(
 		in_process: Default::default(),
 		grant_peer_cache: Default::default(),
 		silent_nodes: Default::default(),
+		role_prompts: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 	}
 }

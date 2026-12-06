@@ -3,6 +3,15 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// A preinstalled tool a Tenant Administrator may disable or re-enable.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PreinstalledTool {
+	pub id: String,
+	pub name: String,
+	pub description: String,
+}
+
 /// A Tenant that never stored settings reads the defaults at revision 0.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -14,6 +23,9 @@ pub struct TenantExecutionSettings {
 	/// Preinstalled tool IDs disabled across this Tenant, including pinned versions.
 	#[serde(default)]
 	pub disabled_preinstalled_tools: Vec<String>,
+	/// Preinstalled tools available to toggle in this Deployment.
+	#[serde(default)]
+	pub preinstalled_tools: Vec<PreinstalledTool>,
 	/// Effective maximum files per Completion Message.
 	pub completion_attachment_files: u64,
 	/// Effective maximum total bytes per Completion Message.
@@ -40,6 +52,7 @@ impl TenantExecutionSettings {
 		stored: crate::apps::identity::repositories::execution_settings::Stored,
 		limits: aidash_domain::capacity::CapacityLimits,
 		file: &aidash_domain::capacity::DeploymentCapacity,
+		preinstalled_tools: Vec<PreinstalledTool>,
 	) -> Self {
 		Self {
 			lease_recovery_limit: stored.lease_recovery_limit,
@@ -52,6 +65,7 @@ impl TenantExecutionSettings {
 			revision: stored.revision,
 			archived_thread_retention_days: stored.archived_thread_retention_days,
 			disabled_preinstalled_tools: stored.disabled_preinstalled_tools,
+			preinstalled_tools,
 			updated_at: stored.updated_at,
 			updated_by: stored.updated_by,
 		}

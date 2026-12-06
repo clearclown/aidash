@@ -308,3 +308,82 @@ test("Registry MCP registration bounds scope choices and remains available when 
     config: { transport: { transport: "mcp", scopes: ["read", "admin"] } },
   });
 });
+
+test("Tenant Administrator can disable and re-enable Preinstalled tools in Execution settings", async ({
+  page,
+}) => {
+  let settings = {
+    lease_recovery_limit: 5,
+    archived_thread_retention_days: 30,
+    disabled_preinstalled_tools: [] as string[],
+    preinstalled_tools: [
+      {
+        id: "aidash.web_request",
+        name: "web_request",
+        description: "Send an HTTP request",
+      },
+      {
+        id: "aidash.preinstalled.exa_search",
+        name: "exa_search",
+        description: "Search the web with Exa",
+      },
+    ],
+    completion_attachment_files: 10,
+    completion_attachment_bytes: 10_000_000,
+    revision: 0,
+    updated_at: null as string | null,
+    updated_by: null as string | null,
+  };
+  await setup(page, ["tenant.update"]);
+  await page.route("**/api/tenants/alpha/execution-settings", async (route) => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      return route.fulfill({ json: settings });
+    }
+    if (request.method() === "PUT") {
+      const body = request.postDataJSON() as {
+        lease_recovery_limit: number;
+        disabled_preinstalled_tools?: string[];
+        expected_revision: number;
+      };
+      expect(body.expected_revision).toBe(settings.revision);
+      settings = {
+        ...settings,
+        lease_recovery_limit: body.lease_recovery_limit,
+        disabled_preinstalled_tools: body.disabled_preinstalled_tools ?? [],
+        revision: settings.revision + 1,
+      };
+      return route.fulfill({ json: settings });
+    }
+    return route.fallback();
+  });
+
+  await page.goto("/trust?view=authorization");
+  const executionPanel = panel(page, "Execution settings");
+  const webRequest = executionPanel.getByRole("checkbox", {
+    name: /web_request/,
+  });
+  const exaSearch = executionPanel.getByRole("checkbox", {
+    name: /exa_search/,
+  });
+  await expect(webRequest).toBeChecked();
+  await expect(exaSearch).toBeChecked();
+
+  await webRequest.uncheck();
+  await executionPanel
+    .getByRole("button", { name: "Save", exact: true })
+    .first()
+    .click();
+  await expect(executionPanel.getByRole("status")).toHaveText("Saved.");
+  await expect(webRequest).not.toBeChecked();
+  expect(settings.disabled_preinstalled_tools).toEqual(["aidash.web_request"]);
+
+  await webRequest.check();
+  await executionPanel
+    .getByRole("button", { name: "Save", exact: true })
+    .first()
+    .click();
+  await expect(executionPanel.getByRole("status")).toHaveText("Saved.");
+  await expect(webRequest).toBeChecked();
+  expect(settings.disabled_preinstalled_tools).toEqual([]);
+});

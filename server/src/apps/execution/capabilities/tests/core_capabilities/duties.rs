@@ -3638,3 +3638,256 @@ async fn revoked_requester_prevents_completed_router_and_watcher_scripts_from_st
 	assert!(ticks(&c, id).await.is_empty());
 	c.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_enabled(
+	#[future] capability_fixture: CoreFixture,
+) {
+	use aidash_domain::role_prompts::{Participant, Pinned, Position, Requester};
+	use aidash_server::authorization::{
+		Authorization, identity::Actor, services::execution::testing::start_conducted_handoff,
+	};
+	use std::sync::atomic::Ordering;
+
+	let c = capability_fixture.await;
+	let origin = thread(&c).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+
+	// 1. Default off: direct Run pins no role_prompt.
+	assert!(!aidash_server::apps::execution::repositories::store::role_prompts_enabled());
+	let direct_off =
+		c.f.store
+			.create_task(
+				&TEST_FIXTURE,
+				origin,
+				&aidash_domain::CreateTask {
+					title: "Direct off".into(),
+					description: "Test role prompt off".into(),
+					requirements: Default::default(),
+					dependencies: vec![],
+				},
+				"alice",
+			)
+			.await
+			.unwrap();
+	let off_run = common::delegate(&c.f, &c.token, direct_off.id, "research", "1.0.0").await;
+	assert!(off_run.context.role_prompt.is_none());
+
+	// 2. Enabled: Direct Run pins PersonDirect + Direct.
+	c.f.store.role_prompts.store(true, Ordering::Relaxed);
+	let direct_on =
+		c.f.store
+			.create_task(
+				&TEST_FIXTURE,
+				origin,
+				&aidash_domain::CreateTask {
+					title: "Direct on".into(),
+					description: "Test role prompt on".into(),
+					requirements: Default::default(),
+					dependencies: vec![],
+				},
+				"alice",
+			)
+			.await
+			.unwrap();
+	let on_run = common::delegate(&c.f, &c.token, direct_on.id, "research", "1.0.0").await;
+	assert_eq!(
+		on_run.context.role_prompt,
+		Some(Pinned::new(Requester::PersonDirect, Position::Direct))
+	);
+
+	// 3. Enabled: Duty Run pins Requester::Duty + Position::Conductor (and entry Participant).
+	let duty = register(&c, origin, definition("Role prompt duty", 604_800)).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let report = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
+	assert_eq!(report.started.len(), 1, "{report:?}");
+	let duty_conductor =
+		c.f.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.task_id == report.started[0])
+			.expect("duty conductor run");
+	assert_eq!(
+		duty_conductor.context.role_prompt,
+		Some(Pinned::new(Requester::Duty, Position::Conductor))
+	);
+	let duty_entry = entry_run(&c, report.started[0]).await;
+	assert_eq!(
+		duty_entry.context.role_prompt,
+		Some(Pinned::new(
+			Requester::Duty,
+			Position::Participant(Participant {
+				entry: true,
+				exit: true,
+				moderator: false,
+				board: false,
+			})
+		))
+	);
+
+	// 4. Enabled: Conducted Board team pins Conductor, board-moderator, and non-moderator board-participant.
+	let board_id = format!("board-team-{}", Uuid::new_v4().simple());
+	let board_doc = json!({
+		"participants":[
+			{"id":"lead","agent":"research@1.0.0","role":"Moderate","why":"Lead","tools":[],"secrets":[]},
+			{"id":"member","agent":"research@1.0.0","role":"Contribute","why":"Contributor","tools":[],"secrets":[]},
+			{"id":"final","agent":"research@1.0.0","role":"Synthesize","why":"Exit","tools":[],"secrets":[]}
+		],
+		"shape":{
+			"board":{
+				"members":["lead","member","final"],
+				"wake":{"moderator":"lead"}
+			},
+			"why":"Three-member board"
+		},
+		"threads":[{
+			"id":"board-room",
+			"participants":["lead","member","final"],
+			"writers":["lead","member","final"],
+			"wake":{"moderator":"lead"}
+		}],
+		"entry_points":["lead"],
+		"exit_points":["final"],
+		"why_entry_exit":"Lead opens and Final closes"
+	});
+	c.f.registry
+		.register(
+			&tenant,
+			serde_json::from_value(json!({
+				"id": board_id, "version": "1.0.0", "kind": "topology",
+				"name": {"en": "Board team"}, "description": {"en": "Board team"},
+				"config": board_doc
+			}))
+			.unwrap(),
+		)
+		.await
+		.unwrap();
+	let board_ref = aidash_domain::registry::EntityRef {
+		id: board_id.clone(),
+		version: "1.0.0".into(),
+	};
+	aidash_server::authorization::Authorization {
+		pool: c.f.store.pool.clone(),
+	}
+	.set_catalog(
+		"acme",
+		&aidash_domain::nodes::NodeName::derived("acme"),
+		&board_ref,
+		0,
+		true,
+		"deployment_administrator",
+	)
+	.await
+	.unwrap();
+	let Actor::Subject(identity) = (Authorization {
+		pool: c.f.store.pool.clone(),
+	})
+	.authenticate(&c.token)
+	.await
+	.unwrap() else {
+		panic!("fixture subject credential");
+	};
+	let handoff = start_conducted_handoff(
+		&c.f,
+		&identity,
+		"Board role prompt",
+		"Run board team",
+		"Verify board role prompts.",
+		&board_ref,
+		Some(aidash_domain::TaskModel {
+			model: aidash_domain::registry::EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			reasoning_effort: None,
+		}),
+		None,
+	)
+	.await
+	.unwrap();
+	let conductor =
+		c.f.store
+			.run(&TEST_FIXTURE, handoff.conductor_run)
+			.await
+			.unwrap();
+	assert_eq!(
+		conductor.context.role_prompt,
+		Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Conductor
+		))
+	);
+	let topology_json: Value = sqlx::query_scalar("SELECT topology FROM threads WHERE id = $1")
+		.bind(handoff.thread.id)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let members = topology_json["runtime"]["members"].as_object().unwrap();
+	let member_run_id =
+		|name: &str| -> Uuid { serde_json::from_value(members[name]["run"].clone()).unwrap() };
+	let lead_run =
+		c.f.store
+			.run(&TEST_FIXTURE, member_run_id("lead"))
+			.await
+			.unwrap();
+	assert_eq!(
+		lead_run.context.role_prompt,
+		Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Participant(Participant {
+				entry: true,
+				exit: false,
+				moderator: true,
+				board: false,
+			})
+		))
+	);
+	let member_run =
+		c.f.store
+			.run(&TEST_FIXTURE, member_run_id("member"))
+			.await
+			.unwrap();
+	assert_eq!(
+		member_run.context.role_prompt,
+		Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Participant(Participant {
+				entry: false,
+				exit: false,
+				moderator: false,
+				board: true,
+			})
+		))
+	);
+	assert!(
+		member_run
+			.context
+			.role_prompt
+			.as_ref()
+			.unwrap()
+			.text()
+			.contains("participating on a board")
+	);
+	let final_run =
+		c.f.store
+			.run(&TEST_FIXTURE, member_run_id("final"))
+			.await
+			.unwrap();
+	assert_eq!(
+		final_run.context.role_prompt,
+		Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Participant(Participant {
+				entry: false,
+				exit: true,
+				moderator: false,
+				board: true,
+			})
+		))
+	);
+
+	c.close().await;
+}

@@ -3079,5 +3079,69 @@ async fn configurator_reports_data_protection_floor(
 	t.finish().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn tenant_admin_cannot_issue_credentials_for_builtin_agent_subjects(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	for id in aidash_domain::registry::bindings::builtin_agents::IDS {
+		let subject = format!("aidash://{}/agents/{id}@1.0.0", t.node);
+		let (status, body) = t
+			.alice("POST", "/credentials", json!({"subject": subject}))
+			.await;
+		assert!(
+			status == 400 || status == 403,
+			"built-in agent subject {subject} must not be issuable: {status} {body}"
+		);
+	}
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_domain::role_prompts::{Pinned, Position, Requester};
+	use std::sync::atomic::Ordering;
+
+	let t = Team::new(runtime).await;
+	t.d.federation
+		.store
+		.role_prompts
+		.store(true, Ordering::Relaxed);
+	let path = format!("/api/tenants/{}/configurator-thread", t.tenant);
+	let (status, opened) =
+		t.d.as_person(
+			&t.alice,
+			"POST",
+			&path,
+			Some(&t.alice_context),
+			json!({"request": "Check tenant settings"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{opened}");
+	let thread_id: Uuid = serde_json::from_value(opened["thread"]["id"].clone()).unwrap();
+	let scope = aidash_application::tenancy::TenancyScope::tenant(&t.tenant).unwrap();
+	let run =
+		t.d.federation
+			.store
+			.runs(&scope)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.thread_id == thread_id)
+			.expect("configurator run");
+	assert_eq!(
+		run.context.role_prompt,
+		Some(Pinned::new(
+			Requester::PersonDirect,
+			Position::TenantConfigurator
+		))
+	);
+	t.finish().await;
+}
+
 #[path = "tenant_authority/administration.rs"]
 mod administration;

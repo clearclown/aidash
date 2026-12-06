@@ -3,7 +3,7 @@ export type ConnectionAction = {
   tenant: string;
   resource: string;
   scopes: string[];
-  key?: { name: string; requestId: string };
+  key?: { name: string; requestId: string; personalOnly?: boolean };
 };
 export function connectionAction(
   request:
@@ -20,10 +20,11 @@ export function connectionAction(
   try {
     const payload: unknown = JSON.parse(request.prompt);
     if (!payload || typeof payload !== "object") return null;
-    const { resource, scopes, key } = payload as {
+    const { resource, scopes, key, secret_owner } = payload as {
       resource?: unknown;
       scopes?: unknown;
       key?: unknown;
+      secret_owner?: unknown;
     };
     if (typeof resource !== "string" || !resource) return null;
     if (
@@ -37,8 +38,13 @@ export function connectionAction(
       resource,
       scopes: (scopes as string[] | undefined) ?? [],
     };
-    if (typeof key === "string" && key && request.id)
-      action.key = { name: key, requestId: request.id };
+    if (typeof key === "string" && key && request.id) {
+      action.key = {
+        name: key,
+        requestId: request.id,
+        ...(secret_owner === "personal" ? { personalOnly: true } : {}),
+      };
+    }
     return action;
   } catch {
     return null;

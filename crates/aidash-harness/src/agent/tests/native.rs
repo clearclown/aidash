@@ -1045,6 +1045,7 @@ async fn a_pinned_role_precedes_agent_instructions_in_the_provider_request(mut c
 			entry: true,
 			exit: true,
 			moderator: true,
+			..Default::default()
 		}),
 	);
 	canonical.run.context.role_prompt = Some(role.clone());

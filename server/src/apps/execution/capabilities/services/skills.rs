@@ -169,11 +169,19 @@ pub(crate) async fn release_tool(
 	name: &str,
 	input: Value,
 ) -> Result<Option<Value>> {
-	use aidash_application::capabilities::{files::admit_tool, skills::list_page};
+	use aidash_application::capabilities::{
+		files::admit_tool,
+		skills::{list_page, text_chunk},
+	};
 	use aidash_application::ports::capabilities::skills::SkillScope;
-	use aidash_domain::registry::rules::{is_release_skill, skill_files};
+	use aidash_domain::registry::rules::{
+		is_release_skill, skill_body, skill_files, validate_path,
+	};
 	use serde_json::json;
 
+	if name == "skill_read" && input.get("skill").is_some() {
+		return Ok(None);
+	}
 	let Some(snapshot) = run.context.binding_snapshot.as_ref() else {
 		return Ok(None);
 	};
@@ -202,18 +210,28 @@ pub(crate) async fn release_tool(
 			license: entry.config["license"].as_str().map(str::to_owned),
 		}
 	};
-	let selected = if name == "skill_load" {
-		let request: SkillLoad = serde_json::from_value(input.clone())?;
-		let Some(binding) = release
+	let find_release = |id: Uuid| {
+		release
 			.iter()
 			.copied()
-			.find(|binding| release_id(binding) == request.skill_id)
-		else {
-			return Ok(None);
-		};
-		Some(binding)
-	} else {
-		None
+			.find(|binding| release_id(binding) == id)
+	};
+	let selected = match name {
+		"skill_load" => {
+			let request: SkillLoad = serde_json::from_value(input.clone())?;
+			let Some(binding) = find_release(request.skill_id) else {
+				return Ok(None);
+			};
+			Some(binding)
+		}
+		"skill_read" => {
+			let request: SkillRead = serde_json::from_value(input.clone())?;
+			let Some(binding) = find_release(request.skill_id) else {
+				return Ok(None);
+			};
+			Some(binding)
+		}
+		_ => None,
 	};
 	let metadata_run = run.metadata();
 	let input = admit_tool(
@@ -224,6 +242,56 @@ pub(crate) async fn release_tool(
 	)
 	.await?;
 	if let Some(binding) = selected {
+		if name == "skill_read" {
+			let request: SkillRead = serde_json::from_value(input)?;
+			if release_id(binding) != request.skill_id || binding.digest != request.digest {
+				return Err(crate::Error::Conflict("SKILL_CONTENT_CHANGED".into()));
+			}
+			crate::authorization::catalog::entry(access, &binding.identity.local(), "skill.use")
+				.await?;
+			validate_path(&request.path)?;
+			let file = skill_files(&binding.definition)?
+				.into_iter()
+				.find(|file| file.path == request.path);
+			let (text, encoding) = match file {
+				Some(file) => (file.content, file.encoding),
+				None if request.path == "SKILL.md" => {
+					(skill_body(&binding.definition)?.to_owned(), None)
+				}
+				None => return Err(crate::Error::NotFound("skill file unavailable".into())),
+			};
+			if encoding.as_deref() == Some("base64") {
+				return Ok(Some(json!({
+					"skill": metadata(binding),
+					"path": request.path,
+					"encoding": "binary",
+					"truncated": false,
+				})));
+			}
+			let maximum = crate::apps::execution::repositories::files::run_read_bytes(Some(run));
+			let limit = request.max_chars.unwrap_or(maximum);
+			let requested = request.offset.unwrap_or(0);
+			let total = text.chars().count();
+			let offset = requested.min(total);
+			let (content, next) = text_chunk(&text, offset, limit, maximum)?;
+			let mut result = json!({
+				"skill": metadata(binding),
+				"path": request.path,
+				"content": content,
+				"text": content,
+				"encoding": encoding.as_deref().unwrap_or("utf8"),
+				"offset": offset,
+				"total_chars": total,
+				"next_offset": next,
+				"truncated": next.is_some(),
+				"files": Value::Null,
+			});
+			if offset != requested {
+				result["input_correction"] =
+					json!({"field":"offset","requested":requested,"used":offset});
+			}
+			return Ok(Some(result));
+		}
 		let request: SkillLoad = serde_json::from_value(input)?;
 		if release_id(binding) != request.skill_id || binding.digest != request.expected_digest {
 			return Err(crate::Error::Conflict("SKILL_CONTENT_CHANGED".into()));

@@ -13,7 +13,9 @@ pub fn is_builtin_agent_subject(subject: &str) -> bool {
 		.rsplit_once("/agents/")
 		.and_then(|(_, agent)| agent.split_once('@'))
 		.is_some_and(|(id, version)| {
-			matches!(id, CONFIGURATOR_ID | crate::tool::conductor::ID) && !version.is_empty()
+			!version.is_empty()
+				&& (matches!(id, CONFIGURATOR_ID | crate::tool::conductor::ID)
+					|| crate::registry::bindings::builtin_agents::IDS.contains(&id))
 		})
 }
 
@@ -457,6 +459,32 @@ pub fn memberships(bundle: &PolicyBundle, subject: &str) -> BTreeSet<String> {
 		.get(subject)
 		.map(|entry| entry.groups.intersection(&assignable).cloned().collect())
 		.unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn builtin_agent_subject_guard_covers_configurator_conductor_and_all_eight_agents() {
+		assert!(is_builtin_agent_subject(
+			"aidash://d/n/agents/aidash.tenant-configurator@1.0.0"
+		));
+		assert!(is_builtin_agent_subject(
+			"aidash://d/n/agents/aidash.conductor@1.0.0"
+		));
+		for id in crate::registry::bindings::builtin_agents::IDS {
+			let subject = format!("aidash://d/n/agents/{id}@1.0.0");
+			assert!(is_builtin_agent_subject(&subject), "{subject}");
+		}
+		assert!(!is_builtin_agent_subject(
+			"aidash://d/n/agents/custom@1.0.0"
+		));
+		assert!(!is_builtin_agent_subject(
+			"aidash://d/n/agents/aidash.secretary@"
+		));
+		assert!(!is_builtin_agent_subject("alice"));
+	}
 }
 
 #[cfg(test)]

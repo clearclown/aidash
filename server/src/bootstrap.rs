@@ -1168,6 +1168,34 @@ pub(crate) fn validate_disabled_preinstalled_tools(
 	Ok(ids)
 }
 
+pub(crate) fn preinstalled_tool_options(
+	node: &str,
+) -> Result<Vec<crate::apps::identity::serializers::execution_settings::PreinstalledTool>> {
+	use crate::apps::identity::serializers::execution_settings::PreinstalledTool;
+	let mut options = std::collections::BTreeMap::new();
+	for entry in
+		aidash_application::registry::system::pinned_declarations(&registry_validation(), node)?
+			.filter(aidash_application::registry::system::is_preinstalled)
+	{
+		if entry.id == "provider.openrouter.experimental__search_models" {
+			continue;
+		}
+		options.insert(
+			entry.id.clone(),
+			PreinstalledTool {
+				id: entry.id.clone(),
+				name: entry
+					.name
+					.get("en")
+					.cloned()
+					.unwrap_or_else(|| entry.id.clone()),
+				description: entry.description.get("en").cloned().unwrap_or_default(),
+			},
+		);
+	}
+	Ok(options.into_values().collect())
+}
+
 pub(crate) fn pinned_system_declaration(
 	node: &str,
 	reference: &aidash_domain::registry::EntityRef,

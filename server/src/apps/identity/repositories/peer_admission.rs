@@ -813,7 +813,11 @@ impl PeerAdmissionScope for Owned {
 			.await?;
 			use aidash_domain::role_prompts::{Pinned, Position, Requester};
 			let context = crate::context::Context {
-				role_prompt: crate::apps::execution::repositories::store::role_prompts_enabled()
+				role_prompt: self
+					.runtime
+					.store
+					.role_prompts
+					.load(std::sync::atomic::Ordering::Relaxed)
 					.then(|| {
 						Pinned::new(
 							Requester::AnotherNode,

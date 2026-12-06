@@ -285,7 +285,7 @@ pub async fn invoke(
 	Ok(result)
 }
 /// Scalar-value cursors are independent of the encoded-byte resource cap.
-pub(crate) fn text_chunk(
+pub fn text_chunk(
 	text: &str,
 	offset: usize,
 	max_chars: usize,

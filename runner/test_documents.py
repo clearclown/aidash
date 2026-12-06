@@ -61,6 +61,20 @@ class DocumentTests(unittest.TestCase):
             self.assertFalse((scratch / 'new.txt').exists())
             self.assertEqual(set(os.listdir(scratch)), {'broken.docx', 'existing.txt'})
 
+    def test_office_archive_expansion_limit_is_enforced(self):
+        import zipfile
+        import extract
+
+        with tempfile.TemporaryDirectory() as folder:
+            scratch = Path(folder).resolve()
+            archive_path = scratch / 'bomb.docx'
+            with zipfile.ZipFile(archive_path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr('[Content_Types].xml', '<Types/>')
+                archive.writestr('word/document.xml', b'A' * (extract.MAXIMUM_EXPANDED_BYTES + 1))
+            with self.assertRaisesRegex(ValueError, 'expanded_size_limit'):
+                documents.convert(scratch, scratch, 'read', 'bomb.docx', 'out.txt')
+            self.assertFalse((scratch / 'out.txt').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

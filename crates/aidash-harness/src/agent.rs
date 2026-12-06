@@ -4128,6 +4128,7 @@ connection: None,
 						let poll_name = match operation.as_str() {
 							"shell" | "shell_poll" => "shell_poll",
 							"code_interpreter" | "python_poll" => "python_poll",
+							"document_read" | "document_create" | "document_poll" => "document_poll",
 							_ => return Err(Error::Invalid("unsupported operation wait".into())),
 						};
 						let poll = tools.iter().find(|(_, tool)| match &tool.contract().identity {

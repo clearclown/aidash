@@ -517,12 +517,19 @@ fn content<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 fn participant_position(doc: &Topology, id: &str) -> Position {
+	let moderator = doc.threads.iter().any(
+		|thread| matches!(&thread.wake, Some(topology::Wake::Moderator(member)) if member == id),
+	);
+	let board = doc.threads.iter().any(|thread| {
+		(thread.participants.len() >= 3 || thread.wake.is_some())
+			&& thread.participants.iter().any(|member| member == id)
+			&& !matches!(&thread.wake, Some(topology::Wake::Moderator(member)) if member == id)
+	});
 	Position::Participant(RoleSeat {
 		entry: doc.entry_points.iter().any(|member| member == id),
 		exit: doc.exit_points.iter().any(|member| member == id),
-		moderator: doc.threads.iter().any(
-			|thread| matches!(&thread.wake, Some(topology::Wake::Moderator(member)) if member == id),
-		),
+		moderator,
+		board,
 	})
 }
 

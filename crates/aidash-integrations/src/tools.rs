@@ -333,7 +333,9 @@ impl ToolTransport for HttpTools {
 				if let Some(failure) = broker_failure(secret, response.headers()) {
 					return Err(failure.into_error());
 				}
-				if let Some(error) = auth::challenge(&response, endpoint) {
+				if let Some(error) =
+					auth::challenge(&response, endpoint, self.preinstalled && secret.is_none())
+				{
 					let error = auth::finish(error, secret);
 					return match auth::error_value(&error) {
 						Some(value) => Ok(value),
@@ -416,6 +418,7 @@ impl ToolTransport for HttpTools {
 					args.clone(),
 					secret,
 					matches!(replay.as_str(), "read_only" | "idempotent"),
+					self.preinstalled,
 					self.preinstalled && replay == "read_only",
 				)
 				.await;
@@ -429,6 +432,7 @@ impl ToolTransport for HttpTools {
 						args,
 						secret,
 						matches!(replay.as_str(), "read_only" | "idempotent"),
+						self.preinstalled,
 						self.preinstalled && replay == "read_only",
 					)
 					.await;
@@ -460,10 +464,11 @@ async fn mcp_call(
 	arguments: serde_json::Map<String, Value>,
 	secret: Option<&CallSecret>,
 	replay_safe: bool,
+	preinstalled: bool,
 	verify_read_only: bool,
 ) -> Result<Value> {
 	auth::validate(secret, endpoint)?;
-	let service = match mcp_session(client, endpoint, secret).await {
+	let service = match mcp_session(client, endpoint, secret, preinstalled).await {
 		Ok(service) => service,
 		Err(error) => return tool_setup_failure(error, replay_safe),
 	};
@@ -905,6 +910,7 @@ async fn mcp_session(
 	client: &reqwest::Client,
 	endpoint: &str,
 	secret: Option<&CallSecret>,
+	preinstalled: bool,
 ) -> Result<RunningService<RoleClient, ()>> {
 	let mut config = StreamableHttpClientTransportConfig::with_uri(endpoint.to_owned());
 	let client = match secret {
@@ -927,7 +933,7 @@ async fn mcp_session(
 		Some(CallSecret::Connection { source, .. }) => {
 			mcp::BoundedClient::connection(client.clone(), source.clone())
 		}
-		None => mcp::BoundedClient::direct(client.clone()),
+		None => mcp::BoundedClient::direct_preinstalled(client.clone(), preinstalled),
 	};
 	let transport = StreamableHttpClientTransport::with_client(client, config);
 	().serve(transport)
@@ -954,14 +960,15 @@ pub async fn mcp_read_only_hint(
 	// One budget covers the handshake and every page; dropping the session on
 	// timeout closes it.
 	tokio::time::timeout(aidash_application::mcp_listing::MCP_LIST_TIMEOUT, async {
-		let service = mcp_session(client, endpoint, None)
-			.await
-			.map_err(|error| match error {
-				error @ (Error::ToolNotDelivered { .. } | Error::ToolServiceStatus { .. }) => {
-					Error::External(error.to_string())
-				}
-				other => other,
-			})?;
+		let service =
+			mcp_session(client, endpoint, None, false)
+				.await
+				.map_err(|error| match error {
+					error @ (Error::ToolNotDelivered { .. } | Error::ToolServiceStatus { .. }) => {
+						Error::External(error.to_string())
+					}
+					other => other,
+				})?;
 		let hint = listed_hint(&service, tool_name).await;
 		let _ = service.cancel().await;
 		hint

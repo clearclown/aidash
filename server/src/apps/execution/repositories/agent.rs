@@ -1528,7 +1528,9 @@ impl ExecutionEnvironment for Environment<'_> {
 		}))
 	}
 	async fn poll_operation(&self, run: &Run, operation: &str, input: Value) -> Result<Value> {
-		if run.id != self.step_run.id || !matches!(operation, "shell_poll" | "python_poll") {
+		if run.id != self.step_run.id
+			|| !matches!(operation, "shell_poll" | "python_poll" | "document_poll")
+		{
 			return Err(aidash_application::Error::Forbidden);
 		}
 		let home = self.native_home();

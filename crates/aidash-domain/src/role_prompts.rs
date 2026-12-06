@@ -16,6 +16,7 @@ pub struct Participant {
 	pub entry: bool,
 	pub exit: bool,
 	pub moderator: bool,
+	pub board: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -101,6 +102,7 @@ impl Pinned {
 					(seat.entry, "entry-point", "When you are an Entry Point, receive the Goal and initial work from the Conductor and start along the declared route."),
 					(seat.exit, "exit-point", "When you are an Exit Point, return the completed work to the Conductor with its evidence and any unresolved conditions."),
 					(seat.moderator, "board-moderator", "When you moderate a board, read its current state and name who should wake next according to its wake rule."),
+					(seat.board, "board-participant", "When participating on a board, read its current state, contribute to the shared thread, and wait for the board's wake rule."),
 				] {
 					if applies {
 						sections.push(Template::v1(id, text));
@@ -154,6 +156,7 @@ mod tests {
 					entry: true,
 					exit: true,
 					moderator: true,
+					board: true,
 				}),
 			] {
 				let role = Pinned::new(requester, position);

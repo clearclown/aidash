@@ -1172,7 +1172,7 @@ impl WorkerAuthority {
 		key: &str,
 		shared_read: bool,
 	) -> Result<Value> {
-		if matches!(name, "skill_list" | "skill_load") {
+		if matches!(name, "skill_list" | "skill_load" | "skill_read") {
 			let outer = self.access.write().await;
 			let mut access = Access::under_lease(&outer).await?;
 			let result =
@@ -1376,7 +1376,7 @@ impl WorkerAuthority {
 			.take(preview_bytes as u64)
 			.read_to_end(&mut preview)
 			.await?;
-		let text = String::from_utf8(preview).ok();
+		let text = preview_utf8_prefix(preview, bytes > preview_bytes as u64);
 		body.rewind().await?;
 		let mut outer = self.access.write().await;
 		self.refresh_pod_file_authority(&mut outer, store, run)
@@ -3835,5 +3835,36 @@ impl WorkerAuthority {
 		let ids = access.finish(result).await?;
 		uploads.commit().await?;
 		Ok(ids)
+	}
+}
+
+fn preview_utf8_prefix(preview: Vec<u8>, truncated: bool) -> Option<String> {
+	match String::from_utf8(preview) {
+		Ok(text) => Some(text),
+		Err(error) if truncated && error.utf8_error().error_len().is_none() => {
+			let valid = error.utf8_error().valid_up_to();
+			let mut bytes = error.into_bytes();
+			bytes.truncate(valid);
+			String::from_utf8(bytes).ok()
+		}
+		Err(_) => None,
+	}
+}
+
+#[cfg(test)]
+mod preview_tests {
+	use super::preview_utf8_prefix;
+
+	#[test]
+	fn truncates_multibyte_utf8_at_valid_character_boundary() {
+		let text = "aあいうえお";
+		let bytes = text.as_bytes();
+		// Cut inside the 3-byte Japanese character 'う' (1 + 3 + 3 + 2 = 9 bytes).
+		let preview = bytes[..9].to_vec();
+		assert_eq!(preview_utf8_prefix(preview, true).as_deref(), Some("aあい"));
+		// An untruncated response with trailing incomplete bytes stays binary (`None`).
+		assert_eq!(preview_utf8_prefix(bytes[..9].to_vec(), false), None);
+		// Invalid UTF-8 in the middle of the body stays binary (`None`).
+		assert_eq!(preview_utf8_prefix(vec![0xff, 0xfe, b'a'], true), None);
 	}
 }

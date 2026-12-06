@@ -113,7 +113,7 @@ def convert(root, directory, action, source_name, output_name):
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             import extract
 
-            state = extract.extract(source, staged, bound_archive=False)
+            state = extract.extract(source, staged, bound_archive=True)
             if state not in ('ready', 'non_extractable') or not staged.exists():
                 raise ValueError(f'Document extraction returned {state}.')
         else:

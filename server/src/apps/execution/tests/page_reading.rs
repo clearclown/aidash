@@ -888,3 +888,55 @@ async fn a_pdf_is_parsed_only_by_the_bounded_child_and_malformed_or_oversized_on
 	}
 	world.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn web_request_truncates_multibyte_utf8_preview_at_character_boundary(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: ApplicationFixture,
+) {
+	let world = world(fixture, true).await;
+	*world.model.web_request.lock().unwrap() = true;
+	let preview_bytes = aidash_domain::capabilities::files::window_read_bytes(Some(128_000));
+	// Make sure preview_bytes splits a 3-byte Japanese character ('あ').
+	let lead_ascii = match preview_bytes % 3 {
+		0 => "ab",
+		1 => "",
+		_ => "a",
+	};
+	let body = format!("{lead_ascii}{}", "あ".repeat(preview_bytes / 3 + 20));
+	assert!(body.len() > preview_bytes);
+	assert!(!body.is_char_boundary(preview_bytes));
+	world
+		.pages
+		.handle(rest::get("/utf8").respond(MockResponse::text(body.clone())));
+	let url = world.page("/utf8");
+	*world.model.plan.lock().unwrap() = vec![json!({"method":"GET","url":url})];
+	let (status, response) = start(&world, "research", "Request UTF-8 page", &[]).await;
+	assert_eq!(status, 200, "{response}");
+	let run = only_run(&world).await;
+	let finished = step_until(&world, run.id, |run| run.phase().as_str() == "COMPLETED").await;
+	let result = finished
+		.context
+		.events()
+		.find_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result }
+				if call.name == "web_request" =>
+			{
+				Some(result)
+			}
+			_ => None,
+		})
+		.expect("Web request in the Run's context");
+	assert_eq!(result["http_status"], 200, "{result}");
+	assert_eq!(result["body_in_file"], true, "{result}");
+	let text = result["text"]
+		.as_str()
+		.expect("truncated multi-byte UTF-8 preview should remain valid text");
+	assert!(!text.is_empty());
+	assert!(text.len() < preview_bytes);
+	assert!(body.starts_with(text));
+	assert_eq!(result["body"]["bytes"], body.len());
+	world.close().await;
+}

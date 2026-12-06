@@ -1305,6 +1305,8 @@
   "executionSettings": "実行の設定",
   "leaseRecoveryLimit": "失敗とするまでの引き継ぎ回数",
   "leaseRecoveryLimitHelp": "処理中の worker が止まったり切断されたりすると、別の worker がその処理を引き継ぎます。この回数だけ続けて引き継いだら、再試行をやめて失敗にします。1〜20 回で、既定は 5 回です。",
+  "preinstalledTools": "プリインストール済みツール",
+  "preinstalledToolsHelp": "この Tenant 全体で提供される組み込みの検索・Web・コネクタツールです。チェックを外すと、この Tenant のすべての Agent で無効になります。",
   "budgets": "予算",
   "budgetsHelp": "モデル呼び出しにかかるお金の上限です。Soft Limit に達すると、期間ごとに1回、指定した人にメールが届きます。Hard Limit に達すると、新しいモデル呼び出しを止めます。金額はプロバイダーが報告した費用で、費用の報告がない呼び出しは件数だけ数え、上限には含めません。",
   "budgetCredits": "クレジット",
