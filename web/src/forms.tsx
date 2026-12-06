@@ -25,7 +25,12 @@ import {
   multiSelectClass,
   pairClass,
 } from "./components/patterns";
-import { ApiError, apiFetch } from "./transport";
+import {
+  ApiError,
+  apiFetch,
+  dashboardContext,
+  transportGeneration,
+} from "./transport";
 import {
   HomeNativeMemoryFields,
   nativeMemoryRequest,
@@ -50,6 +55,7 @@ import { EmbeddingModelFields } from "./embedding-model-fields";
 import { Field, useAgentLabel, useEntityLabel, useI18n } from "./ui";
 import type { State, EntityRef, Discovery, Task } from "./types";
 import {
+  scratchList,
   threadCreate,
   taskCreate,
   registryCreate,
@@ -127,6 +133,23 @@ export function RequestForm({
   const [saved, setSaved] = useState("");
   const label = useEntityLabel(data.registry);
   const topologies = data.registry.filter((e) => String(e.kind) === "topology");
+  // A named Scratch Space keeps this request's files apart from the Node's
+  // shared space; the Conductor cannot change it later (#1271 decision 44).
+  const [scratchChoice, setScratchChoice] = useState<{
+    node: string | undefined;
+    id: string;
+  }>({ node: undefined, id: "" });
+  const scratchId = scratchChoice.node === where.node ? scratchChoice.id : "";
+  const spaces = useQuery({
+    queryKey: [
+      "scratch-spaces",
+      where.node,
+      dashboardContext(),
+      transportGeneration(),
+    ],
+    enabled: !configurator && Boolean(where.node),
+    queryFn: () => scratchList({ node: where.node ?? "" }),
+  });
   return (
     <form
       className={formClass}
@@ -149,6 +172,8 @@ export function RequestForm({
                       request: request.trim(),
                       node: where.node,
                       saved_topology: saved ? ref(saved) : undefined,
+                      scratch_space_id:
+                        !configurator && scratchId ? scratchId : undefined,
                     },
                   );
                 } catch (e) {
@@ -197,6 +222,33 @@ export function RequestForm({
         </Field>
       )}
       {saved && <SavedPreview reference={ref(saved)} />}
+      {!configurator && (
+        <>
+          <Field label={t("scratchSpace")}>
+            <NativeSelect
+              aria-label={t("scratchSpace")}
+              value={scratchId}
+              onChange={(event) =>
+                setScratchChoice({ node: where.node, id: event.target.value })
+              }
+            >
+              <option value="">{t("scratchNodeDefault")}</option>
+              {spaces.data
+                ?.filter((space) => !space.is_default)
+                .map((space) => (
+                  <option key={space.id} value={space.id}>
+                    {space.name} · {space.id.slice(0, 8)}
+                  </option>
+                ))}
+            </NativeSelect>
+          </Field>
+          {!scratchId && <Hint>{t("scratchNodeVisibility")}</Hint>}
+          {spaces.isLoading && <Hint>{t("scratchLoading")}</Hint>}
+          {spaces.isError && (
+            <Notice role="alert">{t("scratchLoadError")}</Notice>
+          )}
+        </>
+      )}
       <details open={missing || undefined}>
         <summary>{t("topModel")}</summary>
         {taskModel.fields}

@@ -1488,7 +1488,7 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 				sqlx::query("INSERT INTO generation_policy_history (tenant,policy_id,revision,spec,actor) VALUES ($1,'purge-fixture',1,'{}'::jsonb,'purge-target')")
 					.bind(&tenant)
 					.execute(d.federation.store.pool.fixture_driver()).await.unwrap();
-				sqlx::query("INSERT INTO generation_requests (id,tenant,policy_id,policy_revision,task_id,thread_id,credential_id,root_subject,subject_chain,agent_id,agent_version,definition,status,reason,depth,token_limit,quota_released,expires_at,home_node,node,foreign_intent) VALUES ($1,$2,'purge-fixture',1,$3,$4,$5,'purge-target',ARRAY['purge-target'],$6,'1.0.0','{}'::jsonb,'COMPLETED','purge fixture',1,100,true,now()+interval '1 hour',$7,$8,'{}'::jsonb)")
+				sqlx::query("INSERT INTO generation_requests (id,tenant,policy_id,policy_revision,task_id,thread_id,credential_id,root_subject,subject_chain,agent_id,agent_version,definition,status,reason,depth,quota_released,expires_at,home_node,node,foreign_intent) VALUES ($1,$2,'purge-fixture',1,$3,$4,$5,'purge-target',ARRAY['purge-target'],$6,'1.0.0','{}'::jsonb,'COMPLETED','purge fixture',1,true,now()+interval '1 hour',$7,$8,'{}'::jsonb)")
 					.bind(metadata).bind(&tenant).bind(task).bind(work[0]).bind(target_credential)
 					.bind(format!("purge-fixture-{metadata}")).bind(&home).bind(&target)
 					.execute(d.federation.store.pool.fixture_driver()).await.unwrap();
