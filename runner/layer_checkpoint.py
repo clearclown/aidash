@@ -377,8 +377,6 @@ def prune_layer(volume, receipt):
 
 
 def offline_operation(controller, route, request):
-    from control import scratch_resource_name
-
     backend = controller.backend
     binding = backend.binding
     action = 'prune-layer' if route == '/v2/layer/prune' else 'usage-layer'
