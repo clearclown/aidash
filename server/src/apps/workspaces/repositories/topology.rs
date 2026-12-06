@@ -117,6 +117,8 @@ pub(crate) struct CardTopology {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub thread_ids: Option<BTreeMap<String, Uuid>>,
 	pub participants: Vec<ParticipantActivity>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub work_queues: Vec<aidash_domain::topology::work_queue::WorkQueueSummary>,
 }
 
 pub(super) fn root_execution(task: Uuid) -> reinhardt::query::SimpleExpr {
@@ -256,6 +258,13 @@ struct TeamRuntime {
 	members: BTreeMap<String, MemberTask>,
 	#[serde(default)]
 	node_tasks: BTreeMap<Uuid, String>,
+	#[serde(default)]
+	queues: BTreeMap<String, QueueSummaryState>,
+}
+
+#[derive(Deserialize)]
+struct QueueSummaryState {
+	state: aidash_domain::topology::work_queue::WorkQueueState,
 }
 
 #[derive(Deserialize)]
@@ -506,6 +515,7 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		conductor: None,
 		topology: None,
 		participants: vec![],
+		work_queues: vec![],
 	};
 	if !conducted {
 		return Ok(card);
@@ -540,6 +550,7 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 
 		let mut stage_one = Vec::new();
 		if saved.runtime.members.is_empty()
+			&& saved.runtime.queues.is_empty()
 			&& let Some(subnode) = saved.subnode
 		{
 			let team_thread: Uuid = native::query_scalar(
@@ -583,7 +594,7 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 			} else if matches!(
 				person,
 				aidash_domain::topology::Participant::Agent { .. }
-					| aidash_domain::topology::Participant::Draft { .. }
+					| aidash_domain::topology::Participant::ExternalAgent { .. }
 			) {
 				std::mem::take(&mut stage_one)
 			} else {
@@ -594,6 +605,12 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 			card.participants
 				.push(local_activity(access, id, tasks, has_work).await?);
 		}
+		card.work_queues = saved
+			.runtime
+			.queues
+			.values()
+			.map(|q| q.state.summary())
+			.collect();
 		card.thread_ids = Some(links);
 		card.topology = Some(TeamDocument {
 			revision: saved.revision,

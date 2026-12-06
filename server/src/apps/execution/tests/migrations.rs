@@ -298,6 +298,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_external_agent_kind"),
+	("registry", "0110_external_agent_kind_state"),
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
@@ -456,6 +458,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_external_agent_kind"),
+	("registry", "0110_external_agent_kind_state"),
 ];
 
 /// Goal and Completion Message migrations depend on the Thread and Model Call
@@ -499,6 +503,8 @@ const REGISTRY_PRUNING_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_external_agent_kind"),
+	("registry", "0110_external_agent_kind_state"),
 ];
 
 const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
@@ -709,7 +715,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0108_agent_resource_kind_state"]);
+	assert_eq!(head("registry"), ["0110_external_agent_kind_state"]);
 	assert_eq!(head("identity"), ["0132_conductor_model"]);
 	assert_eq!(head("execution"), ["0242_merge_topology_and_actual_usage"]);
 	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
@@ -725,7 +731,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		163
+		164
 	);
 	let tables = migrations
 		.iter()
@@ -1740,7 +1746,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		163
+		164
 	);
 }
 
@@ -3209,6 +3215,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0106_saved_topologies"),
 			("registry", "0107_saved_topology_state"),
 			("registry", "0108_agent_resource_kind_state"),
+			("registry", "0109_external_agent_kind"),
+			("registry", "0110_external_agent_kind_state"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -5963,6 +5971,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_external_agent_kind"),
+	("registry", "0110_external_agent_kind_state"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),

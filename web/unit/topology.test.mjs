@@ -1,6 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { memberKind, shapeName } from "../src/topology/document.ts";
 import { layout, roundLabels } from "../src/topology/layout.ts";
+import {
+  checkDocument,
+  drawableDocument,
+  editableDocument,
+  reapply,
+} from "../src/topology/edit-model.ts";
+
 test("nested regions contain each Participant once, including shared overlay members", () => {
   const ring = {
     ring: { order: ["a", "b", "c"], rounds: 3 },
@@ -17,17 +25,16 @@ test("nested regions contain each Participant once, including shared overlay mem
   assert.equal(roundLabels({ shape })("c", "a"), 3);
   assert.equal(roundLabels({ shape })("a", "c"), undefined);
 });
-import { checkDocument, reapply } from "../src/topology/edit-model.ts";
+
 const one = {
-  participants: [
-    { id: "a", agent: "worker@1", role: "Review", why: "standard" },
-  ],
+  participants: [{ id: "a", agent: "worker@1", why: "standard" }],
   threads: [],
   shape: { one: "a", why: "standard" },
   entry_points: ["a"],
   exit_points: ["a"],
   why_entry_exit: "standard",
 };
+
 test("cheap checks agree with one-agent shape and diagnose an unknown exit and empty reason", () => {
   assert.deepEqual(checkDocument(JSON.stringify(one)), []);
   assert.match(
@@ -41,17 +48,69 @@ test("cheap checks agree with one-agent shape and diagnose an unknown exit and e
     /reason/,
   );
 });
-test("reapplying retains concurrent Participants and edits to untouched fields", () => {
-  const edited = structuredClone(one);
-  edited.participants[0].role = "Writer";
-  const latest = structuredClone(one);
+
+test("slim Participants allow external_agent and reject draft, role, tools, secrets, and model", () => {
+  const ext = {
+    ...one,
+    participants: [
+      { id: "a", external_agent: "claude-code@1.0.0", why: "standard" },
+    ],
+  };
+  assert.equal(memberKind(ext.participants[0]), "external_agent");
+  assert.deepEqual(checkDocument(JSON.stringify(ext)), []);
+  assert.ok(editableDocument(JSON.stringify(ext)));
+
+  for (const [field, value] of [
+    ["role", "Review"],
+    ["tools", ["file_read"]],
+    ["secrets", ["API_KEY"]],
+    ["model", "gpt@1"],
+  ]) {
+    const bad = structuredClone(one);
+    bad.participants[0][field] = value;
+    assert.equal(editableDocument(JSON.stringify(bad)), null, field);
+    assert.ok(checkDocument(JSON.stringify(bad)).length > 0, field);
+  }
+  const draft = {
+    ...one,
+    participants: [
+      {
+        id: "a",
+        draft: { policy: "default", instructions: "work" },
+        why: "standard",
+      },
+    ],
+  };
+  assert.equal(editableDocument(JSON.stringify(draft)), null);
+  assert.ok(checkDocument(JSON.stringify(draft)).length > 0);
+});
+
+test("reapplying retains concurrent Participants, load_balancing, and edits to untouched fields", () => {
+  const base = {
+    ...one,
+    load_balancing: [
+      {
+        queue: "ingest",
+        scaling: { mode: "dynamic", max_concurrency: 4, why_limit: "Quota" },
+        why: "Dynamic scaling",
+      },
+    ],
+  };
+  const edited = structuredClone(base);
+  edited.participants[0].agent = "writer@2";
+  edited.load_balancing[0].scaling.max_concurrency = 6;
+  const latest = structuredClone(base);
   latest.participants[0].why = "Peer edit";
-  latest.participants.push({ id: "b" });
-  const merged = reapply(one, edited, latest);
-  assert.equal(merged.participants[0].role, "Writer");
+  latest.participants.push({ id: "b", agent: "worker@1", why: "Peer" });
+  latest.load_balancing[0].why = "Updated reason";
+  const merged = reapply(base, edited, latest);
+  assert.equal(merged.participants[0].agent, "writer@2");
   assert.equal(merged.participants[0].why, "Peer edit");
   assert.equal(merged.participants[1].id, "b");
+  assert.equal(merged.load_balancing[0].scaling.max_concurrency, 6);
+  assert.equal(merged.load_balancing[0].why, "Updated reason");
 });
+
 test("only identical parallel components above eighty members collapse", () => {
   const members = Array.from({ length: 81 }, (_, i) => ({
     ...one.participants[0],
@@ -72,9 +131,10 @@ test("only identical parallel components above eighty members collapse", () => {
   const stacked = draw(81);
   assert.equal(stacked.positions.size, 1);
   assert.equal(stacked.regions[1].shape.copies, 81);
-  members[80].role = "Writer";
+  members[80].agent = "writer@2";
   assert.equal(draw(81).positions.size, 2);
 });
+
 test("board notes make a non-carrier reachable from an entering writer", () => {
   const doc = {
     ...one,
@@ -119,4 +179,188 @@ test("a substituted ring returns at the replacement's local exit", () => {
   });
   assert.equal(rounds("checker", "a"), 3);
   assert.equal(rounds("writer", "a"), undefined);
+});
+
+test("queued parallel and standalone queue shapes lay out, resolve roundLabels, and validate", () => {
+  const parallelQueued = {
+    participants: [
+      { id: "ocr", agent: "ocr@1.0.0", why: "Extract document fields" },
+    ],
+    shape: {
+      parallel: {
+        queue: "ingest-docs",
+        body: { one: "ocr", why: "Single document" },
+      },
+      why: "Dynamic document ingestion",
+    },
+    threads: [],
+    entry_points: ["ocr"],
+    exit_points: ["ocr"],
+    why_entry_exit: "standard",
+    load_balancing: [
+      {
+        queue: "ingest-docs",
+        source: { glob: "docs/*.pdf" },
+        why: "Dynamic scaling across client files",
+      },
+    ],
+  };
+  assert.deepEqual(checkDocument(JSON.stringify(parallelQueued)), []);
+  assert.ok(drawableDocument(JSON.stringify(parallelQueued)));
+  const drawn = layout(parallelQueued);
+  assert.equal(drawn.positions.size, 1);
+  assert.equal(drawn.regions[0].shape.name, "parallel");
+  assert.equal(drawn.regions[0].shape.queue, "ingest-docs");
+  assert.equal(roundLabels(parallelQueued)("ocr", "ocr"), undefined);
+
+  const standaloneQueue = {
+    ...parallelQueued,
+    shape: {
+      body: {
+        loop: {
+          body: { chain: ["ocr", "verify"], why: "Extract and check" },
+          rounds: 2,
+        },
+        why: "Iterative check",
+      },
+      queue: "ingest-docs",
+      why: "Queued loop",
+    },
+    participants: [
+      { id: "ocr", agent: "ocr@1.0.0", why: "Extract" },
+      { id: "verify", external_agent: "codex@1.0.0", why: "Verify" },
+    ],
+    threads: [
+      {
+        id: "extract-verify",
+        participants: ["ocr", "verify"],
+        writers: ["ocr", "verify"],
+        ask: [],
+        pass: [
+          ["ocr", "verify"],
+          ["verify", "ocr"],
+        ],
+        why: "Loop",
+      },
+    ],
+    exit_points: ["verify"],
+  };
+  assert.equal(shapeName(standaloneQueue.shape), "queue");
+  assert.deepEqual(checkDocument(JSON.stringify(standaloneQueue)), []);
+  const standaloneDrawn = layout(standaloneQueue);
+  assert.equal(standaloneDrawn.regions[0].shape.name, "queue");
+  assert.equal(standaloneDrawn.regions[0].shape.queue, "ingest-docs");
+  assert.equal(roundLabels(standaloneQueue)("verify", "ocr"), 2);
+});
+
+test("queued star.spokes with subgraph and external_agent lays out and validates load_balancing", () => {
+  const consulting = {
+    participants: [
+      { id: "hub", agent: "engagement-manager@1.0.0", why: "Issue framing" },
+      {
+        id: "slide_author",
+        external_agent: "claude-code-slides@1.0.0",
+        why: "Chapter slide authoring",
+      },
+      {
+        id: "fact_checker",
+        agent: "fact-checker@1.0.0",
+        why: "Independent figure verification",
+      },
+    ],
+    shape: {
+      star: {
+        hub: "hub",
+        spokes: [
+          {
+            queue: "slide-sections",
+            body: {
+              chain: ["slide_author", "fact_checker"],
+              why: "Author and verify each chapter",
+            },
+          },
+        ],
+      },
+      why: "Dispatch chapter waves",
+    },
+    threads: [
+      {
+        id: "hub-to-author",
+        participants: ["hub", "slide_author"],
+        writers: ["hub", "slide_author"],
+        ask: [["hub", "slide_author"]],
+        pass: [],
+        why: "standard",
+      },
+      {
+        id: "author-to-check",
+        participants: ["slide_author", "fact_checker"],
+        writers: ["slide_author", "fact_checker"],
+        ask: [],
+        pass: [["slide_author", "fact_checker"]],
+        why: "standard",
+      },
+    ],
+    entry_points: ["hub"],
+    exit_points: ["hub"],
+    why_entry_exit: "standard",
+    load_balancing: [
+      {
+        queue: "slide-sections",
+        scaling: {
+          mode: "dynamic",
+          max_concurrency: 6,
+          why_limit: "Protect ACP quota",
+        },
+        why: "Scale chapters dynamically",
+      },
+    ],
+  };
+
+  assert.deepEqual(checkDocument(JSON.stringify(consulting)), []);
+  assert.ok(drawableDocument(JSON.stringify(consulting)));
+  const drawn = layout(consulting);
+  assert.equal(drawn.positions.size, 3);
+  const starRegion = drawn.regions.find((r) => r.shape.name === "star");
+  const queueRegion = drawn.regions.find(
+    (r) => r.shape.queue === "slide-sections",
+  );
+  assert.ok(starRegion);
+  assert.ok(queueRegion);
+  assert.equal(queueRegion.shape.name, "chain");
+  assert.deepEqual(queueRegion.shape.ids, ["slide_author", "fact_checker"]);
+
+  // Validation catches missing why_limit, orphan queue, missing load_balancing, and nested queues.
+  const noWhyLimit = structuredClone(consulting);
+  delete noWhyLimit.load_balancing[0].scaling.why_limit;
+  assert.ok(
+    checkDocument(JSON.stringify(noWhyLimit)).some((e) =>
+      e.includes("why_limit"),
+    ),
+  );
+
+  const orphanLb = structuredClone(consulting);
+  orphanLb.load_balancing.push({ queue: "ghost", why: "Orphan" });
+  assert.ok(
+    checkDocument(JSON.stringify(orphanLb)).some((e) => e.includes("ghost")),
+  );
+
+  const missingLb = structuredClone(consulting);
+  missingLb.load_balancing = [];
+  assert.ok(
+    checkDocument(JSON.stringify(missingLb)).some((e) =>
+      e.includes("slide-sections"),
+    ),
+  );
+
+  const nested = structuredClone(consulting);
+  nested.shape.star.spokes[0].body = {
+    queue: "inner-q",
+    body: { chain: ["slide_author", "fact_checker"], why: "Inner" },
+    why: "Nested",
+  };
+  nested.load_balancing.push({ queue: "inner-q", why: "Inner" });
+  assert.ok(
+    checkDocument(JSON.stringify(nested)).some((e) => e.includes("nest")),
+  );
 });

@@ -17,6 +17,64 @@ export type MemberState = { id: string; state: Activity } & (
       open_questions?: never;
     }
 );
+export type FileDigest = {
+  path: string;
+  sha256: string;
+  bytes: number;
+};
+export type AcpItemMetadata = {
+  exchange_id: string;
+  harness: string;
+  saved_files?: FileDigest[];
+  findings_ref?: string | null;
+};
+export type QueueItemStatus =
+  | "pending"
+  | "running"
+  | "waiting_outage"
+  | "needs_reconciliation"
+  | "completed"
+  | "failed"
+  | "fold_conflict"
+  | "cancelled";
+export type ManifestEntry = {
+  item_id: string;
+  wave: string;
+  status: QueueItemStatus;
+  output_dir: string;
+  child_task_id?: string | null;
+  summary?: string | null;
+  error?: string | null;
+  acp?: AcpItemMetadata | null;
+};
+export type SignInHold = {
+  profile: { requester: string; harness: string };
+  request_id: string;
+};
+export type SharedOutageHold = {
+  dependency_scope: string;
+  reason: string;
+  reset_at?: string | null;
+  metered_fallback_forbidden: boolean;
+};
+export type WorkQueueSummary = {
+  queue: string;
+  current_wave?: string | null;
+  total: number;
+  pending: number;
+  running: number;
+  waiting_outage: number;
+  completed: number;
+  failed: number;
+  fold_conflicts: number;
+  cancelled: number;
+  current_concurrency: number;
+  max_concurrency?: number | null;
+  circuit_broken: boolean;
+  sign_in_hold?: SignInHold | null;
+  outage_hold?: SharedOutageHold | null;
+  items: ManifestEntry[];
+};
 export type Snapshot = {
   conducted: boolean;
   conductor: {
@@ -27,6 +85,7 @@ export type Snapshot = {
   } | null;
   topology: { revision: number; document: Topology } | null;
   participants: MemberState[];
+  work_queues?: WorkQueueSummary[];
   can_write?: boolean;
   thread_ids?: Record<string, string>;
 };

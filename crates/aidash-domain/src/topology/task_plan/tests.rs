@@ -74,7 +74,7 @@ fn dependencies_need_a_result_and_a_confirmer_in_the_producing_team() {
 	let mut producer = task("produce");
 	producer.topology = Some(
 		serde_json::from_value(json!({
-			"participants": [{"id": "author", "agent": "writer@1", "role": "Write", "why": "Author"}],
+			"participants": [{"id": "author", "agent": "writer@1", "why": "Author"}],
 			"shape": {"one": "author", "why": "Solo"},
 			"threads": [],
 			"entry_points": ["author"],

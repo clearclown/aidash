@@ -2484,6 +2484,14 @@ impl Store {
 			.execute(&mut **tx)
 			.await?;
 		}
+		crate::authorization::execution::conductor::work_queues::settle_in_tx(
+			self,
+			tx,
+			&t,
+			&completion.text,
+			impossible,
+		)
+		.await?;
 		Ok((t, completion))
 	}
 

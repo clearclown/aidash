@@ -80,6 +80,7 @@ fn initial(conducted: bool) -> CardTopology {
 		participants: vec![],
 		thread_ids: Default::default(),
 		can_write: false,
+		work_queues: vec![],
 	}
 }
 fn member_state(phase: &str, kind: &str) -> State {

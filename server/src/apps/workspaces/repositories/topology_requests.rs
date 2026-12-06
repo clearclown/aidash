@@ -220,37 +220,34 @@ fn adds_authority(
 	old: &aidash_domain::topology::Topology,
 	new: &aidash_domain::topology::Topology,
 ) -> bool {
-	use std::collections::BTreeSet;
-	let tools = |doc: &aidash_domain::topology::Topology| {
-		doc.participants
-			.iter()
-			.flat_map(|p| p.tools().iter().cloned())
-			.collect::<BTreeSet<_>>()
-	};
-	let secrets = |doc: &aidash_domain::topology::Topology| {
-		doc.participants
-			.iter()
-			.flat_map(|p| p.secrets().iter().cloned())
-			.collect::<BTreeSet<_>>()
-	};
-	if !tools(new).is_subset(&tools(old)) || !secrets(new).is_subset(&secrets(old)) {
-		return true;
-	}
+	use aidash_domain::topology::{Participant, ParticipantKind};
 	new.participants.iter().any(|participant| {
-		participant.kind() != aidash_domain::topology::ParticipantKind::Agent
-			&& !old.participants.iter().any(|previous| {
-				use aidash_domain::topology::Participant;
-				match (previous, participant) {
-					(
-						Participant::Node { id, node, .. },
-						Participant::Node {
-							id: next,
-							node: target,
-							..
-						},
-					) => id == next && node == target,
-					_ => previous.id() == participant.id() && previous.kind() == participant.kind(),
-				}
+		matches!(
+			participant.kind(),
+			ParticipantKind::Node | ParticipantKind::ExternalAgent | ParticipantKind::Person
+		) && !old
+			.participants
+			.iter()
+			.any(|previous| match (previous, participant) {
+				(
+					Participant::Node { id, node, .. },
+					Participant::Node {
+						id: next,
+						node: target,
+						..
+					},
+				) => id == next && node == target,
+				(
+					Participant::ExternalAgent {
+						id, external_agent, ..
+					},
+					Participant::ExternalAgent {
+						id: next,
+						external_agent: target,
+						..
+					},
+				) => id == next && external_agent == target,
+				_ => previous.id() == participant.id() && previous.kind() == participant.kind(),
 			})
 	})
 }

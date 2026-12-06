@@ -14,15 +14,20 @@ use reinhardt::query::LockType;
 pub(crate) struct Runtime {
 	pub members: BTreeMap<String, Member>,
 	#[serde(default)]
+	pub allowances: BTreeMap<String, Allowance>,
+	#[serde(default)]
 	pub node_tasks: BTreeMap<Uuid, String>,
 	pub links: BTreeMap<String, Uuid>,
 	pub(crate) work: Work,
-	conductor: Option<Uuid>,
+	pub(super) conductor: Option<Uuid>,
+	#[serde(default)]
+	pub queues: BTreeMap<String, work_queues::WorkQueueRuntime>,
 }
 
 impl Saved {
 	pub(super) fn is_team(&self) -> bool {
 		!self.runtime.members.is_empty()
+			|| !self.runtime.queues.is_empty()
 			|| (self.subnode.is_none() && self.runtime.conductor.is_some())
 	}
 }
@@ -35,8 +40,6 @@ pub(crate) struct Member {
 	pending: Vec<(Uuid, String)>,
 	pub allowance: Allowance,
 	pub(super) agent: EntityRef,
-	#[serde(default)]
-	model: Option<TaskModel>,
 }
 
 async fn record_work(
@@ -181,13 +184,34 @@ pub(super) async fn conduct(
 			return Err(Error::Refused("A team execution ended. Reapply the current document and revision before handing work over again.".into()));
 		}
 		let text = content(input, "instruction")?;
-		let notices = state
-			.runtime
-			.work
-			.handoff(&state.document, text)
-			.map_err(refusal)?;
-		let dispatch = deliver(access, f, &mut state, run, task, key, notices).await?;
-		let result = json!({"team_wait":true,"dispatch":dispatch,"team_tasks":state.runtime.members.values().map(|m|m.task).collect::<Vec<_>>(),"wait_seconds":3600});
+		let queued_members = work_queues::queued_member_ids(&state.runtime);
+		let has_non_queued_entry = state
+			.document
+			.entry_points
+			.iter()
+			.any(|id| !queued_members.contains(id));
+		let queue_tasks =
+			work_queues::handoff_sources(access, f, &mut state, run, task, text, key).await?;
+		let dispatch = if has_non_queued_entry {
+			let notices = state
+				.runtime
+				.work
+				.handoff(&state.document, text)
+				.map_err(refusal)?
+				.into_iter()
+				.filter(|n| {
+					n.recipient
+						.as_ref()
+						.is_none_or(|id| !queued_members.contains(id))
+				})
+				.collect();
+			deliver(access, f, &mut state, run, task, key, notices).await?
+		} else {
+			vec![]
+		};
+		let mut team_tasks: Vec<Uuid> = state.runtime.members.values().map(|m| m.task).collect();
+		team_tasks.extend(queue_tasks);
+		let result = json!({"team_wait":true,"dispatch":dispatch,"team_tasks":team_tasks,"wait_seconds":3600});
 		persist(access, run.thread_id, &state).await?;
 		record_work(access, f, &state, run, "Work handed to the Entry Points").await?;
 		return super::record_receipt(access, run, op, input, key, result).await;
@@ -210,7 +234,6 @@ pub(super) async fn conduct(
 		.collect();
 	let mut runtime = Runtime::default();
 	let mut management = Management {
-		draft: None,
 		access,
 		federation: f,
 		creator_authority: Allowance::default(),
@@ -262,10 +285,7 @@ pub(super) async fn conduct(
 			if old.state == aidash_domain::subnodes::State::Active {
 				let mut removed = Vec::new();
 				for (id, member) in &runtime.members {
-					if team
-						.get(id)
-						.is_some_and(|new| new.agent == member.agent && new.model == member.model)
-					{
+					if team.get(id).is_some_and(|new| new.agent == member.agent) {
 						continue;
 					}
 					if runtime.work.unfinished(id)
@@ -371,19 +391,38 @@ pub(super) async fn conduct(
 				.await?,
 		)
 	};
+	work_queues::sync_queues(&doc, &mut runtime)?;
+	let queued_members = work_queues::queued_member_ids(&runtime);
+	runtime.allowances = team
+		.iter()
+		.map(|(id, t)| (id.clone(), t.allowance.clone()))
+		.collect();
 	let subjects = management.access.subjects.clone();
 	let mut members = BTreeMap::new();
 	let mut updates = Vec::new();
 	let document = serde_json::to_string(&doc)?;
 	for (id, t) in team {
+		if queued_members.contains(&id) {
+			if let Some(old_member) = runtime.members.remove(&id)
+				&& let Some(old_run) = old_member.run
+			{
+				f.store
+					.control_in(
+						&mut management.access.tx,
+						old_run,
+						aidash_domain::RunControlAction::Cancel,
+					)
+					.await?;
+			}
+			continue;
+		}
 		if let Some(mut m) = runtime.members.remove(&id).filter(|m| m.agent == t.agent) {
 			m.allowance = t.allowance;
 			updates.push(Notice {
 				recipient: Some(id.clone()),
 				messages: vec![format!(
-					"The team changed to revision {}. Your role is {}. The current Topology is {document}.",
+					"The team changed to revision {}. The current Topology is {document}.",
 					revision + 1,
-					t.role
 				)],
 			});
 			members.insert(id, m);
@@ -391,11 +430,8 @@ pub(super) async fn conduct(
 		}
 		management.access.subjects = subjects.clone();
 		let instruction = format!(
-			"Your Participant id is {id}. {}\nUse ask for a declared question, pass to hand work on, and work_return to answer. Your Topology is {}.",
-			t.role,
-			serde_json::to_string(&doc)?
+			"Your Participant id is {id}.\nUse ask for a declared question, pass to hand work on, and work_return to answer. Your Topology is {document}."
 		);
-		management.draft = t.draft;
 		let (child, agent) = management
 			.task_for(
 				subnode.as_ref().ok_or(Error::Forbidden)?,
@@ -405,7 +441,7 @@ pub(super) async fn conduct(
 				&id,
 				&instruction,
 				None,
-				t.model.clone(),
+				None,
 			)
 			.await?;
 		let receiver: Option<Uuid> = native::query_scalar(
@@ -417,11 +453,10 @@ pub(super) async fn conduct(
 		)
 		.scalar_optional(&mut **management.access.tx)
 		.await?;
-		if let Some(run) = receiver {
-			park(management.access, f, run).await?;
-		} else if management.draft.is_none() {
+		let Some(run) = receiver else {
 			return Err(Error::Forbidden);
-		}
+		};
+		park(management.access, f, run).await?;
 		members.insert(
 			id,
 			Member {
@@ -429,7 +464,6 @@ pub(super) async fn conduct(
 				run: receiver,
 				pending: vec![],
 				agent,
-				model: t.model,
 				allowance: t.allowance,
 			},
 		);
@@ -459,7 +493,6 @@ pub(super) async fn conduct(
 	runtime.conductor = Some(run.id);
 	let result = json!({"revision":revision+1,"violations":[]});
 	let mut state = Saved {
-		draft_member: None,
 		document: doc,
 		revision: revision + 1,
 		subnode: subnode.map(|s| s.id),
@@ -587,7 +620,7 @@ async fn deliver(
 	let mut dispatch = vec![];
 	for (i, notice) in notices.into_iter().enumerate() {
 		if let Some(who) = &notice.recipient
-			&& let Some(Participant::Node { node, role, .. }) =
+			&& let Some(Participant::Node { node, .. }) =
 				state.document.participants.iter().find(|p| p.id() == who)
 		{
 			let target = aidash_domain::nodes::NodeAddress::parse(node)?;
@@ -600,7 +633,6 @@ async fn deliver(
 				&target,
 				&request,
 				&notice.messages.join("\n\n"),
-				role,
 				who,
 				state.revision,
 			)
@@ -734,7 +766,7 @@ pub(super) async fn participate(
 	.fetch_optional(&mut **access.tx)
 	.await?
 	.ok_or(Error::Forbidden)?;
-	let who = if state.runtime.members.is_empty() {
+	let who = if state.runtime.members.is_empty() && state.runtime.queues.is_empty() {
 		if op != "topology_request"
 			|| sub.try_get::<Option<String>>("leader_agent_id")?.as_deref()
 				!= Some(run.agent_id.as_str())
@@ -749,23 +781,30 @@ pub(super) async fn participate(
 			.document
 			.participants
 			.iter()
-			.find(|p| matches!(p, Participant::Agent { .. } | Participant::Draft { .. }))
+			.find(|p| {
+				matches!(
+					p,
+					Participant::Agent { .. } | Participant::ExternalAgent { .. }
+				)
+			})
 			.ok_or(Error::Forbidden)?
 			.id()
 			.to_owned()
+	} else if let Some(id) = state
+		.runtime
+		.members
+		.iter()
+		.find(|(_, m)| {
+			m.run == Some(run.id)
+				&& m.task == run.task_id
+				&& m.agent.id == run.agent_id
+				&& m.agent.version == run.agent_version
+		})
+		.map(|(id, _)| id.clone())
+	{
+		id
 	} else {
-		state
-			.runtime
-			.members
-			.iter()
-			.find(|(_, m)| {
-				m.run == Some(run.id)
-					&& m.task == run.task_id
-					&& m.agent.id == run.agent_id
-					&& m.agent.version == run.agent_version
-			})
-			.map(|(id, _)| id.clone())
-			.ok_or(Error::Forbidden)?
+		work_queues::participant_for_task(&state.runtime, run.task_id).ok_or(Error::Forbidden)?
 	};
 	let key = format!("{}:{key}", run.id);
 	let signature = crate::registry::digest(&json!([op, input]));
@@ -779,6 +818,21 @@ pub(super) async fn participate(
 	.await?
 	{
 		return Ok(result);
+	}
+	if op == "queue_enqueue" {
+		let output =
+			work_queues::enqueue(access, f, &mut state, run, root, &who, &input, &key).await?;
+		SubnodeOperationReceipt::save(
+			&mut **access.tx,
+			&access.identity.tenant,
+			run.id,
+			&key,
+			&signature,
+			output.clone(),
+		)
+		.await?;
+		persist(access, root, &state).await?;
+		return Ok(output);
 	}
 	let text = content(
 		&input,

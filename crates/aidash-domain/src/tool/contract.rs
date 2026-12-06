@@ -915,7 +915,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.tool_call_approval = true;
 		}
 		"write_note" => {}
-		"ask" | "pass" | "work_return" | "work_handoff" | "topology_request" => {
+		"ask" | "pass" | "work_return" | "work_handoff" | "topology_request" | "queue_enqueue" => {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
 		}
@@ -1023,6 +1023,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"work_return",
 	"write_note",
 	"topology_request",
+	"queue_enqueue",
 	"work_handoff",
 	"aidash_api_catalog",
 	"tenant_overview",
@@ -1309,7 +1310,8 @@ mod tests {
 				"pass",
 				"write_note",
 				"work_return",
-				"topology_request"
+				"topology_request",
+				"queue_enqueue"
 			])
 		);
 		assert_eq!(

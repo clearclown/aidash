@@ -45,6 +45,35 @@ the Pod and force-attaches its regional disks wherever it is rescheduled. This
 needs the cluster's Stateful HA add-on and claims on a regional
 `regional-hard-failover` StorageClass; production uses both (ADR 0067).
 
+## Worker metrics and autoscaling
+
+Worker Pods expose Prometheus metrics on `/metrics` when `worker.metrics.enabled`
+(`false` by default) or `worker.autoscaling.enabled` (`false` by default) is set.
+Enabling either sets `AIDASH_METRICS_LISTEN=0.0.0.0:<port>` (`worker.metrics.port`,
+default `9090`), declares `containerPort: metrics`, and adds
+`prometheus.io/scrape: "true"` and `prometheus.io/port` annotations on worker
+Pods, matching the egress gateway convention. Workers export Work Queue gauges
+including `aidash_work_queue_runnable_items` (runnable Work Queue backlog) and
+`aidash_work_queue_active_concurrency` (active execution concurrency).
+
+Set `worker.autoscaling.enabled: true` to opt into an `autoscaling/v2`
+`HorizontalPodAutoscaler` (`<release>-aidash-worker`) targeting the worker
+Deployment or StatefulSet. The chart omits fixed `spec.replicas` on the worker
+workload so Helm upgrades do not override HPA-managed scaling, sizes
+`AIDASH_DATABASE_CONNECTION_BUDGET` and `AIDASH_DATABASE_CONNECTION_REPLICAS`
+for `max(worker.replicas, worker.autoscaling.maxReplicas)`, and configures:
+
+- `worker.autoscaling.minReplicas` (default `1`) and `worker.autoscaling.maxReplicas` (default `8`)
+- `worker.autoscaling.targetRunnableItemsPerPod` (default `4`): scales using the
+  `Pods` metric `aidash_work_queue_runnable_items` with `AverageValue` target
+
+When `memoryRecovery.existingClaim` or `capabilities.storage.existingClaim`
+(ReadWriteOnce shared claim) is set, required Pod affinity co-locates all
+worker Pods on the same Cluster Node as the server, so `worker.autoscaling`
+remains bounded by that single Cluster Node's CPU and memory capacity.
+Deployments without shared RWO claims scale worker Pods horizontally across
+Cluster Nodes.
+
 ## Edge, settings and network
 
 `keylessEndpoints.permittedPrivateOrigins` sets `AIDASH_KEYLESS_PRIVATE_ORIGINS` on

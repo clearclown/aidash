@@ -229,7 +229,11 @@ impl DutyScope for Adapter<'_> {
 		)
 		.await?;
 		for participant in &document.participants {
-			if let aidash_domain::topology::Participant::Agent { agent, .. } = participant
+			if let aidash_domain::topology::Participant::Agent { agent, .. }
+			| aidash_domain::topology::Participant::ExternalAgent {
+				external_agent: agent,
+				..
+			} = participant
 				&& let Some((id, _)) = agent.rsplit_once('@')
 				&& let Some(reason) =
 					aidash_domain::identity::tenant_administration::duty_agent_refusal("", Some(id))
@@ -866,12 +870,10 @@ pub(crate) async fn start_with(
 		None => {
 			conductor::agent_document(
 				access,
-				f,
 				definition
 					.agent
 					.as_ref()
 					.ok_or_else(|| Error::Invalid("Duty has no team".into()))?,
-				definition.task_model.as_ref(),
 				"This Agent is registered to carry out the Duty.",
 			)
 			.await?

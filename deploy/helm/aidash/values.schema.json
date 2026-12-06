@@ -428,7 +428,25 @@
           "type": "object",
           "required": ["slots"],
           "properties": {
-            "slots": { "type": "integer", "minimum": 1, "maximum": 64 }
+            "slots": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "metrics": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+              }
+            },
+            "autoscaling": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "minReplicas": { "type": "integer", "minimum": 1 },
+                "maxReplicas": { "type": "integer", "minimum": 1 },
+                "targetRunnableItemsPerPod": { "type": "integer", "minimum": 1 }
+              }
+            }
           }
         }
       ]

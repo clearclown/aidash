@@ -85,9 +85,22 @@ stages them under the temp directory, and the migration Job copies this template
 {{- $volumes = append $volumes (dict "name" $setting.name "configMap" (dict "name" (printf "%s-%s" $name $setting.name))) -}}
 {{- end -}}
 {{- end -}}
+{{- if .Values.worker.autoscaling.enabled -}}
+{{- if lt (int .Values.worker.autoscaling.minReplicas) 1 -}}
+{{- fail "worker.autoscaling.minReplicas must be at least 1" -}}
+{{- end -}}
+{{- if lt (int .Values.worker.autoscaling.maxReplicas) (int .Values.worker.autoscaling.minReplicas) -}}
+{{- fail "worker.autoscaling.maxReplicas must be at least worker.autoscaling.minReplicas" -}}
+{{- end -}}
+{{- if lt (int .Values.worker.autoscaling.targetRunnableItemsPerPod) 1 -}}
+{{- fail "worker.autoscaling.targetRunnableItemsPerPod must be at least 1" -}}
+{{- end -}}
+{{- end -}}
 {{- range $role := list "server" "worker" }}
 {{- $settings := index $.Values $role }}
 {{- $secret := required (printf "%s.existingSecret or existingSecret is required" $role) ($settings.existingSecret | default $.Values.existingSecret) }}
+{{- $workerMetricsEnabled := and (eq $role "worker") (or $.Values.worker.autoscaling.enabled $.Values.worker.metrics.enabled) }}
+{{- $workerMetricsPort := int $.Values.worker.metrics.port }}
 ---
 apiVersion: apps/v1
 kind: {{ $kind }}
@@ -102,7 +115,9 @@ metadata:
     aidash.run/source-sha: {{ . | quote }}
   {{- end }}
 spec:
+  {{- if not (and (eq $role "worker") $.Values.worker.autoscaling.enabled) }}
   replicas: {{ $settings.replicas }}
+  {{- end }}
   revisionHistoryLimit: 3
   minReadySeconds: 2
   {{- $deployment := ternary "progressDeadlineSeconds: 300\nstrategy: { type: Recreate }" "progressDeadlineSeconds: 300\nstrategy:\n  type: RollingUpdate\n  rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }" (not (not $colocated)) }}
@@ -113,9 +128,16 @@ spec:
       app.kubernetes.io/component: {{ $role }}
   template:
     metadata:
-      {{- if or $profile $providerCredentials $gcip $deploymentSettings }}
+      {{- $hasChecksum := or $profile $providerCredentials $gcip $deploymentSettings }}
+      {{- if or $hasChecksum $workerMetricsEnabled }}
       annotations:
+        {{- if $hasChecksum }}
         checksum/settings: {{ printf "%s\n%s\n%s\n%s" $profile $providerCredentials $gcip $deploymentSettings | sha256sum }}
+        {{- end }}
+        {{- if $workerMetricsEnabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ $workerMetricsPort | quote }}
+        {{- end }}
       {{- end }}
       labels:
         app.kubernetes.io/name: aidash
@@ -171,7 +193,7 @@ spec:
             - { name: AIDASH_MEMORY_RECOVERY_DIR, value: {{ $.Values.memoryRecovery.directory | quote }} }
             {{- end }}
             - { name: AIDASH_DATABASE_CONNECTION_BUDGET, value: {{ $databaseBudget | quote }} }
-            - { name: AIDASH_DATABASE_CONNECTION_REPLICAS, value: {{ add $.Values.server.replicas $.Values.worker.replicas | max 1 | toString | quote }} }
+            - { name: AIDASH_DATABASE_CONNECTION_REPLICAS, value: {{ add $.Values.server.replicas (include "aidash.workerMaxReplicas" $ | int) | max 1 | toString | quote }} }
             - { name: AIDASH_DATABASE_STATEMENT_TIMEOUT_SECONDS, value: {{ $.Values.database.statementTimeoutSeconds | int64 | toString | quote }} }
             - { name: AIDASH_ACTIVATION_BOOTSTRAP, value: "false" }
             - { name: AIDASH_ACTIVATION_NAMESPACE, value: {{ $.Values.activation.namespace | quote }} }
@@ -218,6 +240,9 @@ spec:
               value: {{ $.Values.deployment.endpoint | default (printf "http://%s.%s.svc:8080" $backend $.Release.Namespace) | quote }}
             - { name: AIDASH_LISTEN, value: "0.0.0.0:8080" }
             - { name: AIDASH_PROBE_LISTEN, value: "0.0.0.0:8081" }
+            {{- if $workerMetricsEnabled }}
+            - { name: AIDASH_METRICS_LISTEN, value: {{ printf "0.0.0.0:%d" $workerMetricsPort | quote }} }
+            {{- end }}
             {{- if and $.Values.observability.enabled (eq $role "server") }}
             - name: AIDASH_KUBERNETES_NAMESPACE
               valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
@@ -227,6 +252,9 @@ spec:
             - { name: probes, containerPort: 8081 }
             {{- if eq $role "server" }}
             - { name: http, containerPort: 8080 }
+            {{- end }}
+            {{- if $workerMetricsEnabled }}
+            - { name: metrics, containerPort: {{ $workerMetricsPort }} }
             {{- end }}
           startupProbe:
             httpGet: { path: /live, port: probes }
@@ -248,6 +276,39 @@ spec:
       {{- with $volumes }}
       volumes: {{ toYaml . | nindent 8 }}
       {{- end }}
+{{- end }}
+{{- if .Values.worker.autoscaling.enabled }}
+---
+{{- /*
+Opt-in HorizontalPodAutoscaler for worker Pods (ADR 0188).
+When memoryRecovery.existingClaim or capabilities.storage.existingClaim (shared
+ReadWriteOnce claim) is set, required Pod affinity (_scheduling.tpl) co-locates
+server and worker Pods on a single Cluster Node, bounding worker scaling to that
+Node's capacity. Deployments without shared RWO claims scale across Cluster Nodes.
+*/}}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $name }}-worker
+  labels:
+    app.kubernetes.io/name: aidash
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: worker
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: {{ $kind }}
+    name: {{ $name }}-worker
+  minReplicas: {{ .Values.worker.autoscaling.minReplicas | int }}
+  maxReplicas: {{ .Values.worker.autoscaling.maxReplicas | int }}
+  metrics:
+    - type: Pods
+      pods:
+        metric:
+          name: aidash_work_queue_runnable_items
+        target:
+          type: AverageValue
+          averageValue: {{ .Values.worker.autoscaling.targetRunnableItemsPerPod | int | quote }}
 {{- end }}
 ---
 apiVersion: v1

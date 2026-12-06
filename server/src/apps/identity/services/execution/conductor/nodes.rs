@@ -119,7 +119,6 @@ pub(super) async fn apply(
 		revision,
 		subnode: None,
 		runtime: Default::default(),
-		draft_member: None,
 		key: key.into(),
 	};
 	native::query(
@@ -151,7 +150,6 @@ pub(super) async fn handoff(
 	target: &NodeAddress,
 	key: &str,
 	instruction: &str,
-	role: &str,
 	seat: &str,
 	revision: i64,
 ) -> Result<(Task, TaskModel)> {
@@ -168,7 +166,7 @@ pub(super) async fn handoff(
 	let input = NewTask {
 		task_model: Some(model.clone()),
 		title: root.title.clone(),
-		description: format!("{role}\n\n{instruction}"),
+		description: instruction.into(),
 		goal: Some(goal.into()),
 		requirements: json!({}),
 		dependencies: vec![],

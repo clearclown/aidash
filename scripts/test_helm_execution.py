@@ -225,6 +225,77 @@ class ChartsTest(unittest.TestCase):
         unshared = render(self.aidash, dict(self.base, capabilities={'storage': {'existingClaim': ''}}))
         self.assertEqual(select(unshared, 'Deployment', '-aidash-server')['spec']['strategy']['type'], 'RollingUpdate')
 
+    def test_worker_autoscaling_and_metrics(self):
+        # Default render leaves worker HPA and worker metrics disabled.
+        defaults = render(self.aidash, self.base, 'app')
+        self.assertFalse(any(value['kind'] == 'HorizontalPodAutoscaler' for value in defaults))
+        worker_default = select(defaults, 'Deployment', '-aidash-worker')
+        self.assertEqual(worker_default['spec']['replicas'], 1)
+        default_container = worker_default['spec']['template']['spec']['containers'][0]
+        self.assertNotIn('AIDASH_METRICS_LISTEN', [item['name'] for item in default_container['env']])
+        self.assertNotIn('metrics', [port['name'] for port in default_container['ports']])
+
+        # Enabling worker.metrics exposes the Prometheus listener without an HPA.
+        metrics_only = render(self.aidash, dict(self.base, worker={'metrics': {'enabled': True, 'port': 9091}}), 'app')
+        self.assertFalse(any(value['kind'] == 'HorizontalPodAutoscaler' for value in metrics_only))
+        worker_metrics = select(metrics_only, 'Deployment', '-aidash-worker')
+        self.assertEqual(worker_metrics['spec']['replicas'], 1)
+        self.assertEqual(worker_metrics['spec']['template']['metadata']['annotations']['prometheus.io/scrape'], 'true')
+        self.assertEqual(worker_metrics['spec']['template']['metadata']['annotations']['prometheus.io/port'], '9091')
+        metrics_container = worker_metrics['spec']['template']['spec']['containers'][0]
+        self.assertIn({'name': 'AIDASH_METRICS_LISTEN', 'value': '0.0.0.0:9091'}, metrics_container['env'])
+        self.assertIn({'name': 'metrics', 'containerPort': 9091}, metrics_container['ports'])
+
+        # Enabling worker.autoscaling omits worker spec.replicas, enables metrics, reserves DB budget, and renders HPA.
+        unshared_base = dict(self.base, capabilities={'storage': {'existingClaim': ''}})
+        scaled = render(self.aidash, dict(unshared_base, worker={'autoscaling': {
+            'enabled': True, 'minReplicas': 2, 'maxReplicas': 6, 'targetRunnableItemsPerPod': 5}}), 'app')
+        worker_scaled = select(scaled, 'Deployment', '-aidash-worker')
+        self.assertNotIn('replicas', worker_scaled['spec'])
+        self.assertEqual(select(scaled, 'Deployment', '-aidash-server')['spec']['replicas'], 1)
+        scaled_pod = worker_scaled['spec']['template']
+        self.assertEqual(scaled_pod['metadata']['annotations']['prometheus.io/scrape'], 'true')
+        self.assertEqual(scaled_pod['metadata']['annotations']['prometheus.io/port'], '9090')
+        scaled_env = {item['name']: item.get('value') for item in scaled_pod['spec']['containers'][0]['env']}
+        self.assertEqual(scaled_env['AIDASH_METRICS_LISTEN'], '0.0.0.0:9090')
+        self.assertEqual(scaled_env['AIDASH_DATABASE_CONNECTION_REPLICAS'], '7')
+        self.assertIn({'name': 'metrics', 'containerPort': 9090}, scaled_pod['spec']['containers'][0]['ports'])
+
+        hpa = select(scaled, 'HorizontalPodAutoscaler', '-aidash-worker')
+        self.assertEqual(hpa['apiVersion'], 'autoscaling/v2')
+        self.assertEqual(hpa['spec']['scaleTargetRef'], {
+            'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'app-aidash-worker'})
+        self.assertEqual(hpa['spec']['minReplicas'], 2)
+        self.assertEqual(hpa['spec']['maxReplicas'], 6)
+        self.assertEqual(hpa['spec']['metrics'], [{
+            'type': 'Pods',
+            'pods': {
+                'metric': {'name': 'aidash_work_queue_runnable_items'},
+                'target': {'type': 'AverageValue', 'averageValue': '5'},
+            },
+        }])
+
+        # With memoryRecovery.existingClaim, worker Pods stay co-located on one Node while autoscaling.
+        colocated = render(self.aidash, dict(unshared_base,
+                                             memoryRecovery={'existingClaim': 'memory-recovery'},
+                                             worker={'autoscaling': {'enabled': True}}), 'app')
+        colocated_worker = select(colocated, 'Deployment', '-aidash-worker')
+        self.assertNotIn('replicas', colocated_worker['spec'])
+        self.assertEqual(colocated_worker['spec']['strategy'], {'type': 'Recreate'})
+        self.assertEqual(colocated_worker['spec']['template']['spec']['affinity']['podAffinity']
+                         ['requiredDuringSchedulingIgnoredDuringExecution'][0]['topologyKey'],
+                         'kubernetes.io/hostname')
+
+        for invalid in (
+            {'worker': {'autoscaling': {'enabled': True, 'minReplicas': 4, 'maxReplicas': 2}}},
+            {'worker': {'autoscaling': {'enabled': True, 'minReplicas': 0}}},
+            {'worker': {'autoscaling': {'enabled': True, 'targetRunnableItemsPerPod': 0}}},
+            {'worker': {'autoscaling': {'enabled': True, 'extra': True}}},
+            {'worker': {'metrics': {'enabled': True, 'port': 70000}}},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, **invalid), 'app')
+
     def test_read_only_roles_have_a_writable_temp_directory(self):
         # Several migration roots are staged under the temp directory, and the
         # migration Job copies the server template.

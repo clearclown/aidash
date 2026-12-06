@@ -90,6 +90,7 @@ pub fn validate_override_keys(kind: &str, overrides: &Value) -> Result<()> {
 			"remove_default",
 			"exposure",
 		],
+		"external_agent" => &["harness", "model", "guidance"],
 		"model" => &[
 			"provider",
 			"model_id",
@@ -121,6 +122,7 @@ pub fn validate_override_keys(kind: &str, overrides: &Value) -> Result<()> {
 /// Public Registry kinds that may be registered and listed.
 pub const REGISTRY_KINDS: &[&str] = &[
 	"agent",
+	"external_agent",
 	"model",
 	"tool",
 	"skill",
@@ -166,7 +168,7 @@ pub fn validate_metadata(e: &Entry, local: bool) -> Result<()> {
 		.map_err(|_| Error::Invalid("version must be semantic versioning".into()))?;
 	// Reserve the largest valid Node address, `/agents/`, and `@`. Every accepted
 	// agent must fit the 256-byte authorization subject limit.
-	if e.kind == "agent"
+	if matches!(e.kind.as_str(), "agent" | "external_agent")
 		&& e.id.len() + e.version.len()
 			> 256 - crate::nodes::NodeAddress::MAX_LEN - "/agents/@".len()
 	{

@@ -2,21 +2,44 @@ export type Wake = "all" | "named" | { moderator: string };
 export type Pair = [string, string];
 export type Member = {
   id: string;
-  role: string;
   why: string;
-  model?: string;
-  tools?: string[];
-  secrets?: string[];
 } & (
   | { agent: string }
-  | { draft: { policy: string; instructions: string } }
+  | { external_agent: string }
   | { person: string }
   | { node: string }
 );
+export type QueuedShape = {
+  queue: string;
+  body: Shape;
+};
+export type StarSpoke = string | QueuedShape;
+export type ParallelSpec = Shape[] | QueuedShape;
+export type QueueItemSpec = {
+  item_id: string;
+  instruction: string;
+  inputs?: string[];
+  completion_criteria?: string;
+};
+export type QueueSource =
+  | { items: (string | QueueItemSpec)[] }
+  | { manifest_path: string }
+  | { glob: string };
+export type QueueScaling = {
+  mode?: "dynamic";
+  max_concurrency?: number;
+  why_limit?: string;
+};
+export type LoadBalancing = {
+  queue: string;
+  source?: QueueSource;
+  scaling?: QueueScaling;
+  why: string;
+};
 export type Shape = { why: string } & (
   | { one: string }
   | { chain: string[] }
-  | { star: { hub: string; spokes: string[] } }
+  | { star: { hub: string; spokes: StarSpoke[] } }
   | { tree: { root: string; children: Record<string, string[]> } }
   | { ring: { order: string[]; rounds: number } }
   | {
@@ -36,10 +59,11 @@ export type Shape = { why: string } & (
       };
     }
   | { series: Shape[] }
-  | { parallel: Shape[] }
+  | { parallel: ParallelSpec }
   | { overlay: [Shape, Shape] }
   | { substitute: { in: Shape; replace: string; with: Shape } }
   | { loop: { body: Shape; rounds: number } }
+  | { queue: string; body: Shape }
 );
 export type Link = {
   id: string;
@@ -57,16 +81,17 @@ export type Topology = {
   entry_points: string[];
   exit_points: string[];
   why_entry_exit: string;
+  load_balancing?: LoadBalancing[];
 };
 export const memberKind = (p: Member) =>
   "agent" in p
     ? "agent"
-    : "draft" in p
-      ? "draft"
+    : "external_agent" in p
+      ? "external_agent"
       : "node" in p
         ? "node"
         : "person";
 export const wakeName = (w: Wake) =>
   typeof w === "string" ? w : "moderator · " + w.moderator;
 export const shapeName = (s: Shape) =>
-  Object.keys(s).find((k) => k !== "why") ?? "";
+  "queue" in s ? "queue" : (Object.keys(s).find((k) => k !== "why") ?? "");

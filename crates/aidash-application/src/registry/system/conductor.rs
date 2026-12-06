@@ -3,7 +3,7 @@ use aidash_domain::registry::{
 	Entry,
 	bindings::{DEFAULT_TOOLS, QualifiedRef},
 };
-use aidash_domain::tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION};
+use aidash_domain::tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_VERSION};
 pub use aidash_domain::tool::conductor::{ID, VERSION};
 use serde_json::json;
 pub const GUIDE: &str = "aidash.conducting-guide";
@@ -14,7 +14,10 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 	let guide_text = include_str!("conducting-guide.md");
-	let instructions = if matches!(version, VERSION | HANDOFF_VERSION | PLANNING_VERSION) {
+	let instructions = if matches!(
+		version,
+		VERSION | TASK_PLAN_VERSION | HANDOFF_VERSION | PLANNING_VERSION
+	) {
 		let (intro, choices) = guide_text
 			.split_once("## Choose the structure\n")
 			.expect("the Conducting guide has a selection section");
@@ -22,7 +25,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 			.split_once("## Write the Topology document\n")
 			.expect("the Conducting guide has a Topology format section");
 		let mut plan = include_str!("conducting-plan.txt").to_owned();
-		if version == VERSION {
+		if matches!(version, VERSION | TASK_PLAN_VERSION) {
 			let (_, examples) = plan
 				.split_once("## Recommended Topologies for concrete tasks")
 				.expect("the planning guide has Topology examples");
@@ -31,12 +34,12 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 				include_str!("conducting-task-planning.md"),
 			);
 		}
-		if matches!(version, VERSION | HANDOFF_VERSION) {
+		if matches!(version, VERSION | TASK_PLAN_VERSION | HANDOFF_VERSION) {
 			let (format_intro, format_rest) = remainder
-				.split_once("## People, draft Agents and other Nodes")
+				.split_once("## People, External Agents and other Nodes")
 				.expect("the Conducting guide explains addressed questions");
 			format!(
-				"{intro}{plan}\n{}\n## Write the Topology document\n{format_intro}{}\n## People, draft Agents and other Nodes{format_rest}",
+				"{intro}{plan}\n{}\n## Write the Topology document\n{format_intro}{}\n## People, External Agents and other Nodes{format_rest}",
 				include_str!("conducting-handoffs.md"),
 				include_str!("conducting-thread-example.md"),
 			)

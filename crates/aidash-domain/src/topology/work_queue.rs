@@ -1,0 +1,921 @@
+//! Pure domain state machine for Work Queues, AIMD dynamic scaling,
+//! circuit breaking, per-item output isolation, and ACP External Agent
+//! concurrency and Shared Outage contracts (ADR 0188).
+use super::{QueueItemInput, QueueItemSpec, QueueScaling};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Default initial concurrency for slow-start dynamic scaling.
+pub const DEFAULT_INITIAL_CONCURRENCY: u32 = 2;
+/// Default consecutive initial-failure threshold before circuit-breaking a queue.
+pub const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
+
+/// Validate a Work Queue name (`^[a-z][a-z0-9_-]{0,63}$`).
+pub fn valid_queue_name(name: &str) -> bool {
+	let bytes = name.as_bytes();
+	!bytes.is_empty()
+		&& bytes.len() <= 64
+		&& bytes[0].is_ascii_lowercase()
+		&& bytes
+			.iter()
+			.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+}
+
+/// Validate an item ID safe for independent `/work/queues/<queue>/<item_id>/` paths.
+pub fn valid_item_id(id: &str) -> bool {
+	!id.is_empty()
+		&& id.len() <= 128
+		&& id != "."
+		&& id != ".."
+		&& !id.contains('/')
+		&& !id.contains('\\')
+		&& !id.contains('\0')
+		&& id
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Host-assigned per-item output prefix inside a child Task's Task Layer.
+pub fn item_output_dir(queue: &str, item_id: &str) -> Result<String, &'static str> {
+	if !valid_queue_name(queue) {
+		return Err("Invalid Work Queue name.");
+	}
+	if !valid_item_id(item_id) {
+		return Err("Invalid Work Queue item_id.");
+	}
+	Ok(format!("/work/queues/{queue}/{item_id}/"))
+}
+
+/// Normalize shorthand string or structured item input into a full Task item spec.
+pub fn normalize_item(input: &QueueItemInput, index: usize) -> QueueItemSpec {
+	match input {
+		QueueItemInput::Structured(spec) => spec.clone(),
+		QueueItemInput::Shorthand(value) => {
+			let sanitized: String = value
+				.chars()
+				.map(|c| {
+					if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+						c
+					} else {
+						'-'
+					}
+				})
+				.take(64)
+				.collect();
+			let trimmed = sanitized.trim_matches(['-', '.']);
+			let item_id = if !trimmed.is_empty() && valid_item_id(trimmed) {
+				format!("{:04}-{trimmed}", index + 1)
+			} else {
+				format!("item-{:04}", index + 1)
+			};
+			QueueItemSpec {
+				item_id,
+				instruction: format!("Process input: {value}"),
+				inputs: vec![value.clone()],
+				completion_criteria: None,
+			}
+		}
+	}
+}
+
+/// Budget signal supplied to the dynamic scaler (ADR 0143).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetPressure {
+	#[default]
+	Normal,
+	/// Soft limit reached: hold current concurrency and stop ramping upward.
+	SoftLimit,
+	/// Hard limit reached: admit zero new items until reset or budget increase.
+	HardLimit,
+}
+
+/// Slow-start + AIMD concurrency controller (ADR 0188).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AimdScaler {
+	pub current_limit: u32,
+	pub ssthresh: u32,
+	pub healthy_since_adjust: u32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub max_concurrency: Option<u32>,
+}
+
+impl Default for AimdScaler {
+	fn default() -> Self {
+		Self {
+			current_limit: DEFAULT_INITIAL_CONCURRENCY,
+			ssthresh: 16,
+			healthy_since_adjust: 0,
+			max_concurrency: None,
+		}
+	}
+}
+
+impl AimdScaler {
+	pub fn from_config(config: Option<&QueueScaling>) -> Self {
+		let max_concurrency = config.and_then(|c| c.max_concurrency);
+		let initial = max_concurrency.map_or(DEFAULT_INITIAL_CONCURRENCY, |cap| {
+			DEFAULT_INITIAL_CONCURRENCY.min(cap).max(1)
+		});
+		Self {
+			current_limit: initial,
+			ssthresh: max_concurrency.map_or(16, |cap| cap.min(16).max(2)),
+			healthy_since_adjust: 0,
+			max_concurrency,
+		}
+	}
+
+	/// Update protective max_concurrency from a live Topology Request.
+	/// Takes effect from the next dispatch slot without cancelling running items.
+	pub fn set_max_concurrency(&mut self, max_concurrency: Option<u32>) {
+		self.max_concurrency = max_concurrency;
+		if let Some(cap) = max_concurrency {
+			self.current_limit = self.current_limit.min(cap.max(1));
+		}
+	}
+
+	/// Compute effective dispatch ceiling given fair-share deployment capacity and Budget state.
+	pub fn effective_limit(&self, fair_share_cap: u32, budget: BudgetPressure) -> u32 {
+		if budget == BudgetPressure::HardLimit || fair_share_cap == 0 {
+			return 0;
+		}
+		let mut limit = self.current_limit.max(1).min(fair_share_cap);
+		if let Some(cap) = self.max_concurrency {
+			limit = limit.min(cap.max(1));
+		}
+		limit
+	}
+
+	/// Record a healthy item completion. Doubles during slow-start, then increases additively.
+	pub fn on_success(&mut self, fair_share_cap: u32, budget: BudgetPressure) -> bool {
+		if budget != BudgetPressure::Normal {
+			return false;
+		}
+		let prev = self.current_limit;
+		let hard_cap = self
+			.max_concurrency
+			.map_or(fair_share_cap, |c| c.min(fair_share_cap))
+			.max(1);
+		self.healthy_since_adjust = self.healthy_since_adjust.saturating_add(1);
+		if self.current_limit < self.ssthresh {
+			// Slow-start: double once the current window's completions succeed cleanly.
+			if self.healthy_since_adjust >= self.current_limit {
+				self.current_limit = (self.current_limit.saturating_mul(2)).min(hard_cap);
+				self.healthy_since_adjust = 0;
+			}
+		} else if self.healthy_since_adjust >= self.current_limit {
+			// Congestion avoidance: additive +1 per full window.
+			self.current_limit = self.current_limit.saturating_add(1).min(hard_cap);
+			self.healthy_since_adjust = 0;
+		}
+		self.current_limit != prev
+	}
+
+	/// Record a provider 429 / Retry-After or transient overload signal: multiplicative decrease.
+	pub fn on_throttle(&mut self) -> bool {
+		let prev = self.current_limit;
+		self.ssthresh = (self.current_limit / 2).max(2);
+		self.current_limit = (self.current_limit / 2).max(1);
+		self.healthy_since_adjust = 0;
+		self.current_limit != prev
+	}
+}
+
+/// Initial consecutive-failure circuit breaker.
+/// Trips only when zero items have succeeded and `threshold` consecutive logical failures occur.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CircuitBreaker {
+	pub threshold: u32,
+	pub consecutive_logical_failures: u32,
+	pub successes: u32,
+	pub tripped: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<String>,
+}
+
+impl Default for CircuitBreaker {
+	fn default() -> Self {
+		Self {
+			threshold: DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
+			consecutive_logical_failures: 0,
+			successes: 0,
+			tripped: false,
+			reason: None,
+		}
+	}
+}
+
+impl CircuitBreaker {
+	pub fn on_success(&mut self) {
+		self.successes = self.successes.saturating_add(1);
+		self.consecutive_logical_failures = 0;
+	}
+
+	pub fn on_logical_failure(&mut self, error: &str) -> bool {
+		self.consecutive_logical_failures = self.consecutive_logical_failures.saturating_add(1);
+		if self.successes == 0 && self.consecutive_logical_failures >= self.threshold {
+			self.tripped = true;
+			self.reason = Some(format!(
+				"Circuit breaker tripped after {} consecutive initial failures (last: {error}).",
+				self.consecutive_logical_failures
+			));
+		}
+		self.tripped
+	}
+}
+
+/// ACP External Agent profile concurrency contract (ADR 0187 + ADR 0188).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AcpProfileKey {
+	pub requester: String,
+	pub harness: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpProfileMode {
+	/// Ephemeral read/copy snapshot of master `/profile` for concurrent ACP Pods.
+	EphemeralSnapshot,
+	/// Serialized write lock on master `/profile` reserved for sign-in or token refresh.
+	MasterSerialized,
+}
+
+/// Coalesced sign-in gate per `(requester, harness)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SignInHold {
+	pub profile: AcpProfileKey,
+	pub request_id: String,
+}
+
+/// ADR 0184 Shared Outage hold (e.g. ACP subscription allowance exhaustion or provider outage).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SharedOutageHold {
+	pub dependency_scope: String,
+	pub reason: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reset_at: Option<String>,
+	/// Exhausting a subscription allowance never authorizes metered billing or silent vendor switch.
+	pub metered_fallback_forbidden: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FileDigest {
+	pub path: String,
+	pub sha256: String,
+	pub bytes: u64,
+}
+
+/// ACP-specific provenance retained in the aggregated Work Queue manifest (ADR 0187 + ADR 0188).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AcpItemMetadata {
+	pub exchange_id: String,
+	pub harness: String,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub saved_files: Vec<FileDigest>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub findings_ref: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueItemStatus {
+	Pending,
+	Running,
+	WaitingOutage,
+	NeedsReconciliation,
+	Completed,
+	Failed,
+	FoldConflict,
+	Cancelled,
+}
+
+impl QueueItemStatus {
+	pub fn is_terminal(self) -> bool {
+		matches!(
+			self,
+			Self::Completed | Self::Failed | Self::FoldConflict | Self::Cancelled
+		)
+	}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QueueItemRecord {
+	pub item_id: String,
+	pub wave: String,
+	pub spec: QueueItemSpec,
+	pub output_dir: String,
+	pub status: QueueItemStatus,
+	pub attempts: u32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub child_task_id: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub summary: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub error: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub acp: Option<AcpItemMetadata>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ManifestEntry {
+	pub item_id: String,
+	pub wave: String,
+	pub status: QueueItemStatus,
+	pub output_dir: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub child_task_id: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub summary: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub error: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub acp: Option<AcpItemMetadata>,
+}
+
+/// Combined manifest delivered when a wave or queue reaches terminal state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AggregatedManifest {
+	pub queue: String,
+	pub wave: String,
+	pub total: usize,
+	pub completed: usize,
+	pub failed: usize,
+	pub fold_conflicts: usize,
+	pub cancelled: usize,
+	pub circuit_broken: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub circuit_breaker_reason: Option<String>,
+	pub items: Vec<ManifestEntry>,
+}
+
+/// Live summary exposed to Graph View / Card Topology API.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkQueueSummary {
+	pub queue: String,
+	pub current_wave: Option<String>,
+	pub total: usize,
+	pub pending: usize,
+	pub running: usize,
+	pub waiting_outage: usize,
+	pub completed: usize,
+	pub failed: usize,
+	pub fold_conflicts: usize,
+	pub cancelled: usize,
+	pub current_concurrency: u32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub max_concurrency: Option<u32>,
+	pub circuit_broken: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sign_in_hold: Option<SignInHold>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub outage_hold: Option<SharedOutageHold>,
+	pub items: Vec<ManifestEntry>,
+}
+
+/// Complete durable state of one Work Queue inside a Conducted Thread's team runtime.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkQueueState {
+	pub queue: String,
+	pub wave_counter: u32,
+	pub current_wave: Option<String>,
+	pub items: BTreeMap<String, QueueItemRecord>,
+	pub scaler: AimdScaler,
+	pub circuit_breaker: CircuitBreaker,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sign_in_hold: Option<SignInHold>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub outage_hold: Option<SharedOutageHold>,
+	pub stopped: bool,
+}
+
+impl WorkQueueState {
+	pub fn new(queue: impl Into<String>, scaling: Option<&QueueScaling>) -> Self {
+		Self {
+			queue: queue.into(),
+			wave_counter: 0,
+			current_wave: None,
+			items: BTreeMap::new(),
+			scaler: AimdScaler::from_config(scaling),
+			circuit_breaker: CircuitBreaker::default(),
+			sign_in_hold: None,
+			outage_hold: None,
+			stopped: false,
+		}
+	}
+
+	/// Enqueue a wave of structured items from an authorized upstream producer.
+	pub fn enqueue_wave(
+		&mut self,
+		wave_name: Option<String>,
+		specs: Vec<QueueItemSpec>,
+	) -> Result<(String, Vec<String>), String> {
+		if self.stopped {
+			return Err("This Work Queue has been stopped.".into());
+		}
+		if specs.is_empty() {
+			return Err("Provide at least one item to enqueue.".into());
+		}
+		self.wave_counter = self.wave_counter.saturating_add(1);
+		let wave = wave_name
+			.filter(|w| !w.trim().is_empty())
+			.unwrap_or_else(|| format!("wave-{}", self.wave_counter));
+		let mut added = Vec::with_capacity(specs.len());
+		for spec in specs {
+			if spec.instruction.trim().is_empty() {
+				return Err(format!(
+					"Item {:?} must include a non-blank Task instruction.",
+					spec.item_id
+				));
+			}
+			let output_dir = item_output_dir(&self.queue, &spec.item_id)
+				.map_err(|e| format!("{e} ({:?})", spec.item_id))?;
+			if self.items.contains_key(&spec.item_id) {
+				return Err(format!(
+					"Duplicate item_id {:?} in Work Queue {:?}.",
+					spec.item_id, self.queue
+				));
+			}
+			added.push(spec.item_id.clone());
+			self.items.insert(
+				spec.item_id.clone(),
+				QueueItemRecord {
+					item_id: spec.item_id.clone(),
+					wave: wave.clone(),
+					spec,
+					output_dir,
+					status: QueueItemStatus::Pending,
+					attempts: 0,
+					child_task_id: None,
+					summary: None,
+					error: None,
+					acp: None,
+				},
+			);
+		}
+		self.current_wave = Some(wave.clone());
+		Ok((wave, added))
+	}
+
+	/// Number of items currently runnable (used for K8s HPA metric `aidash_work_queue_runnable_items`).
+	pub fn runnable_count(&self) -> usize {
+		if self.stopped
+			|| self.circuit_breaker.tripped
+			|| self.sign_in_hold.is_some()
+			|| self.outage_hold.is_some()
+		{
+			return 0;
+		}
+		self.items
+			.values()
+			.filter(|item| item.status == QueueItemStatus::Pending)
+			.count()
+	}
+
+	pub fn running_count(&self) -> usize {
+		self.items
+			.values()
+			.filter(|item| item.status == QueueItemStatus::Running)
+			.count()
+	}
+
+	/// Select the next batch of Pending item IDs up to the AIMD dynamic concurrency window.
+	pub fn next_dispatch_batch(
+		&mut self,
+		fair_share_cap: u32,
+		budget: BudgetPressure,
+	) -> Vec<String> {
+		if self.stopped
+			|| self.circuit_breaker.tripped
+			|| self.sign_in_hold.is_some()
+			|| self.outage_hold.is_some()
+		{
+			return Vec::new();
+		}
+		let limit = self.scaler.effective_limit(fair_share_cap, budget) as usize;
+		let running = self.running_count();
+		let slots = limit.saturating_sub(running);
+		if slots == 0 {
+			return Vec::new();
+		}
+		let ids: Vec<String> = self
+			.items
+			.values()
+			.filter(|item| item.status == QueueItemStatus::Pending)
+			.take(slots)
+			.map(|item| item.item_id.clone())
+			.collect();
+		for id in &ids {
+			if let Some(item) = self.items.get_mut(id) {
+				item.status = QueueItemStatus::Running;
+				item.attempts = item.attempts.saturating_add(1);
+			}
+		}
+		ids
+	}
+
+	pub fn bind_child_task(&mut self, item_id: &str, task_id: uuid::Uuid) {
+		if let Some(item) = self.items.get_mut(item_id) {
+			item.child_task_id = Some(task_id);
+		}
+	}
+
+	pub fn record_success(
+		&mut self,
+		item_id: &str,
+		summary: Option<String>,
+		acp: Option<AcpItemMetadata>,
+		fair_share_cap: u32,
+		budget: BudgetPressure,
+	) {
+		if let Some(item) = self.items.get_mut(item_id) {
+			item.status = QueueItemStatus::Completed;
+			item.summary = summary;
+			item.error = None;
+			item.acp = acp;
+		}
+		self.circuit_breaker.on_success();
+		self.scaler.on_success(fair_share_cap, budget);
+	}
+
+	/// Record a transient environment/429 error: re-queue for retry and halve AIMD concurrency.
+	pub fn record_transient_failure(&mut self, item_id: &str, error: String) {
+		if let Some(item) = self.items.get_mut(item_id) {
+			item.status = QueueItemStatus::Pending;
+			item.error = Some(error);
+		}
+		self.scaler.on_throttle();
+	}
+
+	/// Record a logical item failure (e.g., corrupt file or unmet Goal). Does not halt siblings
+	/// unless the initial consecutive-failure circuit breaker trips.
+	pub fn record_logical_failure(&mut self, item_id: &str, error: String) -> bool {
+		if let Some(item) = self.items.get_mut(item_id) {
+			item.status = QueueItemStatus::Failed;
+			item.error = Some(error.clone());
+		}
+		let tripped = self.circuit_breaker.on_logical_failure(&error);
+		if tripped {
+			self.cancel_pending("Circuit breaker tripped.");
+		}
+		tripped
+	}
+
+	/// Record a Fold path conflict on one item without halting siblings.
+	pub fn record_fold_conflict(&mut self, item_id: &str, conflict: String) {
+		if let Some(item) = self.items.get_mut(item_id) {
+			item.status = QueueItemStatus::FoldConflict;
+			item.error = Some(conflict);
+		}
+	}
+
+	/// Coalesce ACP sign-in expiry to one `EXTERNAL_AGENT_SIGN_IN` gate per `(requester, harness)`.
+	/// Returns `true` if a new Thread sign-in prompt should be emitted (false if already coalesced).
+	pub fn record_acp_sign_in_required(
+		&mut self,
+		item_id: &str,
+		profile: AcpProfileKey,
+		request_id: String,
+	) -> bool {
+		if let Some(item) = self.items.get_mut(item_id) {
+			item.status = QueueItemStatus::WaitingOutage;
+		}
+		if self
+			.sign_in_hold
+			.as_ref()
+			.is_some_and(|h| h.profile == profile)
+		{
+			return false;
+		}
+		self.sign_in_hold = Some(SignInHold {
+			profile,
+			request_id,
+		});
+		true
+	}
+
+	/// Park queue on ACP subscription allowance exhaustion via ADR 0184 Shared Outage.
+	/// Never trips the circuit breaker and never authorizes metered billing.
+	pub fn record_acp_allowance_exhausted(
+		&mut self,
+		item_id: &str,
+		profile: &AcpProfileKey,
+		reset_at: Option<String>,
+		reason: String,
+	) {
+		if let Some(item) = self.items.get_mut(item_id) {
+			item.status = QueueItemStatus::WaitingOutage;
+			item.error = Some(reason.clone());
+		}
+		self.outage_hold = Some(SharedOutageHold {
+			dependency_scope: format!("acp:{}:{}", profile.requester, profile.harness),
+			reason,
+			reset_at,
+			metered_fallback_forbidden: true,
+		});
+	}
+
+	/// Record an ACP disconnect with unknown outcome: requires reconciliation before retry.
+	pub fn record_acp_unknown_disconnect(&mut self, item_id: &str, detail: String) {
+		if let Some(item) = self.items.get_mut(item_id) {
+			item.status = QueueItemStatus::NeedsReconciliation;
+			item.error = Some(detail);
+		}
+	}
+
+	pub fn resume_after_sign_in(&mut self) {
+		self.sign_in_hold = None;
+		for item in self.items.values_mut() {
+			if item.status == QueueItemStatus::WaitingOutage {
+				item.status = QueueItemStatus::Pending;
+			}
+		}
+	}
+
+	pub fn resume_after_outage(&mut self) {
+		self.outage_hold = None;
+		for item in self.items.values_mut() {
+			if item.status == QueueItemStatus::WaitingOutage {
+				item.status = QueueItemStatus::Pending;
+			}
+		}
+	}
+
+	/// Cancel all pending items and mark the queue stopped (used for `Stop this flow`).
+	/// Returns child Task IDs of currently running items so the host propagates cancellation.
+	pub fn stop_flow(&mut self, reason: &str) -> Vec<uuid::Uuid> {
+		self.stopped = true;
+		self.cancel_pending(reason);
+		let mut running_tasks = Vec::new();
+		for item in self.items.values_mut() {
+			if matches!(
+				item.status,
+				QueueItemStatus::Running
+					| QueueItemStatus::WaitingOutage
+					| QueueItemStatus::NeedsReconciliation
+			) {
+				if let Some(task_id) = item.child_task_id {
+					running_tasks.push(task_id);
+				}
+				item.status = QueueItemStatus::Cancelled;
+				item.error = Some(reason.into());
+			}
+		}
+		running_tasks
+	}
+
+	fn cancel_pending(&mut self, reason: &str) {
+		for item in self.items.values_mut() {
+			if item.status == QueueItemStatus::Pending {
+				item.status = QueueItemStatus::Cancelled;
+				item.error = Some(reason.into());
+			}
+		}
+	}
+
+	pub fn wave_complete(&self, wave: &str) -> bool {
+		let mut seen = false;
+		for item in self.items.values().filter(|i| i.wave == wave) {
+			seen = true;
+			if !item.status.is_terminal() {
+				return false;
+			}
+		}
+		seen
+	}
+
+	pub fn manifest(&self, wave: &str) -> AggregatedManifest {
+		let mut completed = 0;
+		let mut failed = 0;
+		let mut fold_conflicts = 0;
+		let mut cancelled = 0;
+		let mut entries = Vec::new();
+		for item in self.items.values().filter(|i| i.wave == wave) {
+			match item.status {
+				QueueItemStatus::Completed => completed += 1,
+				QueueItemStatus::Failed => failed += 1,
+				QueueItemStatus::FoldConflict => fold_conflicts += 1,
+				QueueItemStatus::Cancelled => cancelled += 1,
+				_ => {}
+			}
+			entries.push(item.to_manifest_entry());
+		}
+		AggregatedManifest {
+			queue: self.queue.clone(),
+			wave: wave.into(),
+			total: entries.len(),
+			completed,
+			failed,
+			fold_conflicts,
+			cancelled,
+			circuit_broken: self.circuit_breaker.tripped,
+			circuit_breaker_reason: self.circuit_breaker.reason.clone(),
+			items: entries,
+		}
+	}
+
+	pub fn summary(&self) -> WorkQueueSummary {
+		let mut pending = 0;
+		let mut running = 0;
+		let mut waiting_outage = 0;
+		let mut completed = 0;
+		let mut failed = 0;
+		let mut fold_conflicts = 0;
+		let mut cancelled = 0;
+		let mut items = Vec::with_capacity(self.items.len());
+		for item in self.items.values() {
+			match item.status {
+				QueueItemStatus::Pending => pending += 1,
+				QueueItemStatus::Running => running += 1,
+				QueueItemStatus::WaitingOutage | QueueItemStatus::NeedsReconciliation => {
+					waiting_outage += 1
+				}
+				QueueItemStatus::Completed => completed += 1,
+				QueueItemStatus::Failed => failed += 1,
+				QueueItemStatus::FoldConflict => fold_conflicts += 1,
+				QueueItemStatus::Cancelled => cancelled += 1,
+			}
+			items.push(item.to_manifest_entry());
+		}
+		WorkQueueSummary {
+			queue: self.queue.clone(),
+			current_wave: self.current_wave.clone(),
+			total: self.items.len(),
+			pending,
+			running,
+			waiting_outage,
+			completed,
+			failed,
+			fold_conflicts,
+			cancelled,
+			current_concurrency: self.scaler.current_limit,
+			max_concurrency: self.scaler.max_concurrency,
+			circuit_broken: self.circuit_breaker.tripped,
+			sign_in_hold: self.sign_in_hold.clone(),
+			outage_hold: self.outage_hold.clone(),
+			items,
+		}
+	}
+}
+
+impl QueueItemRecord {
+	pub fn to_manifest_entry(&self) -> ManifestEntry {
+		ManifestEntry {
+			item_id: self.item_id.clone(),
+			wave: self.wave.clone(),
+			status: self.status,
+			output_dir: self.output_dir.clone(),
+			child_task_id: self.child_task_id,
+			summary: self.summary.clone(),
+			error: self.error.clone(),
+			acp: self.acp.clone(),
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn spec(id: &str) -> QueueItemSpec {
+		QueueItemSpec {
+			item_id: id.into(),
+			instruction: format!("Analyze {id}"),
+			inputs: vec![format!("docs/{id}.pdf")],
+			completion_criteria: Some("Verified markdown report".into()),
+		}
+	}
+
+	#[test]
+	fn output_dir_sanitizes_and_rejects_traversal() {
+		assert_eq!(
+			item_output_dir("slide-sections", "ch-01").unwrap(),
+			"/work/queues/slide-sections/ch-01/"
+		);
+		assert!(item_output_dir("BadQueue", "ch-01").is_err());
+		assert!(item_output_dir("slide-sections", "../escape").is_err());
+		assert!(item_output_dir("slide-sections", "a/b").is_err());
+	}
+
+	#[test]
+	fn aimd_scaler_slow_starts_halves_on_throttle_and_respects_budget_and_live_cap() {
+		let mut scaler = AimdScaler::default();
+		assert_eq!(scaler.effective_limit(32, BudgetPressure::Normal), 2);
+		// Complete window of 2 -> doubles to 4
+		scaler.on_success(32, BudgetPressure::Normal);
+		assert_eq!(scaler.current_limit, 2);
+		assert!(scaler.on_success(32, BudgetPressure::Normal));
+		assert_eq!(scaler.current_limit, 4);
+		// Soft limit stops growth
+		assert!(!scaler.on_success(32, BudgetPressure::SoftLimit));
+		assert_eq!(scaler.current_limit, 4);
+		// Hard limit blocks all new dispatches
+		assert_eq!(scaler.effective_limit(32, BudgetPressure::HardLimit), 0);
+		// 429 halves limit to 2
+		assert!(scaler.on_throttle());
+		assert_eq!(scaler.current_limit, 2);
+		// Live Topology Request update caps next dispatch without panicking
+		scaler.set_max_concurrency(Some(1));
+		assert_eq!(scaler.effective_limit(32, BudgetPressure::Normal), 1);
+	}
+
+	#[test]
+	fn multi_wave_best_effort_and_fold_conflict_preserve_siblings() {
+		let mut q = WorkQueueState::new("issue-deep-dive", None);
+		let (w1, _) = q
+			.enqueue_wave(
+				Some("wave-1".into()),
+				vec![spec("issue-1"), spec("issue-2"), spec("issue-3")],
+			)
+			.unwrap();
+		assert_eq!(w1, "wave-1");
+		let batch = q.next_dispatch_batch(16, BudgetPressure::Normal);
+		assert_eq!(batch, vec!["issue-1", "issue-2"]);
+		q.record_success(
+			"issue-1",
+			Some("ok".into()),
+			None,
+			16,
+			BudgetPressure::Normal,
+		);
+		q.record_logical_failure("issue-2", "corrupt pdf".into());
+		let batch2 = q.next_dispatch_batch(16, BudgetPressure::Normal);
+		assert_eq!(batch2, vec!["issue-3"]);
+		q.record_fold_conflict("issue-3", "shared path collision".into());
+		assert!(q.wave_complete("wave-1"));
+		let manifest = q.manifest("wave-1");
+		assert_eq!(manifest.completed, 1);
+		assert_eq!(manifest.failed, 1);
+		assert_eq!(manifest.fold_conflicts, 1);
+		assert!(!manifest.circuit_broken);
+
+		// Wave 2 enqueued by hub after reviewing Wave 1
+		let (w2, _) = q
+			.enqueue_wave(Some("wave-2".into()), vec![spec("sku-deep-dive")])
+			.unwrap();
+		assert_eq!(w2, "wave-2");
+		assert!(!q.wave_complete("wave-2"));
+	}
+
+	#[test]
+	fn initial_consecutive_failures_trip_circuit_breaker() {
+		let mut q = WorkQueueState::new("ingest-docs", None);
+		let items = (1..=8).map(|i| spec(&format!("doc-{i:02}"))).collect();
+		q.enqueue_wave(None, items).unwrap();
+		for i in 1..=5 {
+			let id = format!("doc-{i:02}");
+			q.items.get_mut(&id).unwrap().status = QueueItemStatus::Running;
+			let tripped = q.record_logical_failure(&id, "bad schema".into());
+			assert_eq!(tripped, i == 5);
+		}
+		assert!(q.circuit_breaker.tripped);
+		assert_eq!(q.runnable_count(), 0);
+		assert_eq!(q.manifest("wave-1").cancelled, 3);
+	}
+
+	#[test]
+	fn acp_sign_in_coalesces_and_allowance_parks_without_tripping_breaker() {
+		let mut q = WorkQueueState::new("slide-sections", None);
+		let items = (1..=6).map(|i| spec(&format!("ch-{i:02}"))).collect();
+		q.enqueue_wave(None, items).unwrap();
+		let profile = AcpProfileKey {
+			requester: "alice".into(),
+			harness: "claude-code".into(),
+		};
+		// First sign-in emits prompt, second coalesces
+		assert!(q.record_acp_sign_in_required("ch-01", profile.clone(), "req-1".into()));
+		assert!(!q.record_acp_sign_in_required("ch-02", profile.clone(), "req-2".into()));
+		assert_eq!(q.runnable_count(), 0);
+		q.resume_after_sign_in();
+		assert_eq!(q.runnable_count(), 6);
+
+		// Allowance exhaustion parks via Shared Outage, never trips breaker, forbids metered fallback
+		q.record_acp_allowance_exhausted(
+			"ch-01",
+			&profile,
+			Some("2026-12-06T18:00:00Z".into()),
+			"subscription window exhausted".into(),
+		);
+		assert!(!q.circuit_breaker.tripped);
+		assert!(q.outage_hold.as_ref().unwrap().metered_fallback_forbidden);
+		assert_eq!(q.runnable_count(), 0);
+		q.resume_after_outage();
+		assert_eq!(q.runnable_count(), 6);
+	}
+
+	#[test]
+	fn stop_flow_cancels_pending_and_returns_running_child_tasks() {
+		let mut q = WorkQueueState::new("slide-sections", None);
+		q.enqueue_wave(None, vec![spec("ch-01"), spec("ch-02"), spec("ch-03")])
+			.unwrap();
+		let batch = q.next_dispatch_batch(8, BudgetPressure::Normal);
+		let t1 = uuid::Uuid::new_v4();
+		let t2 = uuid::Uuid::new_v4();
+		q.bind_child_task(&batch[0], t1);
+		q.bind_child_task(&batch[1], t2);
+		let running = q.stop_flow("User stopped flow");
+		assert_eq!(running.len(), 2);
+		assert!(running.contains(&t1) && running.contains(&t2));
+		assert_eq!(q.manifest("wave-1").cancelled, 3);
+	}
+}

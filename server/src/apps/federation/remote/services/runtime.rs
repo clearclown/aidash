@@ -1183,7 +1183,8 @@ impl Home {
 	) -> Result<aidash_domain::deliverable::Completion> {
 		if self.local() {
 			let scope = self.tenancy().await?;
-			self.federation
+			let (task, message) = self
+				.federation
 				.store
 				.complete_from_run(
 					&scope,
@@ -1195,8 +1196,18 @@ impl Home {
 					None,
 					abandon,
 				)
+				.await?;
+			if let Err(error) =
+				crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
+					&self.federation,
+					&scope,
+					task.thread_id,
+				)
 				.await
-				.map(|(_, message)| message)
+			{
+				tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
+			}
+			Ok(message)
 		} else {
 			let abandon = if self.run.agent_id == aidash_domain::tool::conductor::ID {
 				self.receiver

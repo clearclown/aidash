@@ -437,10 +437,53 @@ pub const TOOLS: &[&str] = &[
 	"work_return",
 	"write_note",
 	"topology_request",
+	"queue_enqueue",
 ];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedSlot {
+	pub queue: String,
+	pub members: BTreeSet<String>,
+	pub entries: BTreeSet<String>,
+	pub exits: BTreeSet<String>,
+	pub upstream: BTreeSet<String>,
+}
+
+/// Extract every declared Work Queue slot and its derived subgraph boundaries
+/// directly from `doc.shape` (ADR 0188).
+pub fn queued_slots(doc: &Topology) -> Vec<QueuedSlot> {
+	let mut check = Check::default();
+	for p in &doc.participants {
+		check.kinds.insert(p.id(), p.kind());
+	}
+	expand(doc, &mut check)
+		.queues
+		.into_iter()
+		.map(|q| QueuedSlot {
+			queue: q.queue.into(),
+			members: q.members.into_iter().map(Into::into).collect(),
+			entries: q.entries.into_iter().map(Into::into).collect(),
+			exits: q.exits.into_iter().map(Into::into).collect(),
+			upstream: q.upstream.into_iter().map(Into::into).collect(),
+		})
+		.collect()
+}
+
+/// Check whether `caller` is permitted to enqueue waves into `queue`.
+/// Upstream feeders (such as a `star` hub) may enqueue; Participants inside
+/// the queued body itself may not self-enqueue directly (ADR 0188).
+pub fn can_enqueue(doc: &Topology, caller: &str, queue: &str) -> bool {
+	queued_slots(doc).iter().any(|slot| {
+		slot.queue == queue && slot.upstream.contains(caller) && !slot.members.contains(caller)
+	})
+}
 
 pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 	let mut names = vec!["work_return", "topology_request"];
+	let slots = queued_slots(doc);
+	let may_enqueue = slots
+		.iter()
+		.any(|slot| slot.upstream.contains(id) && !slot.members.contains(id));
 	for (name, available) in [
 		(
 			"ask",
@@ -460,6 +503,7 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 				.iter()
 				.any(|l| l.writers.iter().any(|w| w == id)),
 		),
+		("queue_enqueue", may_enqueue),
 	] {
 		if available {
 			names.push(name);
@@ -533,6 +577,15 @@ fn units(doc: &Topology) -> BTreeMap<String, (serde_json::Value, String)> {
 			doc.why_entry_exit.clone(),
 		),
 	);
+	for lb in &doc.load_balancing {
+		units.insert(
+			format!("load_balancing/{}", lb.queue),
+			(
+				json!({"queue": lb.queue, "source": lb.source, "scaling": lb.scaling}),
+				lb.why.clone(),
+			),
+		);
+	}
 	units
 }
 /// Identify an edited unit whose rationale was carried over verbatim. Shape

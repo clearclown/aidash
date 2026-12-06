@@ -1,5 +1,10 @@
 import { region } from "./layout.ts";
-import { memberKind, type Topology, type Pair } from "./document.ts";
+import {
+  memberKind,
+  type Member,
+  type Topology,
+  type Pair,
+} from "./document.ts";
 export const emptyDocument: Topology = {
   participants: [],
   threads: [],
@@ -12,10 +17,13 @@ const same = (a: unknown, b: unknown) =>
   JSON.stringify(a) === JSON.stringify(b);
 const record = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
-const keyed = (list: unknown[]): list is { id: string }[] =>
-  list.every((el) => record(el) && typeof el.id === "string");
+const keyedBy = (
+  list: unknown[],
+  field: string,
+): list is Record<string, unknown>[] =>
+  list.every((el) => record(el) && typeof el[field] === "string");
 export type Change = { path: string; before?: unknown; after?: unknown };
-// Apply only fields the editor touched. Keyed collections follow Participant/Thread identity.
+// Apply only fields the editor touched. Keyed collections follow Participant/Thread/Queue identity.
 export function reapply(
   base: unknown,
   edit: unknown,
@@ -39,21 +47,30 @@ export function reapply(
     }
     return result;
   }
+  const keyField =
+    path === "/participants" || path === "/threads"
+      ? "id"
+      : path === "/load_balancing"
+        ? "queue"
+        : null;
   if (
+    keyField &&
     Array.isArray(base) &&
     Array.isArray(edit) &&
     Array.isArray(latest) &&
-    ["/participants", "/threads"].includes(path) &&
-    keyed(base) &&
-    keyed(edit) &&
-    keyed(latest)
+    keyedBy(base, keyField) &&
+    keyedBy(edit, keyField) &&
+    keyedBy(latest, keyField)
   ) {
-    const ids = new Set([...latest, ...edit].map((el) => el.id));
+    const ids = new Set([
+      ...latest.map((el) => el[keyField] as string),
+      ...edit.map((el) => el[keyField] as string),
+    ]);
     return Array.from(ids, (id) =>
       reapply(
-        base.find((e) => e.id === id),
-        edit.find((e) => e.id === id),
-        latest.find((e) => e.id === id),
+        base.find((e) => e[keyField] === id),
+        edit.find((e) => e[keyField] === id),
+        latest.find((e) => e[keyField] === id),
         path + "/" + id,
         changes,
       ),
@@ -71,6 +88,25 @@ const strings = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((s) => typeof s === "string");
 const pairs = (v: unknown): v is Pair[] =>
   Array.isArray(v) && v.every((p) => strings(p) && p.length === 2);
+const PARTICIPANT_KINDS = [
+  "agent",
+  "external_agent",
+  "person",
+  "node",
+] as const;
+const VALID_QUEUE_NAME = /^[a-z][a-z0-9_-]{0,63}$/;
+const VALID_ITEM_ID = /^[A-Za-z0-9._-]{1,128}$/;
+function validItemId(id: string) {
+  return id !== "." && id !== ".." && VALID_ITEM_ID.test(id);
+}
+function validQueuedShape(q: unknown): boolean {
+  return (
+    record(q) &&
+    typeof q.queue === "string" &&
+    validShape(q.body) &&
+    Object.keys(q).every((k) => k === "queue" || k === "body")
+  );
+}
 function walk(starts: string[], edges: Pair[]) {
   const seen = new Set(starts),
     queue = [...starts],
@@ -91,6 +127,15 @@ function walk(starts: string[], edges: Pair[]) {
 function validShape(shape: unknown): boolean {
   if (!record(shape) || typeof shape.why !== "string") return false;
   const ops = Object.keys(shape).filter((k) => k !== "why");
+  if (ops.includes("queue") || ops.includes("body")) {
+    return (
+      ops.length === 2 &&
+      ops.includes("queue") &&
+      ops.includes("body") &&
+      typeof shape.queue === "string" &&
+      validShape(shape.body)
+    );
+  }
   if (ops.length !== 1) return false;
   const op = ops[0],
     args = shape[op];
@@ -100,7 +145,6 @@ function validShape(shape: unknown): boolean {
     case "chain":
       return strings(args) && args.length > 0;
     case "series":
-    case "parallel":
     case "overlay":
       return (
         Array.isArray(args) &&
@@ -108,9 +152,17 @@ function validShape(shape: unknown): boolean {
         (op !== "overlay" || args.length === 2) &&
         args.every(validShape)
       );
+    case "parallel":
+      return (
+        (Array.isArray(args) && args.length >= 2 && args.every(validShape)) ||
+        validQueuedShape(args)
+      );
     case "star":
       return (
-        record(args) && typeof args.hub === "string" && strings(args.spokes)
+        record(args) &&
+        typeof args.hub === "string" &&
+        Array.isArray(args.spokes) &&
+        args.spokes.every((s) => typeof s === "string" || validQueuedShape(s))
       );
     case "ring":
       return (
@@ -158,6 +210,27 @@ function validWake(w: unknown) {
     (record(w) && typeof w.moderator === "string")
   );
 }
+function validMember(p: unknown): p is Member {
+  if (!record(p) || typeof p.id !== "string" || typeof p.why !== "string")
+    return false;
+  const present = PARTICIPANT_KINDS.filter((k) => k in p);
+  if (present.length !== 1 || typeof p[present[0]] !== "string") return false;
+  return Object.keys(p).every(
+    (k) =>
+      k === "id" ||
+      k === "why" ||
+      PARTICIPANT_KINDS.includes(k as (typeof PARTICIPANT_KINDS)[number]),
+  );
+}
+function validLoadBalancingEntry(lb: unknown): boolean {
+  return (
+    record(lb) &&
+    typeof lb.queue === "string" &&
+    typeof lb.why === "string" &&
+    (lb.scaling === undefined || record(lb.scaling)) &&
+    (lb.source === undefined || record(lb.source))
+  );
+}
 export function editableDocument(text: string): Topology | null {
   try {
     const d = JSON.parse(text);
@@ -169,21 +242,12 @@ export function editableDocument(text: string): Topology | null {
       typeof d.why_entry_exit !== "string"
     )
       return null;
+    if (!Array.isArray(d.participants) || !d.participants.every(validMember))
+      return null;
     if (
-      !Array.isArray(d.participants) ||
-      !d.participants.every(
-        (p) =>
-          record(p) &&
-          typeof p.id === "string" &&
-          typeof p.role === "string" &&
-          typeof p.why === "string" &&
-          (!p.tools || strings(p.tools)) &&
-          (!p.model || typeof p.model === "string") &&
-          (["agent", "person", "node"].some((k) => typeof p[k] === "string") ||
-            (record(p.draft) &&
-              typeof p.draft.instructions === "string" &&
-              typeof p.draft.policy === "string")),
-      )
+      d.load_balancing !== undefined &&
+      (!Array.isArray(d.load_balancing) ||
+        !d.load_balancing.every(validLoadBalancingEntry))
     )
       return null;
     if (
@@ -234,32 +298,11 @@ export function checkDocument(text: string): string[] {
     const ids = new Set<string>(),
       kinds = new Map<string, string>();
     for (const p of d.participants) {
-      if (
-        !record(p) ||
-        typeof p.id !== "string" ||
-        typeof p.role !== "string" ||
-        ["agent", "draft", "node", "person"].filter((k) => k in p).length !== 1
-      )
-        return ["Invalid Participant fields."];
-      const source = p[memberKind(p) as keyof typeof p] as unknown;
-      if (
-        "draft" in p
-          ? !record(source) ||
-            typeof source.policy !== "string" ||
-            typeof source.instructions !== "string"
-          : typeof source !== "string"
-      )
-        return ["Invalid Participant reference."];
-      if (p.model != null && typeof p.model !== "string")
-        return ["Invalid model reference."];
+      if (!validMember(p)) return ["Invalid Participant fields."];
       if (ids.has(p.id)) errors.push(p.id + ": Duplicate ID.");
       ids.add(p.id);
       kinds.set(p.id, memberKind(p));
       reason(p.why, p.id);
-      if ([...p.role].length > 2000)
-        errors.push(p.id + ": Role exceeds 2,000 characters.");
-      if ((p.tools && !strings(p.tools)) || (p.secrets && !strings(p.secrets)))
-        errors.push(p.id + ": Expected a list of names.");
     }
     reason(d.why_entry_exit, "why_entry_exit");
     for (const [key, values] of [
@@ -331,7 +374,8 @@ export function checkDocument(text: string): string[] {
     if (!validShape(d.shape))
       return [...errors, "Invalid shape operator or arguments."];
     const root = region(d.shape);
-    function inspect(r: typeof root) {
+    const shapeQueues = new Set<string>();
+    function inspect(r: typeof root, inQueue = false) {
       reason(r.why, r.name);
       if (
         ![
@@ -347,6 +391,7 @@ export function checkDocument(text: string): string[] {
           "substitute",
           "loop",
           "overlay",
+          "queue",
         ].includes(r.name)
       )
         errors.push("Unknown shape.");
@@ -355,20 +400,155 @@ export function checkDocument(text: string): string[] {
         (!Number.isSafeInteger(r.rounds) || r.rounds < 1)
       )
         errors.push(r.name + ": Invalid rounds.");
-      r.children.forEach(inspect);
+      if (r.queue !== undefined) {
+        if (!VALID_QUEUE_NAME.test(r.queue))
+          errors.push(
+            r.queue +
+              ": Invalid Work Queue identifier (use ^[a-z][a-z0-9_-]{0,63}$).",
+          );
+        if (inQueue)
+          errors.push(
+            r.queue + ": Work Queue cannot nest inside another Work Queue.",
+          );
+        if (shapeQueues.has(r.queue))
+          errors.push(r.queue + ": Duplicate Work Queue name in shape.");
+        shapeQueues.add(r.queue);
+      }
+      r.children.forEach((child) =>
+        inspect(child, inQueue || r.queue !== undefined),
+      );
     }
     inspect(root);
+    const lbQueues = new Set<string>();
+    if (d.load_balancing !== undefined) {
+      if (!Array.isArray(d.load_balancing))
+        return [...errors, "load_balancing must be an array."];
+      d.load_balancing.forEach((lb, i) => {
+        const path = `/load_balancing/${i}`;
+        if (!record(lb) || typeof lb.queue !== "string") {
+          errors.push(path + ": Invalid load_balancing entry.");
+          return;
+        }
+        if (!VALID_QUEUE_NAME.test(lb.queue))
+          errors.push(
+            path +
+              ": Invalid Work Queue identifier (use ^[a-z][a-z0-9_-]{0,63}$).",
+          );
+        if (lbQueues.has(lb.queue))
+          errors.push(
+            path + ": Duplicate load_balancing entry for " + lb.queue,
+          );
+        lbQueues.add(lb.queue);
+        reason(lb.why, path);
+        if (lb.scaling !== undefined) {
+          if (!record(lb.scaling)) {
+            errors.push(path + "/scaling: Invalid scaling configuration.");
+          } else {
+            if (lb.scaling.mode !== undefined && lb.scaling.mode !== "dynamic")
+              errors.push(path + "/scaling/mode: Expected dynamic.");
+            if (lb.scaling.max_concurrency !== undefined) {
+              if (
+                !Number.isSafeInteger(lb.scaling.max_concurrency) ||
+                lb.scaling.max_concurrency < 1
+              )
+                errors.push(
+                  path + "/scaling/max_concurrency: Must be at least 1.",
+                );
+              if (lb.scaling.why_limit === undefined)
+                errors.push(
+                  path +
+                    "/scaling/why_limit: State which external resource max_concurrency protects.",
+                );
+              else reason(lb.scaling.why_limit, path + "/scaling/why_limit");
+            } else if (lb.scaling.why_limit !== undefined) {
+              errors.push(
+                path +
+                  "/scaling/why_limit: Omit why_limit unless max_concurrency is set.",
+              );
+            }
+          }
+        }
+        if (lb.source !== undefined) {
+          if (!record(lb.source)) {
+            errors.push(path + "/source: Invalid queue source.");
+          } else if ("items" in lb.source) {
+            if (!Array.isArray(lb.source.items) || !lb.source.items.length) {
+              errors.push(path + "/source/items: Provide at least one item.");
+            } else {
+              const seenIds = new Set<string>();
+              lb.source.items.forEach((item, j) => {
+                if (typeof item === "string") {
+                  if (!item.trim())
+                    errors.push(
+                      path + `/source/items/${j}: Item must not be blank.`,
+                    );
+                } else if (record(item)) {
+                  if (
+                    typeof item.item_id !== "string" ||
+                    !validItemId(item.item_id)
+                  )
+                    errors.push(
+                      path + `/source/items/${j}/item_id: Invalid item_id.`,
+                    );
+                  else if (seenIds.has(item.item_id))
+                    errors.push(
+                      path + `/source/items/${j}/item_id: Duplicate item_id.`,
+                    );
+                  else seenIds.add(item.item_id);
+                  if (
+                    typeof item.instruction !== "string" ||
+                    !item.instruction.trim()
+                  )
+                    errors.push(
+                      path +
+                        `/source/items/${j}/instruction: Provide non-blank Task instructions.`,
+                    );
+                } else {
+                  errors.push(path + `/source/items/${j}: Invalid item.`);
+                }
+              });
+            }
+          } else if ("manifest_path" in lb.source) {
+            if (
+              typeof lb.source.manifest_path !== "string" ||
+              !lb.source.manifest_path.trim()
+            )
+              errors.push(
+                path + "/source/manifest_path: Provide a non-blank path.",
+              );
+          } else if ("glob" in lb.source) {
+            if (typeof lb.source.glob !== "string" || !lb.source.glob.trim())
+              errors.push(path + "/source/glob: Provide a non-blank glob.");
+          } else {
+            errors.push(
+              path + "/source: Expected items, manifest_path, or glob.",
+            );
+          }
+        }
+      });
+    }
+    for (const q of shapeQueues) {
+      if (!lbQueues.has(q))
+        errors.push(q + ": Add a matching load_balancing entry with a why.");
+    }
+    for (const q of lbQueues) {
+      if (!shapeQueues.has(q))
+        errors.push(q + ": Queue is not declared anywhere in shape.");
+    }
     const work = walk(d.entry_points, [...asks, ...passes, ...boardEdges]),
       notified = walk(
         [...work].filter((id) =>
-          ["agent", "draft"].includes(kinds.get(id) ?? ""),
+          ["agent", "external_agent"].includes(kinds.get(id) ?? ""),
         ),
         notes,
       );
     for (const [id, k] of kinds)
       if (!(k === "person" ? notified : work).has(id))
         errors.push(id + ": Unreachable from Entry Points.");
-    if (["one", "star", "chain"].includes(root.name)) {
+    const simpleStar =
+      "star" in d.shape &&
+      d.shape.star.spokes.every((s) => typeof s === "string");
+    if (root.name === "one" || root.name === "chain" || simpleStar) {
       const sorted = (values: string[]) => [...new Set(values)].sort();
       const fingerprint = (
         members: string[],
@@ -392,7 +572,8 @@ export function checkDocument(text: string): string[] {
         );
       };
       if ("star" in d.shape)
-        for (const b of d.shape.star.spokes) link(d.shape.star.hub, b, true);
+        for (const b of d.shape.star.spokes)
+          if (typeof b === "string") link(d.shape.star.hub, b, true);
       if ("chain" in d.shape)
         for (let i = 1; i < d.shape.chain.length; i++)
           link(d.shape.chain[i - 1], d.shape.chain[i], false);

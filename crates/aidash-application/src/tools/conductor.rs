@@ -23,12 +23,39 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
 	aidash_domain::topology::team::TOOLS.iter().map(|&name|{
         let text=json!({"type":"string","minLength":1});
+        let item_spec = json!({
+            "oneOf": [
+                {"type": "string", "minLength": 1},
+                {
+                    "type": "object",
+                    "required": ["item_id", "instruction"],
+                    "properties": {
+                        "item_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                        "instruction": {"type": "string", "minLength": 1},
+                        "inputs": {"type": "array", "items": {"type": "string"}},
+                        "completion_criteria": {"type": "string", "minLength": 1}
+                    },
+                    "additionalProperties": false
+                }
+            ]
+        });
         let (description,properties,required)=match name {
             "ask"=>("Ask a Participant on a declared Thread and wait for the result.",json!({"thread":text,"to":text,"content":text}),vec!["thread","to","content"]),
             "pass"=>("Pass every piece held to all available pass targets.",json!({"content":text}),vec!["content"]),
             "work_return"=>("Return held work, or answer the named question from a receiving Node.",json!({"content":text,"question":node_question()}),vec!["content"]),
             "write_note"=>("Write in a team Thread. Name the recipients on a named board.",json!({"thread":text,"named":{"type":"array","items":text},"content":text}),vec!["thread","content"]),
             "topology_request"=>("Ask the Conductor to change the Topology and give the reason.",json!({"reason":text}),vec!["reason"]),
+            "queue_enqueue"=>("Enqueue a wave of structured Task items into a named Work Queue you feed and wait for its aggregated manifest.",json!({
+                "queue":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$"},
+                "wave":{"type":"string","minLength":1,"maxLength":64},
+                "items":{"type":"array","minItems":1,"items":item_spec},
+                "source":{
+                    "oneOf":[
+                        {"type":"object","required":["manifest_path"],"properties":{"manifest_path":text},"additionalProperties":false},
+                        {"type":"object","required":["glob"],"properties":{"glob":text},"additionalProperties":false}
+                    ]
+                }
+            }),vec!["queue"]),
             _=>unreachable!()
         };
         Builtin{name,description,contract:aidash_domain::tool::builtin_contract(name).expect("team operation"),schema:json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})}
