@@ -411,30 +411,30 @@ impl ToolTransport for HttpTools {
 				if let Some(argument) = idempotency_argument {
 					args.insert(argument.clone(), json!(key));
 				}
-				let mut result = mcp_call(
+				let mut result = mcp_call(McpCall {
 					client,
 					endpoint,
-					tool_name,
-					args.clone(),
+					tool: tool_name,
+					arguments: args.clone(),
 					secret,
-					matches!(replay.as_str(), "read_only" | "idempotent"),
-					self.preinstalled,
-					self.preinstalled && replay == "read_only",
-				)
+					replay_safe: matches!(replay.as_str(), "read_only" | "idempotent"),
+					preinstalled: self.preinstalled,
+					verify_read_only: self.preinstalled && replay == "read_only",
+				})
 				.await;
 				if let Err(error) = &result
 					&& auth::retry(error, secret).await
 				{
-					result = mcp_call(
+					result = mcp_call(McpCall {
 						client,
 						endpoint,
-						tool_name,
-						args,
+						tool: tool_name,
+						arguments: args,
 						secret,
-						matches!(replay.as_str(), "read_only" | "idempotent"),
-						self.preinstalled,
-						self.preinstalled && replay == "read_only",
-					)
+						replay_safe: matches!(replay.as_str(), "read_only" | "idempotent"),
+						preinstalled: self.preinstalled,
+						verify_read_only: self.preinstalled && replay == "read_only",
+					})
 					.await;
 				}
 				match result {
@@ -457,16 +457,29 @@ impl ToolTransport for HttpTools {
 		}
 	}
 }
-async fn mcp_call(
-	client: &reqwest::Client,
-	endpoint: &str,
-	tool: &str,
+/// One outbound MCP call, packed so the signature stays readable.
+struct McpCall<'a> {
+	client: &'a reqwest::Client,
+	endpoint: &'a str,
+	tool: &'a str,
 	arguments: serde_json::Map<String, Value>,
-	secret: Option<&CallSecret>,
+	secret: Option<&'a CallSecret>,
 	replay_safe: bool,
 	preinstalled: bool,
 	verify_read_only: bool,
-) -> Result<Value> {
+}
+
+async fn mcp_call(call: McpCall<'_>) -> Result<Value> {
+	let McpCall {
+		client,
+		endpoint,
+		tool,
+		arguments,
+		secret,
+		replay_safe,
+		preinstalled,
+		verify_read_only,
+	} = call;
 	auth::validate(secret, endpoint)?;
 	let service = match mcp_session(client, endpoint, secret, preinstalled).await {
 		Ok(service) => service,
