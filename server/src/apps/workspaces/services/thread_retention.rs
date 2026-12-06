@@ -142,6 +142,11 @@ async fn close_idle_failures(store: &Store) -> Result<()> {
 				.to_owned(),
 		))
 		.and_where(waits_on_person(thread()).not())
+		// The 30 days count from the later of the Root's failure and the last
+		// write: both must be old, so a recent failure never borrows the age
+		// of an older write.
+		.and_where(Expr::col("root_failed_at").is_not_null())
+		.and_where(Expr::col("root_failed_at").lte(Expr::value(threshold)))
 		.and_where(
 			reinhardt::query::SimpleExpr::CustomWithExpr(
 				"COALESCE(?, created_at)".into(),
@@ -169,7 +174,7 @@ async fn close_idle_failure(store: &Store, tenant: &str, id: Uuid) -> Result<()>
 	// Lock the Thread as a reopening does, so a message written meanwhile
 	// either lands first and keeps the Thread open, or waits for the close.
 	let sql = Query::select()
-		.column(Alias::new("created_at"))
+		.columns(["created_at", "root_failed_at"].map(Alias::new))
 		.expr_as(last_write(Expr::value(id)), Alias::new("last_write"))
 		.expr_as(waits_on_person(Expr::value(id)), Alias::new("waiting"))
 		.from(Alias::new("threads"))
@@ -178,11 +183,15 @@ async fn close_idle_failure(store: &Store, tenant: &str, id: Uuid) -> Result<()>
 		.and_where(Expr::col("deleted_at").is_null())
 		.lock(reinhardt::query::LockType::NoKeyUpdate)
 		.to_string(PostgresQueryBuilder);
-	let Some((created_at, last, waiting)): Option<(DateTime<Utc>, Option<DateTime<Utc>>, bool)> =
-		native::query_as(&sql)
-			.columns(&["created_at", "last_write", "waiting"])
-			.fetch_optional(&mut *tx)
-			.await?
+	let Some((created_at, failed_at, last, waiting)): Option<(
+		DateTime<Utc>,
+		Option<DateTime<Utc>>,
+		Option<DateTime<Utc>>,
+		bool,
+	)> = native::query_as(&sql)
+		.columns(&["created_at", "root_failed_at", "last_write", "waiting"])
+		.fetch_optional(&mut *tx)
+		.await?
 	else {
 		return Ok(());
 	};
@@ -201,6 +210,7 @@ async fn close_idle_failure(store: &Store, tenant: &str, id: Uuid) -> Result<()>
 	};
 	let state = IdleFailure {
 		root: status,
+		root_failed_at: failed_at,
 		last_write: last.unwrap_or(created_at),
 		waiting_for_person: waiting,
 	};

@@ -238,17 +238,35 @@ pub(crate) fn last_write(
 }
 
 /// Whether an unanswered question or a pending approval anywhere in the Card
-/// of `card` waits on a person, whoever is asking.
+/// of `card` still waits on a person who can act. A question whose Run no
+/// longer waits for it and that names no participant is owed by nobody, so it
+/// must not keep the Card open forever. The Kanban column derives from this
+/// same predicate and narrows it to its viewer.
 pub(crate) fn waits_on_person(
 	card: impl Into<reinhardt::query::SimpleExpr>,
 ) -> reinhardt::query::SimpleExpr {
 	let card = card.into();
+	let request = Alias::new("human_requests");
 	Expr::exists(
 		Query::select()
 			.expr(Expr::value(1))
-			.from(Alias::new("human_requests"))
+			.from(request.clone())
 			.and_where(Expr::col("thread_id").in_subquery(card_threads(card.clone())))
 			.and_where(Expr::col("response").is_null())
+			.and_where(
+				Expr::col((request.clone(), Alias::new("participant_recipient")))
+					.is_not_null()
+					.or(Expr::exists(
+						Query::select()
+							.expr(Expr::value(1))
+							.from(Alias::new("task_executions"))
+							.and_where(
+								Expr::col("pending_human_request_id")
+									.eq(Expr::col((request, Alias::new("id")))),
+							)
+							.to_owned(),
+					)),
+			)
 			.to_owned(),
 	)
 	.or(Expr::exists(
@@ -292,23 +310,7 @@ fn column_candidates(column: Column) -> reinhardt::query::SimpleExpr {
 			.eq(false)
 			.or(root_has_team())
 			.and(ended.not()),
-		Column::YourTurn => root_has_team()
-			.or(Expr::exists(
-				Query::select()
-					.expr(Expr::value(1))
-					.from(Alias::new("human_requests"))
-					.and_where(Expr::col("thread_id").equals(thread_id.clone()))
-					.and_where(Expr::col("response").is_null())
-					.to_owned(),
-			))
-			.or(Expr::exists(
-				Query::select()
-					.expr(Expr::value(1))
-					.from(Alias::new("task_executions"))
-					.and_where(Expr::col("thread_id").equals(thread_id))
-					.and_where(approval_wait())
-					.to_owned(),
-			)),
+		Column::YourTurn => root_has_team().or(waits_on_person(Expr::col(thread_id.clone()))),
 		Column::Stuck => Expr::subquery(root_status)
 			.is_in(["BLOCKED", "FAILED"])
 			.or(Expr::exists(
@@ -495,7 +497,7 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 		&& row.closed_at.is_none()
 		&& root.status == aidash_domain::TaskStatus::Failed
 	{
-		idle_failure(access, row.id, root.status, row.created_at).await?
+		idle_failure(access, row.id, row.created_at).await?
 	} else {
 		None
 	};
@@ -524,31 +526,55 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 	}))
 }
 
-/// The closing time to announce on a failed conducted Card, read with the
-/// same rule the retention sweep applies.
+/// The closing time to announce on a failed conducted Card. The Root's
+/// status, its failure time and the last write are re-read here, with the same
+/// rule the retention sweep applies, so a Card never announces a close for a
+/// Thread that was reopened or that already passed its closing time.
 async fn idle_failure(
 	access: &mut Access,
 	thread: Uuid,
-	root: aidash_domain::TaskStatus,
 	created_at: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>> {
 	use aidash_domain::threads::idle_failure::{Decision, IdleFailure};
+	let root_status = Query::select()
+		.column(Alias::new("status"))
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+		.and_where(Expr::col("parent_id").is_null())
+		.order_by(Alias::new("created_at"), Order::Desc)
+		.order_by(Alias::new("id"), Order::Desc)
+		.limit(1)
+		.to_owned();
 	let sql = Query::select()
 		.expr_as(last_write(Expr::value(thread)), Alias::new("last_write"))
 		.expr_as(waits_on_person(Expr::value(thread)), Alias::new("waiting"))
+		.column(Alias::new("root_failed_at"))
+		.expr_as(Expr::subquery(root_status), Alias::new("root"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(thread)))
 		.to_string(PostgresQueryBuilder);
-	let (last_write, waiting): (Option<DateTime<Utc>>, bool) = native::query_as(&sql)
-		.columns(&["last_write", "waiting"])
+	let (last_write, waiting, root_failed_at, root): (
+		Option<DateTime<Utc>>,
+		bool,
+		Option<DateTime<Utc>>,
+		Option<aidash_domain::TaskStatus>,
+	) = native::query_as(&sql)
+		.columns(&["last_write", "waiting", "root_failed_at", "root"])
 		.fetch_one(&mut **access.tx)
 		.await?;
+	let Some(root) = root else {
+		return Ok(None);
+	};
 	let state = IdleFailure {
 		root,
+		root_failed_at,
 		last_write: last_write.unwrap_or(created_at),
 		waiting_for_person: waiting,
 	};
 	Ok(match state.decide(Utc::now()) {
 		Decision::Notice { closes_at } => Some(closes_at),
-		Decision::Close => state.closes_at(),
-		Decision::Keep => None,
+		// The closing time has passed: the notice period is over and the next
+		// sweep closes the Thread.
+		Decision::Close | Decision::Keep => None,
 	})
 }

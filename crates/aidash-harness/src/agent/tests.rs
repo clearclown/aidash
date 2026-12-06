@@ -7763,6 +7763,66 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
 
+/// #1271 decision 16: a Conductor woken while its hand-over is out, whose
+/// wait resumes thinking, answers the person and sleeps again. Its reply is
+/// not the final answer, and the hand-over stays out.
+#[rstest]
+#[tokio::test]
+async fn a_thinking_handoff_wait_answers_the_person_and_keeps_waiting(mut fixture: Fixture) {
+	let child = Uuid::new_v4();
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.recovery.handoff_task = Some(child);
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: chrono::Utc::now() - chrono::Duration::minutes(1),
+		cursor: 0,
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	fixture.backend.add_input("Please also check the dates.");
+	fixture.run.observed_input_seq = 0;
+
+	// The person's message wakes the Conductor, which answers with a text-only
+	// Model Turn.
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(
+		matches!(fixture.run.state, RunState::Thinking(_)),
+		"the person's message wakes the Conductor: {:?}",
+		fixture.run.state
+	);
+	// The inference is accepted as a Tool Call Turn, then its reply is handled.
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(
+		matches!(fixture.run.state, RunState::ToolCall(_)),
+		"the reply is waiting to be handled: {:?}",
+		fixture.run.state
+	);
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert!(
+		matches!(&fixture.run.state, RunState::Waiting(wait)
+		if matches!(wait.as_ref(), WaitingState::TaskWait {
+			resume: ResumeState::Thinking(_), ..
+		})),
+		"the Conductor sleeps again instead of finishing: {:?}",
+		fixture.run.state
+	);
+	assert_eq!(
+		fixture.run.recovery.handoff_task,
+		Some(child),
+		"the hand-over it still has out stays out"
+	);
+	assert_eq!(
+		fixture.backend.task_value().status,
+		TaskStatus::Open,
+		"the reply is not the Run's final answer"
+	);
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.waiting_for_handoff");
+	assert_eq!(saved.recovery.handoff_task, Some(child));
+	let published = fixture.backend.0.published.lock().unwrap();
+	assert_eq!(published.len(), 1, "the reply reached the Thread");
+	assert_eq!(published[0], "Completed task");
+}
+
 #[rstest]
 fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fixture) {
 	let run = &mut fixture.run;

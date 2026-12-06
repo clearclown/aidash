@@ -713,7 +713,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("identity"), ["0132_conductor_model"]);
 	assert_eq!(head("execution"), ["0242_merge_topology_and_actual_usage"]);
 	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
-	assert_eq!(head("workspaces"), ["0082_nested_threads_state"]);
+	assert_eq!(head("workspaces"), ["0083_thread_root_failed_at"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
@@ -1390,7 +1390,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		generated.dependencies,
 		vec![(
 			"workspaces".to_owned(),
-			"0082_nested_threads_state".to_owned()
+			"0083_thread_root_failed_at".to_owned()
 		)]
 	);
 	assert_eq!(generated.operations.len(), 1);
@@ -1920,6 +1920,7 @@ fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
 		.card_number(Some(0))
 		.card_thread_id(None)
 		.closed_at(None)
+		.root_failed_at(None)
 		.archived_at(None)
 		.incoming_admission(None)
 		.topology(None)

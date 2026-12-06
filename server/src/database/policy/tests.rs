@@ -142,6 +142,8 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	// The Card-number backfill runs in Deployment Scope for the same reason.
 	"workspaces.0074_conducted_threads forward",
 	"workspaces.0077_nested_threads forward",
+	// The Root-failure timestamp backfill runs in Deployment Scope for the same reason.
+	"workspaces.0083_thread_root_failed_at forward",
 ];
 
 #[rstest::rstest]
