@@ -430,7 +430,7 @@ async fn three_not_yet_verdicts_ask_a_person_and_the_answer_lets_the_run_finish(
 	assert_eq!(s.judge_calls(), 3, "{waiting:?}");
 	let prompt = s.prompt(&waiting).await;
 	assert!(
-		prompt.contains("returned not yet met three times"),
+		prompt.contains("The Goal was judged not yet met three times"),
 		"{prompt}"
 	);
 	// The last working request carried the judge's guidance as Goal feedback.
