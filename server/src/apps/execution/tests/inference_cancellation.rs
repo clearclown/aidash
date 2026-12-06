@@ -157,8 +157,22 @@ async fn cancel_stalled_inference(
 	let harness = Harness {
 		federation: f.clone(),
 	};
-	assert!(harness.worker_once().await.unwrap());
-	let run = handoff.agent_run;
+	// The Conductor's Run is due first sometimes, so let the worker pass over it
+	// before the handed-off Agent Run is leased.
+	let run = loop {
+		let current = f
+			.store
+			.run(&TEST_FIXTURE, handoff.agent_run.id)
+			.await
+			.unwrap();
+		if current.phase().as_str() == "THINKING" {
+			break current;
+		}
+		assert!(
+			harness.worker_once().await.unwrap(),
+			"no due Run left for the worker to lease"
+		);
+	};
 	assert_eq!(run.phase().as_str(), "THINKING");
 
 	let mut workers = JoinSet::new();
@@ -258,8 +272,22 @@ async fn model_completion_save_cannot_overwrite_a_committed_cancellation(
 	let harness = Harness {
 		federation: f.clone(),
 	};
-	assert!(harness.worker_once().await.unwrap());
-	let run = handoff.agent_run;
+	// The Conductor's Run is due first sometimes, so let the worker pass over it
+	// before the handed-off Agent Run is leased.
+	let run = loop {
+		let current = f
+			.store
+			.run(&TEST_FIXTURE, handoff.agent_run.id)
+			.await
+			.unwrap();
+		if current.phase().as_str() == "THINKING" {
+			break current;
+		}
+		assert!(
+			harness.worker_once().await.unwrap(),
+			"no due Run left for the worker to lease"
+		);
+	};
 	assert_eq!(run.phase().as_str(), "THINKING");
 	let worker = uuid::Uuid::new_v4();
 	let mut leased = f
@@ -319,8 +347,22 @@ async fn credential_revocation_can_finish_during_inference_and_blocks_result(
 	let harness = Harness {
 		federation: f.clone(),
 	};
-	assert!(harness.worker_once().await.unwrap());
-	let run = handoff.agent_run;
+	// The Conductor's Run is due first sometimes, so let the worker pass over it
+	// before the handed-off Agent Run is leased.
+	let run = loop {
+		let current = f
+			.store
+			.run(&TEST_FIXTURE, handoff.agent_run.id)
+			.await
+			.unwrap();
+		if current.phase().as_str() == "THINKING" {
+			break current;
+		}
+		assert!(
+			harness.worker_once().await.unwrap(),
+			"no due Run left for the worker to lease"
+		);
+	};
 	assert_eq!(run.phase().as_str(), "THINKING");
 	let control_application_name: String = sqlx::query_scalar(
 		&Query::select()
