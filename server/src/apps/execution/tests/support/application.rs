@@ -197,7 +197,8 @@ pub struct ApplicationFixture {
 
 #[fixture]
 fn application_context(
-	#[default(aidash_server::http::Settings::default())] protection: aidash_server::http::Settings,
+	#[default(aidash_server::http::Settings::from_env().unwrap_or_default())]
+	protection: aidash_server::http::Settings,
 	#[default(aidash_server::sse::Service::new(aidash_server::sse::Settings::default()))]
 	streams: aidash_server::sse::Service,
 	runtime: RuntimeFuture,
@@ -325,7 +326,8 @@ pub type ClientsFuture = Shared<BoxFuture<'static, ApplicationClients>>;
 
 #[fixture]
 fn application_transport(
-	#[default(aidash_server::http::Settings::default())] _protection: aidash_server::http::Settings,
+	#[default(aidash_server::http::Settings::from_env().unwrap_or_default())]
+	_protection: aidash_server::http::Settings,
 	#[default(aidash_server::sse::Service::new(aidash_server::sse::Settings::default()))] _streams: aidash_server::sse::Service,
 	#[default(Arc::new(|router| router))] _transform: RouterTransform,
 	runtime: RuntimeFuture,
@@ -391,7 +393,8 @@ fn application_clients(
 }
 #[fixture]
 pub fn native_application(
-	#[default(aidash_server::http::Settings::default())] _protection: aidash_server::http::Settings,
+	#[default(aidash_server::http::Settings::from_env().unwrap_or_default())]
+	_protection: aidash_server::http::Settings,
 	#[default(aidash_server::sse::Service::new(aidash_server::sse::Settings::default()))] _streams: aidash_server::sse::Service,
 	#[default(Arc::new(|router| router))] _transform: RouterTransform,
 	#[from(runtime)] _runtime: RuntimeFuture,
@@ -451,7 +454,8 @@ fn direct_client(native_application: ApplicationFuture) -> ClientFuture {
 
 #[fixture]
 pub fn direct_application(
-	#[default(aidash_server::http::Settings::default())] _protection: aidash_server::http::Settings,
+	#[default(aidash_server::http::Settings::from_env().unwrap_or_default())]
+	_protection: aidash_server::http::Settings,
 	#[default(aidash_server::sse::Service::new(Default::default()))]
 	_streams: aidash_server::sse::Service,
 	#[default(Arc::new(|router| router))] _transform: RouterTransform,

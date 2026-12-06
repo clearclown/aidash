@@ -725,7 +725,7 @@ fn controller_runtime(
 fn lease_application(
 	#[from(long_lease_runtime)] _runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(aidash_server::http::Settings::default(), aidash_server::sse::Service::new(aidash_server::sse::Settings::default()), Arc::new(|router| router), _runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(), aidash_server::sse::Service::new(aidash_server::sse::Settings::default()), Arc::new(|router| router), _runtime.clone())]
 	application: common::ApplicationFuture,
 ) -> common::ApplicationFuture {
 	application
@@ -737,7 +737,7 @@ fn cancellation_application(
 	#[with(runtime.clone())]
 	_controller: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(aidash_server::http::Settings::default(), aidash_server::sse::Service::new(aidash_server::sse::Settings::default()), Arc::new(|router| router), _controller.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(), aidash_server::sse::Service::new(aidash_server::sse::Settings::default()), Arc::new(|router| router), _controller.clone())]
 	application: common::ApplicationFuture,
 ) -> common::ApplicationFuture {
 	async move {
