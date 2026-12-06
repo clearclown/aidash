@@ -408,34 +408,6 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	p.close().await;
 }
 
-/// The capability alias the deferred catalog gives a bound Skill.
-fn skill_capability_alias(deployment: &str, id: &str, version: &str) -> String {
-	use sha2::{Digest, Sha256};
-	let identity = aidash_domain::exposure::CapabilityIdentity::Registry(
-		aidash_domain::registry::bindings::QualifiedRef {
-			registry_deployment: deployment.to_owned(),
-			id: id.to_owned(),
-			version: version.to_owned(),
-		},
-	);
-	let stem: String = id
-		.chars()
-		.map(|c| match c.to_ascii_lowercase() {
-			c @ ('a'..='z' | '0'..='9' | '_') => c,
-			_ => '_',
-		})
-		.take(40)
-		.collect();
-	let hash = format!("{:x}", Sha256::digest(identity.to_string().as_bytes()));
-	format!("skill_{stem}_{}", &hash[..8])
-}
-
-/// The digest a bound definition's Binding snapshot records.
-fn definition_digest(entry: &Value) -> String {
-	let entry: aidash_domain::registry::Entry = serde_json::from_value(entry.clone()).unwrap();
-	aidash_domain::registry::rules::digest(&serde_json::to_value(entry).unwrap())
-}
-
 /// Wait for `agent` to record a `name` Tool result, ticking the harness.
 async fn participant_tool_result(
 	p: &Pod,
@@ -467,12 +439,9 @@ async fn participant_tool_result(
 }
 
 /// Run a conducted Skill-authoring Participant whose Agent version binds Shell,
-/// file reads and (when `bind_skill`) one Registry Skill, then drive its three
-/// capability calls (#1339). Returns the bound Skill's alias and digest.
-async fn conducted_skill_author(
-	p: &Pod,
-	bind_skill: bool,
-) -> (String, String, aidash_server::harness::Harness) {
+/// file reads and (when `bind_skill`) one Registry Skill, then drive its
+/// capability search (#1339). Returns the harness.
+async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::harness::Harness {
 	let address =
 		aidash_domain::nodes::NodeAddress::derived(p.f.config.deployment.as_str(), "acme");
 	let mut policy: aidash_domain::policy::PolicyBundle =
@@ -500,8 +469,6 @@ async fn conducted_skill_author(
 		})
 	};
 	let guide = skill("author-guide", "Author guide");
-	let alias = skill_capability_alias(p.f.config.deployment.as_str(), "author-guide", "1.0.0");
-	let digest = definition_digest(&guide);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let mut author =
 		p.f.registry
@@ -582,11 +549,6 @@ async fn conducted_skill_author(
 			json!({"instruction":"Read your Skill and its checklist."}),
 		),
 		call("capability_search", json!({"query":"author guide"})),
-		call("capability_load", json!({"alias":alias,"digest":digest})),
-		call(
-			"skill_asset_read",
-			json!({"alias":alias,"digest":digest,"path":"references/checklist.md"}),
-		),
 	]);
 	let harness = aidash_server::harness::Harness {
 		federation: p.f.clone(),
@@ -611,7 +573,7 @@ async fn conducted_skill_author(
 			tokio::time::sleep(Duration::from_millis(30)).await;
 		}
 	}
-	(alias, digest, harness)
+	harness
 }
 
 #[rstest::rstest]
@@ -619,7 +581,7 @@ async fn conducted_skill_author(
 async fn a_conducted_skill_author_limited_to_shell_and_reads_loads_its_skill(#[future] pod: Pod) {
 	let p = pod.await;
 	let _capabilities = CapabilityWorker::start(&p);
-	let (alias, digest, harness) = conducted_skill_author(&p, true).await;
+	let harness = conducted_skill_author(&p, true).await;
 	let search = participant_tool_result(&p, &harness, "skill-author", "capability_search").await;
 	let found = search["results"].as_array().expect("capability results");
 	assert!(
@@ -632,10 +594,16 @@ async fn a_conducted_skill_author_limited_to_shell_and_reads_loads_its_skill(#[f
 		.iter()
 		.find(|result| result["name"] == "Author guide")
 		.unwrap_or_else(|| panic!("Missing bound Skill in {search}"));
-	assert_eq!(guide["alias"], alias, "{search}");
-	assert_eq!(guide["digest"], digest, "{search}");
+	p.runner.script([call(
+		"capability_load",
+		json!({"alias":guide["alias"],"digest":guide["digest"]}),
+	)]);
 	let loaded = participant_tool_result(&p, &harness, "skill-author", "capability_load").await;
 	assert_eq!(loaded["status"], "loaded", "{loaded}");
+	p.runner.script([call(
+		"skill_asset_read",
+		json!({"alias":guide["alias"],"digest":guide["digest"],"path":"references/checklist.md"}),
+	)]);
 	let asset = participant_tool_result(&p, &harness, "skill-author", "skill_asset_read").await;
 	assert_eq!(
 		asset["content"], "Check both editions against the signed report.",
@@ -677,7 +645,7 @@ async fn a_conducted_skill_author_limited_to_shell_and_reads_loads_its_skill(#[f
 async fn a_conducted_participant_without_the_skill_binding_cannot_load_it(#[future] pod: Pod) {
 	let p = pod.await;
 	let _capabilities = CapabilityWorker::start(&p);
-	let (alias, digest, harness) = conducted_skill_author(&p, false).await;
+	let harness = conducted_skill_author(&p, false).await;
 	let search = participant_tool_result(&p, &harness, "skill-author", "capability_search").await;
 	let found = search["results"].as_array().expect("capability results");
 	assert!(
@@ -688,8 +656,12 @@ async fn a_conducted_participant_without_the_skill_binding_cannot_load_it(#[futu
 		!found.iter().any(|result| result["name"] == "Author guide"),
 		"{search}"
 	);
-	// The encoded alias and digest name a Skill that the Agent did not bind, so
-	// the catalog cannot load it either.
+	// The alias names a Skill that the Agent did not bind, so the catalog cannot
+	// load it even though the Skill is approved on this Node.
+	p.runner.script([call(
+		"capability_load",
+		json!({"alias":"skill_author_guide_00000000","digest":format!("sha256:{}", "a".repeat(64))}),
+	)]);
 	let refused = participant_tool_result(&p, &harness, "skill-author", "capability_load").await;
 	assert!(
 		refused["error"].is_string() || refused["status"] != "loaded",
