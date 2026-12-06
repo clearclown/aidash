@@ -99,7 +99,7 @@ impl HttpTransport {
 			) || path.starts_with("/scoped/execution/admissions")
 				|| path.starts_with("/scoped/usage/")
 			{
-				aidash_application::federation::authority::HOME_REQUEST_TIMEOUT
+				aidash_application::federation::authority::home_request_budget()
 			} else {
 				Duration::from_secs(10)
 			};
