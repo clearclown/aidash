@@ -479,8 +479,16 @@ pub fn can_enqueue(doc: &Topology, caller: &str, queue: &str) -> bool {
 }
 
 pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
-	let mut names = vec!["work_return", "topology_request"];
 	let slots = queued_slots(doc);
+	// Ephemeral Work Queue child Tasks settle their item when their Run completes;
+	// exposing persistent-seat `work_return` would put the child into `team_wait`
+	// and wake the Conductor mid-wave instead of settling the queue item.
+	let in_queue = slots.iter().any(|slot| slot.members.contains(id));
+	let mut names = if in_queue {
+		vec!["topology_request"]
+	} else {
+		vec!["work_return", "topology_request"]
+	};
 	let may_enqueue = slots
 		.iter()
 		.any(|slot| slot.upstream.contains(id) && !slot.members.contains(id));

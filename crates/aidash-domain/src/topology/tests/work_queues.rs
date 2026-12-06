@@ -122,8 +122,11 @@ fn star_spoke_subgraph_with_external_agent_validates_and_restricts_enqueue() {
 	assert!(!team::can_enqueue(&doc, "slide_author", "slide-sections"));
 	assert!(!team::can_enqueue(&doc, "fact_checker", "slide-sections"));
 	assert!(team::tools(&doc, "hub").contains(&"queue_enqueue"));
+	assert!(team::tools(&doc, "hub").contains(&"work_return"));
 	assert!(!team::tools(&doc, "slide_author").contains(&"queue_enqueue"));
+	assert!(!team::tools(&doc, "slide_author").contains(&"work_return"));
 	assert!(!team::tools(&doc, "fact_checker").contains(&"queue_enqueue"));
+	assert!(!team::tools(&doc, "fact_checker").contains(&"work_return"));
 }
 
 #[test]

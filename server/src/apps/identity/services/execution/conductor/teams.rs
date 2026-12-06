@@ -806,6 +806,11 @@ pub(super) async fn participate(
 	} else {
 		work_queues::participant_for_task(&state.runtime, run.task_id).ok_or(Error::Forbidden)?
 	};
+	if op == "work_return"
+		&& work_queues::participant_for_task(&state.runtime, run.task_id).is_some()
+	{
+		return Err(Error::Forbidden);
+	}
 	let key = format!("{}:{key}", run.id);
 	let signature = crate::registry::digest(&json!([op, input]));
 	if let Some(result) = SubnodeOperationReceipt::replay(
