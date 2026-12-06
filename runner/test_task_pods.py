@@ -420,7 +420,11 @@ class TaskPodTests(TestCase):
                 'helper_image': 'trusted',
                 'runtime_class': 'runsc',
             },
-            _get=lambda _, name: old if name == reader_name else None,
+            _get=lambda kind, name: (
+                {'spec': {'volumeName': 'local-volume'}}
+                if kind == 'pvc'
+                else old if name == reader_name else None
+            ),
         )
         with archive_command(controller, 'absent', stint) as (command, _):
             self.assertEqual(calls[0][0][:3], ['delete', 'pod', reader_name])
@@ -436,6 +440,43 @@ class TaskPodTests(TestCase):
             self.assertEqual(json.loads(command[-2]), row)
             self.assertEqual(int(command[-1]), deadline)
         self.assertEqual(calls[-1][0][:3], ['delete', 'pod', 'layer-read-' + stint])
+
+    def test_missing_layer_volume_is_reported_and_never_leaves_a_pending_reader(self):
+        from execution_pod import ExecutionPodError
+        from layer_checkpoint import archive_command
+
+        row = binding()
+        stint = str(uuid4())
+        reader_name = 'layer-read-' + stint
+        calls = []
+        stale = {
+            'metadata': {
+                'labels': {'aidash.run/checkpoint': stint},
+                'annotations': {'aidash.run/task-placement': json.dumps(row, sort_keys=True)},
+            },
+            'spec': {'volumes': [{'name': 'layer', 'persistentVolumeClaim': {'claimName': 'gone'}}]},
+        }
+        backend = SimpleNamespace(
+            binding=row,
+            runner=SimpleNamespace(task_pods=SimpleNamespace(deadlines={})),
+            kube_json=lambda _: {'items': []},
+            kube=lambda args, data=None, **_: calls.append((args, data)),
+        )
+        controller = SimpleNamespace(
+            backend=backend,
+            config={
+                'claim_name': 'task-layer-' + row['layer_id'],
+                'helper_image': 'trusted',
+                'runtime_class': 'runsc',
+            },
+            _get=lambda kind, name: None if kind == 'pvc' else stale if name == reader_name else None,
+        )
+        with self.assertRaises(ExecutionPodError) as raised:
+            with archive_command(controller, 'absent', stint, 'prune-layer'):
+                pass
+        self.assertEqual(raised.exception.code, 'layer_gone')
+        self.assertEqual(calls[0][0][:3], ['delete', 'pod', reader_name])
+        self.assertFalse(any(call[0][0] == 'create' for call in calls))
 
     def test_uninitialized_checkpoint_is_empty_but_missing_existing_upper_is_an_error(self):
         import tarfile
