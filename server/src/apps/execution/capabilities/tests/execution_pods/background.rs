@@ -152,7 +152,10 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 	let stopped = p.runner.bodies("/v2/background/stop");
 	assert_eq!(stopped.len(), 1, "{stopped:?}");
 	assert_eq!(stopped[0]["operation_id"], mine);
-	assert_eq!(stopped[0]["placement"]["scratch_space_id"], space.to_string());
+	assert_eq!(
+		stopped[0]["placement"]["scratch_space_id"],
+		space.to_string()
+	);
 	assert!(stopped[0]["lease_expires_at"].as_i64().is_some());
 	assert!(
 		p.runner
