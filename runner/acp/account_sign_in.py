@@ -1,11 +1,12 @@
 """Run vendor OAuth sign-in inside an isolated ACP Pod without VNC or Chromium."""
+import http.client
 import json
 import os
 from pathlib import Path
 import shutil
-import socket
 import subprocess
 import sys
+import time
 from urllib.parse import parse_qsl, urlsplit
 
 STATE_DIR = Path('/tmp/acp-sign-in')
@@ -14,6 +15,9 @@ DELIVERED_MARKER = STATE_DIR / 'delivered'
 LAUNCH = ['/usr/local/bin/aidash-acp', '/opt/aidash/adapters/node_modules/.bin', '/profile', '/work']
 ALLOWED_HOSTS = {'localhost', '127.0.0.1'}
 FORBIDDEN_QUERY_KEYS = {'access_token', 'refresh_token', 'id_token', 'token'}
+REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+MAX_LOOPBACK_REDIRECTS = 3
+CALLBACK_DEADLINE_SECONDS = 12.0
 
 
 def has_control(value):
@@ -94,6 +98,31 @@ def read_challenge_command():
     print(json.dumps(public_challenge(challenge)))
 
 
+def loopback_redirect_target(location, callback_port):
+    """Return path+query if Location targets the same loopback listener, else None."""
+    if (not isinstance(location, str)
+            or not location
+            or len(location) > 8192
+            or has_control(location)):
+        return None
+    if location.startswith('/'):
+        if location.startswith('//'):
+            return None
+        parsed = urlsplit(location)
+        if parsed.scheme or parsed.netloc or not parsed.path.startswith('/'):
+            return None
+        return f'{parsed.path}?{parsed.query}' if parsed.query else parsed.path
+    parsed = urlsplit(location)
+    if (parsed.scheme != 'http'
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.hostname not in ALLOWED_HOSTS
+            or parsed.port != callback_port
+            or not parsed.path.startswith('/')):
+        return None
+    return f'{parsed.path}?{parsed.query}' if parsed.query else parsed.path
+
+
 def deliver_callback_command():
     challenge = load_challenge()
     if challenge is None:
@@ -108,27 +137,31 @@ def deliver_callback_command():
         os.close(fd)
     except FileExistsError:
         sys.exit(2)
-    host = f"{challenge['callback_host']}:{challenge['callback_port']}"
-    request = (
-        f"GET {path}?{query} HTTP/1.1\r\n"
-        f"Host: {host}\r\n"
-        "Connection: close\r\n"
-        "\r\n"
-    ).encode('ascii')
-    try:
-        with socket.create_connection(('127.0.0.1', challenge['callback_port']), timeout=10) as sock:
-            sock.settimeout(10)
-            sock.sendall(request)
-            response = b''
-            while len(response) < 4096:
-                chunk = sock.recv(1024)
-                if not chunk:
-                    break
-                response += chunk
-    except OSError:
-        sys.exit(4)
-    if not response.startswith(b'HTTP/1.'):
-        sys.exit(4)
+    port = challenge['callback_port']
+    host = f"{challenge['callback_host']}:{port}"
+    target = f'{path}?{query}'
+    deadline = time.monotonic() + CALLBACK_DEADLINE_SECONDS
+    for hop in range(MAX_LOOPBACK_REDIRECTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            sys.exit(4)
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=remaining)
+        try:
+            conn.request('GET', target, headers={'Host': host, 'Connection': 'close'})
+            resp = conn.getresponse()
+            status = resp.status
+            location = resp.getheader('Location')
+            resp.read(4096)
+        except (OSError, http.client.HTTPException, ValueError):
+            sys.exit(4)
+        finally:
+            conn.close()
+        if status not in REDIRECT_STATUSES or not location or hop == MAX_LOOPBACK_REDIRECTS:
+            break
+        next_target = loopback_redirect_target(location, port)
+        if next_target is None:
+            break
+        target = next_target
     print(json.dumps({'delivered': True}))
 
 
