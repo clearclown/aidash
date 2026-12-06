@@ -1494,7 +1494,7 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 					.execute(d.federation.store.pool.fixture_driver()).await.unwrap();
 				// The Thread and Run both exist in this Tenant, but give
 				// contradictory answers about who owns the usage row.
-				sqlx::query("INSERT INTO generation_embedding_usage (request_id,tenant,attempt_id,thread_id,run_id,purpose,provider_id,provider_version,request_bytes,reserved_tokens) VALUES ($1,$2,$3,$4,$5,'query','fixture','1.0.0',64,16)")
+				sqlx::query("INSERT INTO generation_embedding_usage (request_id,tenant,attempt_id,thread_id,run_id,purpose,provider_id,provider_version,request_bytes) VALUES ($1,$2,$3,$4,$5,'query','fixture','1.0.0',64)")
 					.bind(metadata).bind(&tenant).bind(Uuid::new_v4()).bind(work[1]).bind(run)
 					.execute(d.federation.store.pool.fixture_driver()).await.unwrap();
 				"conflicting embedding Thread and Run owners"
