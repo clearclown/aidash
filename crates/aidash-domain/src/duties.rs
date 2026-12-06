@@ -203,7 +203,7 @@ pub struct Definition {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub watcher: Option<scripts::Watcher>,
 	/// The named Scratch Space every Task it starts works in; None works in
-	/// its Node's default space (#1274, #724).
+	/// its Node's default space (#1274).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub scratch_space_id: Option<Uuid>,
 }

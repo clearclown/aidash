@@ -107,7 +107,7 @@ impl Adapter<'_> {
 
 	/// A Duty's named Scratch Space must be one its Requester may pick for a
 	/// new Thread on the Duty's Node, as the Thread start form checks it
-	/// (#1274, #724).
+	/// (#1274).
 	async fn validate_scratch(&mut self, duty: &Duty) -> Result<()> {
 		let Some(space) = duty.definition.scratch_space_id else {
 			return Ok(());
@@ -854,7 +854,7 @@ pub(crate) async fn start_with(
 	let mut scope = crate::bootstrap::thread_mutations(access, &f.store);
 	scope.scratch_policy = Some(&f.config.scratch_policy);
 	// Its Tasks work in the Duty's named space, or where its own Thread
-	// works: the Node's default space (#1274, #724).
+	// works: the Node's default space (#1274).
 	scope.requested_scratch = Some(
 		duty.definition
 			.scratch_space_id

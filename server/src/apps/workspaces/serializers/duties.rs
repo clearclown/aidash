@@ -50,7 +50,7 @@ pub(crate) struct DutyView {
 	/// The script that polls an outside service on its own interval.
 	pub watcher: Option<Watcher>,
 	/// The named Scratch Space its Tasks work in; None for the Node's default
-	/// space (#1274, #724).
+	/// space (#1274).
 	pub scratch_space_id: Option<Uuid>,
 	/// When the Watcher runs next.
 	pub watcher_next_at: Option<DateTime<Utc>>,

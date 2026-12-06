@@ -697,7 +697,13 @@ pub(crate) async fn require_thread_space(
 }
 
 /// Whether the Scratch Space a Thread works in was deleted. Deleting a named
-/// space keeps its row in the `cleared` state, and its Threads keep the link.
+/// space keeps its row as a tombstone in the `deleted` state, and its Threads
+/// keep the link. A `cleared` space is not deleted: an automatic wipe (the
+/// one-time wipe of the named spaces that predate Node default spaces) only
+/// removed its contents, and decision 6 refuses writing only after a deletion
+/// (#724). A physical row deletion is not observable from a surviving Thread,
+/// because the foreign key for its space is `ON DELETE NO ACTION`; Tenant purge
+/// removes the Threads too.
 pub(crate) async fn thread_space_deleted(
 	tx: &mut dyn TransactionExecutor,
 	thread: Uuid,
@@ -718,7 +724,12 @@ pub(crate) async fn thread_space_deleted(
 	let state: Option<String> = crate::database::native::query_scalar(&sql)
 		.scalar_optional(tx)
 		.await?;
-	Ok(state.is_some_and(|state| state != "active"))
+	Ok(space_state_deleted(state.as_deref()))
+}
+
+/// The deletion marker. `active` and `cleared` spaces still have no tombstone.
+fn space_state_deleted(state: Option<&str>) -> bool {
+	state == Some("deleted")
 }
 
 /// Wipes that failed in this process, with their failed attempts and when each may be tried

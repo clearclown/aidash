@@ -708,3 +708,14 @@ async fn listing_filters_by_membership_and_loads_members(#[future] database: Dat
 	assert_eq!(result[0].id, space.id);
 	tx.rollback().await.unwrap();
 }
+
+#[test]
+fn a_cleared_space_does_not_refuse_writing_as_a_deleted_one() {
+	// Deleting a named space tombstones it (`deleted`); the one-time automatic
+	// wipe that `workspaces/0071_node_scratch_spaces` applied leaves `cleared`
+	// (#724 decision 6).
+	assert!(!space_state_deleted(None));
+	assert!(!space_state_deleted(Some("active")));
+	assert!(!space_state_deleted(Some("cleared")));
+	assert!(space_state_deleted(Some("deleted")));
+}

@@ -82,7 +82,7 @@ export type Duty = {
   /** Polls an outside service on its own interval and reports events. */
   watcher?: Watcher | null;
   /** The named Scratch Space its Tasks work in; null for the Node's own
-   *  space (#1274, #724). */
+   *  space (#1274). */
   scratch_space_id?: string | null;
   watcher_next_at?: string | null;
   status: "active" | "paused" | "stopped";

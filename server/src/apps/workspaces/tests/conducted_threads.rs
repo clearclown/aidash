@@ -890,3 +890,274 @@ async fn a_cluster_is_refused_as_a_registry_kind(#[future] endpoint: EndpointFix
 		.await;
 	assert!(matches!(stored, Err(aidash_server::Error::NotFound(_))));
 }
+
+// #724: a Card stays listed after it ends, with the Ended column and its
+// Duty, until it is archived.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_closed_card_in_a_named_space_is_listed_as_ended_with_its_duty(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (thread, root) = threads
+		.open_conducted("Closed", "Close it", None, policy)
+		.await
+		.unwrap();
+	let (status, space) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/scratch-spaces",
+		json!({"node":thread.node,"name":"Closed space"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{space}");
+	let space: uuid::Uuid = serde_json::from_value(space["id"].clone()).unwrap();
+	let duty = uuid::Uuid::new_v4();
+	let pool = app.runtime.store.pool.fixture_driver();
+	let mut tx = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO duties (id, tenant, thread_id, requester, credential_id, title, mission, procedure, max_lateness_seconds, pause_after_failures, anchor, created_at, updated_at) VALUES ($1, 'acme', $2, 'alice', $3, 'Daily report', 'Report the metrics.', 'Collect and summarize.', 3600, 3, NOW(), NOW(), NOW())",
+	)
+	.bind(duty)
+	.bind(thread.id)
+	.bind(uuid::Uuid::new_v4())
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	sqlx::query("UPDATE threads SET scratch_space_id = $1 WHERE id = $2")
+		.bind(space)
+		.bind(thread.id)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query("UPDATE tasks SET duty_id = $1 WHERE id = $2")
+		.bind(duty)
+		.bind(root.id)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	app.runtime
+		.store
+		.abandon_task(&scope, root.id, root.revision, "Done")
+		.await
+		.unwrap();
+	let path = format!("/api/scratch-spaces/{space}/threads");
+	let (status, listed) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{listed}");
+	assert_eq!(listed["total"], 1, "{listed}");
+	let cards = listed["cards"].as_array().unwrap();
+	assert_eq!(cards.len(), 1, "{listed}");
+	assert_eq!(cards[0]["thread_id"], json!(thread.id));
+	assert_eq!(cards[0]["column"], "ended");
+	assert!(cards[0]["closed_at"].is_string(), "{listed}");
+	assert_eq!(cards[0]["duty"]["id"], json!(duty));
+	assert_eq!(cards[0]["duty"]["title"], "Daily report");
+}
+
+// #724: the list pages 50 readable Cards at a time with `next_cursor`, counts
+// every readable Card in `total`, and leaves archived Cards out.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_named_space_pages_fifty_cards_and_leaves_archived_ones_out(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let mut ids = Vec::new();
+	for number in 1..=52 {
+		let (thread, _) = threads
+			.open_conducted(&format!("Request {number}"), "Plan it", None, policy)
+			.await
+			.unwrap();
+		ids.push((thread.id, thread.node));
+	}
+	let (status, space) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/scratch-spaces",
+		json!({"node":ids[0].1.clone(),"name":"Paged"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{space}");
+	let space: uuid::Uuid = serde_json::from_value(space["id"].clone()).unwrap();
+	let pool = app.runtime.store.pool.fixture_driver();
+	let mut tx = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	for (thread, _) in &ids {
+		sqlx::query("UPDATE threads SET scratch_space_id = $1 WHERE id = $2")
+			.bind(space)
+			.bind(*thread)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+	}
+	let archived = ids[0].0;
+	sqlx::query("UPDATE threads SET archived_at = NOW() WHERE id = $1")
+		.bind(archived)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let path = format!("/api/scratch-spaces/{space}/threads");
+	let (status, first) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{first}");
+	assert_eq!(first["total"], 51, "{first}");
+	let cards = first["cards"].as_array().unwrap();
+	assert_eq!(cards.len(), 50, "{first}");
+	assert!(
+		cards
+			.windows(2)
+			.all(|pair| pair[0]["number"].as_i64().unwrap() > pair[1]["number"].as_i64().unwrap())
+	);
+	assert!(
+		cards
+			.iter()
+			.all(|card| card["thread_id"] != json!(archived))
+	);
+	let cursor = first["next_cursor"].as_i64().unwrap();
+	assert_eq!(first["next_cursor"], cards.last().unwrap()["number"]);
+	let (status, second) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("{path}?before={cursor}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{second}");
+	assert_eq!(second["total"], 51, "{second}");
+	let cards = second["cards"].as_array().unwrap();
+	assert_eq!(cards.len(), 1, "{second}");
+	assert!(second["next_cursor"].is_null());
+	assert!(
+		cards
+			.iter()
+			.all(|card| card["thread_id"] != json!(archived))
+	);
+}
+
+// #724 decision 3: visibility is exactly `thread.read`. A direct Thread the
+// caller may read is listed even when it is not node-readable and not theirs,
+// and a running Task in a Thread they may not read is neither counted nor
+// listed.
+#[rstest::rstest]
+#[tokio::test]
+async fn reading_a_space_uses_thread_read_and_skips_unreadable_running_tasks(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let store = &app.runtime.store;
+	let token = node_owner(&app).await;
+	replace_policy(
+		store,
+		"acme",
+		json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},
+			"policies":[{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}),
+	)
+	.await;
+	let bob = subject_credential(store, "acme", "bob").await;
+	let alice = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (hidden, hidden_root) = alice
+		.open_conducted("Hidden", "Secret request", None, policy)
+		.await
+		.unwrap();
+	let (visible, visible_root) = alice
+		.open_conducted("Visible", "Shared request", None, policy)
+		.await
+		.unwrap();
+	// The direct Thread defaults to not node-readable. Bob may still read it
+	// through `thread.read`, because a direct Thread has no member gate.
+	let (status, direct) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/threads",
+		json!({"title":"Direct","request":"Read me","target_kind":"node",
+			"target":{"id":hidden.node.clone(),"version":"1"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{direct}");
+	let direct: uuid::Uuid = serde_json::from_value(direct["id"].clone()).unwrap();
+	let (status, space) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/scratch-spaces",
+		json!({"node":hidden.node.clone(),"name":"Mixed"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{space}");
+	let space: uuid::Uuid = serde_json::from_value(space["id"].clone()).unwrap();
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/scratch-spaces/{space}/members"),
+		json!({"subject":"bob"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let pool = store.pool.fixture_driver();
+	let mut tx = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	for thread in [hidden.id, visible.id, direct] {
+		sqlx::query("UPDATE threads SET scratch_space_id = $1 WHERE id = $2")
+			.bind(space)
+			.bind(thread)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+	}
+	sqlx::query("UPDATE threads SET node_readable = true WHERE id = $1")
+		.bind(visible.id)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	for (thread, task) in [(hidden.id, hidden_root.id), (visible.id, visible_root.id)] {
+		sqlx::query(
+			"INSERT INTO task_executions (id, tenant, task_id, thread_id, home_node, node, agent_id, agent_version) VALUES ($1, 'acme', $2, $3, $4, $4, 'fixture', '1.0.0')",
+		)
+		.bind(uuid::Uuid::new_v4())
+		.bind(task)
+		.bind(thread)
+		.bind(hidden.node.as_str())
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	}
+	tx.commit().await.unwrap();
+	let path = format!("/api/scratch-spaces/{space}/threads");
+	let (status, seen) = request(&app, &bob, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{seen}");
+	assert_eq!(seen["total"], 2, "{seen}");
+	let listed: Vec<_> = seen["cards"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|card| card["thread_id"].clone())
+		.collect();
+	assert!(listed.contains(&json!(visible.id)), "{seen}");
+	assert!(listed.contains(&json!(direct)), "{seen}");
+	assert!(!listed.contains(&json!(hidden.id)), "{seen}");
+	assert_eq!(seen["running_tasks"], json!([visible_root.id]), "{seen}");
+}

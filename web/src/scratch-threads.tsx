@@ -6,7 +6,9 @@ import { Button } from "./components/ui/button";
 import { Hint, Notice } from "./components/patterns";
 import { useI18n } from "./ui";
 
-// Replace with the generated client when scratch-threads is in the web OpenAPI export.
+// The route is in the native OpenAPI export (scripts/generate-api.sh); this
+// module keeps its small payload local so the confirmation line stays unit
+// testable without the generated client or a React tree.
 export type ScratchThreadCard = KanbanCard & {
   duty: { id: string; title: string } | null;
 };
@@ -14,6 +16,8 @@ export type ScratchThreads = {
   node_default: boolean;
   cards: ScratchThreadCard[];
   next_cursor: number | null;
+  /** Readable Cards in the space across every page. */
+  total: number;
   /** Running Tasks in Threads the caller may read. */
   running_tasks: string[];
 };
@@ -50,34 +54,7 @@ export function useScratchThreads(space: string, enabled: boolean) {
   });
 }
 
-const SHOWN_IN_CONFIRM = 5;
-
-/** The lines a clear or delete confirmation adds for a named space: running
- *  Tasks first, then up to five Card titles, then a sentence that is always
- *  the same, so it reveals nothing about Threads the person cannot see. */
-export function affectedLines(
-  t: (key: string) => string,
-  cards: ScratchThreadCard[],
-  more: boolean,
-  running: string[],
-): string {
-  const lines: string[] = [];
-  if (running.length) lines.push(t("scratchRunningTasks"), ...running, "");
-  if (cards.length) {
-    lines.push(t("scratchThreadsUsing"));
-    for (const card of cards.slice(0, SHOWN_IN_CONFIRM))
-      lines.push(`T-${card.number} ${card.title}`);
-    // A next page exists only after a full page, so `more` implies `rest > 0`.
-    const rest = cards.length - SHOWN_IN_CONFIRM;
-    if (rest > 0)
-      lines.push(
-        t("scratchThreadsMore").replace("{n}", `${rest}${more ? "+" : ""}`),
-      );
-    lines.push("");
-  }
-  lines.push(t("scratchThreadsHidden"));
-  return "\n\n" + lines.join("\n");
-}
+export { affectedLines } from "./scratch-threads-confirm";
 
 export function SpaceThreads({
   threads,

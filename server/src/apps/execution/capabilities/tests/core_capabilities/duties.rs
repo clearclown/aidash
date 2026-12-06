@@ -3639,7 +3639,7 @@ async fn revoked_requester_prevents_completed_router_and_watcher_scripts_from_st
 	c.close().await;
 }
 
-// #1274, #724: a Duty's named Scratch Space is checked when it is set, every
+// #1274: a Duty's named Scratch Space is checked when it is set, every
 // Task the Duty starts works there, and "default" returns it to the Node's space.
 #[rstest::rstest]
 #[tokio::test]

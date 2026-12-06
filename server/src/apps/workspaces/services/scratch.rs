@@ -124,6 +124,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 						node_default: true,
 						cards: Vec::new(),
 						next_cursor: None,
+						total: 0,
 						running_tasks: Vec::new(),
 					}
 				} else {
@@ -132,6 +133,12 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 						&space.node,
 						space.id,
 						query.before,
+					)
+					.await?;
+					let total = super::super::repositories::kanban::space_card_total(
+						scope.access,
+						&space.node,
+						space.id,
 					)
 					.await?;
 					let duties: Vec<Uuid> = cards.iter().filter_map(|(_, duty)| *duty).collect();
@@ -152,6 +159,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 							})
 							.collect(),
 						next_cursor,
+						total,
 						running_tasks: running_tasks_in_named(scope.access, &space).await?,
 					}
 				};

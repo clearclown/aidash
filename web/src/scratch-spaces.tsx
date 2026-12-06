@@ -314,7 +314,12 @@ function Edit({
   const affected = (running: string[]) =>
     space.is_default
       ? ""
-      : affectedLines(t, usingCards, Boolean(threads.hasNextPage), running);
+      : affectedLines(
+          t,
+          usingCards,
+          threads.data?.pages[0]?.total ?? usingCards.length,
+          running,
+        );
   const [error, setError] = useState<"save" | "conflict" | null>(null);
   const [saving, setSaving] = useState(false);
   const change = <K extends keyof Settings>(key: K, value: Settings[K]) =>

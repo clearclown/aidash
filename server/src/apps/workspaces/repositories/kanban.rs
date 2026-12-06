@@ -59,7 +59,7 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 				if !access.allowed(row.id, "thread.read").await? {
 					continue;
 				}
-				if let Some(card) = card(access, row, cutoff).await?
+				if let Some(card) = card(access, row, Some(cutoff)).await?
 					&& card.column == column
 				{
 					if page.cards.len() == CARD_WINDOW {
@@ -133,9 +133,10 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 }
 
 /// One page of the Cards that work in a named Scratch Space (#724), newest
-/// first. It applies the Kanban's own visibility: a Card the caller may not
-/// read is skipped without a trace. Closed Cards stay until they are archived,
-/// because writing in them can reopen them.
+/// first. It lists exactly the Cards the caller may read with `thread.read`,
+/// skipping any other without a trace. Closed Cards stay until they are
+/// archived, because writing in them can reopen them; the Kanban's recent
+/// window does not apply here.
 pub(crate) async fn space_cards(
 	access: &mut Access,
 	node: &NodeName,
@@ -146,7 +147,7 @@ pub(crate) async fn space_cards(
 	let mut cards = Vec::new();
 	let mut before = before;
 	loop {
-		let mut q = candidates(access, node);
+		let mut q = readable_candidates(access, node);
 		q.and_where(Expr::col("archived_at").is_null())
 			.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
 			.order_by(Alias::new("card_number"), Order::Desc)
@@ -164,7 +165,7 @@ pub(crate) async fn space_cards(
 				continue;
 			}
 			let duty = row.duty_id;
-			if let Some(card) = card(access, row, DateTime::<Utc>::MIN_UTC).await? {
+			if let Some(card) = card(access, row, None).await? {
 				if cards.len() == CARD_WINDOW {
 					let next = cards.last().map(|(card, _): &(Card, _)| card.number);
 					return Ok((cards, next));
@@ -178,12 +179,37 @@ pub(crate) async fn space_cards(
 	}
 }
 
+/// The number of Cards the caller may read in a named Scratch Space, across
+/// every page, so the clear and delete confirmations can say "and N more"
+/// without learning it from the page cache (#724).
+pub(crate) async fn space_card_total(
+	access: &mut Access,
+	node: &NodeName,
+	space: Uuid,
+) -> Result<i64> {
+	let mut q = base_candidates(access, node);
+	q.column(Alias::new("id"))
+		.and_where(Expr::col("archived_at").is_null())
+		.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)));
+	let sql = q.to_string(PostgresQueryBuilder);
+	let ids: Vec<Uuid> = native::query_scalar(&sql)
+		.scalar_all(&mut **access.tx)
+		.await?;
+	let mut total = 0;
+	for id in ids {
+		if access.allowed(id, "thread.read").await? {
+			total += 1;
+		}
+	}
+	Ok(total)
+}
+
 async fn push_duty_card(access: &mut Access, board: &mut Board, row: Candidate) -> Result<bool> {
 	let Some(duty) = row.duty_id else {
 		return Ok(false);
 	};
 	if access.allowed(row.id, "thread.read").await?
-		&& let Some(card) = card(access, row, DateTime::<Utc>::MIN_UTC).await?
+		&& let Some(card) = card(access, row, None).await?
 	{
 		board.duty_stacks.entry(duty).or_default().push(card);
 		return Ok(true);
@@ -206,8 +232,28 @@ fn card_duty() -> Expr {
 	)
 }
 
-fn candidates(access: &Access, node: &NodeName) -> reinhardt::query::SelectStatement {
+fn base_candidates(access: &Access, node: &NodeName) -> reinhardt::query::SelectStatement {
 	let mut q = Query::select();
+	q.from(Alias::new("threads"))
+		.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+		.and_where(Expr::col("node").eq(node.as_str()))
+		.and_where(Expr::col("card_thread_id").is_null())
+		.and_where(Expr::col("deleted_at").is_null())
+		.and_where(
+			Expr::col("id").not_in_subquery(
+				Query::select()
+					.column(Alias::new("thread_id"))
+					.from(Alias::new("subnodes"))
+					.to_owned(),
+			),
+		);
+	q
+}
+
+/// The columns the Kanban and the Scratch Space list need. The caller decides
+/// visibility with `Access::allowed(_, "thread.read")`.
+fn readable_candidates(access: &Access, node: &NodeName) -> reinhardt::query::SelectStatement {
+	let mut q = base_candidates(access, node);
 	q.columns(
 		[
 			"id",
@@ -225,25 +271,20 @@ fn candidates(access: &Access, node: &NodeName) -> reinhardt::query::SelectState
 		Alias::new("from_another_node"),
 	)
 	.expr_as(root_has_team(), Alias::new("has_team"))
-	.expr_as(card_duty(), Alias::new("duty_id"))
-	.from(Alias::new("threads"))
-	.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
-	.and_where(Expr::col("node").eq(node.as_str()))
-	.and_where(Expr::col("card_thread_id").is_null())
-	.and_where(Expr::col("deleted_at").is_null())
-	.and_where(
+	.expr_as(card_duty(), Alias::new("duty_id"));
+	q
+}
+
+/// The Kanban narrows its scan to Threads that are likely readable before it
+/// applies `thread.read` to each Card. The Scratch Space list must not: a Card
+/// readable through `thread.read` alone has to appear (#724 decision 3).
+fn candidates(access: &Access, node: &NodeName) -> reinhardt::query::SelectStatement {
+	let mut q = readable_candidates(access, node);
+	q.and_where(
 		Expr::col("conducted")
 			.eq(false)
 			.or(Expr::col("node_readable").eq(true))
 			.or(Expr::col("created_by").eq(access.identity.subject.as_str())),
-	)
-	.and_where(
-		Expr::col("id").not_in_subquery(
-			Query::select()
-				.column(Alias::new("thread_id"))
-				.from(Alias::new("subnodes"))
-				.to_owned(),
-		),
 	);
 	q
 }
@@ -314,7 +355,11 @@ fn column_candidates(column: Column) -> reinhardt::query::SimpleExpr {
 	}
 }
 
-async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Result<Option<Card>> {
+async fn card(
+	access: &mut Access,
+	row: Candidate,
+	cutoff: Option<DateTime<Utc>>,
+) -> Result<Option<Card>> {
 	let Some(root) = super::conducted::latest_root(access, row.id).await? else {
 		return Ok(None);
 	};
@@ -348,7 +393,13 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 	} else {
 		row.closed_at
 	};
-	if ending.is_some() && at.is_none_or(|at| at < cutoff) {
+	// A closed Card is listed until it is archived, however old its closing
+	// is; only the Kanban's rolling window hides recent ended Cards.
+	let at = at.or(row.closed_at);
+	if let Some(cutoff) = cutoff
+		&& ending.is_some()
+		&& at.is_none_or(|at| at < cutoff)
+	{
 		return Ok(None);
 	}
 	let sql = Query::select()

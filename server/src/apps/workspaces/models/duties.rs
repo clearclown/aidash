@@ -42,7 +42,7 @@ pub struct DutyRecord {
 	#[field(null = true)]
 	pub saved_topology: Option<Json<aidash_domain::registry::EntityRef>>,
 	/// The named Scratch Space its Tasks work in; None for the Node's default
-	/// space (#1274, #724).
+	/// space (#1274).
 	#[field(null = true)]
 	pub scratch_space_id: Option<Uuid>,
 	/// The time trigger; None for a Duty that wakes only otherwise.
