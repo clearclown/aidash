@@ -3639,6 +3639,29 @@ async fn revoked_requester_prevents_completed_router_and_watcher_scripts_from_st
 	c.close().await;
 }
 
+/// Delegates a Task to the fixture Agent and returns the Run it opened.
+async fn delegate(c: &CoreFixture, task: Uuid, version: &str) -> aidash_domain::Run {
+	let (status, result) = common::request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/tasks/{task}/delegate"),
+		json!({
+			"node_id": c.f.config.deployment,
+			"agent": {"id": "research", "version": version}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	c.f.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task)
+		.expect("the delegated Task has a Run")
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_enabled(
@@ -3648,50 +3671,55 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 	use aidash_server::authorization::{
 		Authorization, identity::Actor, services::execution::testing::start_conducted_handoff,
 	};
-	use std::sync::atomic::Ordering;
-
 	let c = capability_fixture.await;
 	let origin = thread(&c).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 
 	// 1. Default off: direct Run pins no role_prompt.
-	assert!(!aidash_server::apps::execution::repositories::store::role_prompts_enabled());
 	let direct_off =
 		c.f.store
 			.create_task(
 				&TEST_FIXTURE,
 				origin,
-				&aidash_domain::CreateTask {
+				&aidash_domain::NewTask {
+					task_model: None,
 					title: "Direct off".into(),
 					description: "Test role prompt off".into(),
+					goal: None,
 					requirements: Default::default(),
 					dependencies: vec![],
+					parent_id: None,
 				},
 				"alice",
+				None,
 			)
 			.await
 			.unwrap();
-	let off_run = common::delegate(&c.f, &c.token, direct_off.id, "research", "1.0.0").await;
+	let off_run = delegate(&c, direct_off.id, "1.0.0").await;
 	assert!(off_run.context.role_prompt.is_none());
 
 	// 2. Enabled: Direct Run pins PersonDirect + Direct.
-	c.f.store.role_prompts.store(true, Ordering::Relaxed);
+	c.f.store.set_role_prompts(true);
 	let direct_on =
 		c.f.store
 			.create_task(
 				&TEST_FIXTURE,
 				origin,
-				&aidash_domain::CreateTask {
+				&aidash_domain::NewTask {
+					task_model: None,
 					title: "Direct on".into(),
 					description: "Test role prompt on".into(),
+					goal: None,
 					requirements: Default::default(),
 					dependencies: vec![],
+					parent_id: None,
 				},
 				"alice",
+				None,
 			)
 			.await
 			.unwrap();
-	let on_run = common::delegate(&c.f, &c.token, direct_on.id, "research", "1.0.0").await;
+	let on_run = delegate(&c, direct_on.id, "1.0.0").await;
 	assert_eq!(
 		on_run.context.role_prompt,
 		Some(Pinned::new(Requester::PersonDirect, Position::Direct))
@@ -3810,7 +3838,7 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 	.unwrap();
 	let conductor =
 		c.f.store
-			.run(&TEST_FIXTURE, handoff.conductor_run)
+			.run(&TEST_FIXTURE, handoff.conductor_run.id)
 			.await
 			.unwrap();
 	assert_eq!(

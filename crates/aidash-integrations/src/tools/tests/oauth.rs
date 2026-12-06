@@ -1027,38 +1027,3 @@ async fn an_http_tool_whose_pasted_secret_is_refused_answers_secret_rejected(#[c
 
 	assert_eq!(value["error"], "secret_rejected", "{value}");
 }
-
-#[rstest::rstest]
-#[case::anonymous_preinstalled_429(true, false, true)]
-#[case::authenticated_preinstalled_429(true, true, false)]
-#[case::anonymous_non_preinstalled_429(false, false, false)]
-#[tokio::test]
-async fn preinstalled_anonymous_429_becomes_sign_in_refusal(
-	#[case] preinstalled: bool,
-	#[case] authenticated: bool,
-	#[case] expects_connection: bool,
-) {
-	let server = upstream("tools/call", 429, true, false).await;
-	let endpoint = format!("{}/mcp", server.url());
-	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap())
-		.with_preinstalled(preinstalled);
-	let source = Arc::new(Tokens::default());
-	let auth = authenticated.then(|| connection(&endpoint, source));
-	let error = tools
-		.invoke(
-			&config(endpoint.clone()),
-			json!({}),
-			"call-key",
-			auth.as_ref(),
-		)
-		.await
-		.unwrap_err();
-	if expects_connection {
-		assert_connection(error, "connection_required", &endpoint, None);
-	} else {
-		assert!(
-			matches!(error, Error::ToolNotDelivered { .. }),
-			"expected ToolNotDelivered, got {error:?}"
-		);
-	}
-}

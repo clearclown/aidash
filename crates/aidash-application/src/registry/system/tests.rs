@@ -284,31 +284,38 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let builtins = entries(&validation, NODE).unwrap();
+	let preinstalled = preinstalled::entries(NODE).unwrap();
+	let roles = configurator::definitions(NODE).unwrap();
+	let agents = agents::definitions(NODE).unwrap();
+	let conductor = conductor::definitions(NODE).unwrap();
+	let skills = skills::definitions().unwrap();
+	let memory = aidash_domain::registry::bindings::memory_defaults::definitions().unwrap();
 
 	let declared = declarations(&validation, NODE).unwrap();
 
-	assert_eq!(declared.len(), builtins.len() + 9);
-	assert_eq!(declared[..builtins.len()], builtins);
+	// Every release-owned group keeps its own order, and the defaults that
+	// each Tenant needs come after them.
+	let mut offset = 0;
+	for group in [
+		builtins.as_slice(),
+		preinstalled.as_slice(),
+		roles.as_slice(),
+		agents.as_slice(),
+		conductor.as_slice(),
+		skills.as_slice(),
+	] {
+		assert_eq!(&declared[offset..offset + group.len()], group);
+		offset += group.len();
+	}
+	assert_eq!(declared[offset], tenant_default_embedding().unwrap());
+	offset += 1;
 	assert_eq!(
-		&declared[builtins.len()..builtins.len() + 2],
-		&configurator::definitions(NODE).unwrap()
-	);
-	assert_eq!(
-		&declared[builtins.len() + 2..builtins.len() + 4],
-		&conductor::definitions(NODE).unwrap()
-	);
-	assert_eq!(
-		declared[builtins.len() + 4],
-		tenant_default_embedding().unwrap()
-	);
-	assert_eq!(
-		declared[builtins.len() + 5],
+		declared[offset],
 		aidash_domain::registry::bindings::source_defaults::workspace_observation().unwrap()
 	);
-	assert_eq!(
-		&declared[builtins.len() + 6..],
-		aidash_domain::registry::bindings::memory_defaults::definitions().unwrap()
-	);
+	offset += 1;
+	assert_eq!(&declared[offset..], memory.as_slice());
+	assert_eq!(declared.len(), offset + memory.len());
 	assert!(
 		declared.iter().all(|entry| entry.id != APPROVAL_DECIDER_ID),
 		"the built-in approval judge is not a Registry declaration"

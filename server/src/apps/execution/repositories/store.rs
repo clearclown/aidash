@@ -704,6 +704,13 @@ impl Store {
 		self
 	}
 
+	/// Enable role prompts for this store. Tests and the release acceptance
+	/// run switch it on without reading the deployment environment.
+	pub fn set_role_prompts(&self, enabled: bool) {
+		self.role_prompts
+			.store(enabled, std::sync::atomic::Ordering::Relaxed);
+	}
+
 	pub fn with_preview(mut self, domain: Option<String>, pod_port: Option<u16>) -> Self {
 		self.preview_domain = domain;
 		self.preview_pod_port = pod_port;

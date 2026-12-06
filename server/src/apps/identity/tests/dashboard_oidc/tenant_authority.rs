@@ -3104,13 +3104,9 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
 	use aidash_domain::role_prompts::{Pinned, Position, Requester};
-	use std::sync::atomic::Ordering;
 
 	let t = Team::new(runtime).await;
-	t.d.federation
-		.store
-		.role_prompts
-		.store(true, Ordering::Relaxed);
+	t.d.federation.store.set_role_prompts(true);
 	let path = format!("/api/tenants/{}/configurator-thread", t.tenant);
 	let (status, opened) =
 		t.d.as_person(

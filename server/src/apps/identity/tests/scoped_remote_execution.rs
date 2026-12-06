@@ -11987,10 +11987,9 @@ async fn cross_node_run_pins_another_node_role_prompt_when_enabled(
 	scoped_pair: Pair,
 ) {
 	use aidash_domain::role_prompts::{Pinned, Position, Requester};
-	use std::sync::atomic::Ordering;
 
 	let p = scoped_pair;
-	p.b.store.role_prompts.store(true, Ordering::Relaxed);
+	p.b.store.set_role_prompts(true);
 	let first = p.run().await;
 	let (status, task) = request(
 		&p.aa,

@@ -19,7 +19,7 @@ pub mod agents;
 pub mod conductor;
 pub mod configurator;
 mod preinstalled;
-mod skills;
+pub(crate) mod skills;
 
 /// Install each release-owned Agent as a Run-only subject. Built-in workers use
 /// the ordinary Agent groups. The Conductor borrows the requester's subject chain.

@@ -2751,7 +2751,7 @@ async fn without_lists_only_reach_never_is_refused(
 async fn conducted_participant_skill_support_requires_bound_skills(
 	mut repository: Repository,
 	run: RunMetadata,
-	agent: AgentConfig,
+	mut agent: AgentConfig,
 ) {
 	use aidash_domain::registry::Entry;
 	use aidash_domain::registry::bindings::{
@@ -2760,6 +2760,7 @@ async fn conducted_participant_skill_support_requires_bound_skills(
 
 	repository.conducted = true;
 	repository.subnode_allowance = Some(aidash_domain::subnodes::Allowance::default());
+	agent.core_capabilities.skills = true;
 	let empty_snapshot = crate::test_support::snapshot("aidash://home", "producer");
 	repository.snapshot = Some(empty_snapshot.clone());
 
@@ -2770,10 +2771,9 @@ async fn conducted_participant_skill_support_requires_bound_skills(
 		.copied()
 		.chain([SKILL_ASSET_READ])
 	{
-		let contract = aidash_domain::tool::builtin_contract(name).unwrap();
 		assert!(
 			matches!(
-				authorize(&repository, &run, &agent, &call(name, json!({})), &contract).await,
+				authorize(&repository, &run, &agent, &call(name, json!({}))).await,
 				Err(Error::AuthorityRefused(_))
 			),
 			"{name} must be refused without bound skills"
@@ -2818,8 +2818,14 @@ async fn conducted_participant_skill_support_requires_bound_skills(
 		.copied()
 		.chain([SKILL_ASSET_READ])
 	{
-		let contract = aidash_domain::tool::builtin_contract(name).unwrap();
-		authorize(&repository, &run, &agent, &call(name, json!({})), &contract)
+		// A legacy skill read names no skill_id, and an asset read needs the
+		// alias a Discoverable capability would supply.
+		let arguments = match name {
+			"skill_read" => json!({"skill_id": null}),
+			SKILL_ASSET_READ => json!({"alias": "skill-creator"}),
+			_ => json!({}),
+		};
+		authorize(&repository, &run, &agent, &call(name, arguments))
 			.await
 			.unwrap_or_else(|err| panic!("{name} should be permitted via skill_support: {err:?}"));
 	}
