@@ -120,7 +120,7 @@ impl AimdScaler {
 		});
 		Self {
 			current_limit: initial,
-			ssthresh: max_concurrency.map_or(16, |cap| cap.min(16).max(2)),
+			ssthresh: max_concurrency.map_or(16, |cap| cap.clamp(2, 16)),
 			healthy_since_adjust: 0,
 			max_concurrency,
 		}

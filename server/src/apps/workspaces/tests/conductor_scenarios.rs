@@ -2147,3 +2147,88 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 		scenario.run
 	);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn work_queue_executes_inline_items_and_reports_summary_on_card(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let doc = json!({
+		"participants": [
+			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"}
+		],
+		"shape": {
+			"queue": "chapters",
+			"body": {"one": "worker", "why": "One worker summarizes each chapter"},
+			"why": "Fan out chapters through a bounded Work Queue"
+		},
+		"load_balancing": [{
+			"queue": "chapters",
+			"source": {
+				"items": [
+					{"item_id": "ch-1", "instruction": "Summarize chapter 1"},
+					{"item_id": "ch-2", "instruction": "Summarize chapter 2"}
+				]
+			},
+			"scaling": {
+				"max_concurrency": 2,
+				"why_limit": "Keep two chapters in flight at once"
+			},
+			"why": "Process both chapters concurrently through one worker template"
+		}],
+		"threads": [],
+		"entry_points": ["worker"],
+		"exit_points": ["worker"],
+		"why_entry_exit": "Each queued chapter runs through worker and returns to Conductor"
+	});
+	let script = vec![
+		call(
+			"goal_propose",
+			json!({"goal": "Summarize both chapters via a Work Queue."}),
+		),
+		call("topology_apply", json!({"document": doc.to_string()})),
+		call(
+			"work_handoff",
+			json!({"instruction": "Summarize the assigned chapter."}),
+		),
+		say("Chapter 1 summary."),
+		say("Chapter 2 summary."),
+		say("Both chapters summarized."),
+		say(r#"{"verdict":"met","reason":"Both chapters summarized."}"#),
+	];
+	let scenario = Scenario::open(&fixture, false, script).await;
+	scenario.until(RunPhase::Completed).await;
+
+	let card = scenario.card().await;
+	assert_eq!(card["topology"]["revision"], 1);
+	let queues = card["work_queues"]
+		.as_array()
+		.expect("card must include work_queues summary");
+	assert_eq!(queues.len(), 1, "{card}");
+	let queue = &queues[0];
+	assert_eq!(queue["queue"], "chapters");
+	assert_eq!(queue["total"], 2, "{queue}");
+	assert_eq!(queue["completed"], 2, "{queue}");
+	assert_eq!(queue["failed"], 0, "{queue}");
+	assert_eq!(queue["pending"], 0, "{queue}");
+	assert_eq!(queue["running"], 0, "{queue}");
+	assert_eq!(queue["max_concurrency"], 2, "{queue}");
+	assert_eq!(queue["circuit_broken"], false, "{queue}");
+	let items = queue["items"].as_array().expect("queue items");
+	assert_eq!(items.len(), 2, "{queue}");
+	for expected_id in ["ch-1", "ch-2"] {
+		let item = items
+			.iter()
+			.find(|entry| entry["item_id"] == expected_id)
+			.unwrap_or_else(|| panic!("missing item {expected_id} in {queue}"));
+		assert_eq!(item["status"], "completed", "{item}");
+		assert_eq!(
+			item["output_dir"],
+			format!("/work/queues/chapters/{expected_id}/"),
+			"{item}"
+		);
+		assert!(item["child_task_id"].is_string(), "{item}");
+	}
+}
