@@ -82,7 +82,10 @@ pub async fn application_with(
 		reinhardt::di::SelfKey<aidash_server::http::Protection>,
 		aidash_server::http::Protection,
 	>::new(aidash_server::http::Protection::new(
-		aidash_server::http::Settings::default(),
+		// The shipped budget is what production serves. Read it so a test binary
+		// that raises AIDASH_HTTP_TIMEOUT_SECONDS keeps its requests long enough
+		// on a loaded runner instead of answering the gateway's 504.
+		aidash_server::http::Settings::from_env().unwrap_or_default(),
 	)));
 	context.set_singleton(reinhardt::di::KeyedFactoryOutput::<
 		reinhardt::di::SelfKey<aidash_server::sse::Service>,

@@ -18,6 +18,15 @@ use reinhardt::test::{APIClient, TestResponse};
 use rstest::fixture;
 use serde_json::{Value, json};
 pub use settings::settings_for;
+
+/// The same budget `fixtures.rs` raises: a target that composes endpoints
+/// without it would still answer 504 on a loaded runner instead of the
+/// request's own result.
+#[ctor::ctor]
+fn relax_the_endpoint_request_budget() {
+	// Sound because this runs before `main`, so no other thread reads it yet.
+	unsafe { std::env::set_var("AIDASH_HTTP_TIMEOUT_SECONDS", "300") };
+}
 use std::sync::Arc;
 #[allow(unused_imports)] // Only suites that create Tenants under fixed names use these.
 pub use tenant_roots::{

@@ -515,7 +515,16 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 		if path == "/api/state" {
 			assert_eq!(value["conversations"], json!([]));
 			assert_eq!(value["human_requests"], json!([]));
-			assert_eq!(value["runs"], json!([]));
+			// The Conductor's Run holds the denied prompt in its journal, so it is
+			// left out. The Agent's Run carries no such evidence and stays visible.
+			assert!(
+				!value["runs"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.any(|row| row["id"] == json!(run.id)),
+				"the Conductor Run with the denied prompt leaked"
+			);
 		}
 	}
 	Harness {

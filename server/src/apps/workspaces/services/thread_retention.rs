@@ -1,5 +1,10 @@
 //! Periodic archive and expiry. Discovery runs deployment-wide; deletion
 //! rechecks the current Tenant setting inside the ordinary deletion transaction.
+//!
+//! Every closed top-level Thread is archived 30 days after it closed, and
+//! deleted once its Tenant's retention period after archiving has passed. A
+//! nested Thread is not swept on its own: the Card's archive and deletion
+//! propagate to it (decision 6 of #1271).
 use crate::{
 	Result,
 	authorization::{Authorization, access::Access, identity::SubjectIdentity},
@@ -27,7 +32,9 @@ pub async fn sweep(store: &Store) -> Result<()> {
 			Expr::col("closed_at").add(Expr::cust("INTERVAL '30 days'")),
 		)
 		.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-		.and_where(Expr::col("conducted").eq(true))
+		// Direct and conducted Threads follow one rule; a nested Thread waits
+		// for its Card so the two never archive on different days.
+		.and_where(Expr::col("card_thread_id").is_null())
 		.and_where(Expr::col("closed_at").lte(Expr::value(threshold)))
 		.and_where(Expr::col("archived_at").is_null())
 		.and_where(Expr::col("deleted_at").is_null())
@@ -45,6 +52,7 @@ pub async fn sweep(store: &Store) -> Result<()> {
 	let sql = Query::select()
 		.columns(["tenant", "id"].map(Alias::new))
 		.from(Alias::new("threads"))
+		.and_where(Expr::col("card_thread_id").is_null())
 		.and_where(
 			Expr::col("archived_at")
 				.add(days)

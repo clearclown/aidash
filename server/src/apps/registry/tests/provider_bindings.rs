@@ -438,13 +438,15 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 		entry.as_object_mut().unwrap().remove("skills");
 		Some(serde_json::from_value::<Entry>(entry).unwrap())
 	});
-	// The snapshot uses a test catalog for native file and Skill tools.
-	// Use the historical declarations to populate the exact deployed versions.
+	// The snapshot uses a test catalog for native file and Skill tools. Its
+	// rows are the declarations develop actually deployed, so resolve them
+	// through every pinned declaration, including the versions that changed
+	// afterwards (skill_read moved to 1.1.0, the file tools to 1.2.0).
 	let validation = aidash_server::bootstrap::registry_validation();
-	let native =
+	let native: Vec<_> =
 		aidash_application::registry::system::pinned_declarations(&validation, "aidash://node")
 			.unwrap()
-			.collect::<Vec<_>>();
+			.collect();
 	let entries = entries
 		.into_iter()
 		.map(|entry| {
@@ -512,7 +514,7 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 	// subnode_task gained its Goal and Task Model fields (#1020, #1154).
 	for (operation, version) in [
 		("subnode_task", "1.4.0"),
-		("memory_mutate", "1.1.0"),
+		("memory_mutate", "1.2.0"),
 		("workspace_message", "1.2.0"),
 		("workspace_search", "1.2.0"),
 	] {
