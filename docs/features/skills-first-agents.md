@@ -30,6 +30,10 @@ version when adopting an upstream update.
 
 New Tenant Registries receive **PowerPoint (Anthropic, Apache-2.0)**,
 **Word (Anthropic, Apache-2.0)**, and **Excel (Anthropic, Apache-2.0)**.
+Existing Tenants keep their Registries: the preinstallation runs when a
+Tenant is created, so an upgrade does not add these definitions, and a
+Tenant that wants them registers the same versions through the normal
+Registry import.
 Approve the formats you need in Catalog and bind
 `anthropic-office.pptx@1.0.0`, `anthropic-office.docx@1.0.0`, or
 `anthropic-office.xlsx@1.0.0` to the Agent. Give the Agent
