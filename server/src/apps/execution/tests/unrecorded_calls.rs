@@ -217,17 +217,14 @@ async fn a_run_that_thinks_again_past_a_failed_call_leaves_its_calls_unrecorded(
 				answer_by: None,
 				resume: ResumeState::Thinking(Default::default()),
 			})),
-			Some("boom"),
+			None,
 			"execution.failure_deferred_for_connection",
 		)
 		.await;
 
 	// Assert
 	assert_eq!(world.statuses().await, ["UNRECORDED", "UNRECORDED"]);
-	assert_eq!(
-		world.error().await.as_deref(),
-		Some(&*format!("boom {MOVED_ON}"))
-	);
+	assert_eq!(world.error().await.as_deref(), Some(MOVED_ON));
 }
 
 #[rstest]
