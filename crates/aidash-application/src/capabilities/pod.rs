@@ -182,6 +182,8 @@ pub fn observe(operation: &PodOperation, reply: &CommandResult, now: f64) -> (St
 	let object = result.as_object_mut().expect("object result");
 	object.remove("dispatch_pending");
 	object.remove("pod_admission_pending");
+	// The Runner admitted the command, so nothing is waited for any more.
+	object.remove("waiting_reason");
 	// The Runner's journal holds the output; there is no `/v1` receipt to ACK.
 	object.insert("runner_acknowledged".into(), json!(true));
 	object.insert("pod_status".into(), json!(status));
@@ -362,6 +364,7 @@ fn refused(operation: &PodOperation, code: &str, message: &str) -> Value {
 	let object = result.as_object_mut().expect("object result");
 	object.remove("dispatch_pending");
 	object.remove("pod_admission_pending");
+	object.remove("waiting_reason");
 	object.insert("runner_acknowledged".into(), json!(true));
 	object.insert("termination_confirmed".into(), json!(true));
 	object.insert("effects_may_have_occurred".into(), json!(false));
@@ -407,6 +410,8 @@ pub async fn ensure(context: &PodContext) -> std::result::Result<(), ExecutionPo
 	context.ensure().await.map(|_| ())
 }
 
+/// Record why the command waits. #1384 bounds the wait with the Deployment's
+/// capacity wait limit.
 async fn waiting_for_capacity(
 	repository: &dyn PodOperationRepository,
 	operation: &PodOperation,
@@ -532,9 +537,16 @@ async fn submit(
 				// Command Admission has its own deadline, starting at the first refusal.
 				let now = chrono::Utc::now();
 				let mut current = current;
-				if current.result["admission_wait_since"].is_null() {
+				// The Agent sees the reason while the command waits; re-save when it changes.
+				if current.result["admission_wait_since"].is_null()
+					|| current.result["waiting_reason"].as_str() != Some(message.as_str())
+				{
 					let mut result = current.result.clone();
-					result["admission_wait_since"] = json!(now.timestamp_millis() as f64 / 1000.0);
+					if current.result["admission_wait_since"].is_null() {
+						result["admission_wait_since"] =
+							json!(now.timestamp_millis() as f64 / 1000.0);
+					}
+					result["waiting_reason"] = json!(message);
 					repository
 						.save(operation.id, &current.state, &current.state, &result)
 						.await?;

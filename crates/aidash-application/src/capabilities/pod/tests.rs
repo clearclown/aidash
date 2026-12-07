@@ -638,6 +638,57 @@ async fn a_stale_placement_waits_for_a_new_pod_and_then_ends_the_command_unsent(
 }
 
 #[tokio::test]
+async fn admission_clears_what_the_command_waited_for() {
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::NodeCacheFull,
+		message: "node cache full".into(),
+	});
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert!(
+		repository.operation.lock().unwrap().result["waiting_reason"]
+			.as_str()
+			.is_some()
+	);
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state, "running");
+	assert!(active.result.get("waiting_reason").is_none());
+}
+
+#[tokio::test]
+async fn a_full_queue_shows_its_reason_until_the_command_is_admitted() {
+	// #1383: the Agent sees why the command waits.
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	let queue_full = |message: &str| {
+		Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::QueueFull,
+			message: message.into(),
+		})
+	};
+	runtime.reply(queue_full("Scratch Space busy: 2/2 commands"));
+	assert!(drive(&repository, Uuid::from_u128(7)).await.is_err());
+	let saved = repository.operation.lock().unwrap().clone();
+	assert_eq!(
+		saved.result["waiting_reason"],
+		"Scratch Space busy: 2/2 commands"
+	);
+	// A changed reason is saved again.
+	runtime.reply(queue_full("Scratch Space busy: 1/2 commands"));
+	assert!(drive(&repository, saved.id).await.is_err());
+	assert_eq!(
+		repository.operation.lock().unwrap().result["waiting_reason"],
+		"Scratch Space busy: 1/2 commands"
+	);
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, saved.id).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state, "running");
+	assert!(active.result.get("waiting_reason").is_none());
+}
+
+#[tokio::test]
 async fn a_new_placement_within_the_wait_sends_the_command() {
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));
 	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {

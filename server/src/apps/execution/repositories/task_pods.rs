@@ -214,7 +214,7 @@ pub(super) async fn layer_source(
 	use reinhardt::query::{
 		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
-	Ok(crate::database::native::query_scalar::<Uuid>(
+	crate::database::native::query_scalar::<Uuid>(
 		&Query::select()
 			.column("source_task_id")
 			.from("execution_task_layer_sources")
@@ -222,7 +222,7 @@ pub(super) async fn layer_source(
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut **tx)
-	.await?)
+	.await
 }
 
 /// Give `from`'s Task Layer, volume included, to `to` (#1384 decision 5). A
