@@ -1697,18 +1697,58 @@ impl Store {
 				standing.duty = duty;
 			}
 			use aidash_domain::role_prompts::{Pinned, Position, Requester};
-			let requester = if claimed.started_by_duty.is_some() {
+			// The Duty's own Task carries `started_by_duty`; a Task the
+			// Conductor creates in the same Thread may not, so fall back to the
+			// Thread's root Task before pinning a direct requester (#1357).
+			let duty_origin = if claimed.started_by_duty.is_some() {
+				true
+			} else {
+				// A handoff opens a nested Thread, so walk the Thread ancestry
+				// (`card_thread_id`) to the Duty's root Task.
+				crate::database::native::query_scalar::<Uuid>(
+					"WITH RECURSIVE lineage AS ( \
+					   SELECT id, card_thread_id FROM threads WHERE id = $1 \
+					   UNION ALL \
+					   SELECT t.id, t.card_thread_id FROM threads t \
+					   JOIN lineage l ON t.id = l.card_thread_id \
+					 ) \
+					 SELECT t.started_by_duty FROM tasks t \
+					 WHERE t.thread_id IN (SELECT id FROM lineage) \
+					   AND t.parent_id IS NULL \
+					   AND t.started_by_duty IS NOT NULL \
+					 LIMIT 1",
+				)
+				.bind(claimed.thread_id)
+				.scalar_optional(&mut **tx)
+				.await?
+				.is_some()
+			};
+			let requester = if duty_origin {
 				Requester::Duty
 			} else if agent.id == aidash_domain::tool::conductor::ID {
 				Requester::PersonThroughConductor
 			} else {
 				Requester::PersonDirect
 			};
-			let context = crate::context::Context {
-				role_prompt: self
-					.role_prompts
+			// The Conductor parks a participant with its seat pinned. The claim
+			// must keep that prompt instead of replacing it with the agent's
+			// standing position (#1357).
+			let parked_role_prompt = crate::database::native::query_scalar::<serde_json::Value>(
+				"SELECT context->'role_prompt' FROM task_executions \
+					 WHERE task_id = $1 AND context ? 'role_prompt' \
+					 ORDER BY created_at DESC LIMIT 1",
+			)
+			.bind(id)
+			.scalar_optional(&mut **tx)
+			.await?
+			.and_then(|value| serde_json::from_value::<Pinned>(value).ok());
+			let role_prompt = parked_role_prompt.or_else(|| {
+				self.role_prompts
 					.load(std::sync::atomic::Ordering::Relaxed)
-					.then(|| Pinned::new(requester, Position::for_agent(&agent.id))),
+					.then(|| Pinned::new(requester, Position::for_agent(&agent.id)))
+			});
+			let context = crate::context::Context {
+				role_prompt,
 				binding_snapshot: Some(Box::new(snapshot)),
 				standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
 				..Default::default()

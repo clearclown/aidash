@@ -704,6 +704,7 @@ pub fn include_subnode_intrinsics(
 /// Whether `name` is an intrinsic tool a Run may receive outside its Bindings.
 pub fn is_intrinsic(name: &str) -> bool {
 	crate::subnodes::COORDINATION_TOOLS.contains(&name)
+		|| crate::subnodes::CONDUCTED_TOOLS.contains(&name)
 		|| crate::context::journal_query::TOOLS.contains(&name)
 }
 

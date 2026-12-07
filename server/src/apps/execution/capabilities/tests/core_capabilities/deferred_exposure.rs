@@ -2140,6 +2140,9 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 			.unwrap();
 	plain.id = "plain-participant".into();
 	plain.version = "1.0.0".into();
+	// The fetched definition carries server-owned normalization; a new
+	// registration may not send it back (the Registry rejects it as read-only).
+	plain.binding_normalization = None;
 	plain.config["remove_default"] = json!(aidash_domain::registry::bindings::builtin_skills::IDS);
 	plain.config["bindings"] = json!([]);
 	register_approved(&d.c, json!(plain)).await;
@@ -2233,6 +2236,9 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 			.unwrap();
 	participant.id = "deferred-skill-participant".into();
 	participant.version = "1.0.0".into();
+	// The fetched definition carries server-owned normalization; a new
+	// registration may not send it back (the Registry rejects it as read-only).
+	participant.binding_normalization = None;
 	participant.config["remove_default"] = json!([]);
 	register_approved(&d.c, json!(participant)).await;
 	let mut policy = d.c.policy.clone();
@@ -2282,7 +2288,7 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 		let searches = results(context, "capability_search");
 		let authoring = searches
 			.first()
-			.and_then(|value| value["capabilities"].as_array())
+			.and_then(|value| value["results"].as_array())
 			.and_then(|items| {
 				items
 					.iter()
@@ -2292,19 +2298,24 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 		match events(context).len() {
 			0 => Reply::Call("capability_search", json!({"query":"Skill authoring"})),
 			1 => {
-				let cap = authoring.expect("Skill authoring in capability_search");
+				let cap = authoring.unwrap_or_else(|| {
+					panic!("Skill authoring in capability_search: {searches:?}")
+				});
 				Reply::Call(
 					"capability_load",
 					json!({"alias": cap["alias"], "digest": cap["digest"]}),
 				)
 			}
 			2 => {
-				let loaded = results(context, "capability_load")[0].clone();
+				// The loaded capability keeps the alias the search reported.
+				let cap = authoring.clone().unwrap_or_else(|| {
+					panic!("Skill authoring in capability_search: {searches:?}")
+				});
 				Reply::Call(
 					"skill_asset_read",
 					json!({
-						"alias": loaded["alias"],
-						"digest": loaded["digest"],
+						"alias": cap["alias"],
+						"digest": cap["digest"],
 						"path": "scripts/quick_validate.py",
 						"offset": 0,
 						"max_chars": 200

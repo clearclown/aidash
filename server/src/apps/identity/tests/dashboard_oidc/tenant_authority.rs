@@ -3142,8 +3142,13 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 		)
 		.await;
 	assert_eq!(status, 200, "{opened}");
-	let thread_id: Uuid = serde_json::from_value(opened["thread"]["id"].clone()).unwrap();
+	// `ThreadOpened` flattens the Thread, so its id is at the top level.
+	let thread_id: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&t.tenant).unwrap();
+	// The configurator Thread is conducted: its first Run is the Conductor's,
+	// which pins the conducted requester. The Configurator's own Run is created
+	// on handoff and pins `Position::TenantConfigurator`; `role_prompts` covers
+	// that position directly.
 	let run =
 		t.d.federation
 			.store
@@ -3151,13 +3156,15 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 			.await
 			.unwrap()
 			.into_iter()
-			.find(|run| run.thread_id == thread_id)
-			.expect("configurator run");
+			.find(|run| {
+				run.thread_id == thread_id && run.agent_id == aidash_domain::tool::conductor::ID
+			})
+			.expect("configurator conductor run");
 	assert_eq!(
 		run.context.role_prompt,
 		Some(Pinned::new(
-			Requester::PersonDirect,
-			Position::TenantConfigurator
+			Requester::PersonThroughConductor,
+			Position::Conductor
 		))
 	);
 	t.finish().await;

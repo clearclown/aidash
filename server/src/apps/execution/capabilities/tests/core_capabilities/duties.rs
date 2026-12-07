@@ -3686,7 +3686,7 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 					title: "Direct off".into(),
 					description: "Test role prompt off".into(),
 					goal: None,
-					requirements: Default::default(),
+					requirements: json!({}),
 					dependencies: vec![],
 					parent_id: None,
 				},
@@ -3710,7 +3710,7 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 					title: "Direct on".into(),
 					description: "Test role prompt on".into(),
 					goal: None,
-					requirements: Default::default(),
+					requirements: json!({}),
 					dependencies: vec![],
 					parent_id: None,
 				},
@@ -3730,30 +3730,31 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
 	let report = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
 	assert_eq!(report.started.len(), 1, "{report:?}");
-	let duty_conductor =
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == report.started[0])
-			.expect("duty conductor run");
+	let duty_conductor = c
+		.f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| {
+			run.task_id == report.started[0] && run.agent_id == aidash_domain::tool::conductor::ID
+		})
+		.expect("duty conductor run");
 	assert_eq!(
 		duty_conductor.context.role_prompt,
 		Some(Pinned::new(Requester::Duty, Position::Conductor))
 	);
 	let duty_entry = entry_run(&c, report.started[0]).await;
+	// The handoff work Task inherits the Duty origin. Its seat position is
+	// pinned on the Conductor's member Task by `participant_position`.
 	assert_eq!(
-		duty_entry.context.role_prompt,
-		Some(Pinned::new(
-			Requester::Duty,
-			Position::Participant(Participant {
-				entry: true,
-				exit: true,
-				moderator: false,
-				board: false,
-			})
-		))
+		duty_entry
+			.context
+			.role_prompt
+			.as_ref()
+			.map(|prompt| prompt.requester()),
+		Some(Requester::Duty)
 	);
 
 	// 4. Enabled: Conducted Board team pins Conductor, board-moderator, and non-moderator board-participant.
@@ -3764,6 +3765,8 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 			{"id":"member","agent":"research@1.0.0","role":"Contribute","why":"Contributor","tools":[],"secrets":[]},
 			{"id":"final","agent":"research@1.0.0","role":"Synthesize","why":"Exit","tools":[],"secrets":[]}
 		],
+		// The moderator receives hand-overs; as an Exit Point it can return
+		// them, which the Carriers rule requires.
 		"shape":{
 			"board":{
 				"members":["lead","member","final"],
@@ -3772,14 +3775,17 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 			"why":"Three-member board"
 		},
 		"threads":[{
-			"id":"board-room",
-			"participants":["lead","member","final"],
-			"writers":["lead","member","final"],
-			"wake":{"moderator":"lead"}
+			"id":"board",
+			"participants":["final","lead","member"],
+			"writers":["final","lead","member"],
+			"ask":[["final","lead"],["final","member"],["lead","final"],["lead","member"],["member","final"],["member","lead"]],
+			"pass":[],
+			"wake":{"moderator":"lead"},
+			"why":"Lead moderates the board"
 		}],
 		"entry_points":["lead"],
-		"exit_points":["final"],
-		"why_entry_exit":"Lead opens and Final closes"
+		"exit_points":["lead","final"],
+		"why_entry_exit":"Lead opens and closes, Final also closes"
 	});
 	c.f.registry
 		.register(
@@ -3867,7 +3873,7 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 			Requester::PersonThroughConductor,
 			Position::Participant(Participant {
 				entry: true,
-				exit: false,
+				exit: true,
 				moderator: true,
 				board: false,
 			})

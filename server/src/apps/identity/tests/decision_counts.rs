@@ -247,8 +247,10 @@ async fn one_worker_boundary_writes_the_registry_read_rows_it_wrote_before(
 	// artifact tool, one more default tool.
 	// 58 with drive_copy (#1176), one more default tool.
 	// 60 with task_outcome (#1190), the required outcome declaration.
+	// 84 with the twelve built-in Skills (#1355): each seeded Skill adds one
+	// resource read twice per boundary, like every other definition.
 	assert!(
-		total <= 60,
+		total <= 84,
 		"a boundary writes no more than before: {total} {written:?}"
 	);
 	assert!(total > 0, "the boundary decided nothing");
