@@ -348,6 +348,9 @@ export function RequestCanvas({
             className="relative z-20 w-72"
             requests={loose}
             open={open}
+            tenant={
+              data.access.kind === "subject" ? data.access.tenant : undefined
+            }
           />
         )}
         {zones.map((zone) => {
@@ -412,6 +415,11 @@ export function RequestCanvas({
                               <ChannelRequests
                                 requests={pending}
                                 open={open}
+                                tenant={
+                                  data.access.kind === "subject"
+                                    ? data.access.tenant
+                                    : undefined
+                                }
                                 requester={name}
                               />
                             </div>

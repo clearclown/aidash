@@ -6,6 +6,15 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// A preinstalled tool a Tenant Administrator may disable or re-enable.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PreinstalledTool {
+	pub id: String,
+	pub name: String,
+	pub description: String,
+}
+
 /// A Tenant that never stored settings reads the defaults at revision 0.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +28,12 @@ pub struct TenantExecutionSettings {
 	pub topology_max_rounds: u32,
 	pub task_pod: EffectivePodCapacity,
 	pub task_pod_override: PodCapacityOverride,
+	/// Preinstalled tool IDs disabled across this Tenant, including pinned versions.
+	#[serde(default)]
+	pub disabled_preinstalled_tools: Vec<String>,
+	/// Preinstalled tools available to toggle in this Deployment.
+	#[serde(default)]
+	pub preinstalled_tools: Vec<PreinstalledTool>,
 	/// Effective maximum files per Completion Message.
 	pub completion_attachment_files: u64,
 	/// Effective maximum total bytes per Completion Message.
@@ -40,6 +55,8 @@ pub struct TenantExecutionSettingsUpdate {
 	pub topology_max_rounds: Option<u32>,
 	/// Replace the Tenant override. An empty object uses the Deployment settings.
 	pub task_pod: Option<PodCapacityOverride>,
+	/// Omit to retain the current list. Supply an empty list to enable all tools.
+	pub disabled_preinstalled_tools: Option<Vec<String>>,
 	pub expected_revision: i64,
 }
 
@@ -49,6 +66,7 @@ impl TenantExecutionSettings {
 		limits: aidash_domain::capacity::CapacityLimits,
 		file: &aidash_domain::capacity::DeploymentCapacity,
 		policy: &PodCapacityPolicy,
+		preinstalled_tools: Vec<PreinstalledTool>,
 	) -> Self {
 		Self {
 			lease_recovery_limit: stored.lease_recovery_limit,
@@ -63,6 +81,8 @@ impl TenantExecutionSettings {
 			revision: stored.revision,
 			archived_thread_retention_days: stored.archived_thread_retention_days,
 			topology_max_rounds: stored.topology_max_rounds,
+			disabled_preinstalled_tools: stored.disabled_preinstalled_tools,
+			preinstalled_tools,
 			updated_at: stored.updated_at,
 			updated_by: stored.updated_by,
 		}

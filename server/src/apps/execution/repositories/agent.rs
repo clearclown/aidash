@@ -1528,7 +1528,9 @@ impl ExecutionEnvironment for Environment<'_> {
 		}))
 	}
 	async fn poll_operation(&self, run: &Run, operation: &str, input: Value) -> Result<Value> {
-		if run.id != self.step_run.id || !matches!(operation, "shell_poll" | "python_poll") {
+		if run.id != self.step_run.id
+			|| !matches!(operation, "shell_poll" | "python_poll" | "document_poll")
+		{
 			return Err(aidash_application::Error::Forbidden);
 		}
 		let home = self.native_home();
@@ -1937,6 +1939,21 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 			run,
 		)
 		.await?;
+		// Before the Subnode filter, so a conducted member is never offered a journal
+		// tool its authority refuses: a refused call pauses the Run for a person (#1379).
+		if handed.is_some() || aidash_domain::context::journal_query::offloaded_any(&run.context) {
+			for name in aidash_application::registry::system::journal_tools(
+				self.federation.store.capabilities.0.runner.is_some(),
+			) {
+				if tools.contains_key(*name) {
+					return Err(aidash_application::Error::Conflict(format!(
+						"Journal tool alias is already bound: {name}"
+					)));
+				}
+				let note = handed.map(|(creator, range)| format!(" The creating Run handed this Task journal range {} through {}. Set run_id to {} and request only this range to inspect it. Omit run_id to inspect your own Journal.", range.from_seq, range.through_seq, creator));
+				tools.insert((*name).to_owned(), providers.intrinsic_tool(name, note)?);
+			}
+		}
 		if let Some(coordination) = self
 			.authority
 			.as_ref()
@@ -1979,21 +1996,18 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 				tools.insert((*name).to_owned(), providers.coordination_tool(run, name)?);
 			}
 		}
-		if handed.is_some() || aidash_domain::context::journal_query::offloaded_any(&run.context) {
-			for name in aidash_application::registry::system::journal_tools(
-				self.federation.store.capabilities.0.runner.is_some(),
-			) {
-				if tools.contains_key(*name) {
-					return Err(aidash_application::Error::Conflict(format!(
-						"Journal tool alias is already bound: {name}"
-					)));
-				}
-				let note = handed.map(|(creator, range)| format!(" The creating Run handed this Task journal range {} through {}. Set run_id to {} and request only this range to inspect it. Omit run_id to inspect your own Journal.", range.from_seq, range.through_seq, creator));
-				tools.insert((*name).to_owned(), providers.intrinsic_tool(name, note)?);
-			}
-		}
 		if run.agent_id == aidash_domain::tool::conductor::ID {
-			tools.retain(|name, _| aidash_domain::tool::conductor::allows(name));
+			// The snapshot has already checked each operation against the
+			// Conductor's role. Drop intrinsic tools added after that check.
+			let snapshot = run.context.binding_snapshot.as_deref().ok_or_else(|| {
+				aidash_application::Error::Invalid("Conductor has no Binding snapshot".into())
+			})?;
+			tools.retain(|name, _| {
+				snapshot.bindings.iter().any(|binding| {
+					binding.excluded_reason.is_none()
+						&& binding.alias.as_deref() == Some(name.as_str())
+				})
+			});
 		}
 		// Last, so the coordination and journal tools added above are filtered too.
 		self.authority

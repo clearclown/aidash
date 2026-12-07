@@ -18,6 +18,7 @@ fn definition(trigger: Trigger) -> Definition {
 	Definition {
 		saved_topology: None,
 		task_model: None,
+		scratch_space_id: None,
 		title: "Daily report".into(),
 		mission: "Summarize yesterday's merged pull requests.".into(),
 		procedure: String::new(),

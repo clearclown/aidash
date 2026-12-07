@@ -108,6 +108,7 @@ pub struct Store {
 	/// Deployments are signed and gated by, for callers that hold a Store and
 	/// no Federation runtime (ADR 0064).
 	pub egress: aidash_integrations::federation::Egress,
+	pub(crate) egress_prices: aidash_domain::egress::price::EgressPrices,
 	pub data_protection_floor: aidash_domain::data_protection::Floor,
 	/// The Deployment's ceilings on Tenants' Test Limits from
 	/// `[workbench_test_limits]` (#361).
@@ -154,6 +155,7 @@ pub struct Store {
 	/// them again (#770). Shared by every clone of this Store.
 	pub(crate) silent_nodes:
 		std::sync::Arc<crate::apps::federation::remote::services::wire::SilentNodes>,
+	pub(crate) role_prompts: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Scratch Space uploads running at once, each on its own connection.
@@ -628,6 +630,7 @@ impl Store {
 			schedule_tier: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
 			preview_limits: aidash_domain::preview::live::Limits::default(),
 			capacity: Default::default(),
+			egress_prices: Default::default(),
 			preview_domain: None,
 			preview_pod_port: None,
 			recovery_cursors: Default::default(),
@@ -649,6 +652,9 @@ impl Store {
 			in_process: Default::default(),
 			grant_peer_cache: Default::default(),
 			silent_nodes: Default::default(),
+			role_prompts: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+				role_prompts_enabled(),
+			)),
 		}
 		.with_memory_recovery(memory_recovery))
 	}
@@ -706,6 +712,13 @@ impl Store {
 	pub fn with_preview_limits(mut self, limits: aidash_domain::preview::live::Limits) -> Self {
 		self.preview_limits = limits;
 		self
+	}
+
+	/// Enable role prompts for this store. Tests and the release acceptance
+	/// run switch it on without reading the deployment environment.
+	pub fn set_role_prompts(&self, enabled: bool) {
+		self.role_prompts
+			.store(enabled, std::sync::atomic::Ordering::Relaxed);
 	}
 
 	pub fn with_preview(mut self, domain: Option<String>, pod_port: Option<u16>) -> Self {
@@ -811,6 +824,7 @@ impl Store {
 			stdio_sessions: self.stdio_sessions.clone(),
 			browser_sessions: self.browser_sessions.clone(),
 			egress: self.egress.clone(),
+			egress_prices: self.egress_prices,
 			data_protection_floor: self.data_protection_floor,
 			test_limit_ceilings: self.test_limit_ceilings,
 			duty_poll: self.duty_poll,
@@ -841,6 +855,7 @@ impl Store {
 			in_process: self.in_process.clone(),
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
+			role_prompts: self.role_prompts.clone(),
 		})
 	}
 
@@ -890,6 +905,7 @@ impl Store {
 			stdio_sessions: self.stdio_sessions.clone(),
 			browser_sessions: self.browser_sessions.clone(),
 			egress: self.egress.clone(),
+			egress_prices: self.egress_prices,
 			data_protection_floor: self.data_protection_floor,
 			test_limit_ceilings: self.test_limit_ceilings,
 			duty_poll: self.duty_poll,
@@ -917,6 +933,7 @@ impl Store {
 			in_process: self.in_process.clone(),
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
+			role_prompts: self.role_prompts.clone(),
 		})
 	}
 	pub async fn event(
@@ -1679,7 +1696,81 @@ impl Store {
 			{
 				standing.duty = duty;
 			}
+			use aidash_domain::role_prompts::{Pinned, Position, Requester};
+			// The Duty's own Task carries `started_by_duty`; a Task the
+			// Conductor creates in the same Thread may not, so fall back to the
+			// Thread's root Task before pinning a direct requester (#1357).
+			let duty_origin = if claimed.started_by_duty.is_some() {
+				true
+			} else {
+				// A handoff opens a nested Thread, so walk the Thread ancestry
+				// (`card_thread_id`) to the Duty's root Task.
+				let mut thread = Some(claimed.thread_id);
+				let mut seen = std::collections::BTreeSet::new();
+				let mut found = false;
+				while let Some(current) = thread.filter(|current| seen.insert(*current)) {
+					let duty_root = Query::select()
+						.expr(Expr::value(1))
+						.from(Alias::new("tasks"))
+						.and_where(
+							Expr::col((Alias::new("tasks"), Alias::new("thread_id")))
+								.equals((Alias::new("threads"), Alias::new("id"))),
+						)
+						.and_where(Expr::col("parent_id").is_null())
+						.and_where(Expr::col("started_by_duty").is_not_null())
+						.to_owned();
+					let sql = Query::select()
+						.column(Alias::new("card_thread_id"))
+						.expr_as(Expr::exists(duty_root), Alias::new("duty_root"))
+						.from(Alias::new("threads"))
+						.and_where(Expr::col("id").eq(Expr::value(current)))
+						.to_string(PostgresQueryBuilder);
+					let Some((parent, duty_root)): Option<(Option<Uuid>, bool)> =
+						crate::database::native::query_as(&sql)
+							.columns(&["card_thread_id", "duty_root"])
+							.fetch_optional(&mut **tx)
+							.await?
+					else {
+						break;
+					};
+					if duty_root {
+						found = true;
+						break;
+					}
+					thread = parent;
+				}
+				found
+			};
+			let requester = if duty_origin {
+				Requester::Duty
+			} else if agent.id == aidash_domain::tool::conductor::ID {
+				Requester::PersonThroughConductor
+			} else {
+				Requester::PersonDirect
+			};
+			// The Conductor parks a participant with its seat pinned. The claim
+			// must keep that prompt instead of replacing it with the agent's
+			// standing position (#1357).
+			let sql = Query::select()
+				.expr(Expr::cust("context->'role_prompt'"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("task_id").eq(Expr::value(id)))
+				.and_where(Expr::cust("context ? 'role_prompt'"))
+				.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
+				.limit(1)
+				.to_string(PostgresQueryBuilder);
+			let parked_role_prompt =
+				crate::database::native::query_scalar::<serde_json::Value>(&sql)
+					.scalar_optional(&mut **tx)
+					.await?
+					.and_then(|value| serde_json::from_value::<Pinned>(value).ok());
+			let role_prompt = parked_role_prompt.or_else(|| {
+				self.role_prompts
+					.load(std::sync::atomic::Ordering::Relaxed)
+					.then(|| Pinned::new(requester, Position::for_agent(&agent.id)))
+			});
 			let context = crate::context::Context {
+				role_prompt,
 				binding_snapshot: Some(Box::new(snapshot)),
 				standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
 				..Default::default()
@@ -6140,3 +6231,8 @@ mod declined_calls;
 
 #[cfg(test)]
 mod gateway_pool_tests;
+
+/// Deployment opt-in for the role-prompt evaluation. Read only at Run admission.
+pub(crate) fn role_prompts_enabled() -> bool {
+	std::env::var("AIDASH_ROLE_PROMPTS").as_deref() == Ok("true")
+}

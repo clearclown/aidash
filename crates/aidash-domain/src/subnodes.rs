@@ -22,6 +22,10 @@ pub const COORDINATION_TOOLS: &[&str] = &[
 	"task_outcome",
 ];
 
+/// Tools only a conducted participant receives, independently of its
+/// Bindings: a request to the Conductor to change the Topology.
+pub const CONDUCTED_TOOLS: &[&str] = &["topology_request"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SubnodeId(pub Uuid);
 

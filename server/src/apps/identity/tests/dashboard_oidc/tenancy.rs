@@ -291,18 +291,25 @@ async fn deployment_administrators_create_tenants_under_assigned_names(
 		true
 	);
 	assert_eq!(policy["bundle"]["groups"]["members"]["assignable"], true);
-	// A new Tenant starts with its two built-in service subjects.
+	// A new Tenant grants service and member Agents their respective groups.
 	use aidash_application::registry::system::{conductor, configurator};
+	use aidash_domain::registry::bindings::builtin_agents;
 	let subjects = policy["bundle"]["subjects"].as_object().unwrap();
-	assert_eq!(subjects.len(), 2, "{subjects:?}");
-	for (agent, version, groups) in [
+	assert_eq!(
+		subjects.len(),
+		2 + builtin_agents::IDS.len(),
+		"{subjects:?}"
+	);
+	let services = [
 		(
 			configurator::ID,
 			configurator::VERSION,
 			json!(["administrators"]),
 		),
 		(conductor::ID, conductor::VERSION, json!([])),
-	] {
+	];
+	let members = builtin_agents::IDS.map(|id| (id, builtin_agents::VERSION, json!(["members"])));
+	for (agent, version, groups) in services.into_iter().chain(members) {
 		let suffix = format!("/agents/{agent}@{version}");
 		let (_, subject) = subjects
 			.iter()

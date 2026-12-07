@@ -20,6 +20,7 @@ pub(crate) struct Stored {
 	pub task_pod: PodCapacityOverride,
 	pub archived_thread_retention_days: u32,
 	pub topology_max_rounds: u32,
+	pub disabled_preinstalled_tools: Vec<String>,
 	pub revision: i64,
 	pub updated_at: Option<DateTime<Utc>>,
 	pub updated_by: Option<String>,
@@ -32,6 +33,7 @@ impl Default for Stored {
 			task_pod: PodCapacityOverride::default(),
 			archived_thread_retention_days: 365,
 			topology_max_rounds: aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32,
+			disabled_preinstalled_tools: vec![],
 			revision: 0,
 			updated_at: None,
 			updated_by: None,
@@ -64,6 +66,7 @@ async fn read(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> 
 				"archived_thread_retention_days",
 				"topology_max_rounds",
 				"task_pod",
+				"disabled_preinstalled_tools",
 				"revision",
 				"updated_at",
 				"updated_by",
@@ -80,6 +83,11 @@ async fn read(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> 
 				as u32,
 			topology_max_rounds: u32::try_from(row.try_get::<i32>("topology_max_rounds")?)
 				.unwrap_or(aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32),
+			disabled_preinstalled_tools: row
+				.try_get::<Option<serde_json::Value>>("disabled_preinstalled_tools")?
+				.map(serde_json::from_value)
+				.transpose()?
+				.unwrap_or_default(),
 			lease_recovery_limit: u32::try_from(row.try_get::<i32>("lease_recovery_limit")?)
 				.unwrap_or(LEASE_RECOVERY_LIMIT),
 			revision: row.try_get("revision")?,
@@ -196,6 +204,9 @@ pub(crate) async fn set(
 		));
 	}
 	let revision = current + 1;
+	let disabled = update
+		.disabled_preinstalled_tools
+		.unwrap_or(stored.disabled_preinstalled_tools);
 	native::query(
 		&Query::insert()
 			.into_table(Alias::new(TABLE))
@@ -206,6 +217,7 @@ pub(crate) async fn set(
 					"archived_thread_retention_days",
 					"topology_max_rounds",
 					"task_pod",
+					"disabled_preinstalled_tools",
 					"revision",
 					"updated_at",
 					"updated_by",
@@ -218,6 +230,7 @@ pub(crate) async fn set(
 				Expr::value(retention_days as i32),
 				Expr::value(max_rounds as i32),
 				Expr::value(serde_json::to_value(task_pod)?),
+				Expr::value(serde_json::to_value(disabled)?),
 				Expr::value(revision),
 				Expr::value(Utc::now()),
 				Expr::value(by),
@@ -230,6 +243,7 @@ pub(crate) async fn set(
 							"archived_thread_retention_days",
 							"topology_max_rounds",
 							"task_pod",
+							"disabled_preinstalled_tools",
 							"revision",
 							"updated_at",
 							"updated_by",

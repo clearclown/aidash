@@ -454,7 +454,12 @@ export function Channel({
   const decisions = (
     <>
       <UnconfirmedNotice className="mt-3" lines={missingRequests} />
-      <ChannelRequests className="mt-3" requests={scopedRequests} open={open} />
+      <ChannelRequests
+        className="mt-3"
+        requests={scopedRequests}
+        open={open}
+        tenant={data.access.kind === "subject" ? data.access.tenant : undefined}
+      />
     </>
   );
   const canvas = (

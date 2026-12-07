@@ -129,7 +129,22 @@ fn named_space_membership_uses_the_conversation_starter() {
 	assert!(space.agent_may_use("bob"));
 	assert!(!space.agent_may_use("eve"));
 	space.tombstone();
+	assert_eq!(space.state, ScratchState::Deleted);
 	assert!(!space.may_use("alice"));
+}
+
+#[test]
+fn a_cleared_space_is_not_a_deleted_one() {
+	// An automatic wipe leaves the space `cleared`; only `tombstone` marks a
+	// deletion, so decision 6 refuses writing only after that (#724).
+	assert_eq!(
+		serde_json::to_value(ScratchState::Cleared).unwrap(),
+		serde_json::json!("cleared")
+	);
+	assert_eq!(
+		serde_json::to_value(ScratchState::Deleted).unwrap(),
+		serde_json::json!("deleted")
+	);
 }
 
 #[test]

@@ -41,6 +41,11 @@ pub struct Thread {
 	pub card_thread_id: Option<uuid::Uuid>,
 	#[field(null = true)]
 	pub closed_at: Option<DateTime<Utc>>,
+	/// When its Root Task entered failed. Cleared when the Root leaves failed,
+	/// so reopening and failing again starts a fresh idle-failure window
+	/// (#1271 decision 4).
+	#[field(null = true)]
+	pub root_failed_at: Option<DateTime<Utc>>,
 	#[field(null = true)]
 	pub archived_at: Option<DateTime<Utc>>,
 	#[field(null = true, unique = true)]

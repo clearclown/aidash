@@ -142,6 +142,9 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/workspaces/sql/forward/0074_card_number_backfill.sql",
 			// Nested Threads take their parent Card's owner and state in one pass.
 			"migrations/workspaces/sql/forward/0077_existing_card_links.sql",
+			// The Root-failure backfill reads every Tenant's failed conducted
+			// Threads and opens Deployment Scope for the same reason.
+			"migrations/workspaces/sql/forward/0083_root_failed_at_backfill.sql",
 		]
 	);
 	for path in migration_openers {

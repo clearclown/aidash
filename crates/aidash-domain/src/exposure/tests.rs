@@ -121,7 +121,8 @@ impl Run {
 		self.bind_tool(
 			reference(alias),
 			alias,
-			core_descriptor(NODE, "outbound_get").unwrap(),
+			// A builtin operation: preinstalled Tools are never eager (#1359).
+			core_descriptor(NODE, "workspace_read").unwrap(),
 			description,
 			pad,
 			BindingOrigin::Explicit,

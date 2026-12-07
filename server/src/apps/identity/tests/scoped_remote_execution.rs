@@ -11978,3 +11978,50 @@ async fn the_root_person_can_stop_a_remote_only_flow_without_node_administration
 	assert_eq!(p.run().await.phase(), aidash_domain::RunPhase::Cancelled);
 	p.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cross_node_run_pins_another_node_role_prompt_when_enabled(
+	#[with(false, false, false, false, (false, false, 32), false, false, false, true, true)]
+	#[future(awt)]
+	scoped_pair: Pair,
+) {
+	use aidash_domain::role_prompts::{Pinned, Position, Requester};
+
+	let p = scoped_pair;
+	p.b.store.set_role_prompts(true);
+	let first = p.run().await;
+	let (status, task) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/threads/{}/tasks", first.thread_id),
+		json!({"title":"Cross-node role","description":"Verify AnotherNode role prompt","parent_id":p.task}),
+	)
+	.await;
+	assert_eq!(status, 200, "{task}");
+	let task: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
+	let grant = Uuid::new_v4();
+	let (status, prepared) = request(
+		&p.aa, &p.token, "POST", &format!("/api/tasks/{task}/remote-grants"),
+		json!({"id":grant,"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{prepared}");
+	let (status, activation) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/tasks/{task}/remote-grants/{grant}/activate"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{activation}");
+	let second: Uuid = serde_json::from_value(activation["admission_id"].clone()).unwrap();
+	let started = p.b.store.run(&TEST_FIXTURE, second).await.unwrap();
+	assert_eq!(
+		started.context.role_prompt,
+		Some(Pinned::new(Requester::AnotherNode, Position::Direct))
+	);
+	p.close().await;
+}

@@ -156,9 +156,39 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 /// Check the resolved operation, independent of the name advertised to a model.
 pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 	if agent == ID {
-		supports_version(version) && allows(operation)
+		supports_version(version)
+			&& (allows(operation)
+				|| (version == VERSION
+					&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
+						|| operation == crate::registry::bindings::SKILL_ASSET_READ)))
 	} else {
 		!TOOLS.contains(&operation) && !TASK_PLAN_TOOLS.contains(&operation)
+	}
+}
+
+/// A Preinstalled binding must be read-only for every call the descriptor
+/// permits. Argument-dependent effects, such as Web request, fail closed.
+pub fn permits_tool(
+	agent: &str,
+	version: &str,
+	descriptor: &super::providers::ToolDescriptor,
+	contract: &super::ToolContract,
+) -> bool {
+	if agent != ID {
+		return permits(agent, version, &descriptor.operation);
+	}
+	match descriptor.preinstalled_effect() {
+		Some(effect) => {
+			version == VERSION
+				&& descriptor.tier != super::providers::ToolTier::Provider
+				&& effect == super::ToolEffect::ReadOnly
+				&& contract.behavior.effect == super::ToolEffect::ReadOnly
+		}
+		None => {
+			super::providers::core_provider(&descriptor.operation)
+				== Some(descriptor.provider.as_str())
+				&& permits(agent, version, &descriptor.operation)
+		}
 	}
 }
 
@@ -209,6 +239,25 @@ mod tests {
 		assert!(!plan_names_grants(
 			r#"{"revision":1,"operations":[{"operation":"stop","id":"audit","reason":"No longer needed"}]}"#
 		));
+	}
+
+	#[test]
+	fn only_read_only_preinstalled_tools_can_be_bound_to_the_new_conductor() {
+		use crate::tool::{
+			ToolEffect,
+			providers::{research_contract, research_descriptor},
+		};
+		let descriptor = research_descriptor("aidash://test", "research.page@1", "fetch").unwrap();
+		let mut contract = research_contract(crate::research::Operation::Fetch);
+		assert!(permits_tool(ID, VERSION, &descriptor, &contract));
+		assert!(!permits_tool(
+			ID,
+			TOPOLOGY_VERSION,
+			&descriptor,
+			&contract
+		));
+		contract.behavior.effect = ToolEffect::Unsafe;
+		assert!(!permits_tool(ID, VERSION, &descriptor, &contract));
 	}
 
 	#[test]

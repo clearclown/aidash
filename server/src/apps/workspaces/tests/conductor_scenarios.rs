@@ -1917,8 +1917,9 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				break;
 			}
 			// Completion can make several sequential peer requests in one step.
-			// Other coverage tests can keep the runner busy during those requests.
-			tokio::time::timeout(std::time::Duration::from_secs(90), tick(&worker))
+			// Other coverage tests can keep the runner busy during those requests,
+			// so allow a slow hosted runner to finish the whole step.
+			tokio::time::timeout(std::time::Duration::from_secs(300), tick(&worker))
 				.await
 				.expect("the receiving worker must finish its federated step");
 		}
@@ -3534,6 +3535,137 @@ async fn a_planned_local_participant_receives_only_the_confirmed_result(
 	.await
 	.unwrap();
 	assert_eq!(bound, [selected]);
+}
+
+/// #1271 decision 16 and #1272: while work is handed over, a person writing
+/// in the Thread wakes the Conductor exactly once. The hand-over stays out, so
+/// the Conductor sleeps again until it returns, and the return still carries
+/// the Participant's answer. (With nobody writing, the Conductor makes no
+/// call at all: `applied_team_waits_for_the_person_before_granting_a_tool`.)
+#[rstest::rstest]
+#[tokio::test]
+async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = document(&["thread_read", "human_request"]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call(
+				"goal_propose",
+				json!({"goal":"Check the report.","saved_topology":null}),
+			),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call(
+				"work_handoff",
+				json!({"instruction":"Check the report for errors.","question":null}),
+			),
+			// The Participant parks on a question, so only the Conductor can run next.
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which edition?"}),
+			),
+			say("The team is still checking; dates are included."),
+			say("No errors found."),
+			say("The participant checked the report and found no errors."),
+			say(r#"{"verdict":"met","reason":"The final answer includes the result."}"#),
+		],
+	)
+	.await;
+	let waiting = scenario.until(RunPhase::Waiting).await;
+	let (id, _) = common::awaited_tool_call(&waiting).expect("Tool grant needs the requester");
+	let (status, approved) =
+		common::decide_tool_call(&scenario.app, &scenario.token, id, "allow_once").await;
+	assert_eq!(status, 200, "{approved}");
+	let handed = scenario
+		.advance_until(|r| r.recovery.handoff_task.is_some())
+		.await;
+	let child = handed.recovery.handoff_task.unwrap();
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..50 {
+		if scenario.card().await["participants"][0]["open_questions"] == 1 {
+			break;
+		}
+		tick(&worker).await;
+	}
+	assert_eq!(
+		scenario.card().await["participants"][0]["open_questions"],
+		1
+	);
+	let before = scenario.attempts().await;
+
+	scenario.followup("Please also check the dates.").await;
+	for _ in 0..50 {
+		if scenario.attempts().await > before {
+			break;
+		}
+		tick(&worker).await;
+	}
+	// Extra turns of the worker must not wake the Conductor again.
+	for _ in 0..5 {
+		tick(&worker).await;
+	}
+	assert_eq!(
+		scenario.attempts().await,
+		before + 1,
+		"The person's message woke the Conductor other than once"
+	);
+	let run = scenario
+		.runtime
+		.store
+		.run(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	assert_eq!(run.phase(), RunPhase::Waiting);
+	assert_eq!(
+		run.recovery.handoff_task,
+		Some(child),
+		"The Conductor stopped waiting for the hand-over it still has out"
+	);
+
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let question: Uuid = sqlx::query_scalar(
+		"SELECT pending_human_request_id FROM task_executions
+         WHERE task_id = $1 AND pending_human_request_id IS NOT NULL",
+	)
+	.bind(child)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let (status, body) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests/{question}/answer"),
+		json!({"edition":"current"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	scenario.until(RunPhase::Completed).await;
+	let returned = scenario.requests.lock().unwrap().iter().any(|request| {
+		let messages = request["messages"].to_string();
+		messages.contains("work_return") && messages.contains("No errors found.")
+	});
+	assert!(
+		returned,
+		"The hand-over's answer did not reach the Conductor"
+	);
 }
 
 /// A star with the one link the Graph View shows between its hub and spoke.
