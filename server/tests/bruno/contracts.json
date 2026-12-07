@@ -70099,7 +70099,7 @@
                 "type": "boolean"
               },
               "running_tasks": {
-                "description": "Running Tasks in Threads the caller may read.",
+                "description": "Running Tasks in Threads the caller may read. Only the first page (no\n`before`) lists them; later pages carry none.",
                 "items": {
                   "format": "uuid",
                   "type": "string"
@@ -70107,7 +70107,7 @@
                 "type": "array"
               },
               "total": {
-                "description": "The Cards the caller may read in the space, across every page, so a\nconfirmation can say how many follow the five it lists (#724).",
+                "description": "The Cards the caller may read in the space, across every page, so a\nconfirmation can say how many follow the five it lists (#724). Only the\nfirst page (no `before`) counts them; later pages carry 0.",
                 "format": "int64",
                 "type": "integer"
               }

@@ -135,12 +135,25 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 						query.before,
 					)
 					.await?;
-					let total = super::super::repositories::kanban::space_card_total(
-						scope.access,
-						&space.node,
-						space.id,
-					)
-					.await?;
+					// The total and the running Tasks serve the confirmations,
+					// which read them from the first page only; later pages skip
+					// the whole-space scans.
+					let first_page = query.before.is_none();
+					let total = if first_page {
+						super::super::repositories::kanban::space_card_total(
+							scope.access,
+							&space.node,
+							space.id,
+						)
+						.await?
+					} else {
+						0
+					};
+					let running_tasks = if first_page {
+						running_tasks_in_named(scope.access, &space).await?
+					} else {
+						Vec::new()
+					};
 					let duties: Vec<Uuid> = cards.iter().filter_map(|(_, duty)| *duty).collect();
 					// Several Cards of one Duty share its title.
 					let titles = duty_titles(scope.access, &duties).await?;
@@ -160,7 +173,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 							.collect(),
 						next_cursor,
 						total,
-						running_tasks: running_tasks_in_named(scope.access, &space).await?,
+						running_tasks,
 					}
 				};
 				serde_json::to_value(threads)?
@@ -243,26 +256,29 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				// Deleting stops every Thread in the space, so the person names
 				// the running Tasks they can see, as clearing it does (#724).
 				let space = app::read(&mut scope, id, now).await?;
-				if !space.is_default {
-					let running = running_tasks_in_named(scope.access, &space).await?;
-					let confirmed = input
-						.confirmed_tasks
-						.as_deref()
-						.unwrap_or_default()
-						.split(',')
-						.map(str::trim)
-						.filter(|task| !task.is_empty())
-						.map(|task| {
-							Uuid::parse_str(task).map_err(|_| {
-								Error::Invalid("confirmed_tasks: not a Task id".into())
-							})
-						})
-						.collect::<Result<Vec<_>>>()?;
-					if confirmed != running {
-						return Err(Error::Conflict(
-							"Tasks are running in this Scratch Space; confirm them again".into(),
-						));
-					}
+				// Only the creator may delete; tell anyone else so before
+				// asking them to confirm Tasks. `app::delete` checks again
+				// under the row lock.
+				if space.is_default || space.creator != scope.person() {
+					return Err(Error::Forbidden);
+				}
+				let running = running_tasks_in_named(scope.access, &space).await?;
+				let confirmed = input
+					.confirmed_tasks
+					.as_deref()
+					.unwrap_or_default()
+					.split(',')
+					.map(str::trim)
+					.filter(|task| !task.is_empty())
+					.map(|task| {
+						Uuid::parse_str(task)
+							.map_err(|_| Error::Invalid("confirmed_tasks: not a Task id".into()))
+					})
+					.collect::<Result<Vec<_>>>()?;
+				if confirmed != running {
+					return Err(Error::Conflict(
+						"Tasks are running in this Scratch Space; confirm them again".into(),
+					));
 				}
 				app::delete(&mut scope, id, now).await?;
 				json!({"sent":true})

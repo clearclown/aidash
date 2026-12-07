@@ -1041,7 +1041,8 @@ async fn a_named_space_pages_fifty_cards_and_leaves_archived_ones_out(
 	)
 	.await;
 	assert_eq!(status, 200, "{second}");
-	assert_eq!(second["total"], 51, "{second}");
+	// Only the first page carries the whole-space total.
+	assert_eq!(second["total"], 0, "{second}");
 	let cards = second["cards"].as_array().unwrap();
 	assert_eq!(cards.len(), 1, "{second}");
 	assert!(second["next_cursor"].is_null());

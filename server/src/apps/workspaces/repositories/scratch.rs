@@ -680,9 +680,9 @@ pub(crate) async fn duty_titles(
 	Ok(titles)
 }
 
-/// Refuses a person's message to a Thread whose Scratch Space was deleted,
-/// before it reaches an Agent or the Conductor: the Thread cannot run there
-/// any more (#724 decision 6).
+/// Refuses a person's message to a Thread whose Scratch Space is out of
+/// service, before it reaches an Agent or the Conductor: the Thread cannot run
+/// there any more (#724 decision 6).
 pub(crate) async fn require_thread_space(
 	tx: &mut dyn TransactionExecutor,
 	thread: Uuid,
@@ -696,12 +696,12 @@ pub(crate) async fn require_thread_space(
 	Ok(())
 }
 
-/// Whether the Scratch Space a Thread works in was deleted. Deleting a named
-/// space keeps its row as a tombstone in the `deleted` state, and its Threads
-/// keep the link. A `cleared` space is not deleted: an automatic wipe (the
-/// one-time wipe of the named spaces that predate Node default spaces) only
-/// removed its contents, and decision 6 refuses writing only after a deletion
-/// (#724). A physical row deletion is not observable from a surviving Thread,
+/// Whether the Scratch Space a Thread works in is out of service. Deleting a
+/// named space now keeps its row as a tombstone in the `deleted` state. Spaces
+/// deleted before #724 kept `cleared`, as did the named spaces that
+/// `workspaces/0071_node_scratch_spaces` wiped; no `cleared` space returns to
+/// `active` and `ScratchSpace::may_use` refuses it, so it counts as deleted
+/// too. A physical row deletion is not observable from a surviving Thread,
 /// because the foreign key for its space is `ON DELETE NO ACTION`; Tenant purge
 /// removes the Threads too.
 pub(crate) async fn thread_space_deleted(
@@ -727,9 +727,10 @@ pub(crate) async fn thread_space_deleted(
 	Ok(space_state_deleted(state.as_deref()))
 }
 
-/// The deletion marker. `active` and `cleared` spaces still have no tombstone.
+/// Only an `active` space can still run a Thread. A Thread with no space row
+/// (none recorded) is not refused here.
 fn space_state_deleted(state: Option<&str>) -> bool {
-	state == Some("deleted")
+	state.is_some_and(|state| state != "active")
 }
 
 /// Wipes that failed in this process, with their failed attempts and when each may be tried

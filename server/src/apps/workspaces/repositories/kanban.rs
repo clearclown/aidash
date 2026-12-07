@@ -179,9 +179,10 @@ pub(crate) async fn space_cards(
 	}
 }
 
-/// The number of Cards the caller may read in a named Scratch Space, across
+/// The number of Cards `space_cards` lists in a named Scratch Space across
 /// every page, so the clear and delete confirmations can say "and N more"
-/// without learning it from the page cache (#724).
+/// without learning it from the page cache (#724). It applies the list's own
+/// rules: `thread.read` on the Thread and a Root Task the caller can see.
 pub(crate) async fn space_card_total(
 	access: &mut Access,
 	node: &NodeName,
@@ -197,7 +198,13 @@ pub(crate) async fn space_card_total(
 		.await?;
 	let mut total = 0;
 	for id in ids {
-		if access.allowed(id, "thread.read").await? {
+		if !access.allowed(id, "thread.read").await? {
+			continue;
+		}
+		let Some(root) = super::conducted::latest_root(access, id).await? else {
+			continue;
+		};
+		if access.task_visible(&root).await? {
 			total += 1;
 		}
 	}
@@ -209,7 +216,7 @@ async fn push_duty_card(access: &mut Access, board: &mut Board, row: Candidate) 
 		return Ok(false);
 	};
 	if access.allowed(row.id, "thread.read").await?
-		&& let Some(card) = card(access, row, None).await?
+		&& let Some(card) = card(access, row, Some(DateTime::<Utc>::MIN_UTC)).await?
 	{
 		board.duty_stacks.entry(duty).or_default().push(card);
 		return Ok(true);
@@ -393,9 +400,14 @@ async fn card(
 	} else {
 		row.closed_at
 	};
-	// A closed Card is listed until it is archived, however old its closing
-	// is; only the Kanban's rolling window hides recent ended Cards.
-	let at = at.or(row.closed_at);
+	// The Scratch Space list (no cutoff) shows a closed Card until it is
+	// archived, however old its closing is. The Kanban keeps hiding an ended
+	// Card it cannot date from its task events.
+	let at = if cutoff.is_none() {
+		at.or(row.closed_at)
+	} else {
+		at
+	};
 	if let Some(cutoff) = cutoff
 		&& ending.is_some()
 		&& at.is_none_or(|at| at < cutoff)

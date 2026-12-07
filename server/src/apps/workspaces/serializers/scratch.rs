@@ -80,9 +80,11 @@ pub(crate) struct ScratchThreads {
 	pub cards: Vec<ScratchThreadCard>,
 	pub next_cursor: Option<i64>,
 	/// The Cards the caller may read in the space, across every page, so a
-	/// confirmation can say how many follow the five it lists (#724).
+	/// confirmation can say how many follow the five it lists (#724). Only the
+	/// first page (no `before`) counts them; later pages carry 0.
 	pub total: i64,
-	/// Running Tasks in Threads the caller may read.
+	/// Running Tasks in Threads the caller may read. Only the first page (no
+	/// `before`) lists them; later pages carry none.
 	pub running_tasks: Vec<Uuid>,
 }
 

@@ -710,12 +710,12 @@ async fn listing_filters_by_membership_and_loads_members(#[future] database: Dat
 }
 
 #[test]
-fn a_cleared_space_does_not_refuse_writing_as_a_deleted_one() {
-	// Deleting a named space tombstones it (`deleted`); the one-time automatic
-	// wipe that `workspaces/0071_node_scratch_spaces` applied leaves `cleared`
-	// (#724 decision 6).
+fn only_an_active_space_lets_its_threads_continue() {
+	// Deleting a named space tombstones it (`deleted`). Spaces deleted before
+	// #724, and those `workspaces/0071_node_scratch_spaces` wiped, stay
+	// `cleared` and can never be used again (#724 decision 6).
 	assert!(!space_state_deleted(None));
 	assert!(!space_state_deleted(Some("active")));
-	assert!(!space_state_deleted(Some("cleared")));
+	assert!(space_state_deleted(Some("cleared")));
 	assert!(space_state_deleted(Some("deleted")));
 }
