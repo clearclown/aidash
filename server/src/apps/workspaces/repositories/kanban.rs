@@ -526,6 +526,15 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 	}))
 }
 
+/// A Card's last write, whether it waits on a person, its Root's failure time
+/// and its Root's status.
+type IdleCard = (
+	Option<DateTime<Utc>>,
+	bool,
+	Option<DateTime<Utc>>,
+	Option<aidash_domain::TaskStatus>,
+);
+
 /// The closing time to announce on a failed conducted Card. The Root's
 /// status, its failure time and the last write are re-read here, with the same
 /// rule the retention sweep applies, so a Card never announces a close for a
@@ -553,12 +562,7 @@ async fn idle_failure(
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("id").eq(Expr::value(thread)))
 		.to_string(PostgresQueryBuilder);
-	let (last_write, waiting, root_failed_at, root): (
-		Option<DateTime<Utc>>,
-		bool,
-		Option<DateTime<Utc>>,
-		Option<aidash_domain::TaskStatus>,
-	) = native::query_as(&sql)
+	let (last_write, waiting, root_failed_at, root): IdleCard = native::query_as(&sql)
 		.columns(&["last_write", "waiting", "root_failed_at", "root"])
 		.fetch_one(&mut **access.tx)
 		.await?;

@@ -179,6 +179,15 @@ async fn close_idle_failures(store: &Store) -> Result<()> {
 	Ok(())
 }
 
+/// A locked Thread's creation time, Root failure time, last write and whether
+/// it waits on a person.
+type IdleThread = (
+	DateTime<Utc>,
+	Option<DateTime<Utc>>,
+	Option<DateTime<Utc>>,
+	bool,
+);
+
 async fn close_idle_failure(store: &Store, tenant: &str, id: Uuid) -> Result<()> {
 	use crate::apps::workspaces::repositories::kanban::{last_write, waits_on_person};
 	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
@@ -207,12 +216,7 @@ async fn close_idle_failure(store: &Store, tenant: &str, id: Uuid) -> Result<()>
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("id").eq(Expr::value(id)))
 		.to_string(PostgresQueryBuilder);
-	let Some((created_at, failed_at, last, waiting)): Option<(
-		DateTime<Utc>,
-		Option<DateTime<Utc>>,
-		Option<DateTime<Utc>>,
-		bool,
-	)> = native::query_as(&sql)
+	let Some((created_at, failed_at, last, waiting)): Option<IdleThread> = native::query_as(&sql)
 		.columns(&["created_at", "root_failed_at", "last_write", "waiting"])
 		.fetch_optional(&mut *tx)
 		.await?
@@ -299,5 +303,5 @@ async fn task_revision(tx: &mut native::Transaction, task: Uuid) -> Result<i64> 
 		.from(Alias::new("tasks"))
 		.and_where(Expr::col("id").eq(Expr::value(task)))
 		.to_string(PostgresQueryBuilder);
-	Ok(native::query_scalar(&sql).scalar_one(&mut **tx).await?)
+	native::query_scalar(&sql).scalar_one(&mut **tx).await
 }
