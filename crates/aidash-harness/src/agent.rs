@@ -3532,7 +3532,7 @@ connection: None,
 							// Page reading's host comes from the conversation, so its
 							// Run grant covers one host until the next user input.
 									host: if contract.is_web_request() {
-										aidash_application::web_request::origin(&call.arguments)
+										aidash_application::web_request::grant_scope(&call.arguments)
 									} else {
 										page_reading.then(|| aidash_application::research::page_host(&call.arguments)).flatten()
 									},

@@ -1705,23 +1705,41 @@ impl Store {
 			} else {
 				// A handoff opens a nested Thread, so walk the Thread ancestry
 				// (`card_thread_id`) to the Duty's root Task.
-				crate::database::native::query_scalar::<Uuid>(
-					"WITH RECURSIVE lineage AS ( \
-					   SELECT id, card_thread_id FROM threads WHERE id = $1 \
-					   UNION ALL \
-					   SELECT t.id, t.card_thread_id FROM threads t \
-					   JOIN lineage l ON t.id = l.card_thread_id \
-					 ) \
-					 SELECT t.started_by_duty FROM tasks t \
-					 WHERE t.thread_id IN (SELECT id FROM lineage) \
-					   AND t.parent_id IS NULL \
-					   AND t.started_by_duty IS NOT NULL \
-					 LIMIT 1",
-				)
-				.bind(claimed.thread_id)
-				.scalar_optional(&mut **tx)
-				.await?
-				.is_some()
+				let mut thread = Some(claimed.thread_id);
+				let mut seen = std::collections::BTreeSet::new();
+				let mut found = false;
+				while let Some(current) = thread.filter(|current| seen.insert(*current)) {
+					let duty_root = Query::select()
+						.expr(Expr::value(1))
+						.from(Alias::new("tasks"))
+						.and_where(
+							Expr::col((Alias::new("tasks"), Alias::new("thread_id")))
+								.equals((Alias::new("threads"), Alias::new("id"))),
+						)
+						.and_where(Expr::col("parent_id").is_null())
+						.and_where(Expr::col("started_by_duty").is_not_null())
+						.to_owned();
+					let sql = Query::select()
+						.column(Alias::new("card_thread_id"))
+						.expr_as(Expr::exists(duty_root), Alias::new("duty_root"))
+						.from(Alias::new("threads"))
+						.and_where(Expr::col("id").eq(Expr::value(current)))
+						.to_string(PostgresQueryBuilder);
+					let Some((parent, duty_root)): Option<(Option<Uuid>, bool)> =
+						crate::database::native::query_as(&sql)
+							.columns(&["card_thread_id", "duty_root"])
+							.fetch_optional(&mut **tx)
+							.await?
+					else {
+						break;
+					};
+					if duty_root {
+						found = true;
+						break;
+					}
+					thread = parent;
+				}
+				found
 			};
 			let requester = if duty_origin {
 				Requester::Duty
@@ -1733,15 +1751,19 @@ impl Store {
 			// The Conductor parks a participant with its seat pinned. The claim
 			// must keep that prompt instead of replacing it with the agent's
 			// standing position (#1357).
-			let parked_role_prompt = crate::database::native::query_scalar::<serde_json::Value>(
-				"SELECT context->'role_prompt' FROM task_executions \
-					 WHERE task_id = $1 AND context ? 'role_prompt' \
-					 ORDER BY created_at DESC LIMIT 1",
-			)
-			.bind(id)
-			.scalar_optional(&mut **tx)
-			.await?
-			.and_then(|value| serde_json::from_value::<Pinned>(value).ok());
+			let sql = Query::select()
+				.expr(Expr::cust("context->'role_prompt'"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("task_id").eq(Expr::value(id)))
+				.and_where(Expr::cust("context ? 'role_prompt'"))
+				.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
+				.limit(1)
+				.to_string(PostgresQueryBuilder);
+			let parked_role_prompt =
+				crate::database::native::query_scalar::<serde_json::Value>(&sql)
+					.scalar_optional(&mut **tx)
+					.await?
+					.and_then(|value| serde_json::from_value::<Pinned>(value).ok());
 			let role_prompt = parked_role_prompt.or_else(|| {
 				self.role_prompts
 					.load(std::sync::atomic::Ordering::Relaxed)

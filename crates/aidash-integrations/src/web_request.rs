@@ -3,6 +3,11 @@ use crate::{Error, Result, keyless::PublicDns, research::admit_public_http_url};
 use reqwest::{Client, Method, Response, StatusCode, Url, header};
 use std::{collections::BTreeSet, future::Future, sync::Arc};
 
+/// The most redirects one Web request follows, as reqwest's default policy.
+/// A public server could otherwise redirect forever and hold the Tenant's
+/// Web request slot while no response body is ever charged.
+pub const MAX_REDIRECTS: usize = 10;
+
 /// The caller streams the final body under the Run's storage and usage policy.
 pub async fn send<F>(
 	method: &str,
@@ -59,6 +64,11 @@ where
 		let Some(location) = response.headers().get(header::LOCATION) else {
 			return Ok(response);
 		};
+		if visited.len() > MAX_REDIRECTS {
+			return Err(Error::Invalid(
+				"Web request followed too many redirects".into(),
+			));
+		}
 		let next = location
 			.to_str()
 			.ok()

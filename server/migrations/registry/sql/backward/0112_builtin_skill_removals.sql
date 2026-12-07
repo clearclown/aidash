@@ -6,6 +6,19 @@
 DO $$
 DECLARE expression text;
 BEGIN
+ -- The older validator rejects removing a built-in Skill, so re-adding the
+ -- constraint would fail on such an Agent with a bare check violation.
+ IF EXISTS(
+  SELECT 1 FROM registry
+  WHERE kind = 'agent'
+   AND jsonb_typeof(metadata #> '{config,remove_default}') = 'array'
+   AND EXISTS(
+    SELECT 1 FROM jsonb_array_elements(metadata #> '{config,remove_default}') AS r(e)
+    WHERE jsonb_typeof(e) = 'string' AND (e #>> '{}') LIKE 'aidash.%'))
+ THEN
+  RAISE EXCEPTION 'registry 0112_builtin_skill_removals cannot be reversed: Agents remove built-in Skills'
+   USING ERRCODE = '55000';
+ END IF;
  SELECT pg_get_constraintdef(oid) INTO expression
  FROM pg_constraint
  WHERE conname = 'registry_agent_config' AND conrelid = 'registry'::regclass;

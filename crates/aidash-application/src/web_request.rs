@@ -19,6 +19,20 @@ pub fn origin(arguments: &serde_json::Value) -> Option<String> {
 	matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
 }
 
+/// What a Run grant for a Web request covers: one method to one origin, so
+/// approving a POST never also approves a DELETE to the same origin.
+pub fn grant_scope(arguments: &serde_json::Value) -> Option<String> {
+	let method = arguments["method"].as_str()?.trim();
+	if method.is_empty() {
+		return None;
+	}
+	Some(format!(
+		"{} {}",
+		method.to_ascii_uppercase(),
+		origin(arguments)?
+	))
+}
+
 pub fn definition(node: &str) -> crate::Result<Entry> {
 	Ok(Entry {
 		id: WEB_REQUEST_ID.into(),
@@ -39,4 +53,28 @@ pub fn definition(node: &str) -> crate::Result<Entry> {
 		binding_normalization: None,
 		installation: None,
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_grant_scope_names_the_method_and_the_origin() {
+		let post = json!({"method":"post","url":"https://api.example.com/items"});
+		let delete = json!({"method":"DELETE","url":"https://api.example.com/items/1"});
+		assert_eq!(
+			grant_scope(&post).as_deref(),
+			Some("POST https://api.example.com")
+		);
+		assert_ne!(grant_scope(&post), grant_scope(&delete));
+		assert_eq!(
+			grant_scope(&json!({"method":"","url":"https://a.example"})),
+			None
+		);
+		assert_eq!(
+			grant_scope(&json!({"method":"GET","url":"file:///etc"})),
+			None
+		);
+	}
 }

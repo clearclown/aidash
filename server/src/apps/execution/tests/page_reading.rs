@@ -559,6 +559,35 @@ async fn web_request_rechecks_the_destination_before_a_redirect_connection() {
 	blocked.calls_to("/private").assert_not_called();
 }
 
+#[tokio::test]
+async fn web_request_stops_after_ten_redirects() {
+	let server = MockServiceWorker::new();
+	let hops = aidash_integrations::web_request::MAX_REDIRECTS + 1;
+	for hop in 0..=hops {
+		let path = format!("/hop/{hop}");
+		server.handle(
+			rest::get(path.as_str()).respond(
+				MockResponse::empty()
+					.with_status(302)
+					.with_header("location", format!("/hop/{}", hop + 1)),
+			),
+		);
+	}
+	server.start().await;
+	let _public_fixture = test_support::permit_origin_of(&server.url());
+	let url = format!("{}/hop/0", server.url());
+	let result =
+		aidash_integrations::web_request::send("GET", &url, None, |_, _| async { Ok(()) }).await;
+	assert!(
+		matches!(result, Err(aidash_application::Error::Invalid(_))),
+		"{result:?}"
+	);
+	let last = format!("/hop/{}", hops - 1);
+	let beyond = format!("/hop/{hops}");
+	server.calls_to(last.as_str()).assert_count(1);
+	server.calls_to(beyond.as_str()).assert_not_called();
+}
+
 /// Run the planned reads through the model and the worker, then inspect the
 /// tool results in the persisted Context Journal.
 async fn read<const N: usize>(world: &World, inputs: [Value; N]) -> [Value; N] {
