@@ -112,19 +112,6 @@ impl Adapter<'_> {
 		let Some(space) = duty.definition.scratch_space_id else {
 			return Ok(());
 		};
-		// A space that is gone, or that the Requester left, is refused naming
-		// it, not with a bare refusal (#1377).
-		let tenant = tenant(self.access);
-		if let Some(reason) = crate::apps::workspaces::repositories::scratch::read(
-			&mut **self.access.tx,
-			&tenant,
-			space,
-		)
-		.await?
-		.and_then(|space| space.duty_refusal(&duty.requester))
-		{
-			return Err(Error::Invalid(reason));
-		}
 		let place = self.thread_place(duty.thread_id).await?;
 		let node = aidash_domain::nodes::NodeName::parse(&place.node)?;
 		let mut services = NativeScratchServices {
@@ -403,6 +390,23 @@ impl DutyScope for Adapter<'_> {
 			.await?)
 	}
 	async fn require_scratch_space(&mut self, duty: &Duty) -> aidash_application::Result<()> {
+		// The Duty already names this space, so a space that is gone, or that
+		// the Requester left, is refused naming it, as its stop did (#1377).
+		// A newly chosen space stays a bare refusal, so nobody learns the name
+		// of a space they were never allowed to use.
+		if let Some(space) = duty.definition.scratch_space_id {
+			let tenant = tenant(self.access);
+			if let Some(reason) = crate::apps::workspaces::repositories::scratch::read(
+				&mut **self.access.tx,
+				&tenant,
+				space,
+			)
+			.await?
+			.and_then(|space| space.duty_refusal(&duty.requester))
+			{
+				return Err(aidash_application::Error::Invalid(reason));
+			}
+		}
 		Ok(self.validate_scratch(duty).await?)
 	}
 	async fn thread_deleted_at(
@@ -1076,8 +1080,8 @@ async fn run_now(f: &Federation, identity: &SubjectIdentity, id: Uuid) -> Result
 		if !lease.access_mut().decide(&resource, "thread.read").await? {
 			return Err(Error::NotFound("duty not found".into()));
 		}
-		// The Run is the clicker's, in the Duty's named space: say which space
-		// they cannot use rather than refusing bare (#1377).
+		// The Run is the clicker's, in the Duty's named space: say why they
+		// cannot use it rather than refusing bare (#1377).
 		if let Some(space) = duty.definition.scratch_space_id
 			&& let Some(reason) = crate::apps::workspaces::repositories::scratch::read(
 				&mut **lease.tx(),
@@ -1086,11 +1090,10 @@ async fn run_now(f: &Federation, identity: &SubjectIdentity, id: Uuid) -> Result
 			)
 			.await?
 			.and_then(|space| match space.duty_refusal(&identity.subject) {
+				// A deleted space is named, as the Duty's stop names it to
+				// anyone who sees the Duty; membership is not theirs to learn.
 				Some(_) if space.state == aidash_domain::scratch::ScratchState::Active => {
-					Some(format!(
-						"you are not a member of the Duty's Scratch Space \"{}\"",
-						space.name
-					))
+					Some("you cannot use the Duty's Scratch Space".to_owned())
 				}
 				other => other,
 			}) {
