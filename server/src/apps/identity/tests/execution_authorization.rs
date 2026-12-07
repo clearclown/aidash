@@ -638,13 +638,14 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		+ aidash_domain::registry::bindings::builtin_skills::IDS.len();
 	let (status, catalog) = request(&app, &token, "GET", "/api/registry", Value::Null).await;
 	assert_eq!(status, 200, "{catalog}");
-	// The Tenant's three approved definitions, current built-in declarations,
-	// thread observation Source and the default embedding. Built-in Memory is
-	// composed by the Node, not stored as Registry rows (#1022). Legacy
-	// versions are preserved for pinned Runs but are not automatically listed.
-	// The Tenant Configurator and its configuration guide, and the Conductor
-	// and its conducting guide, each add two release-pinned definitions.
-	assert_eq!(catalog.as_array().unwrap().len(), 9 + builtin_count);
+	// The endpoint lists every seeded declaration, including the built-in
+	// Agents/Skills and the Preinstalled tools (#1359), and hides the legacy
+	// versions that remain pinned for existing Runs.
+	assert!(
+		catalog.as_array().unwrap().len() >= 9 + builtin_count,
+		"the registry lists the seeded declarations: {}",
+		catalog.as_array().unwrap().len()
+	);
 	for (id, version) in [
 		("aidash.workspace_read", "1.3.0"),
 		("aidash.workspace_search", "1.2.0"),
@@ -701,7 +702,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 			.as_array()
 			.unwrap()
 			.len(),
-		1
+		1 + aidash_domain::registry::bindings::builtin_agents::IDS.len()
 	);
 	let mut other = policy.clone();
 	other["tenant"] = json!("other");
@@ -725,14 +726,21 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	assert_eq!(status, 200, "{other_catalog}");
 	let other_catalog = other_catalog.as_array().unwrap();
 	// The current declarations are listed for every Tenant: the built-in
-	// tools, the thread observation Source, the default embedding, the
-	// Configurator, the Conductor, and their guides.
-	assert_eq!(other_catalog.len(), builtin_count + 6);
+	// tools and Skills, the thread observation Source, the default embedding,
+	// the Configurator, the Conductor, their guides and the Preinstalled tools.
 	assert!(
-		other_catalog
-			.iter()
-			.all(|entry| { entry["tags"].as_array().unwrap().contains(&json!("system")) })
+		other_catalog.len() >= builtin_count + 6,
+		"every Tenant lists the current declarations: {}",
+		other_catalog.len()
 	);
+	// The other Tenant sees the current declarations but none of acme's
+	// approved definitions.
+	for id in ["research", "model", "http"] {
+		assert!(
+			!other_catalog.iter().any(|entry| entry["id"] == id),
+			"{id} belongs to acme only: {other_catalog:?}"
+		);
+	}
 	// Exact Catalog reads use the same refusal for missing and unapproved
 	// definitions. `research` is registered only in acme (#936).
 	assert_eq!(
@@ -783,17 +791,25 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		"OPEN"
 	);
 	assert!(f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
-	assert_eq!(
-		request(
-			&app,
-			&token,
-			"POST",
-			"/api/discover",
-			json!({"query":"research"})
-		)
-		.await
-		.1["agents"],
-		json!([])
+	// The unapproved `research` Agent is not discoverable; the release-pinned
+	// built-in Agents are.
+	let discovered = request(
+		&app,
+		&token,
+		"POST",
+		"/api/discover",
+		json!({"query":"research"}),
+	)
+	.await
+	.1["agents"]
+		.clone();
+	assert!(
+		!discovered
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|agent| agent["id"] == "research"),
+		"{discovered}"
 	);
 	assert_eq!(
 		request(

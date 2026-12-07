@@ -73,7 +73,8 @@ async fn registry_validation_and_query_filters_are_applied_before_persistence(
 	assert_json(removed_hook_response, 400);
 	assert_eq!(assert_json(created, 200)["id"], skill["id"]);
 	assert_eq!(assert_json(found, 200)["config"], skill["config"]);
-	// The kind filter leaves only the built-in Agents.
+	// The kind filter leaves only the built-in Agents: the Conductor, the
+	// Configurator and the eight release-pinned built-in Agents (#1356).
 	let agents = assert_json(excluded, 200);
 	let agent_ids: BTreeSet<_> = agents
 		.as_array()
@@ -84,11 +85,13 @@ async fn registry_validation_and_query_filters_are_applied_before_persistence(
 			agent["id"].as_str().unwrap()
 		})
 		.collect();
-	assert_eq!(
-		agent_ids,
-		BTreeSet::from([conductor::ID, configurator::ID]),
-		"{agents}"
+	let mut expected = BTreeSet::from([conductor::ID, configurator::ID]);
+	expected.extend(
+		aidash_domain::registry::bindings::builtin_agents::IDS
+			.iter()
+			.copied(),
 	);
+	assert_eq!(agent_ids, expected, "{agents}");
 	let records = Definition::objects()
 		.all()
 		.all_with_db(&mut app.database.lease.handle())
