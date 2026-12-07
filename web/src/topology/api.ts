@@ -96,6 +96,8 @@ export type Snapshot = {
   participants: MemberState[];
   work_queues?: WorkQueueSummary[];
   queue_limits?: QueueLimit[];
+  /// The Tenant's person-owned ceiling on a ring or loop's rounds (ADR 0188).
+  rounds_cap?: number;
   can_write?: boolean;
   thread_ids?: Record<string, string>;
 };

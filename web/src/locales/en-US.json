@@ -1451,5 +1451,9 @@
   "signinsConfirmAll": "Delete the saved sign-ins of everyone in this Tenant? This cannot be undone.",
   "topLimitPersonOnly": "A person sets this limit; a Topology Request never changes it.",
   "topLimitSetBy": "Set by",
-  "topLimitSaved": "The queue limit is saved."
+  "topLimitSaved": "The queue limit is saved.",
+  "topWritersApproval": "A Participant's request that adds a writer needs the requester's approval; the requester's own edit applies directly. Removing a writer always applies.",
+  "topRoundsPersonOnly": "A person sets the maximum rounds in the Tenant's execution settings. The Conductor chooses rounds within it.",
+  "topologyMaxRounds": "Maximum rounds",
+  "topologyMaxRoundsHelp": "A ring or loop may repeat at most this many rounds. A person owns the value; the Conductor chooses rounds within it. From 1 to 1000; 32 by default."
 }

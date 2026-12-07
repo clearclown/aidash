@@ -91,11 +91,17 @@ async fn post_locked(
 		.map(serde_json::to_string)
 		.collect::<std::result::Result<Vec<_>, _>>()?
 		.join("\n");
-	let violations = aidash_domain::topology::parse(
-		&document,
-		&crate::authorization::execution::conductor::SUPPORTED,
+	let tenant = lease.access_mut().identity.tenant.clone();
+	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+		lease.tx(),
+		&tenant,
 	)
-	.err();
+	.await? as u64;
+	let support = aidash_domain::topology::Support {
+		max_rounds,
+		..crate::authorization::execution::conductor::SUPPORTED
+	};
+	let violations = aidash_domain::topology::parse(&document, &support).err();
 	let findings = violations
 		.map(|v| serde_json::to_string(&v))
 		.transpose()?
@@ -175,9 +181,11 @@ pub(crate) async fn confirmed(
 	else {
 		return Ok(false);
 	};
-	// A Participant asks for a structural change. It needs the requester only
-	// when it adds tools, Secrets or another kind of Participant; a change that
-	// only removes or rearranges existing authority proceeds to the team check.
+	// A Participant asks for a structural change. It needs the requester when it
+	// adds another kind of Participant or widens a Thread's writers; a change
+	// that only removes or rearranges existing authority proceeds to the team
+	// check. Tools and Secrets live on the Registry definition, so the
+	// document's authority is its Participant kinds and its writing rights.
 	// `request_message` already proved the message belongs to this Card.
 	if message.run_id.is_some() {
 		let Some(saved) =
@@ -221,6 +229,11 @@ fn adds_authority(
 	new: &aidash_domain::topology::Topology,
 ) -> bool {
 	use aidash_domain::topology::{Participant, ParticipantKind};
+	// A writer added to a Thread is a new writing right, exactly like another
+	// kind of Participant seat: the requester approves it (ADR 0188).
+	if !aidash_domain::topology::team::widened_writers(old, new).is_empty() {
+		return true;
+	}
 	new.participants.iter().any(|participant| {
 		matches!(
 			participant.kind(),

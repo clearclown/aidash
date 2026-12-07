@@ -1,6 +1,7 @@
 import { region } from "./layout.ts";
 import {
   memberKind,
+  roundsOf,
   type Member,
   type Topology,
   type Pair,
@@ -274,7 +275,11 @@ export function drawableDocument(text: string): Topology | null {
   const doc = editableDocument(text);
   return doc && validShape(doc.shape) ? doc : null;
 }
-export function checkDocument(text: string): string[] {
+/**
+ * The server's checks, in the editor. `maxRounds` is the Tenant's person-owned
+ * ceiling (ADR 0188); omit it when the caller cannot read the setting.
+ */
+export function checkDocument(text: string, maxRounds?: number): string[] {
   const errors: string[] = [];
   const reason = (s: unknown, path: string) => {
     if (typeof s !== "string" || !s.trim() || [...s].length > 500)
@@ -305,6 +310,12 @@ export function checkDocument(text: string): string[] {
       reason(p.why, p.id);
     }
     reason(d.why_entry_exit, "why_entry_exit");
+    if (maxRounds !== undefined)
+      for (const rounds of roundsOf(d.shape))
+        if (rounds > maxRounds)
+          errors.push(
+            `A person sets the maximum rounds; lower rounds to ${maxRounds} or ask them to raise the cap.`,
+          );
     for (const [key, values] of [
       ["entry_points", d.entry_points],
       ["exit_points", d.exit_points],

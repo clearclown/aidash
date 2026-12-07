@@ -478,6 +478,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0130_goal_judge_model"),
 	("identity", "0131_thread_card_defaults"),
 	("identity", "0132_conductor_model"),
+	("identity", "0133_topology_max_rounds"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -724,7 +725,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0110_external_agent_kind_state"]);
-	assert_eq!(head("identity"), ["0132_conductor_model"]);
+	assert_eq!(head("identity"), ["0133_topology_max_rounds"]);
 	assert_eq!(head("execution"), ["0242_merge_topology_and_actual_usage"]);
 	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
 	assert_eq!(

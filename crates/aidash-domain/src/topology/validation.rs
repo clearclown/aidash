@@ -11,11 +11,21 @@ pub const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 pub struct Support<'a> {
 	pub operators: &'a [Operator],
 	pub participants: &'a [ParticipantKind],
+	/// The person-owned ceiling on a `ring` or `loop`'s `rounds` (ADR 0188).
+	/// A host reads the Tenant's execution setting, so the Conductor never
+	/// chooses an unbounded repetition.
+	pub max_rounds: u64,
 }
+
+/// The rounds ceiling a Tenant uses until a person sets another one.
+pub const DEFAULT_MAX_ROUNDS: u64 = 32;
+/// The highest rounds ceiling a person may set.
+pub const MAX_ROUNDS_LIMIT: u64 = 1000;
 
 pub const STAGE_ONE: Support<'static> = Support {
 	operators: &[Operator::One],
 	participants: &[ParticipantKind::Agent],
+	max_rounds: DEFAULT_MAX_ROUNDS,
 };
 
 /// Stage 2 enables two-party Agent links for asking and passing.
@@ -25,6 +35,7 @@ pub const STAGE_TWO: Support<'static> = Support {
 };
 
 pub const STAGE_THREE: Support<'static> = Support {
+	max_rounds: DEFAULT_MAX_ROUNDS,
 	operators: &[
 		Operator::One,
 		Operator::Chain,
@@ -54,6 +65,7 @@ pub const STAGE_THREE: Support<'static> = Support {
 pub const STAGE_THREE_AGENTS: Support<'static> = Support {
 	operators: STAGE_THREE.operators,
 	participants: STAGE_ONE.participants,
+	max_rounds: DEFAULT_MAX_ROUNDS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -72,6 +84,7 @@ pub enum Rule {
 	Authority,
 	Models,
 	WorkQueues,
+	Rounds,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, JsonSchema)]
@@ -229,13 +242,22 @@ impl<'a> Check<'a> {
 			self.names(pair, &format!("{path}/{i}"));
 		}
 	}
-	fn rounds(&mut self, count: u64, path: String) {
+	fn rounds(&mut self, count: u64, path: String, max: u64) {
 		if count == 0 {
 			self.error(
 				Rule::Form,
 				"round_count",
 				path,
 				"Use an integer number of rounds of at least 1.",
+			);
+		} else if count > max {
+			self.error(
+				Rule::Rounds,
+				"rounds_above_cap",
+				path,
+				format!(
+					"A person sets the maximum rounds; lower rounds to {max} or ask them to raise the cap."
+				),
 			);
 		}
 	}
@@ -305,7 +327,7 @@ impl<'a> Check<'a> {
 			}
 			Shape::Ring { ring, .. } => {
 				self.names(&ring.order, &format!("{path}/ring/order"));
-				self.rounds(ring.rounds, format!("{path}/ring/rounds"));
+				self.rounds(ring.rounds, format!("{path}/ring/rounds"), host.max_rounds);
 			}
 			Shape::Mesh { mesh, .. } => {
 				self.names(&mesh.members, &format!("{path}/mesh/members"));
@@ -390,7 +412,7 @@ impl<'a> Check<'a> {
 				self.shape(&substitute.with, &format!("{path}/substitute/with"), host);
 			}
 			Shape::Loop { r#loop: body, .. } => {
-				self.rounds(body.rounds, format!("{path}/loop/rounds"));
+				self.rounds(body.rounds, format!("{path}/loop/rounds"), host.max_rounds);
 				self.shape(&body.body, &format!("{path}/loop/body"), host);
 			}
 		}

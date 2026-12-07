@@ -48,18 +48,19 @@ export function ExecutionSettings({
       {current && (
         <form
           key={current.revision}
-          className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,12rem)_auto] sm:items-end"
+          className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,12rem)_minmax(0,12rem)_auto] sm:items-end"
           onSubmit={(event) => {
             event.preventDefault();
             if (busy || !canUpdate) return;
-            const limit = Number(
-              new FormData(event.currentTarget).get("lease_recovery_limit"),
-            );
+            const values = new FormData(event.currentTarget);
+            const limit = Number(values.get("lease_recovery_limit"));
+            const maxRounds = Number(values.get("topology_max_rounds"));
             setBusy(true);
             setError("");
             setSaved(false);
             void tenantExecutionSettingsUpdate(encodeURIComponent(tenant), {
               lease_recovery_limit: limit,
+              topology_max_rounds: maxRounds,
               expected_revision: current.revision,
             })
               .then(() => setSaved(true))
@@ -91,6 +92,19 @@ export function ExecutionSettings({
               disabled={busy}
             />
           </Field>
+          <Field label={t("topologyMaxRounds")}>
+            <Input
+              type="number"
+              name="topology_max_rounds"
+              required
+              min={1}
+              max={1000}
+              className="font-mono tabular"
+              defaultValue={current.topology_max_rounds}
+              readOnly={!canUpdate}
+              disabled={busy}
+            />
+          </Field>
           {canUpdate && (
             <div className="flex justify-end">
               <Button disabled={busy}>{t("save")}</Button>
@@ -98,6 +112,7 @@ export function ExecutionSettings({
           )}
         </form>
       )}
+      <Hint>{t("topologyMaxRoundsHelp")}</Hint>
       <DefaultConductorModel tenant={tenant} canUpdate={canUpdate} />
       {current && (
         <dl className="grid gap-1 text-sm sm:grid-cols-2">

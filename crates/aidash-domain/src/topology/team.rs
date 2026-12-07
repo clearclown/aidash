@@ -608,6 +608,27 @@ pub fn stale_reason(old: &Topology, new: &Topology) -> Option<String> {
 	})
 }
 
+/// Threads whose writers the new document widened. A writer it adds is a
+/// writing right the Conductor cannot grant alone: the requester approves it,
+/// or the change is refused with a rule to ask them (ADR 0188). A new Thread
+/// introduces its writers too; removing a writer or keeping the set is not a
+/// widening.
+pub fn widened_writers(old: &Topology, new: &Topology) -> Vec<String> {
+	new.threads
+		.iter()
+		.filter_map(|thread| {
+			let widened = match old.threads.iter().find(|saved| saved.id == thread.id) {
+				None => !thread.writers.is_empty(),
+				Some(previous) => thread
+					.writers
+					.iter()
+					.any(|writer| !previous.writers.contains(writer)),
+			};
+			widened.then(|| thread.id.clone())
+		})
+		.collect()
+}
+
 pub fn change_reasons(old: Option<&Topology>, new: &Topology) -> Vec<String> {
 	let before = old.map(units).unwrap_or_default();
 	units(new)

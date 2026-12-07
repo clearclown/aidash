@@ -127,6 +127,7 @@ export function ThreadEditor({
         text={text}
         change={setText}
         limit={{ limits, save: saveLimit }}
+        maxRounds={snapshot.rounds_cap}
       />
       <label className="block">
         {t("topReason")}

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useI18n } from "../ui";
 import {
   memberKind,
+  roundsOf,
   type LoadBalancing,
   type Topology,
   type Member,
@@ -202,10 +203,12 @@ export function StructureFields({
   doc,
   change,
   limit,
+  maxRounds,
 }: {
   doc: Topology;
   change: (doc: Topology) => void;
   limit?: LimitEditor;
+  maxRounds?: number;
 }) {
   const { t } = useI18n();
   const [unit, choose] = useState(""),
@@ -214,6 +217,7 @@ export function StructureFields({
     l = doc.threads.find((el) => "t/" + el.id === unit),
     q = (doc.load_balancing ?? []).find((el) => "q/" + el.queue === unit);
   const ids = doc.participants.map((el) => el.id);
+  const rounds = roundsOf(doc.shape);
   const trimmedId = newId.trim();
   const available =
     !!trimmedId &&
@@ -357,6 +361,9 @@ export function StructureFields({
               ids={l.participants}
               change={(v) => saveThread({ ...l, writers: v })}
             />
+            <p className="text-xs text-muted-foreground">
+              {t("topWritersApproval")}
+            </p>
             {(["ask", "pass"] as const).map((kind) => (
               <Traffic
                 key={l.id + kind}
@@ -399,6 +406,12 @@ export function StructureFields({
               />
             )}
           </>
+        )}
+        {rounds.length > 0 && (
+          <p className="text-xs text-muted-foreground">
+            {t("topRoundsPersonOnly")}
+            {maxRounds !== undefined ? ` · ${maxRounds}` : ""}
+          </p>
         )}
         {q && (
           <>

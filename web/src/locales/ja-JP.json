@@ -1451,5 +1451,9 @@
   "signinsConfirmAll": "この Tenant の全員の保存済みログインを削除しますか？元に戻せません。",
   "topLimitPersonOnly": "この上限は人が設定します。Topology Request では変わりません。",
   "topLimitSetBy": "設定した人",
-  "topLimitSaved": "キュー上限を保存しました。"
+  "topLimitSaved": "キュー上限を保存しました。",
+  "topWritersApproval": "参加者のリクエストで書き込み可能な人を追加するには依頼者の承認が必要です。依頼者自身の編集はそのまま反映され、削除も常に反映されます。",
+  "topRoundsPersonOnly": "最大ラウンド数は Tenant の実行設定で人が設定します。Conductor はその範囲でラウンド数を選びます。",
+  "topologyMaxRounds": "最大ラウンド数",
+  "topologyMaxRoundsHelp": "ring または loop が繰り返せる最大ラウンド数です。値は人が所有し、Conductor はその範囲で選びます。1〜1000 で、既定は 32 です。"
 }

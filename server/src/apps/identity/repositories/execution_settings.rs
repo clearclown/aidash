@@ -15,6 +15,7 @@ const TABLE: &str = "tenant_execution_settings";
 pub(crate) struct Stored {
 	pub lease_recovery_limit: u32,
 	pub archived_thread_retention_days: u32,
+	pub topology_max_rounds: u32,
 	pub revision: i64,
 	pub updated_at: Option<DateTime<Utc>>,
 	pub updated_by: Option<String>,
@@ -25,6 +26,7 @@ impl Default for Stored {
 		Self {
 			lease_recovery_limit: LEASE_RECOVERY_LIMIT,
 			archived_thread_retention_days: 365,
+			topology_max_rounds: aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32,
 			revision: 0,
 			updated_at: None,
 			updated_by: None,
@@ -55,6 +57,7 @@ async fn read(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> 
 			[
 				"lease_recovery_limit",
 				"archived_thread_retention_days",
+				"topology_max_rounds",
 				"revision",
 				"updated_at",
 				"updated_by",
@@ -68,6 +71,8 @@ async fn read(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> 
 		Some(row) => Stored {
 			archived_thread_retention_days: row.try_get::<i32>("archived_thread_retention_days")?
 				as u32,
+			topology_max_rounds: u32::try_from(row.try_get::<i32>("topology_max_rounds")?)
+				.unwrap_or(aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32),
 			lease_recovery_limit: u32::try_from(row.try_get::<i32>("lease_recovery_limit")?)
 				.unwrap_or(LEASE_RECOVERY_LIMIT),
 			revision: row.try_get("revision")?,
@@ -83,12 +88,22 @@ pub(crate) async fn get(tx: &mut dyn TransactionExecutor, tenant: &str) -> Resul
 	read(tx, tenant).await
 }
 
+/// The person-owned maximum rounds for a Topology ring or loop (ADR 0188).
+/// A Tenant that never stored settings reads the default.
+pub(crate) async fn topology_max_rounds(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> Result<u32> {
+	Ok(read(tx, tenant).await?.topology_max_rounds)
+}
+
 /// Replaces the settings when `expected` is still the current revision.
 pub(crate) async fn set(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	lease_recovery_limit: u32,
 	retention_days: Option<u32>,
+	max_rounds: Option<u32>,
 	expected: i64,
 	by: &str,
 ) -> Result<i64> {
@@ -108,6 +123,13 @@ pub(crate) async fn set(
 			"archived_thread_retention_days must be from 1 to 365".into(),
 		));
 	}
+	let max_rounds = max_rounds.unwrap_or(stored.topology_max_rounds);
+	if !(1..=aidash_domain::topology::MAX_ROUNDS_LIMIT as u32).contains(&max_rounds) {
+		return Err(Error::Invalid(format!(
+			"topology_max_rounds must be from 1 to {}",
+			aidash_domain::topology::MAX_ROUNDS_LIMIT
+		)));
+	}
 	if current != expected || current == i64::MAX {
 		return Err(Error::Conflict(
 			"execution settings revision changed".into(),
@@ -122,6 +144,7 @@ pub(crate) async fn set(
 					"tenant",
 					"lease_recovery_limit",
 					"archived_thread_retention_days",
+					"topology_max_rounds",
 					"revision",
 					"updated_at",
 					"updated_by",
@@ -132,6 +155,7 @@ pub(crate) async fn set(
 				Expr::value(tenant),
 				Expr::value(lease_recovery_limit as i32),
 				Expr::value(retention_days as i32),
+				Expr::value(max_rounds as i32),
 				Expr::value(revision),
 				Expr::value(Utc::now()),
 				Expr::value(by),
@@ -142,6 +166,7 @@ pub(crate) async fn set(
 						[
 							"lease_recovery_limit",
 							"archived_thread_retention_days",
+							"topology_max_rounds",
 							"revision",
 							"updated_at",
 							"updated_by",

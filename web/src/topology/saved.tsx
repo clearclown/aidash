@@ -20,13 +20,15 @@ export function DocumentField({
   text,
   change,
   limit,
+  maxRounds,
 }: {
   text: string;
   change: (v: string) => void;
   limit?: import("./fields").LimitEditor;
+  maxRounds?: number;
 }) {
   const { t } = useI18n();
-  const issues = checkDocument(text);
+  const issues = checkDocument(text, maxRounds);
   const doc = editableDocument(text);
   return (
     <>
@@ -35,6 +37,7 @@ export function DocumentField({
           doc={doc}
           change={(value) => change(JSON.stringify(value, null, 2))}
           limit={limit}
+          maxRounds={maxRounds}
         />
       )}
       <label className="block">

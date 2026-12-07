@@ -1,5 +1,6 @@
 mod compositions;
 mod joins;
+mod limits;
 mod shapes;
 mod simulator;
 mod work_queues;

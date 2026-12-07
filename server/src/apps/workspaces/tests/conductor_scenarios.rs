@@ -46,6 +46,74 @@ fn document() -> Value {
 		"shape":{"one":"worker","why":"standard"},"threads":[],"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"})
 }
 
+/// A board where every member may write: widening adds a member, which adds a
+/// writer to the shared Thread (ADR 0188).
+fn board_team(members: &[&str], why: &str) -> Value {
+	let asks: Vec<Value> = members
+		.iter()
+		.flat_map(|a| {
+			members
+				.iter()
+				.filter(move |b| *b != a)
+				.map(move |b| json!([a, b]))
+		})
+		.collect();
+	let participants: Vec<Value> = members
+		.iter()
+		.map(|id| json!({"id":id,"agent":"research@1.0.0","why":"standard"}))
+		.collect();
+	json!({
+		"participants": participants,
+		"shape":{"board":{"members":members,"wake":"named"},"why":why},
+		"threads":[{
+			"id":"room","participants":members,"writers":members,"ask":asks,"pass":[],
+			"wake":"named","why":why
+		}],
+		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard"
+	})
+}
+
+/// A hub that asks each spoke. Dropping a spoke removes one writer.
+fn star_team(spokes: &[&str], why: &str) -> Value {
+	let mut participants = vec![json!({"id":"a","agent":"research@1.0.0","why":"standard"})];
+	participants.extend(
+		spokes
+			.iter()
+			.map(|id| json!({"id":id,"agent":"research@1.0.0","why":"standard"})),
+	);
+	let threads: Vec<Value> = spokes
+		.iter()
+		.map(|id| {
+			json!({
+				"id":format!("link-a{id}"),"participants":["a",id],"writers":["a",id],
+				"ask":[["a",id]],"pass":[],"why":"standard"
+			})
+		})
+		.collect();
+	json!({
+		"participants": participants,
+		"shape":{"star":{"hub":"a","spokes":spokes},"why":why},
+		"threads":threads,
+		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard"
+	})
+}
+
+/// A ring whose rounds a person caps through the Tenant execution settings.
+fn ring_team(rounds: u64) -> Value {
+	json!({
+		"participants":[
+			{"id":"a","agent":"research@1.0.0","why":"standard"},
+			{"id":"b","agent":"research@1.0.0","why":"standard"}
+		],
+		"shape":{"ring":{"order":["a","b"],"rounds":rounds},"why":"standard"},
+		"threads":[
+			{"id":"link-ab","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["a","b"]],"why":"standard"},
+			{"id":"link-ba","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["b","a"]],"why":"standard"}
+		],
+		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard"
+	})
+}
+
 async fn tick(worker: &Harness) {
 	// A child activation may still be inside the scheduler's coalescing window.
 	if !worker.worker_once().await.unwrap() {
@@ -2372,4 +2440,212 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 		);
 		assert!(item["child_task_id"].is_string(), "{item}");
 	}
+}
+
+#[rstest::rstest]
+#[case::at_the_cap(3, 3, true)]
+#[case::above_the_cap(3, 4, false)]
+#[case::raised_cap(40, 33, true)]
+#[tokio::test]
+async fn ring_rounds_are_capped_by_the_tenants_person_set_limit(
+	#[case] cap: u32,
+	#[case] rounds: u64,
+	#[case] accepted: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call(
+				"topology_check",
+				json!({"document":ring_team(rounds).to_string()}),
+			),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Is the ring enough?"}),
+			),
+		],
+	)
+	.await;
+	// The ceiling is a Tenant execution setting a person owns; the Conductor
+	// never supplies it. Changing it changes what its check accepts.
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let path = "/api/tenants/acme/execution-settings";
+	let (status, initial) = admin.send("GET", path, Value::Null).await;
+	assert_eq!(status, 200, "{initial}");
+	assert_eq!(initial["topology_max_rounds"], 32, "{initial}");
+	let (status, saved) = admin
+		.send(
+			"PUT",
+			path,
+			json!({
+				"lease_recovery_limit":initial["lease_recovery_limit"],
+				"expected_revision":initial["revision"],
+				"topology_max_rounds":cap
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(saved["topology_max_rounds"], cap, "{saved}");
+	scenario.until(RunPhase::Waiting).await;
+	let checked = scenario.requests.lock().unwrap()[1]["messages"].to_string();
+	if accepted {
+		// The tool result adds no Rounds violation. Its JSON quotes are escaped
+		// inside the request message.
+		assert!(checked.contains("violations"), "{checked}");
+		assert!(!checked.contains("rounds_above_cap"), "{checked}");
+	} else {
+		assert!(
+			checked.contains(&format!(
+				"A person sets the maximum rounds; lower rounds to {cap} or ask them to raise the cap."
+			)),
+			"{checked}"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[case::widening_denied("deny")]
+#[case::widening_approved("allow_once")]
+#[case::narrowing("")]
+#[tokio::test]
+async fn a_threads_writers_widen_only_with_the_requesters_approval(
+	#[case] decision: &str,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (first, changed) = if decision.is_empty() {
+		// Removing the spoke removes its writing right on its Thread.
+		(
+			star_team(&["b", "c"], "Both spokes answer the hub."),
+			star_team(&["b"], "The second spoke is no longer needed."),
+		)
+	} else {
+		(
+			board_team(&["a", "b", "c"], "Three reviewers share one room."),
+			board_team(&["a", "b", "c", "d"], "A fourth reviewer joins the room."),
+		)
+	};
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the report."})),
+			call("topology_apply", json!({"document":first.to_string()})),
+			call(
+				"work_handoff",
+				json!({"instruction":"Review the report.","question":null}),
+			),
+			call(
+				"topology_request",
+				json!({"reason":"The room's writers should change."}),
+			),
+		],
+	)
+	.await;
+	scenario.advance_until(|r| r.recovery.team_wait).await;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let mut request = None;
+	for _ in 0..120 {
+		let mut tx = scenario
+			.runtime
+			.store
+			.pool
+			.fixture_driver()
+			.begin()
+			.await
+			.unwrap();
+		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		request = sqlx::query_scalar::<_, Uuid>(
+			"SELECT (data->>'message_id')::uuid FROM events WHERE kind='topology.requested' AND thread_id IN (SELECT id FROM threads WHERE card_thread_id=$1)",
+		)
+		.bind(scenario.thread)
+		.fetch_optional(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		if request.is_some() {
+			break;
+		}
+		tick(&worker).await;
+	}
+	let request = request.expect("the Participant sent the Conductor its reason");
+	scenario.responses.lock().unwrap().extend([call(
+		"topology_apply",
+		json!({"document":changed.to_string(),"revision":1,"request":request}),
+	)]);
+	let mut awaited = None;
+	for _ in 0..120 {
+		// A change that applies moves the saved revision from 1 to 2.
+		let card = scenario.card().await;
+		if card["topology"]["revision"] == json!(2) {
+			break;
+		}
+		let run = scenario
+			.runtime
+			.store
+			.run(&TEST_FIXTURE, scenario.run)
+			.await
+			.unwrap();
+		if let Some(approval) = common::awaited_tool_call(&run) {
+			awaited = Some(approval);
+			break;
+		}
+		tick(&worker).await;
+	}
+	let card = scenario.card().await;
+	if decision.is_empty() {
+		assert!(awaited.is_none(), "narrowing needs no approval: {card}");
+		assert_eq!(card["topology"]["revision"], 2, "{card}");
+		assert!(
+			!card["topology"]["document"]["threads"]
+				.to_string()
+				.contains("link-ac"),
+			"{card}"
+		);
+		return;
+	}
+	// Without the requester's decision the applied team does not change.
+	let (approval, _) = awaited.expect("widening awaits the requester's approval");
+	assert_eq!(card["topology"]["revision"], 1, "{card}");
+	let (status, decided) =
+		common::decide_tool_call(&scenario.app, &scenario.token, approval, decision).await;
+	assert_eq!(status, 200, "{decided}");
+	if decision == "deny" {
+		for _ in 0..20 {
+			tick(&worker).await;
+		}
+		let card = scenario.card().await;
+		assert_eq!(card["topology"]["revision"], 1, "{card}");
+		assert!(
+			!card["topology"]["document"]["threads"]
+				.to_string()
+				.contains("\"d\""),
+			"{card}"
+		);
+		return;
+	}
+	for _ in 0..120 {
+		if scenario.card().await["topology"]["revision"] == json!(2) {
+			break;
+		}
+		tick(&worker).await;
+	}
+	let card = scenario.card().await;
+	assert_eq!(card["topology"]["revision"], 2, "{card}");
+	assert!(
+		card["topology"]["document"]["threads"]
+			.to_string()
+			.contains("\"d\""),
+		"{card}"
+	);
 }

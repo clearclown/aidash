@@ -95,3 +95,31 @@ export const wakeName = (w: Wake) =>
   typeof w === "string" ? w : "moderator · " + w.moderator;
 export const shapeName = (s: Shape) =>
   "queue" in s ? "queue" : (Object.keys(s).find((k) => k !== "why") ?? "");
+
+/** Every `rounds` a shape chooses, including nested rings and loops. A person
+ *  owns the ceiling they must stay under (ADR 0188). */
+export function roundsOf(shape: Shape): number[] {
+  const found: number[] = [];
+  if ("ring" in shape) found.push(shape.ring.rounds);
+  else if ("loop" in shape) {
+    found.push(shape.loop.rounds, ...roundsOf(shape.loop.body));
+  } else if ("series" in shape) {
+    for (const part of shape.series) found.push(...roundsOf(part));
+  } else if ("parallel" in shape) {
+    if (Array.isArray(shape.parallel))
+      for (const part of shape.parallel) found.push(...roundsOf(part));
+    else found.push(...roundsOf(shape.parallel.body));
+  } else if ("overlay" in shape) {
+    for (const part of shape.overlay) found.push(...roundsOf(part));
+  } else if ("substitute" in shape) {
+    found.push(
+      ...roundsOf(shape.substitute.in),
+      ...roundsOf(shape.substitute.with),
+    );
+  } else if ("queue" in shape) found.push(...roundsOf(shape.body));
+  else if ("star" in shape) {
+    for (const spoke of shape.star.spokes)
+      if (typeof spoke !== "string") found.push(...roundsOf(spoke.body));
+  }
+  return found;
+}

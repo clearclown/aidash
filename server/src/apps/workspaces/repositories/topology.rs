@@ -123,6 +123,10 @@ pub(crate) struct CardTopology {
 	/// names when it changes one (ADR 0188).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub queue_limits: Vec<super::queue_limits::Limit>,
+	/// The person-owned maximum rounds a Topology ring or loop may choose
+	/// (ADR 0188). The Graph View shows it and never raises it itself.
+	#[serde(default)]
+	pub rounds_cap: u32,
 }
 
 pub(super) fn root_execution(task: Uuid) -> reinhardt::query::SimpleExpr {
@@ -521,10 +525,16 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		participants: vec![],
 		work_queues: vec![],
 		queue_limits: vec![],
+		rounds_cap: aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32,
 	};
 	if !conducted {
 		return Ok(card);
 	}
+	card.rounds_cap = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+		&mut **access.tx,
+		&access.identity.tenant,
+	)
+	.await?;
 	card.queue_limits = super::queue_limits::all(&mut **access.tx, id)
 		.await?
 		.into_values()

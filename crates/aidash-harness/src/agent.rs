@@ -3484,7 +3484,13 @@ connection: None,
 				// Read-only operation needs none, yet only the Tenant's own authority
 				// can tell whether its policy forbids the call outright.
                 let returning_refusal = run.state.tool()?.connection.as_ref().is_some_and(|state|state.refused.is_some());
+                // A first team that grants nothing needs no grant approval. A
+                // replacement names the requester's Topology Request, so it
+                // passes the same confirmation gate: a change that widens a
+                // Thread's writers is an authority change the Conductor cannot
+                // make alone (ADR 0188).
                 let empty_team_grants = run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply" &&
+					call.arguments["request"].is_null() &&
 					call.arguments["document"].as_str().is_some_and(aidash_domain::tool::conductor::grants_nothing);
                 if !returning_refusal && !empty_team_grants && (contract.behavior.tool_call_approval
                     || (contract.behavior.read_only_operation && home.local() && guard.is_some()))

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { memberKind, shapeName } from "../src/topology/document.ts";
+import { memberKind, roundsOf, shapeName } from "../src/topology/document.ts";
 import { layout, roundLabels } from "../src/topology/layout.ts";
 import {
   changesTo,
@@ -403,5 +403,54 @@ test("the queue limit stays out of the document the editor sends", () => {
         "A person sets max_concurrency through the queue limit control",
       ),
     ),
+  );
+});
+
+test("rounds above the Tenant's person-set ceiling are refused", () => {
+  const ring = {
+    ...one,
+    participants: [
+      { id: "a", agent: "worker@1", why: "standard" },
+      { id: "b", agent: "worker@1", why: "standard" },
+    ],
+    shape: { ring: { order: ["a", "b"], rounds: 4 }, why: "iterate" },
+    threads: [
+      {
+        id: "link-ab",
+        participants: ["a", "b"],
+        writers: ["a", "b"],
+        ask: [],
+        pass: [["a", "b"]],
+        why: "standard",
+      },
+      {
+        id: "link-ba",
+        participants: ["a", "b"],
+        writers: ["a", "b"],
+        ask: [],
+        pass: [["b", "a"]],
+        why: "standard",
+      },
+    ],
+    exit_points: ["a"],
+  };
+  // The cap is a person's Tenant execution setting, not a document field.
+  assert.deepEqual(checkDocument(JSON.stringify(ring)), []);
+  assert.deepEqual(checkDocument(JSON.stringify(ring), 4), []);
+  assert.ok(
+    checkDocument(JSON.stringify(ring), 3).includes(
+      "A person sets the maximum rounds; lower rounds to 3 or ask them to raise the cap.",
+    ),
+  );
+  assert.deepEqual(roundsOf(ring.shape), [4]);
+  assert.deepEqual(
+    roundsOf({
+      loop: {
+        body: { ring: { order: ["a", "b"], rounds: 2 }, why: "inner" },
+        rounds: 3,
+      },
+      why: "outer",
+    }),
+    [3, 2],
   );
 });

@@ -11,6 +11,9 @@ pub struct TenantExecutionSettings {
 	/// default.
 	pub lease_recovery_limit: u32,
 	pub archived_thread_retention_days: u32,
+	/// The person-owned maximum `rounds` a Topology ring or loop may choose
+	/// (ADR 0188); 32 until a person changes it.
+	pub topology_max_rounds: u32,
 	/// Effective maximum files per Completion Message.
 	pub completion_attachment_files: u64,
 	/// Effective maximum total bytes per Completion Message.
@@ -27,6 +30,9 @@ pub struct TenantExecutionSettings {
 pub struct TenantExecutionSettingsUpdate {
 	pub lease_recovery_limit: u32,
 	pub archived_thread_retention_days: Option<u32>,
+	/// Omit to keep the stored ceiling. The Conductor never writes this.
+	#[serde(default)]
+	pub topology_max_rounds: Option<u32>,
 	pub expected_revision: i64,
 }
 
@@ -46,6 +52,7 @@ impl TenantExecutionSettings {
 				.unwrap_or(file.completion_attachment_bytes),
 			revision: stored.revision,
 			archived_thread_retention_days: stored.archived_thread_retention_days,
+			topology_max_rounds: stored.topology_max_rounds,
 			updated_at: stored.updated_at,
 			updated_by: stored.updated_by,
 		}

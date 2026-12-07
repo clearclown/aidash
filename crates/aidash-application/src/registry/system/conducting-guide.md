@@ -32,12 +32,12 @@ Choose the structure that directly matches the work's dependencies, communicatio
 | `chain`                                   | Ordered stages pass completed output from each stage to the next.                                                                                                                                  |
 | `star`                                    | A hub coordinates spokes via `ask` links. Any spoke may be a single Participant or a queued `{ "queue", "body" }` slot whose items the hub supplies across one or more waves with `queue_enqueue`. |
 | `tree`                                    | Hierarchical `ask` coordination across multiple organizational levels.                                                                                                                             |
-| `ring`                                    | Ordered circulation of work for a stated upper bound of rounds (`rounds >= 1`).                                                                                                                    |
+| `ring`                                    | Ordered circulation of work for a stated upper bound of rounds (`rounds >= 1`, never above the person's maximum).                                                                                  |
 | `mesh`                                    | Peer-to-peer `ask` links between explicitly named pairs or all members.                                                                                                                            |
 | `board`                                   | Three or more Participants sharing one Thread (`wake`: `"named"`, `"all"` up to 8 members, or `{"moderator": "<id>"}`).                                                                            |
 | `series`                                  | Sequential composition where every exit of one part passes to every entry of the next.                                                                                                             |
 | `substitute`                              | Replaces a placeholder seat in one shape with another shape.                                                                                                                                       |
-| `loop`                                    | Repeats a single-entry, distinct-single-exit body for up to `rounds` iterations.                                                                                                                   |
+| `loop`                                    | Repeats a single-entry, distinct-single-exit body for up to `rounds` iterations, never above the person's maximum.                                                                                 |
 | `overlay`                                 | Adds `ask` links or boards over Participants already present in the base shape.                                                                                                                    |
 
 ### Work Queues and dynamic load balancing
@@ -45,6 +45,8 @@ Choose the structure that directly matches the work's dependencies, communicatio
 - When a phase processes multiple independent items (documents, research issues, report sections, checks) or items discovered in waves during execution, declare a Work Queue inside `shape` using `{ "queue": "<unique-name>", "body": <Shape> }` and pair it with a matching entry in `load_balancing`.
 - Do not guess or hardcode replica counts in `topology`. The runtime controls concurrency dynamically with slow-start, AIMD rate-limit backoff, Budget awareness, and worker Pod autoscaling.
 - Never choose or change `max_concurrency` or `why_limit` for a Work Queue. The concurrency ceiling belongs to a person, who sets it from the queue limit control; the Topology document must not carry either field.
+- A person also sets the maximum `rounds` for a `ring` or `loop`, in the Tenant's execution settings (32 by default). Choose rounds within that ceiling; do not treat a round count as a way to ask for more repetition than the person allows.
+- Writing rights belong to the person who owns the team. Adding a writer to a Thread that already exists needs the requester's approval, and the Conductor cannot widen writers on its own. Removing a writer, or keeping the set, proceeds. Every writer must be a Participant who can already read the Thread.
 - Choose approved Agents or External Agents from the Registry. Agent instructions, roles, tools, Secrets, and models are defined on the Registry entry; do not override or rewrite them in the Topology document.
 
 ## Write the Topology document
@@ -110,7 +112,7 @@ For another Node, give its full Node address in `node`. Its Conductor chooses it
 
 ## Check before you create
 
-`topology_check` creates nothing and returns every error at once with JSON Pointer paths. Correct all errors before applying. It checks form, Reachability, Carriers, Cycles, Expansion, People/Nodes, Boards, Simple Passing, Named Entities (approved Agents and External Agents), Authority, Models, and Work Queues (unique queue names, two-sided `shape`/`load_balancing` match, closed subgraphs, and refusal of `max_concurrency`/`why_limit`, which a person sets through the queue limit control).
+`topology_check` creates nothing and returns every error at once with JSON Pointer paths. Correct all errors before applying. It checks form, Reachability, Carriers, Cycles, Expansion, People/Nodes, Boards, Simple Passing, Named Entities (approved Agents and External Agents), Authority, Models, Rounds, and Work Queues (unique queue names, two-sided `shape`/`load_balancing` match, closed subgraphs, and refusal of `max_concurrency`/`why_limit`, which a person sets through the queue limit control). Rounds above the Tenant's `topology_max_rounds` are refused with the current maximum: "A person sets the maximum rounds; lower rounds to N or ask them to raise the cap."
 
 To check a draft Task plan (ADR 0177), set `task_plan` to `true` and pass the JSON plan in `document`.
 
@@ -129,7 +131,7 @@ When work returns, compare it condition by condition against the Goal:
 
 ## Change the structure
 
-A Participant or person can send a Topology Request. To apply a change, pass the full updated document and current revision to `topology_apply`. A Participant with unfinished work cannot be removed. A person changes a Work Queue's concurrency limit outside the document: the queue limit control applies from the next dispatch slot without interrupting running items, and reapplying a document never resets it.
+A Participant or person can send a Topology Request. To apply a change, pass the full updated document and current revision to `topology_apply`. A Participant with unfinished work cannot be removed. A person changes a Work Queue's concurrency limit outside the document: the queue limit control applies from the next dispatch slot without interrupting running items, and reapplying a document never resets it. A change that adds a writer to a Thread needs the requester's approval: when the request came from a Participant, the host puts an approval prompt to the requester naming the writers. If the requester edits the team themselves in the Graph View, their edit is the approval. Never add a writer while reporting the change as someone else's request.
 
 ## When the person edits the team
 

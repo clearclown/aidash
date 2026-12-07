@@ -84,7 +84,19 @@ async fn check(
 	doc: &Topology,
 	live: participants::Live<'_>,
 ) -> Result<(Vec<Violation>, BTreeMap<String, Team>)> {
-	let mut violations = topology::validate(doc, &SUPPORTED);
+	// The maximum rounds belong to a person, who sets the Tenant's execution
+	// settings. The Conductor's document is checked against that value, never
+	// a constant the model could choose (ADR 0188).
+	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+		&mut **access.tx,
+		&access.identity.tenant,
+	)
+	.await? as u64;
+	let supported = topology::Support {
+		max_rounds,
+		..SUPPORTED
+	};
+	let mut violations = topology::validate(doc, &supported);
 	let mut team = BTreeMap::new();
 	for (i, p) in doc.participants.iter().enumerate() {
 		participants::check(access, live, p, i, &mut violations).await?;

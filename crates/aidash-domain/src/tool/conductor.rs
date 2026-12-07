@@ -78,10 +78,16 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 	use crate::topology::Participant;
 	let mut nodes = std::collections::BTreeSet::new();
 	let mut external_agents = std::collections::BTreeSet::new();
+	let mut writers = std::collections::BTreeMap::new();
 	if let Some(doc) = arguments["document"]
 		.as_str()
 		.and_then(|d| crate::topology::decode(d).ok())
 	{
+		// Writing rights are part of what the requester approves: whose notes
+		// each Thread accepts. Adding a writer needs this approval (ADR 0188).
+		for thread in &doc.threads {
+			writers.insert(thread.id.clone(), thread.writers.clone());
+		}
 		for p in doc.participants {
 			match p {
 				Participant::Node { node, .. } => {
@@ -95,8 +101,8 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 		}
 	}
 	format!(
-		"Approve this receiving team's grants once? {}",
-		serde_json::json!({"nodes":nodes,"external_agents":external_agents,"call_digest":crate::registry::rules::digest(arguments)})
+		"Approve this receiving team's grants and writing rights once? {}",
+		serde_json::json!({"nodes":nodes,"external_agents":external_agents,"writers":writers,"call_digest":crate::registry::rules::digest(arguments)})
 	)
 }
 

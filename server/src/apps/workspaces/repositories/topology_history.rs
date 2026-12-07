@@ -83,6 +83,7 @@ fn initial(conducted: bool) -> CardTopology {
 		work_queues: vec![],
 		// A historical frame cannot recover a limit that has since changed.
 		queue_limits: vec![],
+		rounds_cap: aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32,
 	}
 }
 fn member_state(phase: &str, kind: &str) -> State {
