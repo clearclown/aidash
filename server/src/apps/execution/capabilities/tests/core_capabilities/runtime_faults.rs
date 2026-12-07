@@ -367,5 +367,3 @@ async fn profile_drift_still_cancels_an_active_operation(
 	worker.await.unwrap().unwrap();
 	c.close().await;
 }
-
-use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
