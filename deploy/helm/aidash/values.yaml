@@ -125,13 +125,13 @@ worker:
   slots: 64
   # Ignored when worker.autoscaling.enabled is true so Helm upgrades do not fight HPA.
   replicas: 1
-  # Standalone Prometheus /metrics listener on worker Pods (ADR 0191).
+  # Standalone Prometheus /metrics listener on worker Pods (ADR 0193).
   # Also enabled automatically when worker.autoscaling.enabled is true.
   metrics:
     enabled: false
     port: 9090
   # Opt-in autoscaling/v2 HorizontalPodAutoscaler scaling on aidash_work_queue_runnable_items
-  # (ADR 0191). When memoryRecovery.existingClaim or capabilities.storage.existingClaim (shared
+  # (ADR 0193). When memoryRecovery.existingClaim or capabilities.storage.existingClaim (shared
   # ReadWriteOnce claim) is set, required Pod affinity co-locates all worker Pods on the same
   # Cluster Node as the server, bounding scale-out to that single Node's capacity. Deployments
   # without shared RWO claims scale worker Pods horizontally across Cluster Nodes.

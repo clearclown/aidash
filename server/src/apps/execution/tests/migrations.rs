@@ -197,8 +197,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0087_node_handoff_cards"),
 	("workspaces", "0088_task_plan_node_stops"),
 	("workspaces", "0089_nested_task_plan_threads"),
-	("workspaces", "0090_thread_queue_limits"),
-	("workspaces", "0091_thread_queue_limits_row_level_security"),
+	("workspaces", "0091_thread_queue_limits"),
+	("workspaces", "0092_thread_queue_limits_row_level_security"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -307,8 +307,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
 	("registry", "0110_task_plan_tools"),
-	("registry", "0111_external_agent_kind"),
-	("registry", "0112_external_agent_kind_state"),
+	("registry", "0114_external_agent_kind"),
+	("registry", "0115_external_agent_kind_state"),
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
@@ -377,8 +377,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0087_node_handoff_cards"),
 	("workspaces", "0088_task_plan_node_stops"),
 	("workspaces", "0089_nested_task_plan_threads"),
-	("workspaces", "0090_thread_queue_limits"),
-	("workspaces", "0091_thread_queue_limits_row_level_security"),
+	("workspaces", "0091_thread_queue_limits"),
+	("workspaces", "0092_thread_queue_limits_row_level_security"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -476,8 +476,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
 	("registry", "0110_task_plan_tools"),
-	("registry", "0111_external_agent_kind"),
-	("registry", "0112_external_agent_kind_state"),
+	("registry", "0114_external_agent_kind"),
+	("registry", "0115_external_agent_kind_state"),
 ];
 
 /// Goal and Completion Message migrations depend on the Thread and Model Call
@@ -493,7 +493,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0131_thread_card_defaults"),
 	("identity", "0132_conductor_model"),
 	("identity", "0133_task_pod_capacity"),
-	("identity", "0134_topology_max_rounds"),
+	("identity", "0135_topology_max_rounds"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -503,8 +503,8 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
-	("workspaces", "0090_thread_queue_limits"),
-	("workspaces", "0091_thread_queue_limits_row_level_security"),
+	("workspaces", "0091_thread_queue_limits"),
+	("workspaces", "0092_thread_queue_limits_row_level_security"),
 	("workspaces", "0074_task_outcome"),
 	("workspaces", "0084_conducted_task_plan"),
 	("workspaces", "0085_duty_plan_waits"),
@@ -532,8 +532,8 @@ const REGISTRY_PRUNING_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
 	("registry", "0110_task_plan_tools"),
-	("registry", "0111_external_agent_kind"),
-	("registry", "0112_external_agent_kind_state"),
+	("registry", "0114_external_agent_kind"),
+	("registry", "0115_external_agent_kind_state"),
 ];
 
 const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
@@ -560,8 +560,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0087_node_handoff_cards"),
 	("workspaces", "0088_task_plan_node_stops"),
 	("workspaces", "0089_nested_task_plan_threads"),
-	("workspaces", "0090_thread_queue_limits"),
-	("workspaces", "0091_thread_queue_limits_row_level_security"),
+	("workspaces", "0091_thread_queue_limits"),
+	("workspaces", "0092_thread_queue_limits_row_level_security"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
@@ -752,13 +752,13 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0112_external_agent_kind_state"]);
-	assert_eq!(head("identity"), ["0134_topology_max_rounds"]);
+	assert_eq!(head("registry"), ["0115_external_agent_kind_state"]);
+	assert_eq!(head("identity"), ["0135_topology_max_rounds"]);
 	assert_eq!(head("execution"), ["0242_merge_topology_and_actual_usage"]);
 	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
 	assert_eq!(
 		head("workspaces"),
-		["0091_thread_queue_limits_row_level_security"]
+		["0092_thread_queue_limits_row_level_security"]
 	);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
@@ -1165,8 +1165,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0087_node_handoff_cards"),
 			("workspaces", "0088_task_plan_node_stops"),
 			("workspaces", "0089_nested_task_plan_threads"),
-			("workspaces", "0090_thread_queue_limits"),
-			("workspaces", "0091_thread_queue_limits_row_level_security"),
+			("workspaces", "0091_thread_queue_limits"),
+			("workspaces", "0092_thread_queue_limits_row_level_security"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -3167,8 +3167,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0087_node_handoff_cards"),
 			("workspaces", "0088_task_plan_node_stops"),
 			("workspaces", "0089_nested_task_plan_threads"),
-			("workspaces", "0090_thread_queue_limits"),
-			("workspaces", "0091_thread_queue_limits_row_level_security"),
+			("workspaces", "0091_thread_queue_limits"),
+			("workspaces", "0092_thread_queue_limits_row_level_security"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -3277,8 +3277,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0107_saved_topology_state"),
 			("registry", "0108_agent_resource_kind_state"),
 			("registry", "0110_task_plan_tools"),
-			("registry", "0111_external_agent_kind"),
-			("registry", "0112_external_agent_kind_state"),
+			("registry", "0114_external_agent_kind"),
+			("registry", "0115_external_agent_kind_state"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -5968,8 +5968,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0087_node_handoff_cards"),
 	("workspaces", "0088_task_plan_node_stops"),
 	("workspaces", "0089_nested_task_plan_threads"),
-	("workspaces", "0090_thread_queue_limits"),
-	("workspaces", "0091_thread_queue_limits_row_level_security"),
+	("workspaces", "0091_thread_queue_limits"),
+	("workspaces", "0092_thread_queue_limits_row_level_security"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -6042,8 +6042,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
 	("registry", "0110_task_plan_tools"),
-	("registry", "0111_external_agent_kind"),
-	("registry", "0112_external_agent_kind_state"),
+	("registry", "0114_external_agent_kind"),
+	("registry", "0115_external_agent_kind_state"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -6740,8 +6740,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0087_node_handoff_cards"),
 			("workspaces", "0088_task_plan_node_stops"),
 			("workspaces", "0089_nested_task_plan_threads"),
-			("workspaces", "0090_thread_queue_limits"),
-			("workspaces", "0091_thread_queue_limits_row_level_security"),
+			("workspaces", "0091_thread_queue_limits"),
+			("workspaces", "0092_thread_queue_limits_row_level_security"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -6924,8 +6924,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0087_node_handoff_cards"),
 			("workspaces", "0088_task_plan_node_stops"),
 			("workspaces", "0089_nested_task_plan_threads"),
-			("workspaces", "0090_thread_queue_limits"),
-			("workspaces", "0091_thread_queue_limits_row_level_security"),
+			("workspaces", "0091_thread_queue_limits"),
+			("workspaces", "0092_thread_queue_limits_row_level_security"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7116,8 +7116,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0087_node_handoff_cards"),
 			("workspaces", "0088_task_plan_node_stops"),
 			("workspaces", "0089_nested_task_plan_threads"),
-			("workspaces", "0090_thread_queue_limits"),
-			("workspaces", "0091_thread_queue_limits_row_level_security"),
+			("workspaces", "0091_thread_queue_limits"),
+			("workspaces", "0092_thread_queue_limits_row_level_security"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7280,8 +7280,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0087_node_handoff_cards"),
 			("workspaces", "0088_task_plan_node_stops"),
 			("workspaces", "0089_nested_task_plan_threads"),
-			("workspaces", "0090_thread_queue_limits"),
-			("workspaces", "0091_thread_queue_limits_row_level_security"),
+			("workspaces", "0091_thread_queue_limits"),
+			("workspaces", "0092_thread_queue_limits_row_level_security"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;

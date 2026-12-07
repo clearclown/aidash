@@ -2,8 +2,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0112_external_agent_kind_state", "registry")
-		.add_dependency("registry", "0111_external_agent_kind")
+	Migration::new("0115_external_agent_kind_state", "registry")
+		.add_dependency("registry", "0114_external_agent_kind")
 		.atomic(true)
 		.state_only(true)
 		.add_operation(Operation::DropConstraintDefinition {

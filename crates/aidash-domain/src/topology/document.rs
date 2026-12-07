@@ -18,9 +18,9 @@ pub struct Topology {
 
 // Keep each wire variant closed while giving callers pure Registry or identity
 // references. Agent instructions, roles, tools, Secrets, and models live on the
-// Registry definition; work-specific instructions live on the Task (ADR 0191).
+// Registry definition; work-specific instructions live on the Task (ADR 0193).
 // The one exception is `model`: an Agent seat names an approved model only when
-// its Agent definition leaves the model unset (ADR 0190). Validation refuses it
+// its Agent definition leaves the model unset (ADR 0192). Validation refuses it
 // on every other kind of seat.
 macro_rules! participants {
     ($($kind:ident($key:ident: $ty:ty)),+) => {
@@ -223,7 +223,7 @@ pub enum ScalingMode {
 
 /// Host-managed dynamic scaling. The protective concurrency ceiling is not
 /// part of this contract: a person owns it per (Thread, queue) through the
-/// queue limit control, and the Conductor never chooses it (ADR 0191).
+/// queue limit control, and the Conductor never chooses it (ADR 0193).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueueScaling {
@@ -232,7 +232,7 @@ pub struct QueueScaling {
 }
 
 /// Drop a person-owned ceiling a Saved Topology saved before the limit moved
-/// outside the document (ADR 0191). A saved team still names its queues with
+/// outside the document (ADR 0193). A saved team still names its queues with
 /// their `source` and `mode`; a person sets the limit for the Thread after
 /// starting it.
 pub fn drop_person_limits(document: &mut serde_json::Value) {

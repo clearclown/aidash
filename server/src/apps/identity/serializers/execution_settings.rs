@@ -15,7 +15,7 @@ pub struct TenantExecutionSettings {
 	pub lease_recovery_limit: u32,
 	pub archived_thread_retention_days: u32,
 	/// The person-owned maximum `rounds` a Topology ring or loop may choose
-	/// (ADR 0191); 32 until a person changes it.
+	/// (ADR 0193); 32 until a person changes it.
 	pub topology_max_rounds: u32,
 	pub task_pod: EffectivePodCapacity,
 	pub task_pod_override: PodCapacityOverride,

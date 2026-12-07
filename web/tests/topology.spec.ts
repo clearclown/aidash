@@ -445,7 +445,7 @@ test("Work Queue badges render live metrics and drill down into child item tasks
   await open(page, {
     ...snapshot,
     topology: { revision: 3, document: queuedDoc },
-    // The ceiling is a person's control outside the document (ADR 0191).
+    // The ceiling is a person's control outside the document (ADR 0193).
     queue_limits: [
       {
         queue: "slide-sections",

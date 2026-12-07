@@ -473,7 +473,7 @@ pub struct QueuedSlot {
 }
 
 /// Extract every declared Work Queue slot and its derived subgraph boundaries
-/// directly from `doc.shape` (ADR 0191).
+/// directly from `doc.shape` (ADR 0193).
 pub fn queued_slots(doc: &Topology) -> Vec<QueuedSlot> {
 	let mut check = Check::default();
 	for p in &doc.participants {
@@ -494,7 +494,7 @@ pub fn queued_slots(doc: &Topology) -> Vec<QueuedSlot> {
 
 /// Check whether `caller` is permitted to enqueue waves into `queue`.
 /// Upstream feeders (such as a `star` hub) may enqueue; Participants inside
-/// the queued body itself may not self-enqueue directly (ADR 0191).
+/// the queued body itself may not self-enqueue directly (ADR 0193).
 pub fn can_enqueue(doc: &Topology, caller: &str, queue: &str) -> bool {
 	queued_slots(doc).iter().any(|slot| {
 		slot.queue == queue && slot.upstream.contains(caller) && !slot.members.contains(caller)
@@ -633,7 +633,7 @@ pub fn stale_reason(old: &Topology, new: &Topology) -> Option<String> {
 
 /// Threads whose writers the new document widened. A writer it adds is a
 /// writing right the Conductor cannot grant alone: the requester approves it,
-/// or the change is refused with a rule to ask them (ADR 0191). A new Thread
+/// or the change is refused with a rule to ask them (ADR 0193). A new Thread
 /// introduces its writers too; removing a writer or keeping the set is not a
 /// widening.
 pub fn widened_writers(old: &Topology, new: &Topology) -> Vec<String> {

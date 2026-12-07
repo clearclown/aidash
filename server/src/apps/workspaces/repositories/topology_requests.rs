@@ -294,7 +294,7 @@ fn adds_authority(
 ) -> bool {
 	use aidash_domain::topology::{Participant, ParticipantKind};
 	// A writer added to a Thread is a new writing right, exactly like another
-	// kind of Participant seat: the requester approves it (ADR 0191).
+	// kind of Participant seat: the requester approves it (ADR 0193).
 	if !aidash_domain::topology::team::widened_writers(old, new).is_empty() {
 		return true;
 	}

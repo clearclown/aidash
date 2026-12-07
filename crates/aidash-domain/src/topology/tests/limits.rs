@@ -1,4 +1,4 @@
-//! The person-owned meta controls of ADR 0191: a Thread's writing rights and
+//! The person-owned meta controls of ADR 0193: a Thread's writing rights and
 //! a ring or loop's rounds.
 use super::*;
 use serde_json::json;

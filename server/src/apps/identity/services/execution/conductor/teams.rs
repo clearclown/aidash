@@ -17,7 +17,7 @@ pub(crate) struct Runtime {
 	#[serde(default)]
 	pub allowances: BTreeMap<String, Allowance>,
 	/// The model chosen for each seat whose Agent names none; queued items
-	/// start with it as well (ADR 0190).
+	/// start with it as well (ADR 0192).
 	#[serde(default)]
 	pub models: BTreeMap<String, TaskModel>,
 	#[serde(default)]

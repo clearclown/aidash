@@ -3496,7 +3496,7 @@ connection: None,
                 // replacement names the requester's Topology Request, so it
                 // passes the same confirmation gate: a change that widens a
                 // Thread's writers is an authority change the Conductor cannot
-                // make alone (ADR 0191).
+                // make alone (ADR 0193).
                 let empty_team_grants = run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply" &&
 					call.arguments["request"].is_null() &&
 					call.arguments["document"].as_str().is_some_and(aidash_domain::tool::conductor::grants_nothing);

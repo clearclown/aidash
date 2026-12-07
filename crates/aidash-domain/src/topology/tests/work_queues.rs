@@ -13,7 +13,7 @@ fn slim_participants_reject_conductor_overrides_and_drafts() {
 		doc["participants"][0][bad_field.0] = bad_field.1;
 		assert!(decode(&doc.to_string()).is_err(), "{}", bad_field.0);
 	}
-	// An Agent seat may name a model for an Agent without one (ADR 0190); the
+	// An Agent seat may name a model for an Agent without one (ADR 0192); the
 	// host checks the Agent's own model. No other kind of seat may name one.
 	let mut agent_model = one();
 	agent_model["participants"][0]["model"] = json!("gpt@1.0.0");

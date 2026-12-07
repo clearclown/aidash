@@ -200,7 +200,7 @@ pub async fn topology_request(
 }
 
 /// A person sets, replaces or clears a Work Queue's protective concurrency
-/// ceiling (ADR 0191). The Conductor never chooses it; a clear returns the
+/// ceiling (ADR 0193). The Conductor never chooses it; a clear returns the
 /// queue to unbounded-but-scaled slow-start/AIMD.
 #[reinhardt::put(
 	"/api/threads/{id}/queues/{queue}/limit",

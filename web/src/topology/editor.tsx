@@ -30,7 +30,7 @@ export function ThreadEditor({
     [busy, setBusy] = useState(false),
     [limits, setLimits] = useState<QueueLimit[]>(snapshot.queue_limits ?? []);
   // The queue limit is a person's control outside the document: saving it
-  // never writes a Topology Request (ADR 0191).
+  // never writes a Topology Request (ADR 0193).
   const saveLimit = (
     queue: string,
     limit: { max_concurrency: number; why_limit: string } | null,

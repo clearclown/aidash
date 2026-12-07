@@ -27,7 +27,7 @@ export type QueueSource =
   | { manifest_path: string }
   | { glob: string };
 // Host-managed dynamic scaling only. The protective ceiling is a person's
-// control, keyed by (Thread, queue), and never part of the document (ADR 0191).
+// control, keyed by (Thread, queue), and never part of the document (ADR 0193).
 export type QueueScaling = {
   mode?: "dynamic";
 };
@@ -98,7 +98,7 @@ export const shapeName = (s: Shape) =>
   "queue" in s ? "queue" : (Object.keys(s).find((k) => k !== "why") ?? "");
 
 /** Every `rounds` a shape chooses, including nested rings and loops. A person
- *  owns the ceiling they must stay under (ADR 0191). */
+ *  owns the ceiling they must stay under (ADR 0193). */
 export function roundsOf(shape: Shape): number[] {
   const found: number[] = [];
   if ("ring" in shape) found.push(shape.ring.rounds);

@@ -76,7 +76,7 @@ test("slim Participants allow external_agent and reject draft, role, tools, secr
     assert.equal(editableDocument(JSON.stringify(bad)), null, field);
     assert.ok(checkDocument(JSON.stringify(bad)).length > 0, field);
   }
-  // An Agent seat may name a model for an Agent without one (ADR 0190); no
+  // An Agent seat may name a model for an Agent without one (ADR 0192); no
   // other kind of seat may.
   const agentModel = structuredClone(one);
   agentModel.participants[0].model = "gpt@1";

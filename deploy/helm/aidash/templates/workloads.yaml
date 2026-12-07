@@ -280,7 +280,7 @@ spec:
 {{- if .Values.worker.autoscaling.enabled }}
 ---
 {{- /*
-Opt-in HorizontalPodAutoscaler for worker Pods (ADR 0191).
+Opt-in HorizontalPodAutoscaler for worker Pods (ADR 0193).
 When memoryRecovery.existingClaim or capabilities.storage.existingClaim (shared
 ReadWriteOnce claim) is set, required Pod affinity (_scheduling.tpl) co-locates
 server and worker Pods on a single Cluster Node, bounding worker scaling to that

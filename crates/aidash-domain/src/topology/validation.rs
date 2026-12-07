@@ -11,7 +11,7 @@ pub const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 pub struct Support<'a> {
 	pub operators: &'a [Operator],
 	pub participants: &'a [ParticipantKind],
-	/// The person-owned ceiling on a `ring` or `loop`'s `rounds` (ADR 0191).
+	/// The person-owned ceiling on a `ring` or `loop`'s `rounds` (ADR 0193).
 	/// A host reads the Tenant's execution setting, so the Conductor never
 	/// chooses an unbounded repetition.
 	pub max_rounds: u64,
@@ -128,7 +128,7 @@ pub fn decode(input: &str) -> Result<Topology, Vec<Violation>> {
 	serde_json::from_str(input).map_err(|e| super::form::errors(input, e))
 }
 
-/// The protective concurrency ceiling is a person's decision (ADR 0191), so
+/// The protective concurrency ceiling is a person's decision (ADR 0193), so
 /// the Conductor's document never carries it. Name the person's control
 /// instead of failing with a raw closed-format error: the Conductor must
 /// learn what to do.

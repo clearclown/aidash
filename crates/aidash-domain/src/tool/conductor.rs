@@ -66,7 +66,7 @@ pub fn remote_exclusion(operation: &str) -> Option<&'static str> {
 
 /// A document that names no external Node or External Agent can be applied
 /// without requesting an additional grant approval. Agent tools and Secrets
-/// belong exclusively to Registry definitions (ADR 0191).
+/// belong exclusively to Registry definitions (ADR 0193).
 pub fn grants_nothing(document: &str) -> bool {
 	crate::topology::decode(document).is_ok_and(|doc| {
 		doc.participants.iter().all(|p| {
@@ -92,7 +92,7 @@ fn planned_tasks(document: &str) -> impl Iterator<Item = crate::topology::task_p
 }
 
 /// A planned Node or External Agent seat uses the same exact-call approval as
-/// a Topology seat (ADR 0191).
+/// a Topology seat (ADR 0193).
 pub fn plan_names_grants(document: &str) -> bool {
 	planned_tasks(document)
 		.filter_map(|task| task.topology)
@@ -123,7 +123,7 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 			.map(|doc| (doc, Vec::new()));
 		for (topology, dependencies) in ordinary.into_iter().chain(plans) {
 			// Writing rights are part of what the requester approves: whose notes
-			// each Thread accepts. Adding a writer needs this approval (ADR 0191).
+			// each Thread accepts. Adding a writer needs this approval (ADR 0193).
 			for thread in &topology.threads {
 				writers.insert(thread.id.clone(), thread.writers.clone());
 			}

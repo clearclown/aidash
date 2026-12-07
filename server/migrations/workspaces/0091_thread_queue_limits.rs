@@ -1,14 +1,14 @@
 // reinhardt-migration-source: 1
 // The person-owned protective concurrency ceiling of one Work Queue in a
-// Conducted Thread (ADR 0191). A person sets it from the queue limit control;
+// Conducted Thread (ADR 0193). A person sets it from the queue limit control;
 // the Conductor's Topology document never carries it. The row is keyed by
 // (tenant, thread_id, queue) so a Topology replacement keeps the person's
 // decision, and `revision` rejects a stale edit. 0084 is the Tenant row policy.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0090_thread_queue_limits", "workspaces")
-		.add_dependency("workspaces", "0089_nested_task_plan_threads")
+	Migration::new("0091_thread_queue_limits", "workspaces")
+		.add_dependency("workspaces", "0090_nested_task_plan_threads")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::CreateTable {

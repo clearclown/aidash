@@ -6,8 +6,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0134_topology_max_rounds", "identity")
-		.add_dependency("identity", "0133_task_pod_capacity")
+	Migration::new("0135_topology_max_rounds", "identity")
+		.add_dependency("identity", "0134_task_pod_capacity")
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
 			table: "tenant_execution_settings".into(),

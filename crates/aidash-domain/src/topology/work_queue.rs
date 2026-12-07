@@ -1,6 +1,6 @@
 //! Pure domain state machine for Work Queues, AIMD dynamic scaling,
 //! circuit breaking, per-item output isolation, and ACP External Agent
-//! concurrency and Shared Outage contracts (ADR 0191).
+//! concurrency and Shared Outage contracts (ADR 0193).
 use super::{QueueItemInput, QueueItemSpec};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -91,7 +91,7 @@ pub enum BudgetPressure {
 	HardLimit,
 }
 
-/// The person-owned protective ceiling of one Work Queue (ADR 0191).
+/// The person-owned protective ceiling of one Work Queue (ADR 0193).
 ///
 /// A person sets it per (Thread, queue) through the queue limit control. The
 /// Conductor never chooses or changes it, and the Topology document never
@@ -123,7 +123,7 @@ impl QueueLimit {
 	}
 }
 
-/// Slow-start + AIMD concurrency controller (ADR 0191).
+/// Slow-start + AIMD concurrency controller (ADR 0193).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AimdScaler {
 	pub current_limit: u32,
@@ -258,7 +258,7 @@ impl CircuitBreaker {
 	}
 }
 
-/// ACP External Agent profile concurrency contract (#1321's ACP delegation ADR + ADR 0191).
+/// ACP External Agent profile concurrency contract (#1321's ACP delegation ADR + ADR 0193).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AcpProfileKey {
 	pub requester: String,
@@ -299,7 +299,7 @@ pub struct FileDigest {
 	pub bytes: u64,
 }
 
-/// ACP-specific provenance retained in the aggregated Work Queue manifest (#1321's ACP delegation ADR + ADR 0191).
+/// ACP-specific provenance retained in the aggregated Work Queue manifest (#1321's ACP delegation ADR + ADR 0193).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AcpItemMetadata {
 	pub exchange_id: String,

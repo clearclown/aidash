@@ -337,7 +337,7 @@ impl CollaborationManagement {
 			.await
 	}
 	/// A person sets, replaces or clears the protective concurrency ceiling of
-	/// a Work Queue (ADR 0191). The Conductor never chooses it, a Topology
+	/// a Work Queue (ADR 0193). The Conductor never chooses it, a Topology
 	/// replacement never overwrites it, and the edit applies from the next
 	/// dispatch slot without cancelling running items.
 	pub(crate) async fn queue_limit(

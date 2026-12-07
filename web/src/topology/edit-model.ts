@@ -216,7 +216,7 @@ function validMember(p: unknown): p is Member {
     return false;
   const present = PARTICIPANT_KINDS.filter((k) => k in p);
   if (present.length !== 1 || typeof p[present[0]] !== "string") return false;
-  // Only an Agent seat whose Agent names no model may choose one (ADR 0190).
+  // Only an Agent seat whose Agent names no model may choose one (ADR 0192).
   if ("model" in p && (present[0] !== "agent" || typeof p.model !== "string"))
     return false;
   return Object.keys(p).every(
@@ -281,7 +281,7 @@ export function drawableDocument(text: string): Topology | null {
 }
 /**
  * The server's checks, in the editor. `maxRounds` is the Tenant's person-owned
- * ceiling (ADR 0191); omit it when the caller cannot read the setting.
+ * ceiling (ADR 0193); omit it when the caller cannot read the setting.
  */
 export function checkDocument(text: string, maxRounds?: number): string[] {
   const errors: string[] = [];
@@ -463,7 +463,7 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
             if (scaling.mode !== undefined && scaling.mode !== "dynamic")
               errors.push(path + "/scaling/mode: Expected dynamic.");
             // The protective ceiling is a person's control, never a document
-            // field: the Conductor must not introduce or change it (ADR 0191).
+            // field: the Conductor must not introduce or change it (ADR 0193).
             if (
               scaling.max_concurrency !== undefined ||
               scaling.why_limit !== undefined

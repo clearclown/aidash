@@ -1,4 +1,4 @@
-//! Server Work Queue & Conductor Runtime execution layer (ADR 0191).
+//! Server Work Queue & Conductor Runtime execution layer (ADR 0193).
 use super::{Access, Error, Federation, Result, Saved, teams};
 use crate::{
 	apps::{
@@ -124,7 +124,7 @@ pub(crate) struct SettleDecision {
 	pub should_dispatch_more: bool,
 }
 
-/// Select the `/profile` concurrency mode for an ACP External Agent Pod (#1321's ACP delegation ADR + ADR 0191).
+/// Select the `/profile` concurrency mode for an ACP External Agent Pod (#1321's ACP delegation ADR + ADR 0193).
 #[allow(dead_code)]
 pub(crate) fn acp_profile_mode(for_sign_in_or_refresh: bool) -> AcpProfileMode {
 	if for_sign_in_or_refresh {
@@ -296,7 +296,7 @@ pub(crate) fn emit_queue_gauges(state: &WorkQueueState) {
 }
 
 /// Synchronize `runtime.queues` with `doc.load_balancing` and `doc.shape`.
-/// `limits` is the person-owned ceiling per queue (ADR 0191): the Conductor's
+/// `limits` is the person-owned ceiling per queue (ADR 0193): the Conductor's
 /// document never carries it. A changed limit applies from the next dispatch
 /// slot without cancelling running items.
 pub(crate) fn sync_queues(

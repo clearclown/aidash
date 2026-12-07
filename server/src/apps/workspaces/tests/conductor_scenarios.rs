@@ -52,7 +52,7 @@ fn document() -> Value {
 }
 
 /// A board where every member may write: widening adds a member, which adds a
-/// writer to the shared Thread (ADR 0191).
+/// writer to the shared Thread (ADR 0193).
 fn board_team(members: &[&str], why: &str) -> Value {
 	let asks: Vec<Value> = members
 		.iter()
@@ -2822,7 +2822,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 	];
 	let scenario = Scenario::open(&fixture, false, script).await;
 	// A person may set the Work Queue's protective ceiling before the Conductor
-	// applies the document that declares the queue (ADR 0191). The stored value
+	// applies the document that declares the queue (ADR 0193). The stored value
 	// is what the scaler dispatches under.
 	{
 		let mut tx = scenario

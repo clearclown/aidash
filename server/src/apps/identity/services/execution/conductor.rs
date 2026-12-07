@@ -186,7 +186,7 @@ async fn check(
 ) -> Result<(Vec<Violation>, BTreeMap<String, Team>)> {
 	// The maximum rounds belong to a person, who sets the Tenant's execution
 	// settings. The Conductor's document is checked against that value, never
-	// a constant the model could choose (ADR 0191).
+	// a constant the model could choose (ADR 0193).
 	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 		&mut **access.tx,
 		&access.identity.tenant,
@@ -240,7 +240,7 @@ async fn check(
 					.and_then(|e| e.config.get("model"))
 					.filter(|v| !v.is_null());
 				// The Agent's definition owns its model. A Participant names one
-				// only when that definition leaves it unset (ADR 0190, ADR 0191).
+				// only when that definition leaves it unset (ADR 0192, ADR 0193).
 				if pinned.is_some() && model.is_some() {
 					issue(
 						Rule::Models,
@@ -395,7 +395,7 @@ pub(crate) async fn agent_document(
 		return Err(Error::Invalid("Expected an Agent.".into()));
 	}
 	// The Agent's definition owns its model; a caller's selection applies only
-	// when that definition leaves the model unset (ADR 0190).
+	// when that definition leaves the model unset (ADR 0192).
 	let model = selection
 		.filter(|_| entry.config.get("model").is_none_or(Value::is_null))
 		.map(|s| format!("{}@{}", s.model.id, s.model.version));
@@ -415,7 +415,7 @@ pub(crate) async fn approved_document(
 		return Err(Error::Invalid("Choose a saved Topology version.".into()));
 	}
 	// A saved team keeps its queues and their source/mode; the person-owned
-	// ceiling is not part of the document any more (ADR 0191).
+	// ceiling is not part of the document any more (ADR 0193).
 	let mut config = entry.config;
 	topology::drop_person_limits(&mut config);
 	Ok(serde_json::from_value(config)?)

@@ -75,7 +75,7 @@ export type WorkQueueSummary = {
   outage_hold?: SharedOutageHold | null;
   items: ManifestEntry[];
 };
-/// A person's protective concurrency ceiling for one Work Queue (ADR 0191).
+/// A person's protective concurrency ceiling for one Work Queue (ADR 0193).
 export type QueueLimit = {
   queue: string;
   max_concurrency: number;
@@ -152,7 +152,7 @@ export type Snapshot = {
   participants: MemberState[];
   work_queues?: WorkQueueSummary[];
   queue_limits?: QueueLimit[];
-  /// The Tenant's person-owned ceiling on a ring or loop's rounds (ADR 0191).
+  /// The Tenant's person-owned ceiling on a ring or loop's rounds (ADR 0193).
   rounds_cap?: number;
   can_write?: boolean;
   task_plan?: TaskPlanSnapshot;

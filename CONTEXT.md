@@ -1143,7 +1143,7 @@ _Avoid_: managed Thread, orchestrated Thread
 A top-level Thread without a Conductor: one started with an Agent as its Thread target, a Duty's Thread, or the Tenant Configurator's Thread. It keeps the behaviour of ADR 0140, and exists only until stage 3 of #1271.
 _Avoid_: legacy Thread, plain Thread
 
-**Participant** (Agents from stage 1; External Agents, people and other Nodes from stage 3; ADR 0190, ADR 0191):
+**Participant** (Agents from stage 1; External Agents, people and other Nodes from stage 3; ADR 0192, ADR 0193):
 A person, an approved Agent, an approved External Agent, or another Node that takes part in a Thread. A Topology Participant references the definition by identifier and states why it is placed there; Agent instructions, roles, tools, Secrets, and models live on the Registry definition, while work-specific instructions belong to the Task. The Conductor names a model only for an Agent whose definition leaves the model unset.
 _Avoid_: member (a Tenant's member), subscriber, Draft Agent
 
@@ -1159,15 +1159,15 @@ _Avoid_: Workspace, goal, project
 The team that carries out a Task, with Participants linked by Threads as its Topology specifies. Under ADR 0177, each Task with its own deliverable and completion criteria can have its own team, including within a larger Root Task. The Conductor stands outside the team and creates or changes it. It has no leader. An Agent Participant uses the capabilities of its Agent version under the authority inherited from the requester. It is not a Node: it has no identity or address of its own.
 _Avoid_: team (unqualified), sub-Node, child Node, Crew
 
-**Topology** (from stage 1 for one Agent; star and chain from stage 2; the other shapes, compositions, and Work Queues from stage 3; ADR 0191):
+**Topology** (from stage 1 for one Agent; star and chain from stage 2; the other shapes, compositions, and Work Queues from stage 3; ADR 0193):
 The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, its Entry Points and Exit Points, and any Work Queues bound inside its shape with matching `load_balancing` declarations. The Conductor writes it as one document, which names a shape and also writes the structure out, and the host validates the whole document.
 _Avoid_: shape (one part of it), team structure, Graph View (the picture of it), Cluster Node topology
 
-**Work Queue** (ADR 0191):
+**Work Queue** (ADR 0193):
 A named queue bound to a position in a Topology's shape whose structured Task items run as independent child Tasks under host-managed dynamic scaling. Items enter from a declared source or in waves from an upstream Participant, and completed items Fold their Task Layers before returning a combined manifest.
 _Avoid_: Worker Pool, Batch, Job Queue
 
-**External Agent** (the ACP delegation ADR proposed in #1321, ADR 0191):
+**External Agent** (the ACP delegation ADR proposed in #1321, ADR 0193):
 A Registry-approved ACP harness definition (such as Claude Code, Codex, or Antigravity) that can serve directly as a Topology Participant or inside a Work Queue. Each run executes in an isolated ACP Pod using a snapshot of the requester's signed-in profile and respects subscription allowance waits.
 _Avoid_: CLI wrapper, host agent, BYOK agent
 
@@ -1191,7 +1191,7 @@ _Avoid_: forward, relay
 A request to the Conductor to change a Subnode's Topology, with its reason. A Participant sends one from inside the Subnode; a person sends one by editing the Graph View.
 _Avoid_: request (unqualified), change request
 
-**Saved Topology** (from stage 3; ADR 0191):
+**Saved Topology** (from stage 3; ADR 0193):
 A Topology kept in the Registry, together with its `load_balancing` declarations, which a person approved so that a Thread or a Duty can start with it while supplying or overriding runtime queue sources.
 _Avoid_: template (a Duty template), Cluster, preset
 
