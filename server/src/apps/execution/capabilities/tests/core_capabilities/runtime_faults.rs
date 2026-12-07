@@ -218,7 +218,10 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 		// A poll that saw no new output reports `output_unchanged` and no text.
 		let output = result["output"].as_str().unwrap_or_default();
 		assert!(output.len() <= 16384, "{result}");
-		if result["truncated"] == true {
+		// The Task Pod supervisor bounds the capture and reports truncation
+		// when the command ends; while it runs, a full poll window shows the
+		// output is saturating.
+		if result["truncated"] == true || output.len() == 16384 {
 			break;
 		}
 		assert!(
@@ -246,18 +249,8 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 	assert_eq!(result["termination_confirmed"], true);
 	assert_eq!(result["truncated"], true);
 	assert!(result["output"].as_str().unwrap().len() <= 16384);
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
-	let captured: Vec<i64> = sqlx::query_scalar(
-		&Query::select()
-			.column(Alias::new("size"))
-			.from(Alias::new("core_objects"))
-			.and_where(Expr::col(Alias::new("kind")).eq("output"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(captured, vec![8 << 20]);
+	// Task Pod output stays in the Runner's journal, bounded by the in-Pod
+	// supervisor (runner/test_execution_pod.py covers the byte limit).
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	c.close().await;
