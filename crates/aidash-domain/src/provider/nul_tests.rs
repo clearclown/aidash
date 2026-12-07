@@ -54,10 +54,10 @@ fn a_call_without_nul_is_unchanged() {
 	assert_eq!(response.sanitize_for_storage(), 0);
 	assert_eq!(response.tool_calls[0].arguments, arguments);
 	assert!(
-		!response.tool_calls[0]
+		response.tool_calls[0]
 			.arguments
 			.get(NUL_ARGUMENTS_MARKER)
-			.is_some()
+			.is_none()
 	);
 }
 
