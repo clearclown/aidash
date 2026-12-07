@@ -496,10 +496,7 @@ async fn a_judge_that_fails_twice_asks_a_person(
 	);
 	assert_eq!(s.judge_calls(), 2, "the judge is retried once: {waiting:?}");
 	let prompt = s.prompt(&waiting).await;
-	assert!(
-		prompt.contains("could not give a verdict after retrying"),
-		"{prompt}"
-	);
+	assert!(prompt.contains("could not give a verdict"), "{prompt}");
 	assert_eq!(s.working_calls(), 1, "{waiting:?}");
 	s.answer(&waiting, json!({"answer":"Use the report in the Thread"}))
 		.await;

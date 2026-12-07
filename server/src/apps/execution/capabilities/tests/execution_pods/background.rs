@@ -152,11 +152,17 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 	let stopped = p.runner.bodies("/v2/background/stop");
 	assert_eq!(stopped.len(), 1, "{stopped:?}");
 	assert_eq!(stopped[0]["operation_id"], mine);
+	let submitted = p.runner.bodies("/v2/commands/submit");
+	assert_eq!(stopped[0]["placement"], submitted[0]["placement"]);
 	assert_eq!(
 		stopped[0]["placement"]["scratch_space_id"],
 		space.to_string()
 	);
-	assert!(stopped[0]["lease_expires_at"].as_i64().is_some());
+	assert!(
+		stopped[0]["lease_expires_at"]
+			.as_i64()
+			.is_some_and(|expires| expires > chrono::Utc::now().timestamp())
+	);
 	assert!(
 		p.runner
 			.bodies("/v2/background/list")
@@ -165,7 +171,6 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 	);
 	assert_eq!(p.runner.lock().commands[&other].result["status"], "running");
 	// The worker then records the process's end.
-	let _worker = CapabilityWorker::start(&p);
 	let result = p.operation_until(&mine, "cancelled").await;
 	assert_eq!(result["termination_confirmed"], true, "{result}");
 	p.close().await;

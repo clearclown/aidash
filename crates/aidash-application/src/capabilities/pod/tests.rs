@@ -384,6 +384,7 @@ fn operation(kind: &str, state: &str) -> PodOperation {
 		result: json!({}),
 		run_finished: false,
 		run_cancelled: false,
+		admission_disabled: false,
 	}
 }
 
@@ -637,6 +638,57 @@ async fn a_stale_placement_waits_for_a_new_pod_and_then_ends_the_command_unsent(
 }
 
 #[tokio::test]
+async fn admission_clears_what_the_command_waited_for() {
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::NodeCacheFull,
+		message: "node cache full".into(),
+	});
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert!(
+		repository.operation.lock().unwrap().result["waiting_reason"]
+			.as_str()
+			.is_some()
+	);
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state, "running");
+	assert!(active.result.get("waiting_reason").is_none());
+}
+
+#[tokio::test]
+async fn a_full_queue_shows_its_reason_until_the_command_is_admitted() {
+	// #1383: the Agent sees why the command waits.
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	let queue_full = |message: &str| {
+		Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::QueueFull,
+			message: message.into(),
+		})
+	};
+	runtime.reply(queue_full("Scratch Space busy: 2/2 commands"));
+	assert!(drive(&repository, Uuid::from_u128(7)).await.is_err());
+	let saved = repository.operation.lock().unwrap().clone();
+	assert_eq!(
+		saved.result["waiting_reason"],
+		"Scratch Space busy: 2/2 commands"
+	);
+	// A changed reason is saved again.
+	runtime.reply(queue_full("Scratch Space busy: 1/2 commands"));
+	assert!(drive(&repository, saved.id).await.is_err());
+	assert_eq!(
+		repository.operation.lock().unwrap().result["waiting_reason"],
+		"Scratch Space busy: 1/2 commands"
+	);
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, saved.id).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state, "running");
+	assert!(active.result.get("waiting_reason").is_none());
+}
+
+#[tokio::test]
 async fn a_new_placement_within_the_wait_sends_the_command() {
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));
 	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
@@ -873,6 +925,35 @@ async fn a_command_of_a_finished_run_that_never_started_is_cancelled_without_the
 	assert!(runtime.calls().is_empty());
 	let saved = repository.operation.lock().unwrap().clone();
 	assert_eq!(saved.state, "cancelled");
+	assert_eq!(saved.result["effects_may_have_occurred"], false);
+}
+
+/// The rollback contract: with admission off, reconciliation stops the
+/// active command and never sends one that has not started.
+#[tokio::test]
+async fn disabled_admission_stops_a_running_command() {
+	let mut running = operation(SHELL, "running");
+	running.result = json!({"runner_acknowledged": true, "pod_status": "running"});
+	running.admission_disabled = true;
+	let (repository, runtime) = repository(running);
+	runtime.reply(Ok(reply("stopped")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert_eq!(runtime.calls(), ["stop_command", "result"]);
+	let saved = repository.operation.lock().unwrap().clone();
+	assert_eq!(saved.state, "cancelled");
+	assert_eq!(saved.result["termination_confirmed"], true);
+}
+
+#[tokio::test]
+async fn disabled_admission_cancels_an_unsent_command_without_the_runner() {
+	let mut prepared = operation(SHELL, "prepared");
+	prepared.admission_disabled = true;
+	let (repository, runtime) = repository(prepared);
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert!(runtime.calls().is_empty());
+	let saved = repository.operation.lock().unwrap().clone();
+	assert_eq!(saved.state, "cancelled");
+	assert_eq!(saved.result["error"]["code"], "CAPABILITIES_DISABLED");
 	assert_eq!(saved.result["effects_may_have_occurred"], false);
 }
 
