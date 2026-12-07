@@ -2394,6 +2394,39 @@ async fn subnode_tool_allowance_is_enforced_for_advertising_and_calls(
 
 #[rstest]
 #[tokio::test]
+async fn journal_tools_are_offered_to_a_subnode_member_only_when_not_conducted(
+	mut repository: Repository,
+	agent: AgentConfig,
+) {
+	// #1379: the server inserts the journal tools before this filter, so what a conducted
+	// member is offered matches what `authorize` admits.
+	repository.subnode_allowance = Some(aidash_domain::subnodes::Allowance::default());
+	let journal = || {
+		["journal_query", "journal_search", "journal_read"]
+			.map(|name| {
+				(
+					name.to_owned(),
+					aidash_domain::tool::builtin_contract(name).unwrap(),
+				)
+			})
+			.into_iter()
+			.collect::<BTreeMap<_, _>>()
+	};
+	let mut tools = journal();
+	super::filter(&repository, &agent, &mut tools, Clone::clone)
+		.await
+		.unwrap();
+	assert_eq!(tools.len(), 3);
+	repository.conducted = true;
+	let mut tools = journal();
+	super::filter(&repository, &agent, &mut tools, Clone::clone)
+		.await
+		.unwrap();
+	assert!(tools.is_empty(), "{:?}", tools.keys().collect::<Vec<_>>());
+}
+
+#[rstest]
+#[tokio::test]
 async fn subnode_enforces_pinned_tool_and_secret_even_with_a_renamed_alias(
 	mut repository: Repository,
 	run: RunMetadata,
