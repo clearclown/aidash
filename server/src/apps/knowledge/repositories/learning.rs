@@ -275,61 +275,6 @@ async fn canonical_source(
 	}
 }
 
-#[cfg(test)]
-mod offload_part_tests {
-	use super::*;
-	use aidash_domain::registry::bindings::memory_defaults;
-
-	fn builtin_bounds() -> Bounds {
-		let entry = memory_defaults::definitions()
-			.unwrap()
-			.into_iter()
-			.find(|entry| entry.id == memory_defaults::MEMORY_ID)
-			.unwrap();
-		serde_json::from_value::<aidash_domain::memory::ProviderConfig>(entry.config)
-			.unwrap()
-			.policy
-			.bounds
-	}
-
-	/// #852 decision 3: an intake offload (a single result over a quarter of the
-	/// window) used to fail extraction outright. Each part must now fit one
-	/// extraction as `Models::model` counts it, under the built-in policy.
-	#[rstest::rstest]
-	#[case::ascii(serde_json::to_string(&serde_json::json!([{"result": "row ".repeat(12_000)}])).unwrap())]
-	#[case::escaped(serde_json::to_string(&serde_json::json!([{"result": "\u{1}\"".repeat(9_000)}])).unwrap())]
-	#[case::longer_than_one_job_allowance(serde_json::to_string(&serde_json::json!([{"result": "末尾の情報".repeat(6_000)}])).unwrap())]
-	#[case::multibyte(serde_json::to_string(&serde_json::json!([{"result": "記録".repeat(8_000)}])).unwrap())]
-	fn intake_offload_splits_into_parts_that_each_fit_one_extraction(#[case] text: String) {
-		// Arrange
-		let bounds = builtin_bounds();
-		assert!(text.len() > bounds.max_input_bytes);
-
-		// Act
-		let parts = offload_parts(&text, bounds.max_input_bytes);
-
-		// Assert
-		assert!(parts.len() > 1, "{} parts", parts.len());
-		let mut offset = 0;
-		for part in &parts {
-			assert!(part.len() <= bounds.max_input_bytes);
-			// Parts are consecutive slices of the range text.
-			assert_eq!(&text[offset..offset + part.len()], *part);
-			offset += part.len();
-		}
-		assert_eq!(offset, text.len());
-	}
-
-	#[test]
-	fn a_range_within_one_extraction_stays_whole() {
-		let text = serde_json::to_string(&serde_json::json!([{"result": "short"}])).unwrap();
-		assert_eq!(
-			offload_parts(&text, builtin_bounds().max_input_bytes),
-			vec![text.as_str()]
-		);
-	}
-}
-
 /// The stable text of a Completion Message.
 pub(super) fn deliverable_text(message: &aidash_domain::Message) -> Result<String> {
 	let completion = message
@@ -575,5 +520,60 @@ pub(crate) async fn versioned_text(
 		_ => Err(Error::Invalid(
 			"memory input needs a versioned source".into(),
 		)),
+	}
+}
+
+#[cfg(test)]
+mod offload_part_tests {
+	use super::*;
+	use aidash_domain::registry::bindings::memory_defaults;
+
+	fn builtin_bounds() -> Bounds {
+		let entry = memory_defaults::definitions()
+			.unwrap()
+			.into_iter()
+			.find(|entry| entry.id == memory_defaults::MEMORY_ID)
+			.unwrap();
+		serde_json::from_value::<aidash_domain::memory::ProviderConfig>(entry.config)
+			.unwrap()
+			.policy
+			.bounds
+	}
+
+	/// #852 decision 3: an intake offload (a single result over a quarter of the
+	/// window) used to fail extraction outright. Each part must now fit one
+	/// extraction as `Models::model` counts it, under the built-in policy.
+	#[rstest::rstest]
+	#[case::ascii(serde_json::to_string(&serde_json::json!([{"result": "row ".repeat(12_000)}])).unwrap())]
+	#[case::escaped(serde_json::to_string(&serde_json::json!([{"result": "\u{1}\"".repeat(9_000)}])).unwrap())]
+	#[case::longer_than_one_job_allowance(serde_json::to_string(&serde_json::json!([{"result": "末尾の情報".repeat(6_000)}])).unwrap())]
+	#[case::multibyte(serde_json::to_string(&serde_json::json!([{"result": "記録".repeat(8_000)}])).unwrap())]
+	fn intake_offload_splits_into_parts_that_each_fit_one_extraction(#[case] text: String) {
+		// Arrange
+		let bounds = builtin_bounds();
+		assert!(text.len() > bounds.max_input_bytes);
+
+		// Act
+		let parts = offload_parts(&text, bounds.max_input_bytes);
+
+		// Assert
+		assert!(parts.len() > 1, "{} parts", parts.len());
+		let mut offset = 0;
+		for part in &parts {
+			assert!(part.len() <= bounds.max_input_bytes);
+			// Parts are consecutive slices of the range text.
+			assert_eq!(&text[offset..offset + part.len()], *part);
+			offset += part.len();
+		}
+		assert_eq!(offset, text.len());
+	}
+
+	#[test]
+	fn a_range_within_one_extraction_stays_whole() {
+		let text = serde_json::to_string(&serde_json::json!([{"result": "short"}])).unwrap();
+		assert_eq!(
+			offload_parts(&text, builtin_bounds().max_input_bytes),
+			vec![text.as_str()]
+		);
 	}
 }

@@ -119,8 +119,6 @@ pub(crate) async fn configure(
 				}) {
 			return Err(Error::Invalid("invalid external learning scopes".into()));
 		}
-	}
-	if let Some(selection) = &selection {
 		let versions = &selection.historical_drive_versions;
 		if versions.len() > 16
 			|| versions
