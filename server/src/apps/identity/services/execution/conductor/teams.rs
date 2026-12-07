@@ -263,7 +263,7 @@ pub(super) async fn conduct(
 				.and_then(|id| state.runtime.members.get_mut(id))
 			{
 				// Every local Entry Point repeats a local Conductor's reads, whether
-				// its Run already started or starts with this delivery (ADR 0187). A
+				// its Run already started or starts with this delivery (ADR 0189). A
 				// remote Conductor's sources are checked at its own Home.
 				if member.run.is_some() || run.is_local(f.config.deployment.as_str()) {
 					let worker_task = goals::task(&mut **access.tx, member.task, false).await?;

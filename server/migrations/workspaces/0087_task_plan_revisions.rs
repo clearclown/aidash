@@ -2,8 +2,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0086_task_plan_revisions", "workspaces")
-		.add_dependency("workspaces", "0085_duty_plan_waits")
+	Migration::new("0087_task_plan_revisions", "workspaces")
+		.add_dependency("workspaces", "0086_duty_plan_waits")
 		.atomic(true)
 		.add_operation(Operation::CreateTable {
 			name: "task_plan_revisions".into(),
