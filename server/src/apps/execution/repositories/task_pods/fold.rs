@@ -613,7 +613,8 @@ pub(super) async fn child_base(
 				)),
 			));
 		}
-		RetrySource::Layer(pod, layer) => {
+		RetrySource::Layer(found) => {
+			let (pod, layer) = *found;
 			let space_ancestor = layer.space_ancestor_id.unwrap_or(layer.base_version_id);
 			return match capture_layer(store, tx, tenant, &pod).await {
 				Ok((work, inherited)) => {
@@ -728,8 +729,9 @@ enum RetrySource {
 	None,
 	/// A previous terminal attempt exists but its Layer or Pod is gone.
 	Gone(Uuid),
-	/// The previous attempt's Layer is still present.
-	Layer(TaskPod, TaskLayer),
+	/// The previous attempt's Layer is still present. Boxed so this Source stays
+	/// smaller than the records it carries.
+	Layer(Box<(TaskPod, TaskLayer)>),
 }
 
 async fn retry_source(
@@ -801,7 +803,7 @@ async fn retry_source(
 	else {
 		return Ok(RetrySource::Gone(predecessor));
 	};
-	Ok(RetrySource::Layer(pod, layer))
+	Ok(RetrySource::Layer(Box::new((pod, layer))))
 }
 
 /// The predecessor's last verified tree: its folded result, a retained result,
