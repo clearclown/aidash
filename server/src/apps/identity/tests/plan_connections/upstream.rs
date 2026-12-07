@@ -155,8 +155,8 @@ async fn chatgpt_plan_models_refresh_once_and_disconnect_revokes_the_rotated_gra
 	)
 	.await;
 	assert_eq!(models.status(), 200, "{}", models.text());
-	// Every model now reports its provider maximum (#1210); one that reports none
-	// is left out rather than offered with an invented limit.
+	// The provider's reported output maximum is kept as is, and a model that
+	// reports none is not offered (#1210).
 	assert_eq!(
 		json_body(&models)["models"],
 		json!([

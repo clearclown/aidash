@@ -699,6 +699,7 @@ mod duty_templates {
 				source: "print('{\"action\":\"task\"}')".into(),
 			}),
 			watcher: None,
+			scratch_space_id: None,
 		};
 		Template::from_duty(
 			&duty,
