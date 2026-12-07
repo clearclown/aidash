@@ -458,7 +458,13 @@ impl ScratchSettings {
 #[serde(rename_all = "snake_case")]
 pub enum ScratchState {
 	Active,
+	/// Contents were wiped while the space stayed in service, such as the
+	/// one-time wipe of the named spaces that predate Node default spaces
+	/// (`workspaces/0071_node_scratch_spaces`). It is not a deletion.
 	Cleared,
+	/// The creator deleted the space. The row stays as a tombstone so the
+	/// Threads bound to it can still report that their space is gone (#724).
+	Deleted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -497,7 +503,7 @@ impl ScratchSpace {
 	}
 
 	pub fn tombstone(&mut self) {
-		self.state = ScratchState::Cleared;
+		self.state = ScratchState::Deleted;
 	}
 }
 

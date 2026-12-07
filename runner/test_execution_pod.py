@@ -272,6 +272,35 @@ class FullDiskRegressionTest(unittest.TestCase):
             lines = (state / 'changes.jsonl').read_text().splitlines()
             self.assertEqual([json.loads(line)['gap'] for line in lines], ['repeated'])
 
+    def test_usage_sample_reports_the_guest_ceiling_not_the_samplers_own_limit(self):
+        # #1383: PID 1 ran under RLIMIT_NPROC 64 while commands had the guard-verified
+        # 320, so a Pod with ~52 threads refused every new command.
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import system_changes
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            proc = root / 'proc'
+            (proc / '1').mkdir(parents=True)
+            (proc / 'meminfo').write_text('MemTotal: 1000 kB\nMemAvailable: 750 kB\n')
+            (proc / '1' / 'status').write_text('Name:\tnode\nThreads:\t60\n')
+            state = root / 'state'
+            state.mkdir()
+
+            def fake_path(value, *rest):
+                text = str(value)
+                return Path(str(proc) + text[len('/proc'):], *rest) if text.startswith('/proc') else Path(value, *rest)
+
+            with patch.object(system_changes, 'Path', side_effect=fake_path), \
+                    patch.dict('os.environ', {'AIDASH_POD_UID': 'pod'}), \
+                    patch('resource.getrlimit', return_value=(64, 64)):
+                system_changes.publish_usage(state, 320)
+            sample = json.loads((state / 'pod-usage.json').read_text())
+        self.assertEqual((sample['threads'], sample['process_limit']), (60, 320))
+        self.assertLess(100 * sample['threads'] // sample['process_limit'], 80)
+
 
 class ImageEnvironmentRegressionTest(unittest.TestCase):
     def test_image_environment_is_applied_only_to_guest_commands(self):

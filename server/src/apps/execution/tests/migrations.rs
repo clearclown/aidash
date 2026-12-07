@@ -191,6 +191,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
+	("workspaces", "0083_thread_root_failed_at"),
+	("workspaces", "0084_duty_scratch_space"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -364,6 +366,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
+	("workspaces", "0083_thread_root_failed_at"),
+	("workspaces", "0084_duty_scratch_space"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -488,6 +492,8 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
+	("workspaces", "0083_thread_root_failed_at"),
+	("workspaces", "0084_duty_scratch_space"),
 	("workspaces", "0074_task_outcome"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
@@ -532,6 +538,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
+	("workspaces", "0083_thread_root_failed_at"),
+	("workspaces", "0084_duty_scratch_space"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
@@ -726,7 +734,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("identity"), ["0133_disabled_preinstalled_tools"]);
 	assert_eq!(head("execution"), ["0242_merge_topology_and_actual_usage"]);
 	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
-	assert_eq!(head("workspaces"), ["0082_nested_threads_state"]);
+	assert_eq!(head("workspaces"), ["0084_duty_scratch_space"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
@@ -1126,6 +1134,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_thread_root_failed_at"),
+			("workspaces", "0084_duty_scratch_space"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -1407,7 +1417,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		generated.dependencies,
 		vec![(
 			"workspaces".to_owned(),
-			"0082_nested_threads_state".to_owned()
+			"0084_duty_scratch_space".to_owned()
 		)]
 	);
 	assert_eq!(generated.operations.len(), 1);
@@ -1937,6 +1947,7 @@ fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
 		.card_number(Some(0))
 		.card_thread_id(None)
 		.closed_at(None)
+		.root_failed_at(None)
 		.archived_at(None)
 		.incoming_admission(None)
 		.topology(None)
@@ -3119,6 +3130,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_thread_root_failed_at"),
+			("workspaces", "0084_duty_scratch_space"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -5913,6 +5926,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
+	("workspaces", "0083_thread_root_failed_at"),
+	("workspaces", "0084_duty_scratch_space"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -6678,6 +6693,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_thread_root_failed_at"),
+			("workspaces", "0084_duty_scratch_space"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -6854,6 +6871,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_thread_root_failed_at"),
+			("workspaces", "0084_duty_scratch_space"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7038,6 +7057,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_thread_root_failed_at"),
+			("workspaces", "0084_duty_scratch_space"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7194,6 +7215,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_thread_root_failed_at"),
+			("workspaces", "0084_duty_scratch_space"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;

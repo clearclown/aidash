@@ -15,13 +15,21 @@ use aidash_application::{
 	ports::capabilities::thread_lifecycle::ThreadScope,
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
+use aidash_domain::{
+	TaskStatus,
+	threads::idle_failure::{self, Decision, IdleFailure},
+};
 use chrono::{DateTime, Duration, Utc};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use uuid::Uuid;
 
 pub async fn sweep(store: &Store) -> Result<()> {
+	// Closing idle failed Threads must never hold back archiving and deletion.
+	if let Err(error) = close_idle_failures(store).await {
+		tracing::warn!(%error, "idle failed Threads were not checked");
+	}
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 	let mut tx = store.pool.begin(&scope).await?;
 	let threshold = Utc::now() - Duration::days(30);
@@ -115,4 +123,185 @@ async fn expire(store: &Store, tenant: &str, id: Uuid) -> Result<()> {
 	}
 	.await;
 	access.finish(result).await
+}
+
+/// Close, as abandoned, every conducted Thread whose Root Task stayed failed
+/// for `idle_failure::IDLE_DAYS` with nobody writing in its Card (#1271
+/// decision 4). Discovery runs deployment-wide; each Thread is rechecked and
+/// closed in its own Tenant transaction, so one failure leaves the rest alone.
+async fn close_idle_failures(store: &Store) -> Result<()> {
+	use crate::apps::workspaces::repositories::kanban::{last_write, waits_on_person};
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
+	let mut tx = store.pool.begin(&scope).await?;
+	let threshold = Utc::now() - Duration::days(idle_failure::IDLE_DAYS);
+	let thread = || Expr::col((Alias::new("threads"), Alias::new("id")));
+	let sql = Query::select()
+		.columns(["tenant", "id"].map(Alias::new))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("conducted").eq(true))
+		.and_where(Expr::col("card_thread_id").is_null())
+		.and_where(Expr::col("closed_at").is_null())
+		.and_where(Expr::col("archived_at").is_null())
+		.and_where(Expr::col("deleted_at").is_null())
+		.and_where(Expr::exists(
+			Query::select()
+				.expr(Expr::value(1))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("thread_id").equals((Alias::new("threads"), Alias::new("id"))))
+				.and_where(Expr::col("parent_id").is_null())
+				.and_where(Expr::col("status").eq(TaskStatus::Failed.as_str()))
+				.to_owned(),
+		))
+		.and_where(waits_on_person(thread()).not())
+		// The 30 days count from the later of the Root's failure and the last
+		// write: both must be old, so a recent failure never borrows the age
+		// of an older write.
+		.and_where(Expr::col("root_failed_at").is_not_null())
+		.and_where(Expr::col("root_failed_at").lte(Expr::value(threshold)))
+		.and_where(
+			reinhardt::query::SimpleExpr::CustomWithExpr(
+				"COALESCE(?, created_at)".into(),
+				vec![last_write(thread())],
+			)
+			.lte(Expr::value(threshold)),
+		)
+		.to_string(PostgresQueryBuilder);
+	let due: Vec<(String, Uuid)> = native::query_as(&sql)
+		.columns(&["tenant", "id"])
+		.fetch_all(&mut *tx)
+		.await?;
+	tx.commit().await?;
+	for (tenant, id) in due {
+		if let Err(error) = close_idle_failure(store, &tenant, id).await {
+			tracing::warn!(%error, %id, "idle failed Thread was not closed");
+		}
+	}
+	Ok(())
+}
+
+/// A locked Thread's creation time, Root failure time, last write and whether
+/// it waits on a person.
+type IdleThread = (
+	DateTime<Utc>,
+	Option<DateTime<Utc>>,
+	Option<DateTime<Utc>>,
+	bool,
+);
+
+async fn close_idle_failure(store: &Store, tenant: &str, id: Uuid) -> Result<()> {
+	use crate::apps::workspaces::repositories::kanban::{last_write, waits_on_person};
+	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
+	// Lock the Thread as a reopening does, so a message written meanwhile
+	// either lands first and keeps the Thread open, or waits for the close.
+	// The lock takes its own statement: under READ COMMITTED a statement's
+	// subqueries read the snapshot from before it waited for the lock, so
+	// reading the last write in the locking statement would miss a message
+	// committed during the wait.
+	let sql = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("closed_at").is_null())
+		.and_where(Expr::col("deleted_at").is_null())
+		.lock(reinhardt::query::LockType::NoKeyUpdate)
+		.to_string(PostgresQueryBuilder);
+	let locked: Option<Uuid> = native::query_scalar(&sql).scalar_optional(&mut *tx).await?;
+	if locked.is_none() {
+		return Ok(());
+	}
+	let sql = Query::select()
+		.columns(["created_at", "root_failed_at"].map(Alias::new))
+		.expr_as(last_write(Expr::value(id)), Alias::new("last_write"))
+		.expr_as(waits_on_person(Expr::value(id)), Alias::new("waiting"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder);
+	let Some((created_at, failed_at, last, waiting)): Option<IdleThread> = native::query_as(&sql)
+		.columns(&["created_at", "root_failed_at", "last_write", "waiting"])
+		.fetch_optional(&mut *tx)
+		.await?
+	else {
+		return Ok(());
+	};
+	let sql = Query::select()
+		.columns(["id", "status", "revision"].map(Alias::new))
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(id)))
+		.and_where(Expr::col("parent_id").is_null())
+		.to_string(PostgresQueryBuilder);
+	let Some((root, status, _)): Option<(Uuid, TaskStatus, i64)> = native::query_as(&sql)
+		.columns(&["id", "status", "revision"])
+		.fetch_optional(&mut *tx)
+		.await?
+	else {
+		return Ok(());
+	};
+	let state = IdleFailure {
+		root: status,
+		root_failed_at: failed_at,
+		last_write: last.unwrap_or(created_at),
+		waiting_for_person: waiting,
+	};
+	if state.decide(Utc::now()) != Decision::Close {
+		return Ok(());
+	}
+	// Abandoning a Task needs its children settled first, so abandon the
+	// descendants deepest first. A descendant someone is still working on
+	// refuses, and the whole Thread stays open until the next sweep.
+	let mut levels = vec![vec![root]];
+	loop {
+		let parents = levels.last().unwrap().clone();
+		let sql = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("parent_id").is_in(parents.into_iter().map(Expr::value)))
+			.and_where(Expr::col("status").is_not_in([
+				TaskStatus::Completed.as_str(),
+				TaskStatus::Abandoned.as_str(),
+			]))
+			.order_by(Alias::new("id"), Order::Asc)
+			.to_string(PostgresQueryBuilder);
+		let children: Vec<Uuid> = native::query_scalar(&sql).scalar_all(&mut *tx).await?;
+		if children.is_empty() {
+			break;
+		}
+		levels.push(children);
+	}
+	// Each revision is read just before its abandon, since abandoning a child
+	// may move its parent's revision.
+	for &task in levels.iter().skip(1).rev().flatten() {
+		let revision = task_revision(&mut tx, task).await?;
+		store
+			.abandon_task_in(
+				&mut tx,
+				task,
+				revision,
+				idle_failure::REASON,
+				"thread-retention",
+			)
+			.await?;
+	}
+	// Abandoning the Root Task closes the conducted Thread (trigger
+	// close_conducted_thread), which starts its 30 days to archive.
+	let revision = task_revision(&mut tx, root).await?;
+	store
+		.abandon_task_in(
+			&mut tx,
+			root,
+			revision,
+			idle_failure::REASON,
+			"thread-retention",
+		)
+		.await?;
+	tx.commit().await?;
+	Ok(())
+}
+
+async fn task_revision(tx: &mut native::Transaction, task: Uuid) -> Result<i64> {
+	let sql = Query::select()
+		.column(Alias::new("revision"))
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("id").eq(Expr::value(task)))
+		.to_string(PostgresQueryBuilder);
+	native::query_scalar(&sql).scalar_one(&mut **tx).await
 }
