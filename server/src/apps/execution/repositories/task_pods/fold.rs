@@ -563,6 +563,12 @@ pub(crate) async fn complete(
 
 /// Build the private work manifest over the parent's pinned ancestor. New Tasks
 /// reference this detached version and never promote it to current for the Space.
+///
+/// A retry of the same logical Node Task — a Topology re-apply, a hand-off
+/// retry or the recovery path — creates a new Task under the same parent. It
+/// continues from the previous attempt's last verified Layer tree instead of
+/// the parent's empty base (#1374). The returned sentence is recorded as a
+/// Stint notice so the retry states where its tree came from.
 pub(super) async fn child_base(
 	store: &Store,
 	tx: &mut Transaction,
@@ -570,7 +576,12 @@ pub(super) async fn child_base(
 	space: Uuid,
 	task: Uuid,
 	base: SpaceBaseVersion,
-) -> Result<(Uuid, SpaceBaseVersion, Option<SpaceBaseVersion>)> {
+) -> Result<(
+	Uuid,
+	SpaceBaseVersion,
+	Option<SpaceBaseVersion>,
+	Option<String>,
+)> {
 	use reinhardt::query::{
 		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
@@ -585,10 +596,72 @@ pub(super) async fn child_base(
 	.await?
 	.flatten();
 	let Some(parent) = parent else {
-		return Ok((base.id, base, None));
+		return Ok((base.id, base, None, None));
 	};
 	if remote(store, tx, task).await? {
-		return Ok((base.id, base, None));
+		return Ok((base.id, base, None, None));
+	}
+	match retry_source(tx, task, parent, space).await? {
+		RetrySource::None => {}
+		RetrySource::Gone(predecessor) => {
+			return Ok((
+				base.id,
+				base,
+				None,
+				Some(format!(
+					"The previous attempt's Task {predecessor} has no Task Layer left; this retry starts from an empty base."
+				)),
+			));
+		}
+		RetrySource::Layer(found) => {
+			let (pod, layer) = *found;
+			let space_ancestor = layer.space_ancestor_id.unwrap_or(layer.base_version_id);
+			return match capture_layer(store, tx, tenant, &pod).await {
+				Ok((work, inherited)) => {
+					let version = bases::version(
+						store,
+						tx,
+						tenant,
+						space,
+						&SpaceBaseManifest::new(work)?,
+						false,
+					)
+					.await?;
+					Ok((
+						space_ancestor,
+						version,
+						Some(inherited),
+						Some("This Task continues from the previous attempt's Task Layer.".into()),
+					))
+				}
+				Err(error) => {
+					// A lost volume must not turn the retry into a silent empty
+					// start. Prefer the predecessor's last verified tree, and say so.
+					tracing::warn!(
+						%error,
+						%task,
+						"previous Task Layer could not be captured; trying its verified tree"
+					);
+					if let Some(version) =
+						recovered_version(store, tx, tenant, space, &layer).await?
+					{
+						Ok((
+						space_ancestor,
+						version,
+						None,
+						Some("The previous attempt's Task Layer could not be read, so this retry continues from its last verified checkpoint.".into()),
+					))
+					} else {
+						Ok((
+						base.id,
+						base,
+						None,
+						Some("The previous attempt's Task Layer could not be read and has no verified checkpoint; this retry starts from an empty base.".into()),
+					))
+					}
+				}
+			};
+		}
 	}
 	let Some(pod) = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
@@ -598,7 +671,7 @@ pub(super) async fn child_base(
 		.map_err(DbError::from)?
 		.pop()
 	else {
-		return Ok((base.id, base, None));
+		return Ok((base.id, base, None, None));
 	};
 	let parent_layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
@@ -610,17 +683,7 @@ pub(super) async fn child_base(
 	let space_ancestor = parent_layer
 		.space_ancestor_id
 		.unwrap_or(parent_layer.base_version_id);
-	let binding = pinned_placement(&mut **tx, &pod).await?;
-	let snapshot = Snapshot {
-		runner: crate::bootstrap::operation_runner(store)?,
-		binding,
-		id: Uuid::new_v4(),
-	};
-	let result = capture_parent(store, tx, tenant, &snapshot).await;
-	let release = snapshot.release().await;
-	let (work, inherited) = result?;
-	release?;
-	lock_generation(&mut **tx, tenant, snapshot.binding.fence).await?;
+	let (work, inherited) = capture_layer(store, tx, tenant, &pod).await?;
 	Ok((
 		space_ancestor,
 		bases::version(
@@ -633,6 +696,169 @@ pub(super) async fn child_base(
 		)
 		.await?,
 		Some(inherited),
+		None,
+	))
+}
+
+/// Capture a Task Pod's upper into a detached Space Base version.
+async fn capture_layer(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	pod: &TaskPod,
+) -> Result<(Files, SpaceBaseVersion)> {
+	let binding = pinned_placement(&mut **tx, pod).await?;
+	let snapshot = Snapshot {
+		runner: crate::bootstrap::operation_runner(store)?,
+		binding,
+		id: Uuid::new_v4(),
+	};
+	let result = capture_parent(store, tx, tenant, &snapshot).await;
+	let release = snapshot.release().await;
+	let (work, inherited) = result?;
+	release?;
+	lock_generation(&mut **tx, tenant, snapshot.binding.fence).await?;
+	Ok((work, inherited))
+}
+
+/// The latest terminal sibling that a Node handoff of this Task retries: same
+/// parent, same admitted path and Goal. A Topology re-apply creates a new Task
+/// rather than reopening the failed one.
+enum RetrySource {
+	/// The Task is not a Node handoff retry.
+	None,
+	/// A previous terminal attempt exists but its Layer or Pod is gone.
+	Gone(Uuid),
+	/// The previous attempt's Layer is still present. Boxed so this Source stays
+	/// smaller than the records it carries.
+	Layer(Box<(TaskPod, TaskLayer)>),
+}
+
+async fn retry_source(
+	tx: &mut Transaction,
+	task: Uuid,
+	parent: Uuid,
+	space: Uuid,
+) -> Result<RetrySource> {
+	use reinhardt::query::{
+		Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let handoff = crate::database::native::query_scalar::<Option<serde_json::Value>>(
+		&Query::select()
+			.column("node_handoff")
+			.from("tasks")
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	.flatten();
+	let Some(handoff) = handoff else {
+		return Ok(RetrySource::None);
+	};
+	let candidates = crate::database::native::query_as::<(Uuid, Option<serde_json::Value>)>(
+		&Query::select()
+			.column("id")
+			.column("node_handoff")
+			.from("tasks")
+			.and_where(Expr::cust(
+				"parent_id = $1 AND id <> $2 AND status IN ('FAILED', 'CANCELLED', 'ABANDONED') AND node_handoff IS NOT NULL",
+			))
+			.order_by("created_at", Order::Desc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["id", "node_handoff"])
+	.bind(parent)
+	.bind(task)
+	.fetch_all(&mut **tx)
+	.await?;
+	let predecessor = candidates.into_iter().find_map(|(id, candidate)| {
+		let candidate = candidate?;
+		(candidate.get("path") == handoff.get("path")
+			&& candidate.get("goal") == handoff.get("goal"))
+		.then_some(id)
+	});
+	let Some(predecessor) = predecessor else {
+		return Ok(RetrySource::None);
+	};
+	let Some(pod) = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.filter(TaskPod::field_task_id().eq(Some(predecessor)))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		return Ok(RetrySource::Gone(predecessor));
+	};
+	let Some(layer_id) = pod.layer_id else {
+		return Ok(RetrySource::Gone(predecessor));
+	};
+	let Some(layer) = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(layer_id))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		return Ok(RetrySource::Gone(predecessor));
+	};
+	Ok(RetrySource::Layer(Box::new((pod, layer))))
+}
+
+/// The predecessor's last verified tree: its folded result, a retained result,
+/// or its base with the latest observed patch applied. `None` when it never
+/// wrote anything verifiable.
+async fn recovered_version(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	layer: &TaskLayer,
+) -> Result<Option<SpaceBaseVersion>> {
+	if let Some(id) = layer.result_version_id.or(layer.retained_version_id) {
+		return Ok(Some(stint::version(tx, id).await?));
+	}
+	let lower = stint::version(tx, layer.base_version_id).await?;
+	let mut work = load_base(store, tenant, &lower.digest, lower.manifest_bytes as u64).await?;
+	let mut patched = false;
+	if let Some(id) = layer.patch_version_id {
+		let patch = stint::version(tx, id).await?;
+		let manifest = load_base(store, tenant, &patch.digest, patch.manifest_bytes as u64).await?;
+		if let Some(paths) = manifest.get("paths.json") {
+			let changes: BTreeMap<String, Option<String>> =
+				serde_json::from_slice(&blob(store, tenant, *paths, MAX_BYTES).await?)?;
+			for (path, digest) in changes {
+				patched = true;
+				match digest {
+					Some(digest) => {
+						work.insert(
+							path,
+							digest.parse().map_err(|_| {
+								Error::Invalid("invalid Task Layer patch digest".into())
+							})?,
+						);
+					}
+					None => {
+						work.remove(&path);
+					}
+				}
+			}
+		}
+	}
+	if work.is_empty() && !patched {
+		return Ok(None);
+	}
+	Ok(Some(
+		bases::version(
+			store,
+			tx,
+			tenant,
+			space,
+			&SpaceBaseManifest::new(work)?,
+			false,
+		)
+		.await?,
 	))
 }
 

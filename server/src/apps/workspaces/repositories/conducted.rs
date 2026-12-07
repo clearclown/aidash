@@ -137,6 +137,55 @@ impl aidash_application::threads::mutations::ConductedAdmission for NativeMutati
 	}
 }
 
+/// Whether the stored Thread refuses every write. A nested Thread is
+/// read-only when a Topology update dropped it, and follows its Card: once the
+/// Card is closed, archived or deleted, nothing inside may be written either.
+pub(crate) async fn read_only(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<bool> {
+	type Time = Option<chrono::DateTime<chrono::Utc>>;
+	let sql = Query::select()
+		.columns(["closed_at", "archived_at", "deleted_at", "card_thread_id"].map(Alias::new))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(thread)))
+		.to_string(PostgresQueryBuilder);
+	let Some(row) = crate::database::native::query(&sql)
+		.fetch_optional(&mut **tx)
+		.await?
+	else {
+		return Ok(false);
+	};
+	if row.try_get::<Time>("archived_at")?.is_some() || row.try_get::<Time>("deleted_at")?.is_some()
+	{
+		return Ok(true);
+	}
+	let Some(parent) = row.try_get::<Option<Uuid>>("card_thread_id")? else {
+		return Ok(false);
+	};
+	if row.try_get::<Time>("closed_at")?.is_some() {
+		return Ok(true);
+	}
+	let sql = Query::select()
+		.columns(["closed_at", "archived_at", "deleted_at"].map(Alias::new))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(parent)))
+		.to_string(PostgresQueryBuilder);
+	Ok(crate::database::native::query(&sql)
+		.fetch_optional(&mut **tx)
+		.await?
+		.is_none_or(|parent| {
+			["closed_at", "archived_at", "deleted_at"]
+				.into_iter()
+				.any(|column| {
+					parent
+						.try_get::<Time>(column)
+						.map(|at| at.is_some())
+						.unwrap_or(true)
+				})
+		}))
+}
+
 /// Lock only conducted Threads here. Existing direct writers retain their
 /// original lock modes. Archive and reopening serialize on this same row.
 pub(crate) async fn closed(
@@ -168,7 +217,7 @@ pub(crate) async fn closed(
 		return Err(Error::Conflict("thread is archived".into()));
 	}
 	let closed = row.try_get::<Time>("closed_at")?.is_some();
-	if closed && row.try_get::<Option<Uuid>>("card_thread_id")?.is_some() {
+	if row.try_get::<Option<Uuid>>("card_thread_id")?.is_some() && read_only(tx, thread).await? {
 		return Err(Error::Conflict("This nested Thread is read-only.".into()));
 	}
 	Ok(closed)
