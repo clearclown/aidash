@@ -26,6 +26,103 @@ pub struct ToolCall {
 	pub arguments: Value,
 }
 
+/// Marks a Tool Call whose arguments held a NUL (U+0000). PostgreSQL `jsonb`
+/// cannot store NUL and a process cannot receive it, so the arguments are
+/// replaced by `{marker: [offending paths]}` before the response is persisted.
+/// The Application layer turns that marker into a correctable Rejected Call
+/// (#1373), never a Task failure.
+pub const NUL_ARGUMENTS_MARKER: &str = "__aidash_nul_arguments";
+
+/// Replace every NUL (U+0000) in a JSON string value or object key with
+/// U+FFFD and report whether one was found. Keys are rebuilt in place so the
+/// result stays storable in `jsonb`.
+pub fn strip_nul(value: &mut Value) -> bool {
+	match value {
+		Value::String(text) => strip_nul_text(text),
+		Value::Array(items) => items
+			.iter_mut()
+			.fold(false, |found, item| strip_nul(item) | found),
+		Value::Object(map) => {
+			if map.keys().any(|key| key.contains('\0')) {
+				let previous = std::mem::take(map);
+				for (key, mut item) in previous {
+					strip_nul(&mut item);
+					map.insert(key.replace('\0', "\u{FFFD}"), item);
+				}
+				true
+			} else {
+				map.values_mut()
+					.fold(false, |found, item| strip_nul(item) | found)
+			}
+		}
+		_ => false,
+	}
+}
+
+/// Replace NUL in a text field, reporting whether it held one.
+pub fn strip_nul_text(text: &mut String) -> bool {
+	if !text.contains('\0') {
+		return false;
+	}
+	*text = text.replace('\0', "\u{FFFD}");
+	true
+}
+
+/// Paths of every string in `value` that holds a NUL, for a correctable
+/// tool-argument error. At most the first three are named.
+pub fn nul_paths(value: &Value) -> Vec<String> {
+	fn join(path: &str, key: &str) -> String {
+		if path.is_empty() {
+			key.into()
+		} else {
+			format!("{path}.{key}")
+		}
+	}
+	fn walk(value: &Value, path: &str, found: &mut Vec<String>) {
+		match value {
+			Value::String(text) if text.contains('\0') => found.push(path.into()),
+			Value::Array(items) => {
+				for (index, item) in items.iter().enumerate() {
+					walk(item, &format!("{path}[{index}]"), found);
+				}
+			}
+			Value::Object(map) => {
+				for (key, item) in map {
+					let child = join(path, key);
+					if key.contains('\0') {
+						found.push(child.clone());
+					}
+					walk(item, &child, found);
+				}
+			}
+			_ => {}
+		}
+	}
+	let mut found = Vec::new();
+	walk(value, "", &mut found);
+	found.truncate(3);
+	found
+}
+
+impl ToolCall {
+	/// Quarantine a call whose arguments hold a NUL before the response is
+	/// persisted. The marker value names the offending fields so the model can
+	/// correct the call. Returns whether the call must be refused.
+	pub fn quarantine_nul_arguments(&mut self) -> bool {
+		let paths = nul_paths(&self.arguments);
+		if paths.is_empty() {
+			return false;
+		}
+		strip_nul(&mut self.arguments);
+		if let Some(arguments) = self.arguments.as_object_mut() {
+			arguments.insert(NUL_ARGUMENTS_MARKER.into(), json!(paths));
+		} else {
+			self.arguments = json!({NUL_ARGUMENTS_MARKER: paths});
+		}
+		true
+	}
+}
+
 /// The provider's model-visible request format, independent of Projection Version.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -181,6 +278,45 @@ pub struct ModelResponse {
 	/// of the persisted pending state, which older binaries must still read.
 	#[serde(skip)]
 	pub reported: usage::ReportedUsage,
+}
+
+impl ModelResponse {
+	/// Make this response storable in PostgreSQL `jsonb` before any write. NUL
+	/// in provider text, activity or reasoning becomes U+FFFD, as Inference
+	/// Progress already does. A Tool Call whose arguments held a NUL is
+	/// quarantined behind [`NUL_ARGUMENTS_MARKER`] so the Application layer
+	/// answers it as a Rejected Call instead of failing the Task (#1373).
+	/// Returns the number of quarantined calls.
+	pub fn sanitize_for_storage(&mut self) -> usize {
+		strip_nul_text(&mut self.text);
+		for activity in &mut self.provider_activity {
+			strip_nul(activity);
+		}
+		if let Some(reasoning) = &mut self.reasoning {
+			match reasoning {
+				reasoning::Reasoning::ChatText { text, .. } => {
+					strip_nul_text(text);
+				}
+				reasoning::Reasoning::ChatDetails { details } => {
+					for detail in details {
+						strip_nul(detail);
+					}
+				}
+				reasoning::Reasoning::Responses { items } => {
+					for item in items {
+						strip_nul(item);
+					}
+				}
+			}
+		}
+		let mut quarantined = 0;
+		for call in &mut self.tool_calls {
+			strip_nul_text(&mut call.id);
+			strip_nul_text(&mut call.name);
+			quarantined += usize::from(call.quarantine_nul_arguments());
+		}
+		quarantined
+	}
 }
 
 #[derive(Debug, Clone)]
@@ -824,3 +960,5 @@ mod cache_breakpoint_tests;
 mod encoded_image_tests;
 #[cfg(test)]
 mod fit_output_tests;
+#[cfg(test)]
+mod nul_tests;
