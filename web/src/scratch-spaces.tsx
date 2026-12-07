@@ -381,9 +381,16 @@ function Edit({
         />
       </Field>
       {limits.cluster_free_bytes != null && (
-        // The cluster's storage bounds what the capacity can hold (#1384).
+        // The cluster's storage bounds what the capacity can hold, so the
+        // Space can use the smaller of the two (#1384 decision 9).
         <p className="text-xs text-muted-foreground">
-          {t("scratchClusterFree")}{" "}
+          {t("scratchEffectiveCapacity")}{" "}
+          {Math.floor(
+            (Math.min(settings.capacity_bytes, limits.cluster_free_bytes) /
+              gib) *
+              10,
+          ) / 10}{" "}
+          GiB · {t("scratchClusterFree")}{" "}
           {Math.floor((limits.cluster_free_bytes / gib) * 10) / 10} GiB
         </p>
       )}

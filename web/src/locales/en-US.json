@@ -1290,6 +1290,7 @@
   "scratchLoading": "Loading Scratch Spaces",
   "scratchLoadError": "Could not load Scratch Spaces",
   "scratchCapacity": "Capacity (GiB)",
+  "scratchEffectiveCapacity": "Effective capacity:",
   "scratchClusterFree": "The cluster can provision at most, per volume:",
   "scratchHosts": "Allowed hosts (one per line)",
   "scratchAllHosts": "Allow all hosts",

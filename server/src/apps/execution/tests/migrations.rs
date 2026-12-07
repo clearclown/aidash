@@ -1087,7 +1087,10 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("execution".to_owned(), "0243_task_layer_sources".to_owned())]
+		vec![(
+			"execution".to_owned(),
+			"0245_task_capacity_waits".to_owned()
+		)]
 	);
 	assert!(generated.operations.is_empty());
 }

@@ -1290,6 +1290,7 @@
   "scratchLoading": "スクラッチスペースを読み込んでいます",
   "scratchLoadError": "スクラッチスペースを読み込めませんでした",
   "scratchCapacity": "容量（GiB）",
+  "scratchEffectiveCapacity": "実効容量:",
   "scratchClusterFree": "クラスタが 1 つのボリュームに用意できる空き:",
   "scratchHosts": "許可ホスト（1行に1件）",
   "scratchAllHosts": "すべてのホストを許可",
