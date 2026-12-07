@@ -112,7 +112,7 @@ pub(super) async fn recipient_subjects(access: &mut Access, run: Uuid) -> Result
 	if owner != access.identity.subject || credential != access.identity.credential_id {
 		return Err(Error::Forbidden);
 	}
-	Ok(row.try_get("subject_chain")?)
+	row.try_get("subject_chain")
 }
 
 async fn check_handoff_visibility(

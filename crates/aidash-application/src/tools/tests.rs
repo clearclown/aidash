@@ -706,7 +706,10 @@ fn conducted_discovery_offers_filters_that_registry_search_accepts() {
 	for field in filters.keys() {
 		let input = json!({(field):"example"});
 		super::check_call_arguments(&spec.parameters, &input).unwrap();
-		serde_json::from_value::<aidash_domain::registry::Search>(input).unwrap();
+		// `node` scopes a Conductor's lookup and is removed before the search.
+		if field != "node" {
+			serde_json::from_value::<aidash_domain::registry::Search>(input).unwrap();
+		}
 	}
 }
 

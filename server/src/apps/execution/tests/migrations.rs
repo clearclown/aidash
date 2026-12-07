@@ -516,12 +516,6 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0089_task_plan_node_stops"),
 	("workspaces", "0090_nested_task_plan_threads"),
 	("workspaces", "0074_task_outcome"),
-	("workspaces", "0085_conducted_task_plan"),
-	("workspaces", "0086_duty_plan_waits"),
-	("workspaces", "0087_task_plan_revisions"),
-	("workspaces", "0088_node_handoff_cards"),
-	("workspaces", "0089_task_plan_node_stops"),
-	("workspaces", "0090_nested_task_plan_threads"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -1991,6 +1985,7 @@ fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
 		.archived_at(None)
 		.incoming_admission(None)
 		.topology(None)
+		.task_plan(None)
 		.saved_topology(None)
 		.reference_snapshots(None)
 		.finish()

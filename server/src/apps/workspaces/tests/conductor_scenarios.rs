@@ -1761,7 +1761,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			}
 			tick(&worker).await;
 		}
-		let requests = receiver_requests.lock().unwrap();
+		let requests = receiver_requests.lock().unwrap().clone();
 		assert!(requests.len() >= 3, "{requests:?}");
 		let messages = requests[2]["messages"].to_string();
 		assert!(
