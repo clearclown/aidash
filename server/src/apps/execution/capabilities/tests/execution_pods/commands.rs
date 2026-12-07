@@ -186,7 +186,7 @@ enum Refusal {
 	NotStarted,
 }
 
-/// A Runner refusal is final: the operation ends with the Runner's code and
+/// An Agent-owned Runner refusal is final: the operation ends with the Runner's code and
 /// no effects, and the command is not sent again.
 #[rstest::rstest]
 #[case::pod_admission_refused(Refusal::PodAdmission, "failed", "ADMISSION_FAILED", 0)]
