@@ -2114,7 +2114,19 @@ async fn composer_message_to_a_cancelled_unended_root_task_is_kept_undelivered(
 			.unwrap()
 			.is_empty()
 	);
-	assert_eq!(f.store.runs(&TEST_FIXTURE).await.unwrap().len(), 1);
+	// The conducted Thread also holds the Conductor's Run, so count the Runs of
+	// this Root Task: a cancelled one settles without a successor starting.
+	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	assert_eq!(
+		runs.iter()
+			.filter(|candidate| candidate.task_id == task.id)
+			.count(),
+		1,
+		"{:?}",
+		runs.iter()
+			.map(|candidate| (candidate.id, candidate.task_id))
+			.collect::<Vec<_>>()
+	);
 	cleanup(f, &url, &schema).await;
 }
 

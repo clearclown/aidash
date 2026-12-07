@@ -425,3 +425,54 @@ async fn execution_pod_routes_exchange_their_v2_wire_contracts() {
 	assert_eq!(client.mcp_call(&call).await.unwrap().message["id"], 1);
 	client.mcp_stop("op").await.unwrap();
 }
+
+#[tokio::test]
+async fn prune_reports_a_missing_layer_volume_as_already_gone() {
+	use aidash_application::scratch::space_base::TaskPlacement;
+	use aidash_domain::scratch::execution_pod::ExecutionFence;
+	use std::num::NonZeroU64;
+
+	let app = Router::new()
+		.route(
+			"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/prune-chunk",
+			post(|| async { Json(json!(true)) }),
+		)
+		.route(
+			"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/prune",
+			post(|| async {
+				(
+					StatusCode::CONFLICT,
+					Json(
+						json!({"code":"layer_gone","message":"Task Layer volume no longer exists"}),
+					),
+				)
+			}),
+		);
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let endpoint = format!("http://{}", listener.local_addr().unwrap());
+	let _server = Server(tokio::spawn(async move {
+		axum::serve(listener, app).await.unwrap()
+	}));
+	let client = RunnerHttp {
+		directory: None,
+		placement: None,
+		endpoint,
+		credential_env: "RUNNER_KEY".into(),
+		credentials: Arc::new(Keys(RwLock::new(Some("before-rotation".into())))),
+	};
+	let placement = TaskPlacement {
+		fence: ExecutionFence {
+			pod_id: uuid::Uuid::nil(),
+			pod_generation: NonZeroU64::new(1).unwrap(),
+			task_id: uuid::Uuid::nil(),
+			task_generation: NonZeroU64::new(1).unwrap(),
+		},
+		scratch_space_id: uuid::Uuid::nil(),
+		layer_id: uuid::Uuid::nil(),
+		base_manifest: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e4c7a1c11a0a5f2a7a8f7c9".into(),
+		patch: None,
+		inherited: None,
+		manifest_bytes: 2,
+	};
+	assert!(!client.prune_layer(&placement, &json!({})).await.unwrap());
+}

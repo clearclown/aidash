@@ -494,11 +494,15 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 	.ok_or_else(missing)?;
 	let conducted: bool = row.try_get("conducted")?;
 	let thread = access.thread(id).await?;
-	let can_write = match access.decide_hint(&thread, "message.create").await {
-		Ok(allowed) => allowed,
-		Err(Error::Forbidden | Error::Conflict(_) | Error::AuthorityRefused(_)) => false,
-		Err(error) => return Err(error),
-	};
+	// A stored read-only Thread refuses every write whatever the policy says:
+	// an archived one, or a nested one its Card closed or a Topology update
+	// dropped. The view must not offer a control the write path refuses.
+	let can_write = !super::conducted::read_only(&mut access.tx, id).await?
+		&& match access.decide_hint(&thread, "message.create").await {
+			Ok(allowed) => allowed,
+			Err(Error::Forbidden | Error::Conflict(_) | Error::AuthorityRefused(_)) => false,
+			Err(error) => return Err(error),
+		};
 	let mut card = CardTopology {
 		can_write,
 		thread_ids: None,

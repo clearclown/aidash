@@ -261,7 +261,7 @@ pub(crate) async fn place(
 			.ok_or_else(|| Error::Conflict("Task Layer missing".into()))?
 	} else {
 		let version = base(store, tx, tenant, space).await?;
-		let (space_ancestor_id, version, inherited) =
+		let (space_ancestor_id, version, inherited, retry_notice) =
 			fold::child_base(store, tx, tenant, space, task, version).await?;
 		let mut l = new_layer(
 			pooled.map_or_else(Uuid::new_v4, |p| p.id),
@@ -274,6 +274,15 @@ pub(crate) async fn place(
 			size.storage_bytes as i64,
 		);
 		stint::first(store, tx, &mut l, &version).await?;
+		if let Some(notice) = retry_notice {
+			let mut notices: Vec<String> = l
+				.stint_notices
+				.as_ref()
+				.and_then(|notices| serde_json::from_value(notices.0.clone()).ok())
+				.unwrap_or_default();
+			notices.push(notice);
+			l.stint_notices = Some(reinhardt::db::orm::Json(serde_json::to_value(notices)?));
+		}
 		TaskLayer::objects()
 			.insert_with_executor(&mut **tx, &l)
 			.await
