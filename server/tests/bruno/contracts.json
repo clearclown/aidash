@@ -50904,8 +50904,22 @@
             "type": "object"
           },
           "ScratchState": {
-            "enum": ["active", "cleared"],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": ["active"],
+                "type": "string"
+              },
+              {
+                "description": "Contents were wiped while the space stayed in service, such as the\none-time wipe of the named spaces that predate Node default spaces\n(`workspaces/0071_node_scratch_spaces`). It is not a deletion.",
+                "enum": ["cleared"],
+                "type": "string"
+              },
+              {
+                "description": "The creator deleted the space. The row stays as a tombstone so the\nThreads bound to it can still report that their space is gone (#724).",
+                "enum": ["deleted"],
+                "type": "string"
+              }
+            ]
           },
           "ScratchView": {
             "properties": {
@@ -51296,8 +51310,22 @@
             "type": "object"
           },
           "ScratchState": {
-            "enum": ["active", "cleared"],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": ["active"],
+                "type": "string"
+              },
+              {
+                "description": "Contents were wiped while the space stayed in service, such as the\none-time wipe of the named spaces that predate Node default spaces\n(`workspaces/0071_node_scratch_spaces`). It is not a deletion.",
+                "enum": ["cleared"],
+                "type": "string"
+              },
+              {
+                "description": "The creator deleted the space. The row stays as a tombstone so the\nThreads bound to it can still report that their space is gone (#724).",
+                "enum": ["deleted"],
+                "type": "string"
+              }
+            ]
           },
           "ScratchView": {
             "properties": {
@@ -51632,8 +51660,22 @@
             "type": "object"
           },
           "ScratchState": {
-            "enum": ["active", "cleared"],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": ["active"],
+                "type": "string"
+              },
+              {
+                "description": "Contents were wiped while the space stayed in service, such as the\none-time wipe of the named spaces that predate Node default spaces\n(`workspaces/0071_node_scratch_spaces`). It is not a deletion.",
+                "enum": ["cleared"],
+                "type": "string"
+              },
+              {
+                "description": "The creator deleted the space. The row stays as a tombstone so the\nThreads bound to it can still report that their space is gone (#724).",
+                "enum": ["deleted"],
+                "type": "string"
+              }
+            ]
           },
           "ScratchView": {
             "properties": {
@@ -52019,7 +52061,7 @@
     "method": "DELETE",
     "name": "scratch-delete",
     "path": "/api/scratch-spaces/{id}",
-    "query_parameters": [],
+    "query_parameters": ["confirmed_tasks"],
     "responses": {
       "200": {
         "definitions": {
@@ -56080,6 +56122,11 @@
                   }
                 ]
               },
+              "scratch_space_id": {
+                "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -56172,6 +56219,7 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "scratch_space_id",
               "watcher_next_at",
               "status",
               "halt",
@@ -56544,6 +56592,11 @@
                   }
                 ]
               },
+              "scratch_space_id": {
+                "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -56636,6 +56689,7 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "scratch_space_id",
               "watcher_next_at",
               "status",
               "halt",
@@ -57005,6 +57059,11 @@
                   }
                 ]
               },
+              "scratch_space_id": {
+                "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -57097,6 +57156,7 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "scratch_space_id",
               "watcher_next_at",
               "status",
               "halt",
@@ -57638,6 +57698,11 @@
                   }
                 ]
               },
+              "scratch_space_id": {
+                "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -57730,6 +57795,7 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "scratch_space_id",
               "watcher_next_at",
               "status",
               "halt",
@@ -58227,6 +58293,11 @@
                   }
                 ]
               },
+              "scratch_space_id": {
+                "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -58319,6 +58390,7 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "scratch_space_id",
               "watcher_next_at",
               "status",
               "halt",
@@ -58688,6 +58760,11 @@
                   }
                 ]
               },
+              "scratch_space_id": {
+                "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -58780,6 +58857,7 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "scratch_space_id",
               "watcher_next_at",
               "status",
               "halt",
@@ -59149,6 +59227,11 @@
                   }
                 ]
               },
+              "scratch_space_id": {
+                "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -59241,6 +59324,7 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "scratch_space_id",
               "watcher_next_at",
               "status",
               "halt",
@@ -59610,6 +59694,11 @@
                   }
                 ]
               },
+              "scratch_space_id": {
+                "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -59702,6 +59791,7 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "scratch_space_id",
               "watcher_next_at",
               "status",
               "halt",
@@ -62309,6 +62399,11 @@
                   }
                 ]
               },
+              "scratch_space_id": {
+                "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -62401,6 +62496,7 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "scratch_space_id",
               "watcher_next_at",
               "status",
               "halt",
@@ -62877,6 +62973,11 @@
                   }
                 ]
               },
+              "scratch_space_id": {
+                "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -62969,6 +63070,7 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "scratch_space_id",
               "watcher_next_at",
               "status",
               "halt",
@@ -63380,6 +63482,11 @@
                   }
                 ]
               },
+              "scratch_space_id": {
+                "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -63472,6 +63579,7 @@
               "pause_after_failures",
               "router",
               "watcher",
+              "scratch_space_id",
               "watcher_next_at",
               "status",
               "halt",
@@ -69972,6 +70080,189 @@
         },
         "schema": {
           "$ref": "#/components/schemas/SentResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "scratch-threads",
+    "path": "/api/scratch-spaces/{id}/threads",
+    "query_parameters": ["before"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "KanbanColumn": {
+            "enum": ["planning", "your_turn", "doing", "stuck", "ended"],
+            "type": "string"
+          },
+          "ScratchCardDuty": {
+            "description": "The Duty a Card belongs to.",
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "title"],
+            "type": "object"
+          },
+          "ScratchThreadCard": {
+            "description": "A Card that works in the Scratch Space.",
+            "properties": {
+              "closed_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "column": {
+                "$ref": "#/components/schemas/KanbanColumn"
+              },
+              "conducted": {
+                "type": "boolean"
+              },
+              "duty": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ScratchCardDuty"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "ending": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ThreadEnding"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "from_another_node": {
+                "default": false,
+                "type": "boolean"
+              },
+              "last_changed_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "number": {
+                "description": "Node-local Card number, displayed as T-<number>.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "open_approvals": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "open_questions": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "participant_count": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "requester": {
+                "type": "string"
+              },
+              "shape": {
+                "type": ["string", "null"]
+              },
+              "tasks_by_status": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "why": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "thread_id",
+              "number",
+              "from_another_node",
+              "title",
+              "conducted",
+              "requester",
+              "column",
+              "ending",
+              "open_questions",
+              "open_approvals",
+              "tasks_by_status",
+              "last_changed_at",
+              "closed_at",
+              "duty"
+            ],
+            "type": "object"
+          },
+          "ScratchThreads": {
+            "description": "The Cards that work in a named Scratch Space and that the caller may read,\nnewest first. Every Thread of a Node may use its default space, so for the\ndefault space the list is empty and `node_default` is set: the Node's\nKanban is that list.",
+            "properties": {
+              "cards": {
+                "items": {
+                  "$ref": "#/components/schemas/ScratchThreadCard"
+                },
+                "type": "array"
+              },
+              "next_cursor": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "node_default": {
+                "type": "boolean"
+              },
+              "running_tasks": {
+                "description": "Running Tasks in Threads the caller may read. Only the first page (no\n`before`) lists them; later pages carry none.",
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "total": {
+                "description": "The Cards the caller may read in the space, across every page, so a\nconfirmation can say how many follow the five it lists (#724). Only the\nfirst page (no `before`) counts them; later pages carry 0.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node_default",
+              "cards",
+              "next_cursor",
+              "total",
+              "running_tasks"
+            ],
+            "type": "object"
+          },
+          "ThreadEnding": {
+            "enum": ["completed", "cancelled", "abandoned"],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ScratchThreads"
         }
       }
     },

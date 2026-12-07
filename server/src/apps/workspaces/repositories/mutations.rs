@@ -134,6 +134,7 @@ impl ThreadMutations for NativeMutations<'_> {
 					.await?
 		{
 			super::conducted::require_open(&mut self.access.tx, thread).await?;
+			super::scratch::require_thread_space(&mut **self.access.tx, thread).await?;
 			let (message, inserted) = self
 				.store
 				.message_in_with_attachments(
@@ -168,6 +169,7 @@ impl ThreadMutations for NativeMutations<'_> {
 			.await?;
 			return Ok(());
 		}
+		super::scratch::require_thread_space(&mut **self.access.tx, thread).await?;
 		self.store
 			.message_in(&mut self.access.tx, thread, sender, content, Some(key))
 			.await
