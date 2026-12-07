@@ -3540,8 +3540,8 @@ async fn a_planned_local_participant_receives_only_the_confirmed_result(
 /// #1271 decision 16 and #1272: while work is handed over, a person writing
 /// in the Thread wakes the Conductor exactly once. The hand-over stays out, so
 /// the Conductor sleeps again until it returns, and the return still carries
-/// the Participant's answer. (With nobody writing, the Conductor makes no
-/// call at all: `applied_team_waits_for_the_person_before_granting_a_tool`.)
+/// the Participant's answer. An Agent-only team needs no approval, so the
+/// hand-over starts right after the Topology is applied.
 #[rstest::rstest]
 #[tokio::test]
 async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
@@ -3549,7 +3549,7 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let team = document(&["thread_read", "human_request"]);
+	let team = document();
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -3575,11 +3575,6 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 		],
 	)
 	.await;
-	let waiting = scenario.until(RunPhase::Waiting).await;
-	let (id, _) = common::awaited_tool_call(&waiting).expect("Tool grant needs the requester");
-	let (status, approved) =
-		common::decide_tool_call(&scenario.app, &scenario.token, id, "allow_once").await;
-	assert_eq!(status, 200, "{approved}");
 	let handed = scenario
 		.advance_until(|r| r.recovery.handoff_task.is_some())
 		.await;
