@@ -85,7 +85,7 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 	let p = pod.await;
 	let run = p.admit().await;
 	let space = p.scratch_space(&run).await;
-	let _worker = CapabilityWorker::start(&p);
+	let worker = CapabilityWorker::start(&p);
 	let (status, admitted) = p.shell(run.id, background("serve", false)).await;
 	assert_eq!(status, 200, "{admitted}");
 	let mine = admitted["operation_id"].clone();
@@ -154,6 +154,10 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 	assert_eq!(stopped[0]["operation_id"], mine);
 	let submitted = p.runner.bodies("/v2/commands/submit");
 	assert_eq!(stopped[0]["placement"], submitted[0]["placement"]);
+	assert_eq!(
+		stopped[0]["placement"]["scratch_space_id"],
+		space.to_string()
+	);
 	assert!(
 		stopped[0]["lease_expires_at"]
 			.as_i64()
