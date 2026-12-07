@@ -340,6 +340,51 @@ class TaskPodTests(TestCase):
         controller.config['storage_profile'] = 'network'
         self.assertFalse(local_disk(controller, claim))
 
+    def test_a_file_call_after_an_idle_stop_is_refused_until_the_new_generation_is_ensured(self):
+        # #1376: the server places a new generation after the idle stop. A file call that names
+        # it is refused before dispatch, so the caller can ensure the new Pod and send it again.
+        from execution_pod import ExecutionPodError
+
+        stopped = []
+        controllers = {}
+
+        def controller(row):
+            key = allocation_key(row)
+            if key not in controllers:
+                root = self.root / key
+                root.mkdir()
+                controllers[key] = SimpleNamespace(
+                    backend=SimpleNamespace(root=root),
+                    stop=lambda space, reason: stopped.append((space, reason)),
+                )
+            return controllers[key]
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        manager.controller = controller
+        sent = []
+
+        def dispatch(_controller, path, body):
+            sent.append((path, body['scratch_space_id']))
+            return {}
+
+        def call(path, row):
+            return manager.request(
+                row['task_id'], path,
+                {'placement': row, 'lease_expires_at': int(time.time()) + 30}, dispatch,
+            )
+
+        first = binding()
+        call('/v2/pods/ensure', first)
+        (controller(first).backend.root / 'stopped.json').write_text('{"reason":"pod_idle"}')
+        second = dict(first, pod_generation=2, task_generation=2)
+        with self.assertRaisesRegex(ExecutionPodError, 'placement has changed'):
+            call('/v2/files/patch', second)
+        self.assertEqual([path for path, _ in sent], ['/v2/pods/ensure'])
+        call('/v2/pods/ensure', second)
+        call('/v2/files/patch', second)
+        self.assertEqual(stopped, [(allocation_key(first), 'pod_lost')])
+        self.assertEqual(sent[-1], ('/v2/files/patch', allocation_key(second)))
+
     def test_thread_wipe_receipt_survives_idle_generation_and_is_scoped_to_one_request(self):
         from runner_journal import save
 
