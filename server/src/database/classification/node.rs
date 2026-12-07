@@ -144,7 +144,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"delegations"
 		| "memory_task_participants"
 		| "generation_remote_intents" => Link("task_id", Task),
-		"authorization_task_origins" => Link("task_id", Task),
+		"authorization_task_origins" | "execution_task_layer_sources" => Link("task_id", Task),
 		"url_intents"
 		| "authorization_execution"
 		| "authorization_run_reads"
