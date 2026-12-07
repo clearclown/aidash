@@ -470,7 +470,10 @@ impl PodOperationRepository for Repository<'_> {
 			tx.commit().await?;
 			return Ok(false);
 		};
-		if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true {
+		// A receipt is marked by `pod_status`; `runner_acknowledged` is already
+		// set when the operation is submitted, so it cannot tell a stale send
+		// from a first queue refusal.
+		if result["dispatch_pending"] == true && prior["pod_status"].is_string() {
 			tx.commit().await?;
 			return Ok(false);
 		}
