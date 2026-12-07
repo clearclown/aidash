@@ -4103,8 +4103,9 @@ connection: None,
 						// A booked Duty event comes as data, like every tool result (#1011).
 						let mut changes = if home.local() { events.iter().map(|event| event.duty_event.clone().unwrap_or_else(|| json!({"task_id":event.task_id,"status":event.status,"outcome":event.outcome,"outcome_reason":event.outcome_reason}))).collect::<Vec<_>>() } else { Vec::new() };
 						// A Conductor that answered a person mid-hand-over resumes thinking, not
-						// inside `work_handoff`, so its work return comes as evidence instead.
-						let thinking_return = returned.clone().filter(|_| matches!(resume, ResumeState::Thinking(_)));
+						// inside `work_handoff`, so what woke it (its work return or a Duty
+						// event) comes as evidence instead.
+						let thinking_changes = matches!(resume, ResumeState::Thinking(_)) && (returned.is_some() || (run.agent_id == aidash_domain::tool::conductor::ID && run.recovery.handoff_task.is_some()));
 						if let Some(result) = returned { changes.push(result); }
 						if remote_changed {
 							changes.push(json!({"kind":"terminal_tasks_changed"}));
@@ -4127,11 +4128,7 @@ connection: None,
 							// Tasks nobody will run, so the model can hand them over or let them go.
 							if !unassigned_tasks.is_empty() { result["unassigned_tasks"] = json!(unassigned_tasks); }
 							state.wait_result = Some(result);
-						} else if let Some(result) = thinking_return {
-							run.context.push(ContextEvent::Evidence {
-								items: vec![aidash_domain::context::EvidenceItem::new("thread_events", None, false, json!([result]))],
-							});
-						} else if matches!(resume, ResumeState::Ready(_)) && !changes.is_empty() {
+						} else if (thinking_changes || matches!(resume, ResumeState::Ready(_))) && !changes.is_empty() {
 							run.context.push(ContextEvent::Evidence {
 								items: vec![aidash_domain::context::EvidenceItem::new("thread_events", None, false, json!(changes))],
 							});

@@ -26,7 +26,10 @@ use reinhardt::query::{
 use uuid::Uuid;
 
 pub async fn sweep(store: &Store) -> Result<()> {
-	close_idle_failures(store).await?;
+	// Closing idle failed Threads must never hold back archiving and deletion.
+	if let Err(error) = close_idle_failures(store).await {
+		tracing::warn!(%error, "idle failed Threads were not checked");
+	}
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 	let mut tx = store.pool.begin(&scope).await?;
 	let threshold = Utc::now() - Duration::days(30);
@@ -181,15 +184,28 @@ async fn close_idle_failure(store: &Store, tenant: &str, id: Uuid) -> Result<()>
 	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
 	// Lock the Thread as a reopening does, so a message written meanwhile
 	// either lands first and keeps the Thread open, or waits for the close.
+	// The lock takes its own statement: under READ COMMITTED a statement's
+	// subqueries read the snapshot from before it waited for the lock, so
+	// reading the last write in the locking statement would miss a message
+	// committed during the wait.
+	let sql = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("closed_at").is_null())
+		.and_where(Expr::col("deleted_at").is_null())
+		.lock(reinhardt::query::LockType::NoKeyUpdate)
+		.to_string(PostgresQueryBuilder);
+	let locked: Option<Uuid> = native::query_scalar(&sql).scalar_optional(&mut *tx).await?;
+	if locked.is_none() {
+		return Ok(());
+	}
 	let sql = Query::select()
 		.columns(["created_at", "root_failed_at"].map(Alias::new))
 		.expr_as(last_write(Expr::value(id)), Alias::new("last_write"))
 		.expr_as(waits_on_person(Expr::value(id)), Alias::new("waiting"))
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("id").eq(Expr::value(id)))
-		.and_where(Expr::col("closed_at").is_null())
-		.and_where(Expr::col("deleted_at").is_null())
-		.lock(reinhardt::query::LockType::NoKeyUpdate)
 		.to_string(PostgresQueryBuilder);
 	let Some((created_at, failed_at, last, waiting)): Option<(
 		DateTime<Utc>,
@@ -209,7 +225,7 @@ async fn close_idle_failure(store: &Store, tenant: &str, id: Uuid) -> Result<()>
 		.and_where(Expr::col("thread_id").eq(Expr::value(id)))
 		.and_where(Expr::col("parent_id").is_null())
 		.to_string(PostgresQueryBuilder);
-	let Some((root, status, revision)): Option<(Uuid, TaskStatus, i64)> = native::query_as(&sql)
+	let Some((root, status, _)): Option<(Uuid, TaskStatus, i64)> = native::query_as(&sql)
 		.columns(&["id", "status", "revision"])
 		.fetch_optional(&mut *tx)
 		.await?
@@ -247,27 +263,23 @@ async fn close_idle_failure(store: &Store, tenant: &str, id: Uuid) -> Result<()>
 		}
 		levels.push(children);
 	}
-	for level in levels.iter().skip(1).rev() {
-		for &task in level {
-			let sql = Query::select()
-				.column(Alias::new("revision"))
-				.from(Alias::new("tasks"))
-				.and_where(Expr::col("id").eq(Expr::value(task)))
-				.to_string(PostgresQueryBuilder);
-			let revision: i64 = native::query_scalar(&sql).scalar_one(&mut *tx).await?;
-			store
-				.abandon_task_in(
-					&mut tx,
-					task,
-					revision,
-					idle_failure::REASON,
-					"thread-retention",
-				)
-				.await?;
-		}
+	// Each revision is read just before its abandon, since abandoning a child
+	// may move its parent's revision.
+	for &task in levels.iter().skip(1).rev().flatten() {
+		let revision = task_revision(&mut tx, task).await?;
+		store
+			.abandon_task_in(
+				&mut tx,
+				task,
+				revision,
+				idle_failure::REASON,
+				"thread-retention",
+			)
+			.await?;
 	}
 	// Abandoning the Root Task closes the conducted Thread (trigger
 	// close_conducted_thread), which starts its 30 days to archive.
+	let revision = task_revision(&mut tx, root).await?;
 	store
 		.abandon_task_in(
 			&mut tx,
@@ -279,4 +291,13 @@ async fn close_idle_failure(store: &Store, tenant: &str, id: Uuid) -> Result<()>
 		.await?;
 	tx.commit().await?;
 	Ok(())
+}
+
+async fn task_revision(tx: &mut native::Transaction, task: Uuid) -> Result<i64> {
+	let sql = Query::select()
+		.column(Alias::new("revision"))
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("id").eq(Expr::value(task)))
+		.to_string(PostgresQueryBuilder);
+	Ok(native::query_scalar(&sql).scalar_one(&mut **tx).await?)
 }

@@ -1,8 +1,8 @@
 -- Existing failed conducted Threads keep the failure time their recorded
 -- transition history holds. The trigger could not have run before this
 -- migration, and a deployment that already has such Threads must not start
--- every 30-day clock now. A Root with no recorded failure keeps a NULL and is
--- not closed by the rule until it fails again.
+-- every 30-day clock now. A Root with no recorded failure has no older time to
+-- keep, so its 30 days start now.
 SET LOCAL aidash.scope = 'deployment';
 UPDATE threads t
 SET root_failed_at = COALESCE(

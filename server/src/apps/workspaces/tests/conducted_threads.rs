@@ -1142,6 +1142,82 @@ async fn a_descendant_still_being_worked_on_keeps_the_failed_thread_open(
 	);
 }
 
+/// Descendants nobody works on are abandoned deepest first, then the Root
+/// Task, which closes the Thread (#1271 decision 4).
+#[rstest::rstest]
+#[tokio::test]
+async fn an_idle_failed_thread_abandons_its_unstarted_descendants_and_closes(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let store = &app.runtime.store;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (thread, root) = threads
+		.open_conducted("Stalled", "Check the report", None, policy)
+		.await
+		.unwrap();
+	let child = threads
+		.create_task(
+			thread.id,
+			&serde_json::from_value(json!({
+				"title":"Check the numbers",
+				"description":"Check the numbers once",
+				"requirements":{},
+				"parent_id":root.id
+			}))
+			.unwrap(),
+			None,
+		)
+		.await
+		.unwrap();
+	let grandchild = threads
+		.create_task(
+			thread.id,
+			&serde_json::from_value(json!({
+				"title":"Check one column",
+				"description":"Check the totals column",
+				"requirements":{},
+				"parent_id":child.id
+			}))
+			.unwrap(),
+			None,
+		)
+		.await
+		.unwrap();
+	fail_and_idle(&app, thread.id, 31).await;
+
+	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
+		.await
+		.unwrap();
+	for task in [grandchild.id, child.id, root.id] {
+		assert_eq!(
+			store.task(&scope, task).await.unwrap().status,
+			aidash_domain::TaskStatus::Abandoned,
+			"Task {task} is abandoned"
+		);
+	}
+	let (status, board) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/nodes/{}/kanban", thread.node),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	assert!(
+		board["ended"]["cards"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|card| card["thread_id"] == json!(thread.id)),
+		"the Thread is closed: {board}"
+	);
+}
+
 /// A direct Thread is closed by the old path, which never wrote `closed_at`
 /// itself. Retention must still archive and delete it on the same rule as a
 /// conducted Thread (decision 6 of #1271).
