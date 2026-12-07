@@ -388,6 +388,7 @@ impl PodOperationRepository for Repository<'_> {
 			run_finished: status.as_ref().is_none_or(|(phase, _)| {
 				matches!(phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")
 			}),
+			admission_disabled: !self.store.capabilities.0.admission,
 		})
 	}
 
