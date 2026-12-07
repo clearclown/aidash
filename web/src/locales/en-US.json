@@ -1448,5 +1448,8 @@
   "signinsDeletePerson": "Delete this member's sign-ins",
   "signinsDeleteAll": "Delete everyone's sign-ins",
   "signinsConfirmPerson": "Delete all saved sign-ins of {subject}?",
-  "signinsConfirmAll": "Delete the saved sign-ins of everyone in this Tenant? This cannot be undone."
+  "signinsConfirmAll": "Delete the saved sign-ins of everyone in this Tenant? This cannot be undone.",
+  "topLimitPersonOnly": "A person sets this limit; a Topology Request never changes it.",
+  "topLimitSetBy": "Set by",
+  "topLimitSaved": "The queue limit is saved."
 }

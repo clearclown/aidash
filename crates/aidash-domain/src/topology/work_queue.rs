@@ -1,7 +1,7 @@
 //! Pure domain state machine for Work Queues, AIMD dynamic scaling,
 //! circuit breaking, per-item output isolation, and ACP External Agent
 //! concurrency and Shared Outage contracts (ADR 0188).
-use super::{QueueItemInput, QueueItemSpec, QueueScaling};
+use super::{QueueItemInput, QueueItemSpec};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -91,6 +91,38 @@ pub enum BudgetPressure {
 	HardLimit,
 }
 
+/// The person-owned protective ceiling of one Work Queue (ADR 0188).
+///
+/// A person sets it per (Thread, queue) through the queue limit control. The
+/// Conductor never chooses or changes it, and the Topology document never
+/// carries it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueueLimit {
+	pub max_concurrency: u32,
+	#[schemars(length(min = 1, max = 500))]
+	pub why_limit: String,
+}
+
+/// Characters a limit's reason may use (ADR 0146).
+pub const MAX_LIMIT_REASON: usize = 500;
+
+impl QueueLimit {
+	/// The rule the person-facing control and the endpoint both apply.
+	pub fn validate(&self) -> Result<(), String> {
+		if self.max_concurrency < 1 {
+			return Err("max_concurrency must be at least 1.".into());
+		}
+		if self.why_limit.trim().is_empty() || self.why_limit.chars().count() > MAX_LIMIT_REASON {
+			return Err(
+				"State which external resource the limit protects in why_limit, in 1 to 500 characters (ADR 0146)."
+					.into(),
+			);
+		}
+		Ok(())
+	}
+}
+
 /// Slow-start + AIMD concurrency controller (ADR 0188).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AimdScaler {
@@ -113,8 +145,8 @@ impl Default for AimdScaler {
 }
 
 impl AimdScaler {
-	pub fn from_config(config: Option<&QueueScaling>) -> Self {
-		let max_concurrency = config.and_then(|c| c.max_concurrency);
+	/// Start slow-start under the person's protective ceiling, when one is set.
+	pub fn from_limit(max_concurrency: Option<u32>) -> Self {
 		let initial = max_concurrency.map_or(DEFAULT_INITIAL_CONCURRENCY, |cap| {
 			DEFAULT_INITIAL_CONCURRENCY.min(cap).max(1)
 		});
@@ -126,8 +158,9 @@ impl AimdScaler {
 		}
 	}
 
-	/// Update protective max_concurrency from a live Topology Request.
-	/// Takes effect from the next dispatch slot without cancelling running items.
+	/// Update the person's protective max_concurrency. A person's edit, like a
+	/// live Topology Request before it, applies from the next dispatch slot
+	/// without cancelling running items.
 	pub fn set_max_concurrency(&mut self, max_concurrency: Option<u32>) {
 		self.max_concurrency = max_concurrency;
 		if let Some(cap) = max_concurrency {
@@ -390,13 +423,15 @@ pub struct WorkQueueState {
 }
 
 impl WorkQueueState {
-	pub fn new(queue: impl Into<String>, scaling: Option<&QueueScaling>) -> Self {
+	/// A queue with no person-set limit scales unbounded-but-scaled from its
+	/// slow-start default; `limit` is the person's protective ceiling.
+	pub fn new(queue: impl Into<String>, limit: Option<u32>) -> Self {
 		Self {
 			queue: queue.into(),
 			wave_counter: 0,
 			current_wave: None,
 			items: BTreeMap::new(),
-			scaler: AimdScaler::from_config(scaling),
+			scaler: AimdScaler::from_limit(limit),
 			circuit_breaker: CircuitBreaker::default(),
 			sign_in_hold: None,
 			outage_hold: None,

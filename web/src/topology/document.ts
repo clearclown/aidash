@@ -25,10 +25,10 @@ export type QueueSource =
   | { items: (string | QueueItemSpec)[] }
   | { manifest_path: string }
   | { glob: string };
+// Host-managed dynamic scaling only. The protective ceiling is a person's
+// control, keyed by (Thread, queue), and never part of the document (ADR 0188).
 export type QueueScaling = {
   mode?: "dynamic";
-  max_concurrency?: number;
-  why_limit?: string;
 };
 export type LoadBalancing = {
   queue: string;

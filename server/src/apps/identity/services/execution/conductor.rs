@@ -242,7 +242,11 @@ pub(crate) async fn approved_document(
 	if entry.kind != "topology" {
 		return Err(Error::Invalid("Choose a saved Topology version.".into()));
 	}
-	Ok(serde_json::from_value(entry.config)?)
+	// A saved team keeps its queues and their source/mode; the person-owned
+	// ceiling is not part of the document any more (ADR 0188).
+	let mut config = entry.config;
+	topology::drop_person_limits(&mut config);
+	Ok(serde_json::from_value(config)?)
 }
 
 pub(crate) const FIXED_CONFIGURATOR: &str = "tenant_configurator";

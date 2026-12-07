@@ -1,3 +1,4 @@
+use super::work_queue::{MAX_LIMIT_REASON, QueueLimit};
 use super::*;
 use serde_json::json;
 
@@ -107,11 +108,7 @@ fn star_spoke_subgraph_with_external_agent_validates_and_restricts_enqueue() {
 		"load_balancing": [
 			{
 				"queue": "slide-sections",
-				"scaling": {
-					"mode": "dynamic",
-					"max_concurrency": 6,
-					"why_limit": "Protect concurrent ACP deck rendering quota"
-				},
+				"scaling": {"mode": "dynamic"},
 				"why": "Scale chapter production dynamically across waves"
 			}
 		]
@@ -148,22 +145,15 @@ fn work_queue_static_validation_catches_missing_orphan_limit_and_boundary_faults
 		"/shape/parallel",
 	);
 
-	// Orphan load_balancing entry & max_concurrency without why_limit
+	// Orphan load_balancing entry
 	let mut orphan = one();
 	orphan["load_balancing"] = json!([
 		{
 			"queue": "ghost-queue",
-			"scaling": {"max_concurrency": 4},
 			"why": "orphan"
 		}
 	]);
 	let err = validate(&decode(&orphan.to_string()).unwrap(), &STAGE_THREE);
-	has(
-		&err,
-		Rule::WorkQueues,
-		"why_limit_required",
-		"/load_balancing/0/scaling/why_limit",
-	);
 	has(
 		&err,
 		Rule::WorkQueues,
@@ -235,4 +225,71 @@ fn work_queue_static_validation_catches_missing_orphan_limit_and_boundary_faults
 	});
 	let err = validate(&decode(&crossing_board.to_string()).unwrap(), &STAGE_THREE);
 	has(&err, Rule::WorkQueues, "queue_boundary_board", "/threads/2");
+}
+
+#[test]
+fn a_document_carrying_the_person_limit_is_refused_with_the_rule() {
+	// The Conductor never introduces or changes the protective ceiling: it is
+	// a person's decision, keyed by (Thread, queue) outside the document.
+	let mut doc = one();
+	doc["shape"] = json!({
+		"parallel": {"queue": "docs", "body": {"one": "a", "why": "standard"}},
+		"why": "standard"
+	});
+	doc["load_balancing"] = json!([
+		{"queue": "docs", "scaling": {"mode": "dynamic"}, "why": "standard"}
+	]);
+	assert!(parse(&doc.to_string(), &STAGE_THREE).is_ok());
+
+	for (field, value) in [
+		("max_concurrency", json!(4)),
+		("why_limit", json!("Protect the deck renderer quota")),
+	] {
+		let mut carrying = doc.clone();
+		carrying["load_balancing"][0]["scaling"][field] = value;
+		let err = parse(&carrying.to_string(), &STAGE_THREE).unwrap_err();
+		has(
+			&err,
+			Rule::WorkQueues,
+			"person_sets_max_concurrency",
+			&format!("/load_balancing/0/scaling/{field}"),
+		);
+		assert!(
+			err.iter().any(|e| e
+				.message
+				.contains("A person sets max_concurrency through the queue limit control")),
+			"{err:#?}"
+		);
+	}
+}
+
+#[test]
+fn the_person_limit_rule_covers_concurrency_and_reason() {
+	assert_eq!(
+		QueueLimit {
+			max_concurrency: 0,
+			why_limit: "Protect the quota".into()
+		}
+		.validate(),
+		Err("max_concurrency must be at least 1.".into())
+	);
+	for why in ["", "   ", &"x".repeat(MAX_LIMIT_REASON + 1)] {
+		assert!(
+			QueueLimit {
+				max_concurrency: 3,
+				why_limit: why.into()
+			}
+			.validate()
+			.is_err(),
+			"{why:?}"
+		);
+	}
+	assert!(
+		QueueLimit {
+			max_concurrency: 3,
+			why_limit: "Protect the deck renderer quota".into()
+		}
+		.validate()
+		.is_ok()
+	);
 }

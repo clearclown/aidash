@@ -75,6 +75,15 @@ export type WorkQueueSummary = {
   outage_hold?: SharedOutageHold | null;
   items: ManifestEntry[];
 };
+/// A person's protective concurrency ceiling for one Work Queue (ADR 0188).
+export type QueueLimit = {
+  queue: string;
+  max_concurrency: number;
+  why_limit: string;
+  revision: number;
+  updated_by: string;
+  updated_at: string;
+};
 export type Snapshot = {
   conducted: boolean;
   conductor: {
@@ -86,6 +95,7 @@ export type Snapshot = {
   topology: { revision: number; document: Topology } | null;
   participants: MemberState[];
   work_queues?: WorkQueueSummary[];
+  queue_limits?: QueueLimit[];
   can_write?: boolean;
   thread_ids?: Record<string, string>;
 };
@@ -138,6 +148,25 @@ export async function readReplay(
     ),
   };
 }
+/// A person sets, replaces (`max_concurrency` set) or clears (absent) a Work
+/// Queue limit. `expected_revision` is the limit revision they read.
+export const setQueueLimit = (
+  id: string,
+  queue: string,
+  change: {
+    expected_revision: number;
+    max_concurrency?: number;
+    why_limit?: string;
+  },
+) =>
+  apiFetch<{ revision: number; limit: QueueLimit | null }>(
+    base(id) + "/queues/" + encodeURIComponent(queue) + "/limit",
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(change),
+    },
+  );
 export type EditRequest = {
   expected_revision: number;
   document: unknown;

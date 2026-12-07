@@ -135,13 +135,9 @@ pub(crate) fn acp_profile_mode(for_sign_in_or_refresh: bool) -> AcpProfileMode {
 }
 
 impl WorkQueueRuntime {
-	pub(crate) fn new(
-		queue: impl Into<String>,
-		scaling: Option<&aidash_domain::topology::QueueScaling>,
-		slot: QueuedSlot,
-	) -> Self {
+	pub(crate) fn new(queue: impl Into<String>, limit: Option<u32>, slot: QueuedSlot) -> Self {
 		Self {
-			state: WorkQueueState::new(queue, scaling),
+			state: WorkQueueState::new(queue, limit),
 			waiter: None,
 			slot,
 		}
@@ -300,9 +296,14 @@ pub(crate) fn emit_queue_gauges(state: &WorkQueueState) {
 }
 
 /// Synchronize `runtime.queues` with `doc.load_balancing` and `doc.shape`.
-/// On live `topology_apply` replacements, `max_concurrency` updates apply from
-/// the next dispatch slot without cancelling running items.
-pub(crate) fn sync_queues(doc: &Topology, runtime: &mut teams::Runtime) -> Result<()> {
+/// `limits` is the person-owned ceiling per queue (ADR 0188): the Conductor's
+/// document never carries it. A changed limit applies from the next dispatch
+/// slot without cancelling running items.
+pub(crate) fn sync_queues(
+	doc: &Topology,
+	limits: &BTreeMap<String, u32>,
+	runtime: &mut teams::Runtime,
+) -> Result<()> {
 	let mut slots: BTreeMap<String, QueuedSlot> = queued_slots(doc)
 		.into_iter()
 		.map(|slot| (slot.queue.clone(), slot))
@@ -338,7 +339,7 @@ pub(crate) fn sync_queues(doc: &Topology, runtime: &mut teams::Runtime) -> Resul
 			exits: BTreeSet::new(),
 			upstream: BTreeSet::new(),
 		});
-		let new_max = lb.scaling.as_ref().and_then(|s| s.max_concurrency);
+		let new_max = limits.get(&lb.queue).copied();
 		if let Some(existing) = runtime.queues.get_mut(&lb.queue) {
 			let prev_limit = existing.state.scaler.current_limit;
 			existing.slot = slot;
@@ -347,18 +348,43 @@ pub(crate) fn sync_queues(doc: &Topology, runtime: &mut teams::Runtime) -> Resul
 				metrics::counter!(
 					"aidash_work_queue_scale_adjustments_total",
 					"queue" => lb.queue.clone(),
-					"reason" => "max_concurrency"
+					"reason" => "person_limit"
 				)
 				.increment(1);
 			}
 			emit_queue_gauges(&existing.state);
 		} else {
-			let created = WorkQueueRuntime::new(&lb.queue, lb.scaling.as_ref(), slot);
+			let created = WorkQueueRuntime::new(&lb.queue, new_max, slot);
 			emit_queue_gauges(&created.state);
 			runtime.queues.insert(lb.queue.clone(), created);
 		}
 	}
 	Ok(())
+}
+
+/// Apply a person's queue limit to the live runtime, from the next dispatch
+/// slot. `None` clears the ceiling and returns the queue to unbounded-but-
+/// scaled slow-start/AIMD. Reports whether a live queue took the edit.
+pub(crate) fn apply_person_limit(
+	runtime: &mut teams::Runtime,
+	queue: &str,
+	limit: Option<u32>,
+) -> bool {
+	let Some(existing) = runtime.queues.get_mut(queue) else {
+		return false;
+	};
+	let prev_limit = existing.state.scaler.current_limit;
+	existing.state.scaler.set_max_concurrency(limit);
+	if existing.state.scaler.current_limit != prev_limit {
+		metrics::counter!(
+			"aidash_work_queue_scale_adjustments_total",
+			"queue" => queue.to_owned(),
+			"reason" => "person_limit"
+		)
+		.increment(1);
+	}
+	emit_queue_gauges(&existing.state);
+	true
 }
 
 /// Set of Participant IDs owned by any declared Work Queue body.
@@ -1243,11 +1269,7 @@ mod tests {
 	use aidash_domain::topology::{self, work_queue::QueueItemStatus};
 	use metrics_exporter_prometheus::PrometheusBuilder;
 
-	fn star_queued_doc(max_concurrency: Option<u32>) -> Topology {
-		let scaling = max_concurrency.map_or_else(
-			|| json!(null),
-			|cap| json!({"mode":"dynamic","max_concurrency":cap,"why_limit":"Protect upstream API rate limits"}),
-		);
+	fn star_queued_doc() -> Topology {
 		let raw = json!({
 			"participants": [
 				{"id": "lead", "agent": "lead@1.0.0", "why": "Coordinates waves"},
@@ -1278,12 +1300,19 @@ mod tests {
 			"load_balancing": [
 				{
 					"queue": "sections",
-					"scaling": scaling,
+					"scaling": {"mode": "dynamic"},
 					"why": "Dynamic scaling across sections"
 				}
 			]
 		});
 		topology::parse(&raw.to_string(), &topology::STAGE_THREE).expect("valid queued topology")
+	}
+
+	/// The person-owned ceiling for `sections`, when a test sets one.
+	fn limits(max_concurrency: Option<u32>) -> BTreeMap<String, u32> {
+		max_concurrency
+			.map(|cap| BTreeMap::from([("sections".to_string(), cap)]))
+			.unwrap_or_default()
 	}
 
 	fn spec(id: &str) -> QueueItemSpec {
@@ -1297,9 +1326,10 @@ mod tests {
 
 	#[test]
 	fn multi_wave_enqueue_and_manifest_generation() {
-		let doc = star_queued_doc(Some(4));
+		let doc = star_queued_doc();
+		let caps = limits(Some(4));
 		let mut runtime = teams::Runtime::default();
-		sync_queues(&doc, &mut runtime).unwrap();
+		sync_queues(&doc, &caps, &mut runtime).unwrap();
 		let q = runtime.queues.get_mut("sections").unwrap();
 		q.waiter = Some("lead".into());
 
@@ -1360,39 +1390,84 @@ mod tests {
 
 	#[test]
 	fn child_self_enqueue_refused_while_upstream_allowed() {
-		let doc = star_queued_doc(None);
+		let doc = star_queued_doc();
 		assert!(can_enqueue(&doc, "lead", "sections"));
 		assert!(!can_enqueue(&doc, "worker", "sections"));
 		assert!(!can_enqueue(&doc, "unknown", "sections"));
 	}
 
 	#[test]
-	fn live_max_concurrency_update_preserves_running_items() {
-		let doc_v1 = star_queued_doc(Some(4));
+	fn person_limit_is_the_ceiling_and_a_lower_edit_applies_from_the_next_slot() {
+		let doc = star_queued_doc();
 		let mut runtime = teams::Runtime::default();
-		sync_queues(&doc_v1, &mut runtime).unwrap();
+		sync_queues(&doc, &limits(Some(4)), &mut runtime).unwrap();
 		let q = runtime.queues.get_mut("sections").unwrap();
 		q.state.scaler.current_limit = 4;
-		q.state
-			.enqueue_wave(None, vec![spec("a"), spec("b"), spec("c"), spec("d")])
-			.unwrap();
+		let specs: Vec<_> = ["a", "b", "c", "d", "e"]
+			.iter()
+			.map(|id| spec(id))
+			.collect();
+		q.state.enqueue_wave(None, specs).unwrap();
 		let running = q.state.next_dispatch_batch(16, BudgetPressure::Normal);
 		assert_eq!(running.len(), 4);
 
-		// Lower max_concurrency via live topology_apply replacement.
-		let doc_v2 = star_queued_doc(Some(2));
-		sync_queues(&doc_v2, &mut runtime).unwrap();
-		let q = runtime.queues.get("sections").unwrap();
+		// A person lowers the limit: running items keep going and the next
+		// dispatch slot honours the new ceiling.
+		assert!(apply_person_limit(&mut runtime, "sections", Some(2)));
+		let q = runtime.queues.get_mut("sections").unwrap();
 		assert_eq!(q.state.running_count(), 4);
 		assert_eq!(q.state.scaler.max_concurrency, Some(2));
 		assert_eq!(q.state.scaler.current_limit, 2);
+		assert_eq!(
+			q.state.scaler.effective_limit(16, BudgetPressure::Normal),
+			2
+		);
+		assert!(
+			q.state
+				.next_dispatch_batch(16, BudgetPressure::Normal)
+				.is_empty()
+		);
+
+		// Clearing the person's limit returns to unbounded-but-scaled scaling.
+		assert!(apply_person_limit(&mut runtime, "sections", None));
+		let q = runtime.queues.get("sections").unwrap();
+		assert_eq!(q.state.scaler.max_concurrency, None);
+		assert_eq!(
+			q.state.scaler.effective_limit(16, BudgetPressure::Normal),
+			2
+		);
+	}
+
+	#[test]
+	fn a_topology_replacement_keeps_the_person_limit() {
+		let doc = star_queued_doc();
+		let caps = limits(Some(3));
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&doc, &caps, &mut runtime).unwrap();
+		let q = runtime.queues.get_mut("sections").unwrap();
+		q.state.scaler.set_max_concurrency(Some(3));
+		q.state.scaler.current_limit = 3;
+		q.state
+			.enqueue_wave(None, vec![spec("a"), spec("b"), spec("c")])
+			.unwrap();
+		let running = q.state.next_dispatch_batch(16, BudgetPressure::Normal);
+		assert_eq!(running.len(), 3);
+
+		// Re-applying the document (a Replace) must not resurrect a document
+		// ceiling: the person's stored limit wins.
+		sync_queues(&star_queued_doc(), &caps, &mut runtime).unwrap();
+		let q = runtime.queues.get("sections").unwrap();
+		assert_eq!(q.state.running_count(), 3);
+		assert_eq!(q.state.scaler.max_concurrency, Some(3));
+		assert_eq!(q.state.scaler.current_limit, 3);
 	}
 
 	#[test]
 	fn initial_consecutive_failure_circuit_breaker_and_stop_flow() {
-		let doc = star_queued_doc(Some(2));
+		let doc = star_queued_doc();
+		let caps = limits(Some(2));
 		let mut runtime = teams::Runtime::default();
-		sync_queues(&doc, &mut runtime).unwrap();
+		sync_queues(&doc, &caps, &mut runtime).unwrap();
 		let q = runtime.queues.get_mut("sections").unwrap();
 		let specs: Vec<_> = (1..=7).map(|i| spec(&format!("item-{i}"))).collect();
 		q.state.enqueue_wave(None, specs).unwrap();
@@ -1428,7 +1503,7 @@ mod tests {
 
 		// Also verify stop_flow cancels pending & returns running task IDs.
 		let mut runtime2 = teams::Runtime::default();
-		sync_queues(&doc, &mut runtime2).unwrap();
+		sync_queues(&doc, &caps, &mut runtime2).unwrap();
 		let q2 = runtime2.queues.get_mut("sections").unwrap();
 		q2.state
 			.enqueue_wave(None, vec![spec("x1"), spec("x2"), spec("x3")])
@@ -1448,9 +1523,10 @@ mod tests {
 		assert_eq!(acp_profile_mode(false), AcpProfileMode::EphemeralSnapshot);
 		assert_eq!(acp_profile_mode(true), AcpProfileMode::MasterSerialized);
 
-		let doc = star_queued_doc(Some(4));
+		let doc = star_queued_doc();
+		let caps = limits(Some(4));
 		let mut runtime = teams::Runtime::default();
-		sync_queues(&doc, &mut runtime).unwrap();
+		sync_queues(&doc, &caps, &mut runtime).unwrap();
 		let q = runtime.queues.get_mut("sections").unwrap();
 		q.state
 			.enqueue_wave(None, vec![spec("c1"), spec("c2"), spec("c3")])
@@ -1523,9 +1599,10 @@ mod tests {
 		let recorder = PrometheusBuilder::new().build_recorder();
 		let handle = recorder.handle();
 		metrics::with_local_recorder(&recorder, || {
-			let doc = star_queued_doc(Some(2));
+			let doc = star_queued_doc();
+			let caps = limits(Some(2));
 			let mut runtime = teams::Runtime::default();
-			sync_queues(&doc, &mut runtime).unwrap();
+			sync_queues(&doc, &caps, &mut runtime).unwrap();
 			let q = runtime.queues.get_mut("sections").unwrap();
 			q.state.enqueue_wave(None, vec![spec("m1")]).unwrap();
 			let _ = q.state.next_dispatch_batch(16, BudgetPressure::Normal);

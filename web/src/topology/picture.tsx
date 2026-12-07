@@ -2,7 +2,12 @@ import type { ReactNode } from "react";
 import { useId, useState } from "react";
 import { Bot, Boxes, Layers, Terminal, UserRound } from "lucide-react";
 import { useI18n } from "../ui";
-import type { MemberState, Snapshot, WorkQueueSummary } from "./api";
+import type {
+  MemberState,
+  QueueLimit,
+  Snapshot,
+  WorkQueueSummary,
+} from "./api";
 import { memberKind, wakeName, type Member, type Topology } from "./document";
 import { layout, roundLabels, type Point } from "./layout";
 const icons = {
@@ -121,6 +126,7 @@ type Props = {
   doc: Topology;
   states?: MemberState[];
   workQueues?: WorkQueueSummary[];
+  queueLimits?: QueueLimit[];
   threadIds?: Record<string, string>;
   laneHistory?: (id: string) => ReactNode;
   changed?: string[];
@@ -129,6 +135,7 @@ export function TopologyPicture({
   doc,
   states = [],
   workQueues = [],
+  queueLimits = [],
   threadIds = {},
   changed = [],
   laneHistory,
@@ -147,6 +154,9 @@ export function TopologyPicture({
   const queueSummary = selectedQueue ? queueMap.get(selectedQueue) : undefined;
   const queueConfig = selectedQueue
     ? doc.load_balancing?.find((lb) => lb.queue === selectedQueue)
+    : undefined;
+  const queueLimit = selectedQueue
+    ? queueLimits.find((limit) => limit.queue === selectedQueue)
     : undefined;
   const choose = (id: string) => {
     select(id);
@@ -474,10 +484,13 @@ export function TopologyPicture({
             </button>
           </div>
           {queueConfig && (
+            <p className="text-xs text-muted-foreground">{queueConfig.why}</p>
+          )}
+          {queueLimit && (
             <p className="text-xs text-muted-foreground">
-              {queueConfig.why}
-              {queueConfig.scaling?.why_limit &&
-                ` · ${t("topWhyLimit")}: ${queueConfig.scaling.why_limit}`}
+              {t("topMaxConcurrency")}: {queueLimit.max_concurrency} ·{" "}
+              {t("topWhyLimit")}: {queueLimit.why_limit} · {t("topLimitSetBy")}{" "}
+              {queueLimit.updated_by}
             </p>
           )}
           {queueSummary && (
@@ -601,6 +614,7 @@ export function TopologyFrame({
           doc={snapshot.topology.document}
           states={snapshot.participants}
           workQueues={snapshot.work_queues}
+          queueLimits={snapshot.queue_limits}
           threadIds={snapshot.thread_ids}
           changed={changed}
           laneHistory={laneHistory}

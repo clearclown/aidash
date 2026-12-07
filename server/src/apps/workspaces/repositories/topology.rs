@@ -119,6 +119,10 @@ pub(crate) struct CardTopology {
 	pub participants: Vec<ParticipantActivity>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub work_queues: Vec<aidash_domain::topology::work_queue::WorkQueueSummary>,
+	/// The person-owned queue limits, by queue, with the revision a client
+	/// names when it changes one (ADR 0188).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub queue_limits: Vec<super::queue_limits::Limit>,
 }
 
 pub(super) fn root_execution(task: Uuid) -> reinhardt::query::SimpleExpr {
@@ -516,10 +520,15 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		topology: None,
 		participants: vec![],
 		work_queues: vec![],
+		queue_limits: vec![],
 	};
 	if !conducted {
 		return Ok(card);
 	}
+	card.queue_limits = super::queue_limits::all(&mut **access.tx, id)
+		.await?
+		.into_values()
+		.collect();
 	let task = super::conducted::latest_root(access, id)
 		.await?
 		.ok_or_else(missing)?;

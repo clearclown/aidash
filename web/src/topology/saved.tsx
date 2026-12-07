@@ -19,9 +19,11 @@ import { TopologyPicture } from "./picture";
 export function DocumentField({
   text,
   change,
+  limit,
 }: {
   text: string;
   change: (v: string) => void;
+  limit?: import("./fields").LimitEditor;
 }) {
   const { t } = useI18n();
   const issues = checkDocument(text);
@@ -32,6 +34,7 @@ export function DocumentField({
         <StructureFields
           doc={doc}
           change={(value) => change(JSON.stringify(value, null, 2))}
+          limit={limit}
         />
       )}
       <label className="block">

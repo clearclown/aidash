@@ -213,16 +213,37 @@ pub enum ScalingMode {
 	Dynamic,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+/// Host-managed dynamic scaling. The protective concurrency ceiling is not
+/// part of this contract: a person owns it per (Thread, queue) through the
+/// queue limit control, and the Conductor never chooses it (ADR 0188).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueueScaling {
 	#[serde(default)]
 	pub mode: ScalingMode,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub max_concurrency: Option<u32>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	#[schemars(length(min = 1, max = 500))]
-	pub why_limit: Option<String>,
+}
+
+/// Drop a person-owned ceiling a Saved Topology saved before the limit moved
+/// outside the document (ADR 0188). A saved team still names its queues with
+/// their `source` and `mode`; a person sets the limit for the Thread after
+/// starting it.
+pub fn drop_person_limits(document: &mut serde_json::Value) {
+	let Some(entries) = document
+		.get_mut("load_balancing")
+		.and_then(serde_json::Value::as_array_mut)
+	else {
+		return;
+	};
+	for entry in entries {
+		let Some(scaling) = entry
+			.get_mut("scaling")
+			.and_then(serde_json::Value::as_object_mut)
+		else {
+			continue;
+		};
+		scaling.remove("max_concurrency");
+		scaling.remove("why_limit");
+	}
 }
 
 // Read the operator and its reason in either order without buffering a

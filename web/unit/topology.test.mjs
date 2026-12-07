@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { memberKind, shapeName } from "../src/topology/document.ts";
 import { layout, roundLabels } from "../src/topology/layout.ts";
 import {
+  changesTo,
   checkDocument,
   drawableDocument,
   editableDocument,
@@ -91,14 +92,13 @@ test("reapplying retains concurrent Participants, load_balancing, and edits to u
     load_balancing: [
       {
         queue: "ingest",
-        scaling: { mode: "dynamic", max_concurrency: 4, why_limit: "Quota" },
+        scaling: { mode: "dynamic" },
         why: "Dynamic scaling",
       },
     ],
   };
   const edited = structuredClone(base);
   edited.participants[0].agent = "writer@2";
-  edited.load_balancing[0].scaling.max_concurrency = 6;
   const latest = structuredClone(base);
   latest.participants[0].why = "Peer edit";
   latest.participants.push({ id: "b", agent: "worker@1", why: "Peer" });
@@ -107,8 +107,8 @@ test("reapplying retains concurrent Participants, load_balancing, and edits to u
   assert.equal(merged.participants[0].agent, "writer@2");
   assert.equal(merged.participants[0].why, "Peer edit");
   assert.equal(merged.participants[1].id, "b");
-  assert.equal(merged.load_balancing[0].scaling.max_concurrency, 6);
   assert.equal(merged.load_balancing[0].why, "Updated reason");
+  assert.deepEqual(merged.load_balancing[0].scaling, { mode: "dynamic" });
 });
 
 test("only identical parallel components above eighty members collapse", () => {
@@ -307,11 +307,7 @@ test("queued star.spokes with subgraph and external_agent lays out and validates
     load_balancing: [
       {
         queue: "slide-sections",
-        scaling: {
-          mode: "dynamic",
-          max_concurrency: 6,
-          why_limit: "Protect ACP quota",
-        },
+        scaling: { mode: "dynamic" },
         why: "Scale chapters dynamically",
       },
     ],
@@ -330,12 +326,16 @@ test("queued star.spokes with subgraph and external_agent lays out and validates
   assert.equal(queueRegion.shape.name, "chain");
   assert.deepEqual(queueRegion.shape.ids, ["slide_author", "fact_checker"]);
 
-  // Validation catches missing why_limit, orphan queue, missing load_balancing, and nested queues.
-  const noWhyLimit = structuredClone(consulting);
-  delete noWhyLimit.load_balancing[0].scaling.why_limit;
+  // The protective ceiling is a person's control, never a document field.
+  const carryingLimit = structuredClone(consulting);
+  carryingLimit.load_balancing[0].scaling = {
+    mode: "dynamic",
+    max_concurrency: 6,
+    why_limit: "Protect ACP quota",
+  };
   assert.ok(
-    checkDocument(JSON.stringify(noWhyLimit)).some((e) =>
-      e.includes("why_limit"),
+    checkDocument(JSON.stringify(carryingLimit)).some((e) =>
+      e.includes("A person sets max_concurrency"),
     ),
   );
 
@@ -362,5 +362,46 @@ test("queued star.spokes with subgraph and external_agent lays out and validates
   nested.load_balancing.push({ queue: "inner-q", why: "Inner" });
   assert.ok(
     checkDocument(JSON.stringify(nested)).some((e) => e.includes("nest")),
+  );
+});
+
+test("the queue limit stays out of the document the editor sends", () => {
+  const doc = {
+    ...one,
+    shape: {
+      parallel: { queue: "docs", body: { one: "a", why: "standard" } },
+      why: "standard",
+    },
+    load_balancing: [
+      { queue: "docs", scaling: { mode: "dynamic" }, why: "standard" },
+    ],
+  };
+  assert.deepEqual(checkDocument(JSON.stringify(doc)), []);
+
+  // A person changes the limit through its own control, so the document the
+  // editor sends carries no scaling field for it.
+  const edited = structuredClone(doc);
+  edited.load_balancing[0].why = "Fan out the documents";
+  assert.deepEqual(
+    changesTo(doc, edited).map((change) => change.path),
+    ["/load_balancing/docs/why"],
+  );
+  assert.equal(
+    "max_concurrency" in (edited.load_balancing[0].scaling ?? {}),
+    false,
+  );
+
+  const carrying = structuredClone(doc);
+  carrying.load_balancing[0].scaling = {
+    mode: "dynamic",
+    max_concurrency: 4,
+    why_limit: "Protect the renderer",
+  };
+  assert.ok(
+    checkDocument(JSON.stringify(carrying)).some((error) =>
+      error.includes(
+        "A person sets max_concurrency through the queue limit control",
+      ),
+    ),
   );
 });

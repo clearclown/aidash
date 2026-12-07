@@ -67,7 +67,7 @@ async fn record_work(
 	Ok(())
 }
 
-async fn persist(access: &mut Access, root: Uuid, state: &Saved) -> Result<()> {
+pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &Saved) -> Result<()> {
 	native::query(
 		&Query::update()
 			.table(Alias::new("threads"))
@@ -97,7 +97,7 @@ async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
 	.is_some())
 }
 
-pub(super) async fn lock_root(access: &mut Access, root: Uuid) -> Result<()> {
+pub(crate) async fn lock_root(access: &mut Access, root: Uuid) -> Result<()> {
 	if !lock_open_root(access, root).await? {
 		return Err(Error::Conflict("The Card is closed or unavailable.".into()));
 	}
@@ -391,7 +391,14 @@ pub(super) async fn conduct(
 				.await?,
 		)
 	};
-	work_queues::sync_queues(&doc, &mut runtime)?;
+	// The Conductor's document never names the protective ceiling: the person's
+	// stored limit for each queue is what the scaler dispatches under.
+	let limits = crate::apps::workspaces::repositories::queue_limits::caps(
+		&mut **management.access.tx,
+		run.thread_id,
+	)
+	.await?;
+	work_queues::sync_queues(&doc, &limits, &mut runtime)?;
 	let queued_members = work_queues::queued_member_ids(&runtime);
 	runtime.allowances = team
 		.iter()

@@ -485,6 +485,7 @@ pub const TABLES: &[Table] = &[
 	table("workspaces", "task_dependencies", TenantOwned),
 	table("workspaces", "tasks", TenantOwned),
 	table("workspaces", "threads", TenantOwned),
+	table("workspaces", "thread_queue_limits", TenantOwned),
 ];
 
 #[cfg(test)]

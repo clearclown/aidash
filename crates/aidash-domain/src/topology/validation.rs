@@ -109,7 +109,42 @@ pub fn decode(input: &str) -> Result<Topology, Vec<Violation>> {
 			"Shorten the Topology document to at most 256 KiB of UTF-8 JSON.",
 		)]);
 	}
+	if let Some(violations) = person_limit(input) {
+		return Err(violations);
+	}
 	serde_json::from_str(input).map_err(|e| super::form::errors(input, e))
+}
+
+/// The protective concurrency ceiling is a person's decision (ADR 0188), so
+/// the Conductor's document never carries it. Name the person's control
+/// instead of failing with a raw closed-format error: the Conductor must
+/// learn what to do.
+fn person_limit(input: &str) -> Option<Vec<Violation>> {
+	const FIELDS: [&str; 2] = ["max_concurrency", "why_limit"];
+	if !FIELDS.iter().any(|field| input.contains(field)) {
+		return None;
+	}
+	let document: serde_json::Value = serde_json::from_str(input).ok()?;
+	let mut violations = Vec::new();
+	for (i, entry) in document
+		.get("load_balancing")?
+		.as_array()?
+		.iter()
+		.enumerate()
+	{
+		let Some(scaling) = entry.get("scaling").and_then(|s| s.as_object()) else {
+			continue;
+		};
+		for field in FIELDS.into_iter().filter(|f| scaling.contains_key(*f)) {
+			violations.push(Violation::new(
+				Rule::WorkQueues,
+				"person_sets_max_concurrency",
+				format!("/load_balancing/{i}/scaling/{field}"),
+				"A person sets max_concurrency through the queue limit control; omit it from the Topology document.",
+			));
+		}
+	}
+	(!violations.is_empty()).then_some(violations)
 }
 
 /// Admission runs the static stages in decision 32 order. Report every
@@ -411,32 +446,6 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
 			);
 		}
 		c.why(&lb.why, format!("{path}/why"));
-		if let Some(scaling) = &lb.scaling {
-			match (scaling.max_concurrency, &scaling.why_limit) {
-				(Some(0), _) => c.error(
-					Rule::WorkQueues,
-					"invalid_max_concurrency",
-					format!("{path}/scaling/max_concurrency"),
-					"max_concurrency must be at least 1.",
-				),
-				(Some(_), None) => c.error(
-					Rule::WorkQueues,
-					"why_limit_required",
-					format!("{path}/scaling/why_limit"),
-					"State which external resource max_concurrency protects in why_limit (ADR 0146).",
-				),
-				(Some(_), Some(reason)) => {
-					c.why(reason, format!("{path}/scaling/why_limit"));
-				}
-				(None, Some(_)) => c.error(
-					Rule::WorkQueues,
-					"unexpected_why_limit",
-					format!("{path}/scaling/why_limit"),
-					"Omit why_limit unless max_concurrency is set.",
-				),
-				(None, None) => {}
-			}
-		}
 		if let Some(source) = &lb.source {
 			match source {
 				QueueSource::Items { items } => {

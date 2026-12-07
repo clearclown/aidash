@@ -199,6 +199,23 @@ pub async fn topology_request(
 	)
 }
 
+/// A person sets, replaces or clears a Work Queue's protective concurrency
+/// ceiling (ADR 0188). The Conductor never chooses it; a clear returns the
+/// queue to unbounded-but-scaled slow-start/AIMD.
+#[reinhardt::put(
+	"/api/threads/{id}/queues/{queue}/limit",
+	name = "thread-queue-limit",
+	auth = "protected"
+)]
+pub async fn queue_limit(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path((id, queue)): Path<(Uuid, String)>,
+	Json(input): Json<super::super::serializers::management::QueueLimitInput>,
+) -> ViewResult<Response> {
+	crate::http::json(service.queue_limit(actor, id, queue, input).await)
+}
+
 #[get(
 	"/api/threads/{id}/topology/history",
 	name = "thread-topology-history",

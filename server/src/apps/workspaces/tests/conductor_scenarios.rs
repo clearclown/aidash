@@ -2172,10 +2172,6 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 					{"item_id": "ch-2", "instruction": "Summarize chapter 2"}
 				]
 			},
-			"scaling": {
-				"max_concurrency": 2,
-				"why_limit": "Keep two chapters in flight at once"
-			},
 			"why": "Process both chapters concurrently through one worker template"
 		}],
 		"threads": [],
@@ -2199,10 +2195,155 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 		say(r#"{"verdict":"met","reason":"Both chapters summarized."}"#),
 	];
 	let scenario = Scenario::open(&fixture, false, script).await;
-	scenario.until(RunPhase::Completed).await;
-
+	// A person may set the Work Queue's protective ceiling before the Conductor
+	// applies the document that declares the queue (ADR 0188). The stored value
+	// is what the scaler dispatches under.
+	{
+		let mut tx = scenario
+			.runtime
+			.store
+			.pool
+			.fixture_driver()
+			.begin()
+			.await
+			.unwrap();
+		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		sqlx::query(
+			"INSERT INTO thread_queue_limits (tenant, thread_id, queue, max_concurrency, why_limit, revision, updated_by, updated_at)
+			 VALUES ('acme', $1, 'chapters', 2, 'Keep two chapters in flight at once', 1, 'alice', now())",
+		)
+		.bind(scenario.thread)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	// The Conductor applies the document and dispatches under the stored limit.
+	scenario.advance_until(|run| run.recovery.team_wait).await;
 	let card = scenario.card().await;
 	assert_eq!(card["topology"]["revision"], 1);
+	assert_eq!(
+		card["queue_limits"],
+		json!([{
+			"queue": "chapters",
+			"max_concurrency": 2,
+			"why_limit": "Keep two chapters in flight at once",
+			"revision": 1,
+			"updated_by": "alice",
+			"updated_at": card["queue_limits"][0]["updated_at"].clone(),
+		}]),
+		"{card}"
+	);
+	assert_eq!(
+		card["work_queues"][0]["max_concurrency"], 2,
+		"the runtime dispatches under the person's stored limit: {card}"
+	);
+
+	// A person changes the limit through the queue limit control, never through
+	// the Topology document. A stale revision is refused.
+	let path = format!("/api/threads/{}/queues/chapters/limit", scenario.thread);
+	let (status, stale) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&path,
+		json!({"expected_revision":0,"max_concurrency":3,"why_limit":"Protect the renderer quota"}),
+	)
+	.await;
+	assert_eq!(status, 409, "{stale}");
+	let (status, applied) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&path,
+		json!({"expected_revision":1,"max_concurrency":3,"why_limit":"Protect the renderer quota"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{applied}");
+	assert_eq!(applied["revision"], 2, "{applied}");
+	assert_eq!(applied["limit"]["max_concurrency"], 3, "{applied}");
+	assert_eq!(applied["limit"]["updated_by"], "alice", "{applied}");
+	let card = scenario.card().await;
+	assert_eq!(card["queue_limits"][0]["max_concurrency"], 3, "{card}");
+	assert_eq!(
+		card["work_queues"][0]["max_concurrency"], 3,
+		"the runtime takes the person's limit from the next slot: {card}"
+	);
+
+	// Another person's credential may set the limit...
+	let child = common::issued_credential(&scenario.runtime.store, "acme", "alice").await;
+	let child_id: Uuid = serde_json::from_value(child["credential"]["id"].clone()).unwrap();
+	let (status, raised) = common::request(
+		&scenario.app,
+		child["token"].as_str().unwrap(),
+		"PUT",
+		&path,
+		json!({"expected_revision":2,"max_concurrency":4,"why_limit":"Protect the renderer quota"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{raised}");
+	assert_eq!(raised["revision"], 3, "{raised}");
+
+	// ...but a Run's child credential acts for an Agent, so it cannot.
+	{
+		let mut tx = scenario
+			.runtime
+			.store
+			.pool
+			.fixture_driver()
+			.begin()
+			.await
+			.unwrap();
+		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		sqlx::query(
+			"UPDATE authorization_credentials SET parent_id = (
+				SELECT id FROM authorization_credentials WHERE tenant = 'acme' AND subject = 'alice'
+				AND parent_id IS NULL ORDER BY created_at ASC LIMIT 1
+			) WHERE id = $1::uuid",
+		)
+		.bind(child_id)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let (status, refused) = common::request(
+		&scenario.app,
+		child["token"].as_str().unwrap(),
+		"PUT",
+		&path,
+		json!({"expected_revision":3,"max_concurrency":9,"why_limit":"A Run must not choose this"}),
+	)
+	.await;
+	assert_eq!(status, 403, "{refused}");
+
+	// Clearing the limit returns the queue to unbounded-but-scaled scaling.
+	let (status, cleared) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&path,
+		json!({"expected_revision":3}),
+	)
+	.await;
+	assert_eq!(status, 200, "{cleared}");
+	assert_eq!(cleared["revision"], 0, "{cleared}");
+	assert!(cleared["limit"].is_null(), "{cleared}");
+	let card = scenario.card().await;
+	assert!(card["queue_limits"].is_null(), "{card}");
+	assert!(
+		card["work_queues"][0]["max_concurrency"].is_null(),
+		"{card}"
+	);
+
+	scenario.until(RunPhase::Completed).await;
+	let card = scenario.card().await;
 	let queues = card["work_queues"]
 		.as_array()
 		.expect("card must include work_queues summary");
@@ -2214,7 +2355,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 	assert_eq!(queue["failed"], 0, "{queue}");
 	assert_eq!(queue["pending"], 0, "{queue}");
 	assert_eq!(queue["running"], 0, "{queue}");
-	assert_eq!(queue["max_concurrency"], 2, "{queue}");
+	assert!(queue["max_concurrency"].is_null(), "{queue}");
 	assert_eq!(queue["circuit_broken"], false, "{queue}");
 	let items = queue["items"].as_array().expect("queue items");
 	assert_eq!(items.len(), 2, "{queue}");

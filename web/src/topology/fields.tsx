@@ -131,12 +131,81 @@ function Names({
     </fieldset>
   );
 }
+/// The live Thread whose person-owned queue limits this editor may change.
+/// Absent while editing a Saved Topology: a person sets the limit for the
+/// Thread after starting it (ADR 0188).
+export type LimitEditor = {
+  limits: import("./api").QueueLimit[];
+  save: (
+    queue: string,
+    limit: { max_concurrency: number; why_limit: string } | null,
+    expected_revision: number,
+  ) => void;
+};
+function QueueLimitFields({
+  queue,
+  editor,
+  why,
+}: {
+  queue: string;
+  editor: LimitEditor;
+  why: string;
+}) {
+  const { t } = useI18n();
+  const current = editor.limits.find((limit) => limit.queue === queue);
+  return (
+    <>
+      <p className="text-xs text-muted-foreground">{t("topLimitPersonOnly")}</p>
+      <TextField
+        label={t("topMaxConcurrency")}
+        value={current ? String(current.max_concurrency) : ""}
+        save={(raw) => {
+          const expected_revision = current?.revision ?? 0;
+          const trimmed = raw.trim();
+          if (!trimmed) {
+            if (current) editor.save(queue, null, expected_revision);
+            return;
+          }
+          const parsed = Number(trimmed);
+          if (!Number.isSafeInteger(parsed) || parsed < 1) return;
+          editor.save(
+            queue,
+            {
+              max_concurrency: parsed,
+              why_limit: current?.why_limit ?? why,
+            },
+            expected_revision,
+          );
+        }}
+      />
+      <TextField
+        label={t("topWhyLimit")}
+        value={current?.why_limit ?? ""}
+        save={(why_limit) => {
+          if (!current || !why_limit.trim()) return;
+          editor.save(
+            queue,
+            { max_concurrency: current.max_concurrency, why_limit },
+            current.revision,
+          );
+        }}
+      />
+      {current && (
+        <p className="text-xs text-muted-foreground">
+          {t("topLimitSetBy")} {current.updated_by}
+        </p>
+      )}
+    </>
+  );
+}
 export function StructureFields({
   doc,
   change,
+  limit,
 }: {
   doc: Topology;
   change: (doc: Topology) => void;
+  limit?: LimitEditor;
 }) {
   const { t } = useI18n();
   const [unit, choose] = useState(""),
@@ -341,51 +410,13 @@ export function StructureFields({
                 choose("q/" + queue);
               }}
             />
-            <TextField
-              label={t("topMaxConcurrency")}
-              value={
-                q.scaling?.max_concurrency != null
-                  ? String(q.scaling.max_concurrency)
-                  : ""
-              }
-              save={(raw) => {
-                const trimmed = raw.trim();
-                if (!trimmed) {
-                  const rest = { ...q.scaling };
-                  delete rest.max_concurrency;
-                  delete rest.why_limit;
-                  saveLoadBalancing({
-                    ...q,
-                    scaling: Object.keys(rest).length ? rest : undefined,
-                  });
-                  return;
-                }
-                const parsed = Number(trimmed);
-                if (!Number.isSafeInteger(parsed) || parsed < 1) return;
-                saveLoadBalancing({
-                  ...q,
-                  scaling: {
-                    mode: q.scaling?.mode ?? "dynamic",
-                    ...q.scaling,
-                    max_concurrency: parsed,
-                  },
-                });
-              }}
-            />
-            <TextField
-              label={t("topWhyLimit")}
-              value={q.scaling?.why_limit ?? ""}
-              save={(why_limit) =>
-                saveLoadBalancing({
-                  ...q,
-                  scaling: {
-                    mode: q.scaling?.mode ?? "dynamic",
-                    ...q.scaling,
-                    why_limit: why_limit || undefined,
-                  },
-                })
-              }
-            />
+            {limit ? (
+              <QueueLimitFields queue={q.queue} editor={limit} why={q.why} />
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                {t("topLimitPersonOnly")}
+              </p>
+            )}
           </>
         )}
         {p || l || q ? (

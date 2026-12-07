@@ -440,32 +440,23 @@ export function checkDocument(text: string): string[] {
           );
         lbQueues.add(lb.queue);
         reason(lb.why, path);
-        if (lb.scaling !== undefined) {
-          if (!record(lb.scaling)) {
+        const scaling = lb.scaling as Record<string, unknown> | undefined;
+        if (scaling !== undefined) {
+          if (!record(scaling)) {
             errors.push(path + "/scaling: Invalid scaling configuration.");
           } else {
-            if (lb.scaling.mode !== undefined && lb.scaling.mode !== "dynamic")
+            if (scaling.mode !== undefined && scaling.mode !== "dynamic")
               errors.push(path + "/scaling/mode: Expected dynamic.");
-            if (lb.scaling.max_concurrency !== undefined) {
-              if (
-                !Number.isSafeInteger(lb.scaling.max_concurrency) ||
-                lb.scaling.max_concurrency < 1
-              )
-                errors.push(
-                  path + "/scaling/max_concurrency: Must be at least 1.",
-                );
-              if (lb.scaling.why_limit === undefined)
-                errors.push(
-                  path +
-                    "/scaling/why_limit: State which external resource max_concurrency protects.",
-                );
-              else reason(lb.scaling.why_limit, path + "/scaling/why_limit");
-            } else if (lb.scaling.why_limit !== undefined) {
+            // The protective ceiling is a person's control, never a document
+            // field: the Conductor must not introduce or change it (ADR 0188).
+            if (
+              scaling.max_concurrency !== undefined ||
+              scaling.why_limit !== undefined
+            )
               errors.push(
                 path +
-                  "/scaling/why_limit: Omit why_limit unless max_concurrency is set.",
+                  "/scaling: A person sets max_concurrency through the queue limit control; omit it from the Topology document.",
               );
-            }
           }
         }
         if (lb.source !== undefined) {

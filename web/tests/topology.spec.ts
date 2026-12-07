@@ -437,11 +437,7 @@ test("Work Queue badges render live metrics and drill down into child item tasks
     load_balancing: [
       {
         queue: "slide-sections",
-        scaling: {
-          mode: "dynamic",
-          max_concurrency: 6,
-          why_limit: "Protect ACP quota",
-        },
+        scaling: { mode: "dynamic" },
         why: "Dynamic scaling per chapter",
       },
     ],
@@ -449,6 +445,17 @@ test("Work Queue badges render live metrics and drill down into child item tasks
   await open(page, {
     ...snapshot,
     topology: { revision: 3, document: queuedDoc },
+    // The ceiling is a person's control outside the document (ADR 0188).
+    queue_limits: [
+      {
+        queue: "slide-sections",
+        max_concurrency: 6,
+        why_limit: "Protect ACP quota",
+        revision: 2,
+        updated_by: "alice",
+        updated_at: "2026-12-07T00:00:00Z",
+      },
+    ],
     work_queues: [
       {
         queue: "slide-sections",
@@ -504,4 +511,5 @@ test("Work Queue badges render live metrics and drill down into child item tasks
   await expect(panel).toContainText("ch-01");
   await expect(panel).toContainText("ex-123");
   await expect(panel).toContainText("Missing source table");
+  await expect(panel).toContainText("Set by alice");
 });

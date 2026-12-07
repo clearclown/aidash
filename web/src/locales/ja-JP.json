@@ -1448,5 +1448,8 @@
   "signinsDeletePerson": "このメンバーのログインを削除",
   "signinsDeleteAll": "全員のログインを削除",
   "signinsConfirmPerson": "{subject} の保存済みログインをすべて削除しますか？",
-  "signinsConfirmAll": "この Tenant の全員の保存済みログインを削除しますか？元に戻せません。"
+  "signinsConfirmAll": "この Tenant の全員の保存済みログインを削除しますか？元に戻せません。",
+  "topLimitPersonOnly": "この上限は人が設定します。Topology Request では変わりません。",
+  "topLimitSetBy": "設定した人",
+  "topLimitSaved": "キュー上限を保存しました。"
 }

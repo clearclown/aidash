@@ -44,7 +44,7 @@ Choose the structure that directly matches the work's dependencies, communicatio
 
 - When a phase processes multiple independent items (documents, research issues, report sections, checks) or items discovered in waves during execution, declare a Work Queue inside `shape` using `{ "queue": "<unique-name>", "body": <Shape> }` and pair it with a matching entry in `load_balancing`.
 - Do not guess or hardcode replica counts in `topology`. The runtime controls concurrency dynamically with slow-start, AIMD rate-limit backoff, Budget awareness, and worker Pod autoscaling.
-- Only specify `scaling.max_concurrency` when protecting an explicit external resource limit, and state that resource in `scaling.why_limit`.
+- Never choose or change `max_concurrency` or `why_limit` for a Work Queue. The concurrency ceiling belongs to a person, who sets it from the queue limit control; the Topology document must not carry either field.
 - Choose approved Agents or External Agents from the Registry. Agent instructions, roles, tools, Secrets, and models are defined on the Registry entry; do not override or rewrite them in the Topology document.
 
 ## Write the Topology document
@@ -84,7 +84,7 @@ The document is JSON. It names the structure in `shape`, writes out `participant
   - `queue` (must match a queue in `shape`),
   - `why` (1 to 500 characters explaining why this slot is load-balanced),
   - optional `source` (`{ "items": [...] }`, `{ "manifest_path": "..." }`, or `{ "glob": "..." }`) when items are known at start rather than enqueued dynamically by an upstream Participant,
-  - optional `scaling` (`{ "mode": "dynamic", "max_concurrency": N, "why_limit": "..." }`) only when a specific external constraint requires a cap.
+  - optional `scaling` holding only `{ "mode": "dynamic" }`. Never write `max_concurrency` or `why_limit`: a person owns the ceiling and sets it from the queue limit control.
 
 Shapes, with the Threads each one stands for (each carries `why` beside its name):
 
@@ -110,7 +110,7 @@ For another Node, give its full Node address in `node`. Its Conductor chooses it
 
 ## Check before you create
 
-`topology_check` creates nothing and returns every error at once with JSON Pointer paths. Correct all errors before applying. It checks form, Reachability, Carriers, Cycles, Expansion, People/Nodes, Boards, Simple Passing, Named Entities (approved Agents and External Agents), Authority, Models, and Work Queues (unique queue names, two-sided `shape`/`load_balancing` match, closed subgraphs, and `why_limit` when `max_concurrency` is set).
+`topology_check` creates nothing and returns every error at once with JSON Pointer paths. Correct all errors before applying. It checks form, Reachability, Carriers, Cycles, Expansion, People/Nodes, Boards, Simple Passing, Named Entities (approved Agents and External Agents), Authority, Models, and Work Queues (unique queue names, two-sided `shape`/`load_balancing` match, closed subgraphs, and refusal of `max_concurrency`/`why_limit`, which a person sets through the queue limit control).
 
 To check a draft Task plan (ADR 0177), set `task_plan` to `true` and pass the JSON plan in `document`.
 
@@ -129,7 +129,7 @@ When work returns, compare it condition by condition against the Goal:
 
 ## Change the structure
 
-A Participant or person can send a Topology Request. To apply a change, pass the full updated document and current revision to `topology_apply`. A Participant with unfinished work cannot be removed. Changing `scaling.max_concurrency` on an active Work Queue takes effect from the next dispatch slot without interrupting running items.
+A Participant or person can send a Topology Request. To apply a change, pass the full updated document and current revision to `topology_apply`. A Participant with unfinished work cannot be removed. A person changes a Work Queue's concurrency limit outside the document: the queue limit control applies from the next dispatch slot without interrupting running items, and reapplying a document never resets it.
 
 ## When the person edits the team
 
