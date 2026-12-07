@@ -1,5 +1,5 @@
 //! The person-owned protective concurrency ceiling of each Work Queue in a
-//! Conducted Thread (ADR 0188). The Conductor's Topology document never
+//! Conducted Thread (ADR 0191). The Conductor's Topology document never
 //! carries it: only a person's queue limit control writes here, keyed by
 //! (Thread, queue), and every edit names the revision it read.
 use crate::{Error, Result, database::native};

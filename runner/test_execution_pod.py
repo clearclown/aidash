@@ -161,6 +161,17 @@ class ScratchMountTest(unittest.TestCase):
 
 
 class FullDiskRegressionTest(unittest.TestCase):
+    def test_task_pod_requests_fractional_cpu_and_an_eight_gib_claim(self):
+        from task_pod_fixtures import execution_manifests
+        settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64,
+                    'cpu': 1, 'cpu_millis': 750, 'memory_bytes': 2 << 30,
+                    'capacity_bytes': 8 << 30, 'docker_enabled': False}
+        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
+        claim, pod = execution_manifests(settings, config)
+        self.assertEqual(pod['spec']['containers'][0]['resources']['requests']['cpu'], '750m')
+        self.assertEqual(pod['spec']['containers'][0]['resources']['limits']['cpu'], '750m')
+        self.assertEqual(claim['spec']['resources']['requests']['storage'], str(8 << 30))
+
     def test_operations_journal_has_independent_bounded_storage(self):
         from task_pod_fixtures import execution_manifests
         settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
@@ -4238,6 +4249,12 @@ class GuardV2CapacityTest(unittest.TestCase):
                 self.assertEqual(result['scratch_capacity_bytes'], 99 << 30)
                 self.assertEqual((sentry / 'pids.max').read_text(), '512')
                 self.assertEqual((sentry / 'memory.swap.max').read_text(), '0')
+                (sentry / 'cpu.max').write_text('75000 100000')
+                fractional = dict(request, cpu=1, cpu_millis=750)
+                self.assertEqual(node_guard.handle(fractional)['cpu'], 0.75)
+                with self.assertRaisesRegex(ValueError, 'cgroup limits'):
+                    node_guard.handle(dict(fractional, cpu_millis=751))
+                (sentry / 'cpu.max').write_text('200000 100000')
                 (cgroups / 'pids.max').write_text('128')
                 with self.assertRaisesRegex(ValueError, 'cgroup limits'):
                     node_guard.handle(request)
@@ -5690,3 +5707,63 @@ class PythonSessionRefusalTest(unittest.TestCase):
                 controller._get = Mock(return_value=None)
                 controller.submit_command = Mock(return_value={'status': 'queued'})
                 self.assertTrue(controller.start_python('s', 'r')['session_replaced'])
+
+
+class IdleActivityRegressionTest(unittest.TestCase):
+    """#1375: patches and unfinished commands are activity; a quiet Pod still stops."""
+
+    def controller(self, directory):
+        import json
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController
+        pod = {'status': {'phase': 'Running'}, 'metadata': {'uid': 'uid'}}
+        backend = Mock(root=Path(directory))
+        backend.kube.return_value = SimpleNamespace(returncode=0, stdout=json.dumps({'result': {'ok': True}}).encode())
+        controller = ExecutionPodController(backend, {}, admitted=True)
+        controller._get = Mock(return_value=pod)
+        controller.stop = Mock()
+        return controller
+
+    def test_patches_spaced_past_the_idle_threshold_keep_the_pod(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            controller = self.controller(directory)
+            controller.touch_space('s', now=1000)
+            controller._set_admitted_uid('s', 'uid')
+            clock = 1000
+            for _ in range(4):
+                clock += 250
+                with patch('time.time', return_value=clock):
+                    controller.file_operation('patch', {'scratch_space_id': 's'})
+                controller.stop_idle(now=clock + 250)
+            controller.stop.assert_not_called()
+            controller.stop_idle(now=clock + 301)
+            controller.stop.assert_called_once_with('s', reason='pod_idle')
+
+    def test_server_bookkeeping_calls_do_not_keep_the_pod(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            controller = self.controller(directory)
+            controller.touch_space('s', now=1000)
+            controller._set_admitted_uid('s', 'uid')
+            for operation in ('usage', 'manifest'):
+                with patch('time.time', return_value=1290):
+                    controller.file_operation(operation, {'scratch_space_id': 's'})
+            controller.stop_idle(now=1301)
+            controller.stop.assert_called_once_with('s', reason='pod_idle')
+
+    def test_a_long_running_foreground_command_keeps_the_pod(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            controller = self.controller(directory)
+            controller.touch_space('s', now=1)
+            controller.foreground_jobs['s'] = 1
+            controller.stop_idle(now=10_000)
+            controller.stop.assert_not_called()
+            controller.foreground_jobs['s'] = 0
+            controller.stop_idle(now=10_001)
+            controller.stop.assert_called_once_with('s', reason='pod_idle')

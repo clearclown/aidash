@@ -340,6 +340,51 @@ class TaskPodTests(TestCase):
         controller.config['storage_profile'] = 'network'
         self.assertFalse(local_disk(controller, claim))
 
+    def test_a_file_call_after_an_idle_stop_is_refused_until_the_new_generation_is_ensured(self):
+        # #1376: the server places a new generation after the idle stop. A file call that names
+        # it is refused before dispatch, so the caller can ensure the new Pod and send it again.
+        from execution_pod import ExecutionPodError
+
+        stopped = []
+        controllers = {}
+
+        def controller(row):
+            key = allocation_key(row)
+            if key not in controllers:
+                root = self.root / key
+                root.mkdir()
+                controllers[key] = SimpleNamespace(
+                    backend=SimpleNamespace(root=root),
+                    stop=lambda space, reason: stopped.append((space, reason)),
+                )
+            return controllers[key]
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        manager.controller = controller
+        sent = []
+
+        def dispatch(_controller, path, body):
+            sent.append((path, body['scratch_space_id']))
+            return {}
+
+        def call(path, row):
+            return manager.request(
+                row['task_id'], path,
+                {'placement': row, 'lease_expires_at': int(time.time()) + 30}, dispatch,
+            )
+
+        first = binding()
+        call('/v2/pods/ensure', first)
+        (controller(first).backend.root / 'stopped.json').write_text('{"reason":"pod_idle"}')
+        second = dict(first, pod_generation=2, task_generation=2)
+        with self.assertRaisesRegex(ExecutionPodError, 'placement has changed'):
+            call('/v2/files/patch', second)
+        self.assertEqual([path for path, _ in sent], ['/v2/pods/ensure'])
+        call('/v2/pods/ensure', second)
+        call('/v2/files/patch', second)
+        self.assertEqual(stopped, [(allocation_key(first), 'pod_lost')])
+        self.assertEqual(sent[-1], ('/v2/files/patch', allocation_key(second)))
+
     def test_thread_wipe_receipt_survives_idle_generation_and_is_scoped_to_one_request(self):
         from runner_journal import save
 
@@ -420,7 +465,11 @@ class TaskPodTests(TestCase):
                 'helper_image': 'trusted',
                 'runtime_class': 'runsc',
             },
-            _get=lambda _, name: old if name == reader_name else None,
+            _get=lambda kind, name: (
+                {'spec': {'volumeName': 'local-volume'}}
+                if kind == 'pvc'
+                else old if name == reader_name else None
+            ),
         )
         with archive_command(controller, 'absent', stint) as (command, _):
             self.assertEqual(calls[0][0][:3], ['delete', 'pod', reader_name])
@@ -436,6 +485,43 @@ class TaskPodTests(TestCase):
             self.assertEqual(json.loads(command[-2]), row)
             self.assertEqual(int(command[-1]), deadline)
         self.assertEqual(calls[-1][0][:3], ['delete', 'pod', 'layer-read-' + stint])
+
+    def test_missing_layer_volume_is_reported_and_never_leaves_a_pending_reader(self):
+        from execution_pod import ExecutionPodError
+        from layer_checkpoint import archive_command
+
+        row = binding()
+        stint = str(uuid4())
+        reader_name = 'layer-read-' + stint
+        calls = []
+        stale = {
+            'metadata': {
+                'labels': {'aidash.run/checkpoint': stint},
+                'annotations': {'aidash.run/task-placement': json.dumps(row, sort_keys=True)},
+            },
+            'spec': {'volumes': [{'name': 'layer', 'persistentVolumeClaim': {'claimName': 'gone'}}]},
+        }
+        backend = SimpleNamespace(
+            binding=row,
+            runner=SimpleNamespace(task_pods=SimpleNamespace(deadlines={})),
+            kube_json=lambda _: {'items': []},
+            kube=lambda args, data=None, **_: calls.append((args, data)),
+        )
+        controller = SimpleNamespace(
+            backend=backend,
+            config={
+                'claim_name': 'task-layer-' + row['layer_id'],
+                'helper_image': 'trusted',
+                'runtime_class': 'runsc',
+            },
+            _get=lambda kind, name: None if kind == 'pvc' else stale if name == reader_name else None,
+        )
+        with self.assertRaises(ExecutionPodError) as raised:
+            with archive_command(controller, 'absent', stint, 'prune-layer'):
+                pass
+        self.assertEqual(raised.exception.code, 'layer_gone')
+        self.assertEqual(calls[0][0][:3], ['delete', 'pod', reader_name])
+        self.assertFalse(any(call[0][0] == 'create' for call in calls))
 
     def test_uninitialized_checkpoint_is_empty_but_missing_existing_upper_is_an_error(self):
         import tarfile

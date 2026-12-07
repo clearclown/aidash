@@ -18,6 +18,9 @@ pub struct DeploymentSettings {
 	/// Minimum Data Protection Level for every Tenant on this Deployment.
 	#[setting(default = "aidash_domain::data_protection::Level::LOWEST", leaf)]
 	pub data_protection_floor: aidash_domain::data_protection::Level,
+	/// Forbid Plan Connections for all Tenants on Self-hosted.
+	#[setting(default = "false")]
+	pub forbid_plan_connections: bool,
 	/// Origins of models hosted by this Deployment, not merely network-permitted.
 	#[setting(default = "Vec::new()", leaf)]
 	pub hosted_model_origins: Vec<String>,
@@ -111,6 +114,9 @@ pub struct DeploymentSettings {
 	/// Execution image references approved for each Tenant.
 	#[setting(default = "BTreeMap::new()", leaf)]
 	pub scratch_tenant_images: BTreeMap<String, Vec<String>>,
+	/// Task Pod capacity policy, independent of the Scratch Space ceilings.
+	#[setting(default = "Default::default()", leaf)]
+	pub task_pods: aidash_domain::scratch::execution_pod::PodCapacityPolicy,
 	/// Optional outgoing mail for Catalog Approval Requests.
 	#[setting(optional, node)]
 	pub smtp: Option<SmtpSettings>,
@@ -205,6 +211,14 @@ impl fmt::Debug for DeploymentSettings {
 }
 
 impl DeploymentSettings {
+	pub fn floor(&self) -> aidash_domain::data_protection::Floor {
+		aidash_domain::data_protection::Floor {
+			level: self.data_protection_floor,
+			forbid_plan_connections: self.offering == Offering::SelfHosted
+				&& self.forbid_plan_connections,
+		}
+	}
+
 	/// The Deployment-wide capacity values (#1168).
 	pub fn capacity(&self) -> crate::Result<aidash_domain::capacity::DeploymentCapacity> {
 		let capacity = aidash_domain::capacity::DeploymentCapacity {
@@ -226,6 +240,9 @@ impl SettingsValidation for DeploymentSettings {
 		ValidateRules::validate(self)
 			.map_err(|error| ValidationError::Constraint(error.to_string()))?;
 		self.capacity()
+			.map_err(|error| ValidationError::Constraint(error.to_string()))?;
+		self.task_pods
+			.validate()
 			.map_err(|error| ValidationError::Constraint(error.to_string()))?;
 		if self.scratch_cpu_millis < 8000
 			|| self.scratch_memory_bytes < 34359738368

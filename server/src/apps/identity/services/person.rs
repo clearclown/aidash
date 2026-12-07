@@ -1,4 +1,4 @@
-//! Who may exercise a person-only control (ADR 0188).
+//! Who may exercise a person-only control (ADR 0191).
 use crate::authorization::access::Access;
 use crate::{Error, Result};
 use reinhardt::core::exception::Error as FrameworkError;

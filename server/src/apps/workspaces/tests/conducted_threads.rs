@@ -705,3 +705,111 @@ async fn a_cluster_is_refused_as_a_registry_kind(#[future] endpoint: EndpointFix
 		.await;
 	assert!(matches!(stored, Err(aidash_server::Error::NotFound(_))));
 }
+
+/// A direct Thread is closed by the old path, which never wrote `closed_at`
+/// itself. Retention must still archive and delete it on the same rule as a
+/// conducted Thread (decision 6 of #1271).
+async fn set_closed_days_ago(app: &EndpointFixture, thread: uuid::Uuid, days: i32) {
+	let pool = app.runtime.store.pool.fixture_driver();
+	let mut tx = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query("UPDATE threads SET closed_at = now() - make_interval(days => $2) WHERE id = $1")
+		.bind(thread)
+		.bind(days)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+}
+
+async fn archived_at(
+	app: &EndpointFixture,
+	thread: uuid::Uuid,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+	sqlx::query_scalar("SELECT archived_at FROM threads WHERE id = $1")
+		.bind(thread)
+		.fetch_one(app.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn direct_threads_are_archived_and_deleted_on_the_same_horizons(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let store = &app.runtime.store;
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let archived = threads
+		.create("Once direct", None, None, policy)
+		.await
+		.unwrap();
+	let expired = threads
+		.create("Long gone", None, None, policy)
+		.await
+		.unwrap();
+	let open = threads
+		.create("Still open", None, None, policy)
+		.await
+		.unwrap();
+	set_closed_days_ago(&app, archived.id, 31).await;
+	set_closed_days_ago(&app, expired.id, 400).await;
+	assert!(
+		threads.snapshot(expired.id).await.is_ok(),
+		"the Thread exists before the sweep"
+	);
+	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
+		.await
+		.unwrap();
+	assert!(archived_at(&app, archived.id).await.is_some());
+	assert!(
+		archived_at(&app, open.id).await.is_none(),
+		"an open Thread is not archived"
+	);
+	assert!(
+		threads.snapshot(archived.id).await.is_ok(),
+		"an archived Thread is still readable"
+	);
+	assert!(
+		threads.snapshot(expired.id).await.is_err(),
+		"a Thread past the deletion horizon is gone"
+	);
+	// A Tenant may shorten the 365 days. The archived-at instant is derived
+	// from closure, so a Thread already past the shorter period goes at once.
+	let shortened = threads
+		.create("Tenant shortened", None, None, policy)
+		.await
+		.unwrap();
+	set_closed_days_ago(&app, shortened.id, 32).await;
+	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO tenant_execution_settings
+		 (tenant, lease_recovery_limit, revision, updated_at, updated_by, archived_thread_retention_days)
+		 VALUES ('acme', 3, 1, now(), 'test', 1)
+		 ON CONFLICT (tenant) DO UPDATE SET
+		 archived_thread_retention_days = 1,
+		 revision = tenant_execution_settings.revision + 1,
+		 updated_at = now()",
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
+		.await
+		.unwrap();
+	assert!(
+		threads.snapshot(shortened.id).await.is_err(),
+		"the Tenant's shorter retention applies to a Thread already archived"
+	);
+}

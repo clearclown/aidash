@@ -47,7 +47,7 @@ Choose the structure that directly matches the work's dependencies, communicatio
 - Never choose or change `max_concurrency` or `why_limit` for a Work Queue. The concurrency ceiling belongs to a person, who sets it from the queue limit control; the Topology document must not carry either field.
 - A person also sets the maximum `rounds` for a `ring` or `loop`, in the Tenant's execution settings (32 by default). Choose rounds within that ceiling; do not treat a round count as a way to ask for more repetition than the person allows.
 - Writing rights belong to the person who owns the team. Adding a writer to a Thread that already exists needs the requester's approval, and the Conductor cannot widen writers on its own. Removing a writer, or keeping the set, proceeds. Every writer must be a Participant who can already read the Thread.
-- Choose approved Agents or External Agents from the Registry. Agent instructions, roles, tools, Secrets, and models are defined on the Registry entry; do not override or rewrite them in the Topology document.
+- Choose approved Agents or External Agents from the Registry. Agent instructions, roles, tools, Secrets, and models are defined on the Registry entry; do not override or rewrite them in the Topology document. The one exception: name an approved `model` for an Agent whose definition has none.
 
 ## Write the Topology document
 
@@ -78,7 +78,7 @@ The document is JSON. It names the structure in `shape`, writes out `participant
   - `"external_agent": "id@version"` for an approved ACP External Agent (such as Claude Code, Codex, or Antigravity),
   - `"person": "<subject>"` or `"requester"` for a person who can read the Thread,
   - `"node": "<node-address>"` for another Node.
-- Do not include `role`, `tools`, `secrets`, `model`, or `draft` on `participants`. If no approved Agent or External Agent exists for a required capability, report the missing definition rather than inventing a draft.
+- Do not include `role`, `tools`, `secrets`, or `draft` on `participants`. Add `model` only to an `agent` seat whose Agent definition names no model. If no approved Agent or External Agent exists for a required capability, report the missing definition rather than inventing a draft.
 - `threads`: each Thread lists `id`, `participants`, `writers`, `ask`, `pass`, optional `wake` (required for boards of 3+ participants), and `why`.
 - `entry_points` receive your hand-over at once; `exit_points` return results to you.
 - `shape` supports `{ "queue": "<name>", "body": <Shape> }` inside `parallel`, inside `star.spokes`, or as a standalone queued shape operator `{ "queue": "<name>", "body": <Shape>, "why": "..." }`. Queue names are unique within the Topology (`^[a-z][a-z0-9_-]{0,63}$`).

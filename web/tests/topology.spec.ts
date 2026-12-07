@@ -445,7 +445,7 @@ test("Work Queue badges render live metrics and drill down into child item tasks
   await open(page, {
     ...snapshot,
     topology: { revision: 3, document: queuedDoc },
-    // The ceiling is a person's control outside the document (ADR 0188).
+    // The ceiling is a person's control outside the document (ADR 0191).
     queue_limits: [
       {
         queue: "slide-sections",
@@ -512,4 +512,112 @@ test("Work Queue badges render live metrics and drill down into child item tasks
   await expect(panel).toContainText("ex-123");
   await expect(panel).toContainText("Missing source table");
   await expect(panel).toContainText("Set by alice");
+});
+
+test("the Task plan reveals exact dependencies and submits a structural draft", async ({
+  page,
+}) => {
+  await open(page, {
+    ...snapshot,
+    topology: null,
+    task_plan: {
+      plan: {
+        revision: 3,
+        entries: {
+          sources: {
+            execution: "running",
+            task: {
+              id: "sources",
+              deliverable: "Source records",
+              completion_criteria: "Signed records",
+              dependencies: [],
+            },
+          },
+          ledger: {
+            execution: "finished",
+            task: {
+              id: "ledger",
+              parent: "sources",
+              deliverable: "Exact ledger",
+              completion_criteria: "Readable exact version",
+              dependencies: [],
+            },
+          },
+          verify: {
+            execution: "running",
+            task: {
+              id: "verify",
+              deliverable: "Verify the ledger",
+              completion_criteria: "Every entry checked",
+              dependencies: [
+                {
+                  producer: "ledger",
+                  result: "Signed ledger",
+                  confirmed_by: "conductor",
+                  version: "ledger-message",
+                },
+              ],
+            },
+          },
+        },
+      },
+      proposals: [],
+      observations: [],
+      results: [],
+    },
+  });
+  await expect(page.getByRole("heading", { name: "Exact ledger" })).toHaveCount(
+    0,
+  );
+  await expect(
+    page.getByRole("button", { name: "sources → verify Signed ledger" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "sources Expand" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Exact ledger" }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "ledger → verify Signed ledger" })
+    .click();
+  await expect(page.getByText("ledger-message")).toBeVisible();
+
+  await page.route(
+    "**/api/threads/thread-one/topology/requests",
+    async (route) => {
+      expect(route.request().postDataJSON()).toMatchObject({
+        expected_revision: 3,
+        task_plan: true,
+        document: {
+          revision: 3,
+          operations: [
+            {
+              operation: "append",
+              task: {
+                id: "summary",
+                parent: "sources",
+                deliverable: "Summary",
+                completion_criteria: "Cites the ledger",
+              },
+            },
+          ],
+        },
+      });
+      await route.fulfill({
+        json: {
+          message_id: "sent",
+          plan_review: { status: "draft", reviewing: "prior-review" },
+        },
+      });
+    },
+  );
+  const plan = page.getByRole("region", { name: "Task plan" });
+  await plan.getByText("Propose Task plan changes").click();
+  await plan.getByLabel("Task ID").fill("summary");
+  await plan.getByLabel("Parent Task").selectOption("sources");
+  await plan.getByLabel("Deliverable").fill("Summary");
+  await plan.getByLabel("Completion criteria").fill("Cites the ledger");
+  await plan.getByRole("button", { name: "Draft Task" }).click();
+  await plan.getByLabel("Reason").fill("The source material is ready.");
+  await plan.getByRole("button", { name: "Send proposal" }).click();
+  await expect(plan.getByRole("status")).toContainText("prior-review");
 });

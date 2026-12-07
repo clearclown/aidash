@@ -14,6 +14,17 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{path::PathBuf, str::FromStr, sync::Arc};
 use uuid::Uuid;
 
+/// A loaded runner stretches correct requests past the shipped 30 s budget, and
+/// the gateway then answers 504 instead of the request's own result. Raise the
+/// budget once per test binary, before any fixture reads the environment.
+#[ctor::ctor]
+fn relax_the_request_budget() {
+	// Sound because this runs before `main`, so no other thread reads it yet.
+	unsafe { std::env::set_var("AIDASH_HTTP_TIMEOUT_SECONDS", "300") };
+	// A covered build runs slower, so give a Home command the same room.
+	unsafe { std::env::set_var("AIDASH_FEDERATION_HOME_TIMEOUT_SECONDS", "120") };
+}
+
 /// Advance the Run and its elected Provider retry without sleeping.
 #[allow(dead_code)] // Shared by the Provider and Plan Connection journeys.
 pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run, at_bound: bool) {

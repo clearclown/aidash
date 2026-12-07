@@ -71,7 +71,7 @@ pub struct ThreadVisibility {
 	pub node_readable: bool,
 }
 
-/// A person's queue limit edit (ADR 0188). A missing `max_concurrency`
+/// A person's queue limit edit (ADR 0191). A missing `max_concurrency`
 /// clears the limit; `expected_revision` is the limit revision the person
 /// read (0 when none was set).
 #[derive(Serialize, Deserialize, JsonSchema)]

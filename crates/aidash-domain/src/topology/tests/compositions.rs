@@ -282,6 +282,42 @@ fn invalid_composition_and_board_boundaries_name_their_source() {
 }
 
 #[test]
+fn a_stage_three_expansion_with_two_back_pairs_is_refused_and_a_ring_is_accepted() {
+	// Neighbouring fixture: a ring expands to exactly one back pair.
+	let accepted = checked(doc(
+		ring(&["a", "b", "c"], 2),
+		&["a", "b", "c"],
+		&["a"],
+		&["a"],
+	));
+	assert!(
+		!validate(&accepted, &STAGE_THREE)
+			.iter()
+			.any(|v| v.rule == Rule::SimplePassing),
+		"a ring has exactly one back pair"
+	);
+	// Rule 9 negative fixture: substitution gives the stored round two
+	// possible back pairs, which no round count bound.
+	let mut refused = doc(
+		s(
+			"substitute",
+			json!({"in":ring(&["a","b"],1),"replace":"a","with":s("parallel",json!([one_at("a"),one_at("c")]))}),
+		),
+		&["a", "b", "c"],
+		&["a", "c"],
+		&["a", "c"],
+	);
+	wire(&mut refused);
+	let errors = validate(&refused, &STAGE_THREE);
+	assert!(
+		errors
+			.iter()
+			.any(|v| v.rule == Rule::SimplePassing && v.code == "back_pair_count"),
+		"{errors:?}"
+	);
+}
+
+#[test]
 fn multiple_entries_wake_the_critic_once_after_every_piece_arrives() {
 	let parts = s(
 		"parallel",

@@ -8,12 +8,24 @@ fn slim_participants_reject_conductor_overrides_and_drafts() {
 		("role", json!("Override role")),
 		("tools", json!(["file_read"])),
 		("secrets", json!(["API_KEY"])),
-		("model", json!("gpt@1.0.0")),
 	] {
 		let mut doc = one();
 		doc["participants"][0][bad_field.0] = bad_field.1;
 		assert!(decode(&doc.to_string()).is_err(), "{}", bad_field.0);
 	}
+	// An Agent seat may name a model for an Agent without one (ADR 0190); the
+	// host checks the Agent's own model. No other kind of seat may name one.
+	let mut agent_model = one();
+	agent_model["participants"][0]["model"] = json!("gpt@1.0.0");
+	assert!(parse(&agent_model.to_string(), &STAGE_THREE).is_ok());
+	let mut node_model = one();
+	node_model["participants"][0] =
+		json!({"id": "a", "node": "aidash://peer/acme", "model": "gpt@1.0.0", "why": "standard"});
+	let violations = validate(&decode(&node_model.to_string()).unwrap(), &STAGE_THREE);
+	assert!(
+		violations.iter().any(|v| v.code == "model_not_applicable"),
+		"{violations:?}"
+	);
 	let mut draft_doc = one();
 	draft_doc["participants"][0] = json!({
 		"id": "a",

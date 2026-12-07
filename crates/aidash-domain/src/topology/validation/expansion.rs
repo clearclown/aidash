@@ -229,7 +229,7 @@ impl<'a> Expansion<'a> {
 				);
 			}
 		}
-		// Two-sided Work Queue consistency between shape and load_balancing (ADR 0188).
+		// Two-sided Work Queue consistency between shape and load_balancing (ADR 0191).
 		let mut shape_queues = BTreeSet::new();
 		for q in &self.queues {
 			if !shape_queues.insert(q.queue) {

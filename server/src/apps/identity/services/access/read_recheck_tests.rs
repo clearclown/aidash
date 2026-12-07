@@ -1166,6 +1166,8 @@ async fn task_pod_space(fixture: &Fixture) -> Uuid {
 		scratch_space_id: space.to_string(),
 		image: format!("sandbox@sha256:{}", "a".repeat(64)),
 		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
 		memory_bytes: 2 << 30,
 		capacity_bytes: 20 << 30,
 		command_slots: 8,
@@ -1290,6 +1292,110 @@ async fn a_finished_python_cell_leaves_its_session_in_read_recheck(
 	assert!(targets.contains(&Target::RevokedRun(fixture.run)));
 }
 
+/// The Conductor's unrelated sibling-Node discovery is part of the provenance a
+/// worker inherits through the message it reads. When the worker may not repeat
+/// that discovery, the Read Recheck still refuses its command (#1331).
+#[rstest]
+#[tokio::test]
+async fn a_worker_cannot_repeat_the_conductors_sibling_discovery(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::capabilities::read_recheck::{
+		Outcome, ReadRecheckRepository, Target,
+	};
+	let fixture = fixture(database.await, 1).await;
+	// Arrange: the Conductor discovered an Agent on a sibling Node of the same
+	// Tenant, and the worker read the handoff Message that the Conductor produced.
+	let conductor = Uuid::new_v4();
+	let message = Uuid::new_v4();
+	let metadata = json!({
+		"id":"research","version":"1.0.0","kind":"agent",
+		"name":{"en":"Research"},"description":{"en":"fixture"},
+		"schema":{},"config":{}
+	});
+	let pending = aidash_domain::run_state::encode(
+		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
+		&aidash_domain::run_state::RecoveryState::default(),
+	)
+	.unwrap();
+	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'conductor','1.0.0','COMPLETED',$6,1)")
+		.bind(conductor)
+		.bind(fixture.task)
+		.bind(fixture.thread)
+		.bind(DEPLOYMENT)
+		.bind(DEPLOYMENT)
+		.bind(pending)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content) VALUES ($1,'acme',$2,'conductor','Handoff')")
+		.bind(message)
+		.bind(fixture.thread)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_run_outputs (run_id,tenant,thread_id,resource_kind,resource_id) VALUES ($1,'acme',$2,'message',$3)")
+		.bind(conductor)
+		.bind(fixture.thread)
+		.bind(message)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_run_remote_reads (run_id,tenant,node_id,entry_id,entry_version,digest,metadata,same_tenant) VALUES ($1,'acme',$2,'research','1.0.0',$3,$4,true)")
+		.bind(conductor)
+		.bind("aidash://sibling-fixture/sibling")
+		.bind(crate::registry::digest(&metadata))
+		.bind(&metadata)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut *tx,
+		fixture.run,
+		fixture.thread,
+		&[("message".to_owned(), message)],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	// The recipient's chain may not discover that sibling Node.
+	fixture
+		.set_policy(1, Some(("helper", "federation.discover")))
+		.await;
+
+	// Act: the Read Recheck of the worker's running command.
+	let (operation, _) = running_targets(&fixture).await;
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	let target = Target::Operation(operation);
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+
+	// Assert: the refusal is durable before the Runner answers, and the command
+	// is withdrawn without its effects.
+	assert!(
+		repository.stop_refused(target).await.is_err(),
+		"no Runner is configured"
+	);
+	let (reason, _) = sqlx::query_as::<_, (String, Option<chrono::DateTime<chrono::Utc>>)>(
+		"SELECT reason, stopped_at FROM egress_run_revocations WHERE run_id = $1",
+	)
+	.bind(fixture.run)
+	.fetch_one(fixture.driver())
+	.await
+	.unwrap();
+	assert_eq!(reason, "read_refused");
+	let (state, result) = operation_state(&fixture, operation).await;
+	assert_eq!(state, "withdrawn");
+	assert_eq!(result["error"], "AUTHORITY_WITHDRAWN");
+}
+
 #[rstest]
 #[tokio::test]
 async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_stop(
@@ -1329,6 +1435,8 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 		scratch_space_id: space.clone(),
 		image: format!("sandbox@sha256:{}", "a".repeat(64)),
 		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
 		memory_bytes: 2 << 30,
 		capacity_bytes: 20 << 30,
 		command_slots: 8,

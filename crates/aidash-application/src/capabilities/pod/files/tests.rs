@@ -324,6 +324,50 @@ async fn a_patch_whose_helper_failed_on_a_running_pod_is_never_repeated() {
 }
 
 #[tokio::test]
+async fn a_patch_to_a_replaced_pod_starts_the_new_placement_and_is_applied_once() {
+	// #1376: the idle stop retired the Pod and the server placed a new generation. The
+	// Runner adopts it only through an ensure, so the patch must not spin on the refusal.
+	let runtime = Arc::new(Runtime::default());
+	*runtime.stale.lock().unwrap() = 1;
+	let context = context(runtime.clone());
+	let result = patch(
+		&context,
+		"run",
+		"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch".into(),
+		uuid::Uuid::nil(),
+		true,
+	)
+	.await
+	.unwrap();
+	assert_eq!(result["changed"], json!(["a.txt"]));
+	assert_eq!(runtime.calls(), ["file_patch", "ensure", "file_patch"]);
+	assert_eq!(runtime.patches.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_placement_still_stale_after_one_ensure_ends_the_call_for_the_agent() {
+	let runtime = Arc::new(Runtime::default());
+	*runtime.stale.lock().unwrap() = 2;
+	let context = context(runtime.clone());
+	let result = patch(
+		&context,
+		"run",
+		"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch".into(),
+		uuid::Uuid::nil(),
+		true,
+	)
+	.await;
+	// An Invalid result reaches the Agent as a tool answer; an outage would make the Run
+	// retry the same stale placement without end.
+	assert!(
+		matches!(&result, Err(Error::Invalid(message)) if message.starts_with("TASK_POD_PLACEMENT_CHANGED")),
+		"{result:?}"
+	);
+	assert_eq!(runtime.calls(), ["file_patch", "ensure", "file_patch"]);
+	assert!(runtime.patches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_patch_naming_a_path_outside_the_scratch_space_is_refused_before_the_runner() {
 	let runtime = Arc::new(Runtime::default());
 	let context = context(runtime.clone());

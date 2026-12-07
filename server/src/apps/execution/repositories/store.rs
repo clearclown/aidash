@@ -68,13 +68,8 @@ pub struct Store {
 	/// Per-person Saved Site Sign-ins of the Agent Browser (ADR 0164). Also
 	/// the `SiteSignins` port the browser tool group takes.
 	pub site_signins: Option<std::sync::Arc<aidash_application::site_signins::Service>>,
-	/// Present whenever the Store can hold Plan Tokens (PostgreSQL), so owners
-	/// can still read and disconnect their connections after
-	/// `plan_connections_enabled` is turned off (ADR 0007).
+	/// Self-hosted service backed by the PostgreSQL Secret Store.
 	pub plan_connections: Option<std::sync::Arc<aidash_application::plan_connections::Service>>,
-	/// `[plan_connections] enabled`: new authorizations, model lists and
-	/// admission of `chatgpt` models.
-	pub plan_connections_enabled: bool,
 	/// Present wherever the Secret Store holds Tenant Secrets: a self-hosted
 	/// PostgreSQL Store reads them locally, and a Secret Manager Store routes
 	/// through its Tenant Secret broker (ADR 0051, ADR 0095).
@@ -113,7 +108,7 @@ pub struct Store {
 	/// Deployments are signed and gated by, for callers that hold a Store and
 	/// no Federation runtime (ADR 0064).
 	pub egress: aidash_integrations::federation::Egress,
-	pub data_protection_floor: aidash_domain::data_protection::Level,
+	pub data_protection_floor: aidash_domain::data_protection::Floor,
 	/// The Deployment's ceilings on Tenants' Test Limits from
 	/// `[workbench_test_limits]` (#361).
 	pub test_limit_ceilings: aidash_domain::registry::workbench::sandbox::TestLimitCeilings,
@@ -627,7 +622,7 @@ impl Store {
 			tool_clients,
 			keyless,
 			egress: Default::default(),
-			data_protection_floor: aidash_domain::data_protection::Level::LOWEST,
+			data_protection_floor: aidash_domain::data_protection::Floor::default(),
 			test_limit_ceilings: Default::default(),
 			duty_poll: std::time::Duration::from_secs(15),
 			schedule_tier: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
@@ -646,7 +641,6 @@ impl Store {
 			oauth_connections: None,
 			site_signins: None,
 			plan_connections: None,
-			plan_connections_enabled: false,
 			tenant_secrets: None,
 			provider_key_material_reader: None,
 			capability_issuer: None,
@@ -679,10 +673,26 @@ impl Store {
 		self.cache_salt = keys;
 		self
 	}
+	pub(crate) fn plan_service(
+		&self,
+	) -> std::result::Result<
+		&std::sync::Arc<aidash_application::plan_connections::Service>,
+		aidash_domain::plan_connections::Unavailable,
+	> {
+		use aidash_domain::plan_connections::Unavailable;
+		let service = self
+			.plan_connections
+			.as_ref()
+			.ok_or(Unavailable::NeedsPostgresSecretStore)?;
+		if self.data_protection_floor.forbid_plan_connections {
+			return Err(Unavailable::ForbiddenByDeployment);
+		}
+		Ok(service)
+	}
 	/// Minimum Data Protection Level applied to every current Tenant policy.
 	pub fn with_data_protection_floor(
 		mut self,
-		floor: aidash_domain::data_protection::Level,
+		floor: aidash_domain::data_protection::Floor,
 	) -> Self {
 		self.data_protection_floor = floor;
 		self
@@ -823,7 +833,6 @@ impl Store {
 			oauth_connections: self.oauth_connections.clone(),
 			site_signins: self.site_signins.clone(),
 			plan_connections: self.plan_connections.clone(),
-			plan_connections_enabled: self.plan_connections_enabled,
 			tenant_secrets: self.tenant_secrets.clone(),
 			provider_key_material_reader: self.provider_key_material_reader.clone(),
 			capability_issuer: self.capability_issuer.clone(),
@@ -900,7 +909,6 @@ impl Store {
 			oauth_connections: self.oauth_connections.clone(),
 			site_signins: self.site_signins.clone(),
 			plan_connections: self.plan_connections.clone(),
-			plan_connections_enabled: self.plan_connections_enabled,
 			tenant_secrets: self.tenant_secrets.clone(),
 			provider_key_material_reader: self.provider_key_material_reader.clone(),
 			capability_issuer: self.capability_issuer.clone(),
@@ -2307,6 +2315,17 @@ impl Store {
 			return Ok((t, replay));
 		}
 		let impossible = completion.failed();
+		if t.parent_id.is_none()
+			&& !impossible
+			&& completion.outcome != Some(aidash_domain::goal::TaskOutcome::CouldNot)
+		{
+			crate::apps::drives::jobs::require_exchange_archives(&mut **tx, t.id).await?;
+			crate::authorization::execution::conductor::plan::require_finished(
+				&mut **tx,
+				t.thread_id,
+			)
+			.await?;
+		}
 		if let Some(outcome) = completion.outcome {
 			aidash_domain::goal::OutcomeDeclaration {
 				outcome,
@@ -2337,6 +2356,10 @@ impl Store {
 			}
 		} else if completion.verdict.is_some() {
 			return Err(Error::Conflict("Goal changed before completion".into()));
+		}
+		if t.parent_id.is_none() {
+			crate::authorization::execution::conductor::plan::release_waits(&mut **tx, t.id)
+				.await?;
 		}
 		if t.status != crate::domain::TaskStatus::Running {
 			return Err(Error::Conflict("only a running task can complete".into()));

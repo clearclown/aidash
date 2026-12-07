@@ -14,9 +14,11 @@ pub struct TenantExecutionSettings {
 	#[field(default = 365)]
 	pub archived_thread_retention_days: i32,
 	/// The person-owned maximum `rounds` a Topology ring or loop may choose,
-	/// 1 to 1000, 32 by default (ADR 0188).
+	/// 1 to 1000, 32 by default (ADR 0191).
 	#[field(default = 32)]
 	pub topology_max_rounds: i32,
+	#[field(null = true)]
+	pub task_pod: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 	#[field]
 	pub revision: i64,
 	#[field]

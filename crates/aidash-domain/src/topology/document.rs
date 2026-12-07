@@ -18,7 +18,10 @@ pub struct Topology {
 
 // Keep each wire variant closed while giving callers pure Registry or identity
 // references. Agent instructions, roles, tools, Secrets, and models live on the
-// Registry definition; work-specific instructions live on the Task (ADR 0188).
+// Registry definition; work-specific instructions live on the Task (ADR 0191).
+// The one exception is `model`: an Agent seat names an approved model only when
+// its Agent definition leaves the model unset (ADR 0190). Validation refuses it
+// on every other kind of seat.
 macro_rules! participants {
     ($($kind:ident($key:ident: $ty:ty)),+) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -40,12 +43,17 @@ macro_rules! participants {
                 id: String,
                 #[schemars(length(min = 1, max = 500))]
                 why: String,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                model: Option<String>,
             }),+
         }
 
         impl Participant {
             pub fn id(&self) -> &str { match self { $(Self::$kind { id, .. } => id),+ } }
             pub fn why(&self) -> &str { match self { $(Self::$kind { why, .. } => why),+ } }
+            pub fn model(&self) -> Option<&str> {
+                match self { $(Self::$kind { model, .. } => model.as_deref()),+ }
+            }
             pub fn kind(&self) -> ParticipantKind {
                 match self { $(Self::$kind { .. } => ParticipantKind::$kind),+ }
             }
@@ -215,7 +223,7 @@ pub enum ScalingMode {
 
 /// Host-managed dynamic scaling. The protective concurrency ceiling is not
 /// part of this contract: a person owns it per (Thread, queue) through the
-/// queue limit control, and the Conductor never chooses it (ADR 0188).
+/// queue limit control, and the Conductor never chooses it (ADR 0191).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueueScaling {
@@ -224,7 +232,7 @@ pub struct QueueScaling {
 }
 
 /// Drop a person-owned ceiling a Saved Topology saved before the limit moved
-/// outside the document (ADR 0188). A saved team still names its queues with
+/// outside the document (ADR 0191). A saved team still names its queues with
 /// their `source` and `mode`; a person sets the limit for the Thread after
 /// starting it.
 pub fn drop_person_limits(document: &mut serde_json::Value) {

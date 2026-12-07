@@ -134,7 +134,7 @@ function Names({
 }
 /// The live Thread whose person-owned queue limits this editor may change.
 /// Absent while editing a Saved Topology: a person sets the limit for the
-/// Thread after starting it (ADR 0188).
+/// Thread after starting it (ADR 0191).
 export type LimitEditor = {
   limits: import("./api").QueueLimit[];
   save: (
@@ -284,8 +284,13 @@ export function StructureFields({
   };
   const replace = (kind: string) => {
     if (!p) return;
-    const { id, why } = p;
-    saveMember({ id, why, [kind]: "" } as Member);
+    const { id, why, model } = p;
+    saveMember({
+      id,
+      why,
+      ...(kind === "agent" && model ? { model } : {}),
+      [kind]: "",
+    } as Member);
   };
   const memberValue = (member: Member) =>
     "agent" in member
@@ -345,6 +350,13 @@ export function StructureFields({
               value={memberValue(p)}
               save={(v) => saveMember({ ...p, [memberKind(p)]: v })}
             />
+            {"agent" in p && (
+              <TextField
+                label={t("topFallbackModel")}
+                value={p.model ?? ""}
+                save={(v) => saveMember({ ...p, model: v || undefined })}
+              />
+            )}
           </>
         )}
         {l && (

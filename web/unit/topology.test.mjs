@@ -10,6 +10,11 @@ import {
   reapply,
 } from "../src/topology/edit-model.ts";
 
+import {
+  DEPENDENCY_LABEL_WIDTH,
+  dependencyEdges,
+  routeDependencies,
+} from "../src/topology/task-plan-edges.ts";
 test("nested regions contain each Participant once, including shared overlay members", () => {
   const ring = {
     ring: { order: ["a", "b", "c"], rounds: 3 },
@@ -65,13 +70,21 @@ test("slim Participants allow external_agent and reject draft, role, tools, secr
     ["role", "Review"],
     ["tools", ["file_read"]],
     ["secrets", ["API_KEY"]],
-    ["model", "gpt@1"],
   ]) {
     const bad = structuredClone(one);
     bad.participants[0][field] = value;
     assert.equal(editableDocument(JSON.stringify(bad)), null, field);
     assert.ok(checkDocument(JSON.stringify(bad)).length > 0, field);
   }
+  // An Agent seat may name a model for an Agent without one (ADR 0190); no
+  // other kind of seat may.
+  const agentModel = structuredClone(one);
+  agentModel.participants[0].model = "gpt@1";
+  assert.ok(editableDocument(JSON.stringify(agentModel)));
+  assert.deepEqual(checkDocument(JSON.stringify(agentModel)), []);
+  const extModel = structuredClone(ext);
+  extModel.participants[0].model = "gpt@1";
+  assert.equal(editableDocument(JSON.stringify(extModel)), null);
   const draft = {
     ...one,
     participants: [
@@ -453,4 +466,67 @@ test("rounds above the Tenant's person-set ceiling are refused", () => {
     }),
     [3, 2],
   );
+});
+
+test("collapsed tasks group external dependencies and expand to exact endpoints", () => {
+  const input = (producer, result, version) => ({
+    producer,
+    result,
+    version,
+    confirmed_by: "conductor",
+  });
+  const task = (id, parent, dependencies = []) => ({
+    task: { id, parent, dependencies },
+  });
+  const plan = {
+    collection: task("collection"),
+    logs: task("logs", "collection"),
+    counters: task("counters", "collection"),
+    analysis: task("analysis", undefined, [
+      input("logs", "Incident timeline", "message-logs"),
+      input("counters", "Traffic capture", "message-counters"),
+    ]),
+  };
+  const collapsed = dependencyEdges(plan, new Set());
+  assert.equal(collapsed.length, 1);
+  assert.equal(collapsed[0].from, "collection");
+  assert.equal(collapsed[0].to, "analysis");
+  assert.deepEqual(
+    collapsed[0].requirements.map(({ dependency }) => dependency.version),
+    ["message-logs", "message-counters"],
+  );
+  const expanded = dependencyEdges(plan, new Set(["collection"]));
+  assert.deepEqual(
+    expanded.map(({ from, to }) => [from, to]),
+    [
+      ["logs", "analysis"],
+      ["counters", "analysis"],
+    ],
+  );
+});
+
+test("Task Plan dependencies reserve label space and reuse a clear gutter lane", () => {
+  const endpoints = [
+    ["parent", { x: 300, y: 40 }],
+    ["nested", { x: 330, y: 100 }],
+    ["consumer", { x: 300, y: 170 }],
+    ["later", { x: 300, y: 250 }],
+    ["exit", { x: 300, y: 360 }],
+  ];
+  const edges = [
+    ["nested", "consumer"],
+    ["parent", "consumer"],
+    ["later", "exit"],
+    ["parent", "hidden"],
+  ].map(([from, to]) => ({ from, to, requirements: [] }));
+  const { gutter, routes } = routeDependencies(edges, new Map(endpoints));
+  assert.equal(routes.length, 3);
+  const [nested, root, independent] = routes;
+  assert.equal(nested.x, independent.x);
+  assert.ok(root.x - nested.x > DEPENDENCY_LABEL_WIDTH);
+  for (const route of routes) {
+    assert.ok(route.x - DEPENDENCY_LABEL_WIDTH / 2 > 0);
+    assert.ok(route.x + DEPENDENCY_LABEL_WIDTH / 2 < gutter);
+  }
+  assert.equal(nested.line, `M330,100 H${nested.x} V170 H300`);
 });

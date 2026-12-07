@@ -25,7 +25,7 @@ Select Tasks, logical Topologies, and Work Queues directly from the deliverables
 - **Tightly coupled collaboration**: use `ring`, `loop`, `mesh`, `board`, or `overlay` when Participants must iteratively refine shared state or negotiate directly without splitting into independent queue items.
 - **Dynamic scaling ownership**: never guess or hardcode replica counts in `topology` or ask the requester to estimate concurrency quotas. Declare the logical structure and Work Queue; the host scales concurrency dynamically based on queue depth, rate limits, Budgets, and worker capacity. Never choose the concurrency ceiling: `max_concurrency` and `why_limit` are a person's control, set from the queue limit control for the Thread, and the document must omit them.
 - **Bounded repetition and writing rights**: `ring.rounds` and `loop.rounds` are capped by the Tenant's person-set `topology_max_rounds` (32 by default); stay within it. Adding a writer to an existing Thread needs the requester's approval, and a writer must be a Participant who may read the Thread.
-- **Agent and External Agent selection**: select approved `agent` or `external_agent` Registry definitions via `agent_discover`. Do not override `role`, `tools`, `secrets`, or `model` in the Topology document, and do not fabricate Draft Agents.
+- **Agent and External Agent selection**: select approved `agent` or `external_agent` Registry definitions via `agent_discover`. Do not override `role`, `tools`, or `secrets` in the Topology document, name a `model` only for an Agent that has none, and do not fabricate Draft Agents.
 
 ### Plan Tasks and dependencies
 

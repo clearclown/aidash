@@ -188,7 +188,7 @@ its fixture passwords and unprotected network are local-test settings.
 ## Scale, update and stop
 
 Set `server.replicas` and `worker.replicas` through Helm/GitOps, or opt into
-dynamic worker scaling with `worker.autoscaling.enabled=true` (ADR 0188). Each
+dynamic worker scaling with `worker.autoscaling.enabled=true` (ADR 0191). Each
 worker Pod runs concurrent Work Queue execution loops up to `worker.slots`.
 Without a Home ledger or shared capability storage claim, rolling updates allow
 one surge Pod and keep existing ready replicas until replacements become

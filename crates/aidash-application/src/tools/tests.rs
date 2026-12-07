@@ -107,7 +107,11 @@ impl ToolOperations for Operations {
 			encoding: None,
 		}])
 	}
-	async fn discover(&self, search: &Search) -> Result<Value> {
+	async fn discover(
+		&self,
+		search: &Search,
+		_: Option<&aidash_domain::nodes::NodeAddress>,
+	) -> Result<Value> {
 		self.record("agent.discover");
 		Ok(json!(search))
 	}
@@ -696,7 +700,10 @@ fn conducted_discovery_offers_filters_that_registry_search_accepts() {
 	for field in filters.keys() {
 		let input = json!({(field):"example"});
 		super::check_call_arguments(&spec.parameters, &input).unwrap();
-		serde_json::from_value::<aidash_domain::registry::Search>(input).unwrap();
+		// `node` scopes a Conductor's lookup and is removed before the search.
+		if field != "node" {
+			serde_json::from_value::<aidash_domain::registry::Search>(input).unwrap();
+		}
 	}
 }
 
@@ -746,6 +753,23 @@ fn schema_mismatch_names_the_field_without_its_value(#[case] input: Value, #[cas
 	};
 	assert_eq!(message, expected);
 	assert!(!message.contains("secret-value"));
+}
+
+/// NUL cannot enter `jsonb` or a process argument: the sanitized marker is a
+/// Rejected Call that names the fields, so the model corrects it and the Task
+/// survives (#1373).
+#[test]
+fn a_nul_argument_is_a_correctable_rejected_call() {
+	let input = json!({
+		aidash_domain::provider::NUL_ARGUMENTS_MARKER: ["command", "path", "body"],
+	});
+	let result = super::check_call_arguments(&json!({"type":"object"}), &input);
+	let Err(Error::Invalid(message)) = result else {
+		panic!("expected a Rejected Call, got {result:?}");
+	};
+	assert!(message.contains("command, path, body"), "{message}");
+	assert!(message.contains("NUL character (U+0000)"), "{message}");
+	assert!(message.contains("\\0"), "{message}");
 }
 
 /// A schema that does not compile is left to the tool's own check.
@@ -1640,4 +1664,31 @@ async fn setting_request_only_admits_valid_forms_from_the_configurator(mut fixtu
 	let inputs = fixture.operations.inputs.lock().unwrap();
 	assert_eq!(inputs[0].1["kind"], "SETTING_REQUEST");
 	assert_eq!(inputs[0].1["prompt"], form);
+}
+
+#[rstest]
+#[case::omitted(json!({}), None)]
+#[case::matching(json!({"expected_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}), None)]
+#[case::matching_with_prefix(json!({"expected_sha256":"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}), None)]
+#[case::different(json!({"expected_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}), Some("ATTACHMENT_DIGEST_MISMATCH"))]
+#[case::not_a_digest(json!({"expected_sha256":"not-a-digest"}), Some("expected_sha256 must be a SHA-256 digest"))]
+fn attachment_copy_checks_an_optional_expected_digest(
+	#[case] input: Value,
+	#[case] refusal: Option<&str>,
+) {
+	let actual = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+	let result = attachment_copy_digest(&input, actual);
+	match refusal {
+		None => result.unwrap(),
+		Some(refusal) => {
+			let message = result.unwrap_err().to_string();
+			assert!(message.contains(refusal), "{message}");
+		}
+	}
+	let tool = builtins().remove("attachment_copy").unwrap();
+	assert!(
+		tool.schema["properties"]["expected_sha256"].is_object(),
+		"{}",
+		tool.schema
+	);
 }

@@ -196,7 +196,7 @@ The provider-hosted consent through which a Tenant obtains a Provider Credential
 _Avoid_: Key upload, key entry, connect flow
 
 **Plan Connection**:
-One subject's grant, obtained through Sign in with ChatGPT, that lets Runs whose delegation chain starts at that subject draw on that person's ChatGPT plan allowance, in any Node of the subject's Tenant. It belongs to one subject in one Tenant, is never shared with other subjects, never serves a Run that arrived through Federation or Tenant maintenance, and is not a Provider Credential. A subject that more than one External Identity is mapped to cannot hold one, and only the External Identity that connected it may use it. No Data Protection Level governs it; a Tenant may forbid Plan Connections, and then no Run whose delegation chain carries that Tenant's content uses one, nor does a chain that includes a Tenant on another Deployment.
+One subject's grant, obtained through Sign in with ChatGPT, that lets Runs whose delegation chain starts at that subject draw on that person's ChatGPT plan allowance, in any Node of the subject's Tenant. It belongs to one subject in one Tenant, is never shared with other subjects, never serves a Run that arrived through Federation or Tenant maintenance, and is not a Provider Credential. A subject that more than one External Identity is mapped to cannot hold one, and only the External Identity that connected it may use it. No Data Protection Level governs it; a Tenant may forbid Plan Connections, and then no Run whose delegation chain carries that Tenant's content uses one, nor does a chain that includes a Tenant on another Deployment. A Deployment may forbid Plan Connections for every Tenant on it.
 _Avoid_: ChatGPT credential, subscription key, ChatGPT login
 
 **Plan Token**:
@@ -333,6 +333,9 @@ _Avoid_: job, ticket, request (unqualified)
 
 **Task Dependency** (per-Task Topologies, ADR 0177):
 A prerequisite that names a result one Task needs from another, such as a deliverable version or a decision to approve publication. It identifies who confirms that result for the receiving Task.
+
+**Task Plan** (ADR 0177):
+The committed Tasks, Topologies and Task Dependencies through which a Root Task pursues its Goal.
 
 **Unassigned Task**:
 An open Task that nobody is working on or can start: none of its Runs is under way, no other Node has taken it and no generated specialist awaits approval for it, or it has been handed over but waits on another Unassigned Task. When only Unassigned Tasks are left under a Run's Task, the Run tells its model about each one once. If the model gives a final answer again, those created by Runs of that Task are abandoned as it completes, and a person is asked about any others.
@@ -999,7 +1002,7 @@ The way an outside agent harness, such as Claude Code, Codex or an ACP client, h
 _Avoid_: ACP server, MCP server (unqualified), outward adapter, connector
 
 **Thread Attachment**:
-A file a person or an Agent posts together with one message in a Thread. Every reader of the Thread sees that it is there; an Agent's model sees its content only after that Agent selects it, under its own Run's authority. Its content belongs to the message.
+A file posted with a message in a Thread, including a file a Participant sends to another Participant while their work is underway. Its content belongs to the message, and a Run reads it under its own authority.
 _Avoid_: attachment (unqualified), upload, channel attachment
 
 **Image Description**:
@@ -1140,12 +1143,12 @@ _Avoid_: managed Thread, orchestrated Thread
 A top-level Thread without a Conductor: one started with an Agent as its Thread target, a Duty's Thread, or the Tenant Configurator's Thread. It keeps the behaviour of ADR 0140, and exists only until stage 3 of #1271.
 _Avoid_: legacy Thread, plain Thread
 
-**Participant** (Agents from stage 1; External Agents, people and other Nodes from stage 3; ADR 0188):
-A person, an approved Agent, an approved External Agent, or another Node that takes part in a Thread. A Topology Participant references the definition by identifier and states why it is placed there; Agent instructions, roles, tools, Secrets, and models live on the Registry definition, while work-specific instructions belong to the Task.
+**Participant** (Agents from stage 1; External Agents, people and other Nodes from stage 3; ADR 0190, ADR 0191):
+A person, an approved Agent, an approved External Agent, or another Node that takes part in a Thread. A Topology Participant references the definition by identifier and states why it is placed there; Agent instructions, roles, tools, Secrets, and models live on the Registry definition, while work-specific instructions belong to the Task. The Conductor names a model only for an Agent whose definition leaves the model unset.
 _Avoid_: member (a Tenant's member), subscriber, Draft Agent
 
 **Conductor** (from stage 1):
-The Built-in agent that each top-level Thread has. It settles the request with whoever made it, writes the Goal, chooses each Task's Topology and Work Queue declarations, and judges what comes back against the Goal. It never does the work itself and never rewrites an Agent definition.
+The Built-in agent of a top-level Thread that proposes the Goal for the requester to approve, breaks the request into Tasks and decides each Task's Topology and Work Queue declarations. It checks the returned work against the Goal before an independent Judge assesses the final answer. It never does the work itself and never rewrites an Agent definition.
 _Avoid_: Architect (its working name), Coordinator, leader, orchestrator
 
 **Root Task** (supersedes the earlier entry, #1271; for Conducted Threads from stage 1, every Thread from stage 3):
@@ -1153,18 +1156,18 @@ The Task representing the request itself in a top-level Thread. Its Conductor co
 _Avoid_: Workspace, goal, project
 
 **Subnode** (supersedes the earlier entries, #1271; one Agent in stage 1, Threads between Participants and no leader from stage 2; a Subnode an Agent creates in a Direct Thread follows the earlier entry until stage 3):
-The team that carries out a Task, with Participants linked by Threads as its Topology specifies. Under ADR 0177, each Task with its own deliverable and completion criteria can have its own team, including within a larger Root Task. The Conductor stands outside the team and creates or changes it. It has no leader. Its Participants may use what the person who made the request may use. It is not a Node: it has no identity or address of its own.
+The team that carries out a Task, with Participants linked by Threads as its Topology specifies. Under ADR 0177, each Task with its own deliverable and completion criteria can have its own team, including within a larger Root Task. The Conductor stands outside the team and creates or changes it. It has no leader. An Agent Participant uses the capabilities of its Agent version under the authority inherited from the requester. It is not a Node: it has no identity or address of its own.
 _Avoid_: team (unqualified), sub-Node, child Node, Crew
 
-**Topology** (from stage 1 for one Agent; star and chain from stage 2; the other shapes, compositions, and Work Queues from stage 3; ADR 0188):
+**Topology** (from stage 1 for one Agent; star and chain from stage 2; the other shapes, compositions, and Work Queues from stage 3; ADR 0191):
 The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, its Entry Points and Exit Points, and any Work Queues bound inside its shape with matching `load_balancing` declarations. The Conductor writes it as one document, which names a shape and also writes the structure out, and the host validates the whole document.
 _Avoid_: shape (one part of it), team structure, Graph View (the picture of it), Cluster Node topology
 
-**Work Queue** (ADR 0188):
+**Work Queue** (ADR 0191):
 A named queue bound to a position in a Topology's shape whose structured Task items run as independent child Tasks under host-managed dynamic scaling. Items enter from a declared source or in waves from an upstream Participant, and completed items Fold their Task Layers before returning a combined manifest.
 _Avoid_: Worker Pool, Batch, Job Queue
 
-**External Agent** (ADR 0187, ADR 0188):
+**External Agent** (the ACP delegation ADR proposed in #1321, ADR 0191):
 A Registry-approved ACP harness definition (such as Claude Code, Codex, or Antigravity) that can serve directly as a Topology Participant or inside a Work Queue. Each run executes in an isolated ACP Pod using a snapshot of the requester's signed-in profile and respects subscription allowance waits.
 _Avoid_: CLI wrapper, host agent, BYOK agent
 
@@ -1188,7 +1191,7 @@ _Avoid_: forward, relay
 A request to the Conductor to change a Subnode's Topology, with its reason. A Participant sends one from inside the Subnode; a person sends one by editing the Graph View.
 _Avoid_: request (unqualified), change request
 
-**Saved Topology** (from stage 3; ADR 0188):
+**Saved Topology** (from stage 3; ADR 0191):
 A Topology kept in the Registry, together with its `load_balancing` declarations, which a person approved so that a Thread or a Duty can start with it while supplying or overriding runtime queue sources.
 _Avoid_: template (a Duty template), Cluster, preset
 
@@ -1249,6 +1252,10 @@ _Avoid_: obligation (the pairing rule itself), assertion
 **Execution Pod** (supersedes the earlier entry, #1233):
 The gVisor-isolated Pod in which one running Task's commands, interpreter sessions, stdio MCP servers and Live previews run, for the Scratch Space that Task works in. A Scratch Space has as many as it has running Tasks, within its capacity, and none while nothing runs. A Pod starts when its Task needs one and stops when the Task waits or ends, unless a Background process started with a time limit or a Live preview is still within its limit. It sees the Space Base read-only and writes only to its Task Layer. It can reach nothing but the Egress gateway, nothing but the Preview gateway reaches it, and no Tenant Secret ever enters it. Where the Deployment allows it, a Scratch Space may instead let several of its Tasks share one Pod, each still writing only to its own Task Layer.
 _Avoid_: the Scratch Space's Pod (a Space has many), sandbox (unqualified), runner pod, container, workstation
+
+**Task Pod capacity**:
+The CPU, memory and storage allocated to one Task's Execution Pod. This allocation counts toward its Scratch Space's capacity.
+_Avoid_: Scratch Space capacity (the budget for the entire space)
 
 **Task Layer** (#1240):
 Where everything one Task writes in its Scratch Space goes, including installed system packages. It starts from its parent Task's layer, or from the Space Base for a Root Task, and no other Task can change it. When the Task completes, its changes are Folded; when it fails or is cancelled, they are not. What could not be Folded stays until a participant of the Thread clears it or the Thread is deleted; nothing removes it on a timer.

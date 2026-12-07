@@ -1,4 +1,7 @@
 //! A Tenant's execution settings (#1009).
+use aidash_domain::scratch::execution_pod::{
+	EffectivePodCapacity, PodCapacityOverride, PodCapacityPolicy,
+};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -12,8 +15,10 @@ pub struct TenantExecutionSettings {
 	pub lease_recovery_limit: u32,
 	pub archived_thread_retention_days: u32,
 	/// The person-owned maximum `rounds` a Topology ring or loop may choose
-	/// (ADR 0188); 32 until a person changes it.
+	/// (ADR 0191); 32 until a person changes it.
 	pub topology_max_rounds: u32,
+	pub task_pod: EffectivePodCapacity,
+	pub task_pod_override: PodCapacityOverride,
 	/// Effective maximum files per Completion Message.
 	pub completion_attachment_files: u64,
 	/// Effective maximum total bytes per Completion Message.
@@ -33,6 +38,8 @@ pub struct TenantExecutionSettingsUpdate {
 	/// Omit to keep the stored ceiling. The Conductor never writes this.
 	#[serde(default)]
 	pub topology_max_rounds: Option<u32>,
+	/// Replace the Tenant override. An empty object uses the Deployment settings.
+	pub task_pod: Option<PodCapacityOverride>,
 	pub expected_revision: i64,
 }
 
@@ -41,9 +48,12 @@ impl TenantExecutionSettings {
 		stored: crate::apps::identity::repositories::execution_settings::Stored,
 		limits: aidash_domain::capacity::CapacityLimits,
 		file: &aidash_domain::capacity::DeploymentCapacity,
+		policy: &PodCapacityPolicy,
 	) -> Self {
 		Self {
 			lease_recovery_limit: stored.lease_recovery_limit,
+			task_pod: policy.describe(&stored.task_pod),
+			task_pod_override: stored.task_pod,
 			completion_attachment_files: limits
 				.completion_attachment_files
 				.unwrap_or(file.completion_attachment_files),

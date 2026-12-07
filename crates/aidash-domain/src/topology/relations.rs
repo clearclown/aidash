@@ -297,7 +297,7 @@ pub(super) fn check(doc: &Topology, expanded: &Expansion, c: &mut Check<'_>) {
 
 /// Every Work Queue body must be a closed subgraph: external threads may only
 /// enter through its entry points and leave through its exit points, and no
-/// board may span across a queue boundary (ADR 0188).
+/// board may span across a queue boundary (ADR 0191).
 fn check_closed_queues(doc: &Topology, expanded: &Expansion<'_>, c: &mut Check<'_>) {
 	for q in &expanded.queues {
 		for (i, t) in doc.threads.iter().enumerate() {

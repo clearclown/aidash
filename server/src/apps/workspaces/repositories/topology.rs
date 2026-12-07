@@ -120,13 +120,15 @@ pub(crate) struct CardTopology {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub work_queues: Vec<aidash_domain::topology::work_queue::WorkQueueSummary>,
 	/// The person-owned queue limits, by queue, with the revision a client
-	/// names when it changes one (ADR 0188).
+	/// names when it changes one (ADR 0191).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub queue_limits: Vec<super::queue_limits::Limit>,
 	/// The person-owned maximum rounds a Topology ring or loop may choose
-	/// (ADR 0188). The Graph View shows it and never raises it itself.
+	/// (ADR 0191). The Graph View shows it and never raises it itself.
 	#[serde(default)]
 	pub rounds_cap: u32,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub task_plan: Option<serde_json::Value>,
 }
 
 pub(super) fn root_execution(task: Uuid) -> reinhardt::query::SimpleExpr {
@@ -511,11 +513,15 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 	.ok_or_else(missing)?;
 	let conducted: bool = row.try_get("conducted")?;
 	let thread = access.thread(id).await?;
-	let can_write = match access.decide_hint(&thread, "message.create").await {
-		Ok(allowed) => allowed,
-		Err(Error::Forbidden | Error::Conflict(_) | Error::AuthorityRefused(_)) => false,
-		Err(error) => return Err(error),
-	};
+	// A stored read-only Thread refuses every write whatever the policy says:
+	// an archived one, or a nested one its Card closed or a Topology update
+	// dropped. The view must not offer a control the write path refuses.
+	let can_write = !super::conducted::read_only(&mut access.tx, id).await?
+		&& match access.decide_hint(&thread, "message.create").await {
+			Ok(allowed) => allowed,
+			Err(Error::Forbidden | Error::Conflict(_) | Error::AuthorityRefused(_)) => false,
+			Err(error) => return Err(error),
+		};
 	let mut card = CardTopology {
 		can_write,
 		thread_ids: None,
@@ -526,6 +532,7 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		work_queues: vec![],
 		queue_limits: vec![],
 		rounds_cap: aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32,
+		task_plan: None,
 	};
 	if !conducted {
 		return Ok(card);
@@ -545,6 +552,8 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 	if !access.task_visible(&task).await? {
 		return Err(missing());
 	}
+	card.task_plan =
+		Some(crate::authorization::execution::conductor::plan::view(access, id).await?);
 	let root_runs = runs(access, task.id).await?;
 	card.conductor = Some(Conductor {
 		model: task.task_model.clone(),

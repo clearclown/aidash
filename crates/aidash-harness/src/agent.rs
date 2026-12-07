@@ -349,6 +349,7 @@ impl<'a> Executor<'a> {
 		fixable: bool,
 	) -> Result<()> {
 		let mut output = json!({"error": message});
+		aidash_domain::provider::strip_nul(&mut output);
 		observe_tool_result(run, call, &mut output, fixable);
 		let window = run.state.tool()?.request_window;
 		let first = run.context.journal.head.saturating_add(1);
@@ -593,6 +594,10 @@ impl<'a> Executor<'a> {
 							.await?
 						}
 					};
+					let mut output = output;
+					// A tool result is display text; a NUL in provider or shell
+					// output must never reach `jsonb` (#1373).
+					aidash_domain::provider::strip_nul(&mut output);
 					let output = store
 						.finish_tool_result(admitted, token, key, &output, rejected)
 						.await?;
@@ -2568,6 +2573,9 @@ impl<'a> Executor<'a> {
 				let result = match inference {
 					Inference::Response(response) => {
 						let mut response = *response;
+						// PostgreSQL `jsonb` cannot store NUL. Sanitize before this
+						// response enters ToolCall state, so no later save can fail (#1373).
+						response.sanitize_for_storage();
 						// Reasoning is passed back on routes
 						// that keep it on (#942). The model version is immutable,
 						// so a Run records it on every turn or on none.
@@ -3488,11 +3496,13 @@ connection: None,
                 // replacement names the requester's Topology Request, so it
                 // passes the same confirmation gate: a change that widens a
                 // Thread's writers is an authority change the Conductor cannot
-                // make alone (ADR 0188).
+                // make alone (ADR 0191).
                 let empty_team_grants = run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply" &&
 					call.arguments["request"].is_null() &&
 					call.arguments["document"].as_str().is_some_and(aidash_domain::tool::conductor::grants_nothing);
-                if !returning_refusal && !empty_team_grants && (contract.behavior.tool_call_approval
+                let planned_node_grants = run.agent_id == aidash_domain::tool::conductor::ID && call.name == "task_plan_apply" &&
+					call.arguments["document"].as_str().is_some_and(aidash_domain::tool::conductor::plan_names_grants);
+                if !returning_refusal && !empty_team_grants && (contract.behavior.tool_call_approval || planned_node_grants
                     || (contract.behavior.read_only_operation && home.local() && guard.is_some()))
                 {
 					let page_reading = page_reading(run, &contract.identity);
@@ -3505,7 +3515,7 @@ connection: None,
 							version: reference.version.clone(),
 						}),
 						ToolIdentity::Registry(reference) => ToolCallTarget::Registry(reference.clone()),
-						ToolIdentity::Builtin(_) if run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(),"goal_propose"|"topology_apply") => ToolCallTarget::Registry(aidash_domain::registry::bindings::QualifiedRef::builtin("",&call.name).local()),
+						ToolIdentity::Builtin(_) if run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(),"goal_propose"|"topology_apply"|"task_plan_apply") => ToolCallTarget::Registry(aidash_domain::registry::bindings::QualifiedRef::builtin("",&call.name).local()),
 						ToolIdentity::Builtin(_) => return Err(Error::Invalid("builtin cannot require external tool approval".into())),
 						ToolIdentity::AgentPlugin(tool) => ToolCallTarget::AgentPlugin(tool.clone()),
 					};
@@ -3576,7 +3586,7 @@ connection: None,
 							tool_step!(*call, guard.action("human.request", "run", run.id));
 						}
 						// The person who can approve is at the Node the Run executes for.
-						let prompt = if run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply" {
+						let prompt = if planned_node_grants || (run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply") {
                             aidash_domain::tool::conductor::approval_summary(&call.arguments)
                         } else {
                             format!("Approve this exact external tool action once? Tool: {}; call: {}",target.label(),serde_json::to_string(call)?)
@@ -3669,6 +3679,9 @@ connection: None,
 					}
 				};
 				observe_tool_result(run, call, &mut output, fixable);
+				// PostgreSQL `jsonb` cannot store NUL; strip it before the
+				// invocation result, event and context are written (#1373).
+				aidash_domain::provider::strip_nul(&mut output);
 				let mut selection = contract.behavior.model_media_selection(&call.arguments, &output);
 				if matches!(selection, Some(aidash_domain::media::ModelMedia::ScratchImage(_))) {
 					let entry = self.environment.catalog()
@@ -3763,7 +3776,7 @@ connection: None,
 					return Ok(());
 				}
 				if let FrameworkResult::Wait(seconds) = framework && !resumed_operation {
-					let handoff = run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(), "work_handoff" | "goal_propose");
+					let handoff = run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(), "work_handoff" | "goal_propose" | "task_plan_apply" | "task_plan_observe");
 					let seconds = if output["team_wait"] == true && (handoff || aidash_domain::topology::team::TOOLS.contains(&call.name.as_str())) {
                         run.recovery.team_wait = true;
                         if handoff {
