@@ -90,7 +90,7 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 	assert_eq!(status, 200, "{admitted}");
 	let mine = admitted["operation_id"].clone();
 	p.poll_until(run.id, &mine, &["running"]).await;
-	drop(worker);
+	worker.stop().await;
 	// Another Run's process in the same Pod.
 	let other = Uuid::new_v4().to_string();
 	p.runner.lock().commands.insert(
