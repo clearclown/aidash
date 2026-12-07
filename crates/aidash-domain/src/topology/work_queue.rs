@@ -342,6 +342,11 @@ pub struct QueueItemRecord {
 	pub attempts: u32,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub child_task_id: Option<uuid::Uuid>,
+	/// The Task of the Participant that enqueued this item. The item's Task
+	/// Layer starts from a snapshot of that Task's Layer (#1386); items from a
+	/// Topology `source` have none and start from the Space Base.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub source_task_id: Option<uuid::Uuid>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub summary: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -482,6 +487,7 @@ impl WorkQueueState {
 					status: QueueItemStatus::Pending,
 					attempts: 0,
 					child_task_id: None,
+					source_task_id: None,
 					summary: None,
 					error: None,
 					acp: None,
@@ -547,6 +553,15 @@ impl WorkQueueState {
 			}
 		}
 		ids
+	}
+
+	/// Record the Task whose Layer the given items start from (#1386).
+	pub fn set_source_task(&mut self, item_ids: &[String], task_id: uuid::Uuid) {
+		for id in item_ids {
+			if let Some(item) = self.items.get_mut(id) {
+				item.source_task_id = Some(task_id);
+			}
+		}
 	}
 
 	pub fn bind_child_task(&mut self, item_id: &str, task_id: uuid::Uuid) {
@@ -819,6 +834,23 @@ mod tests {
 			inputs: vec![format!("docs/{id}.pdf")],
 			completion_criteria: Some("Verified markdown report".into()),
 		}
+	}
+
+	#[test]
+	fn enqueued_items_remember_the_task_whose_layer_they_start_from() {
+		// Arrange
+		let mut q = WorkQueueState::new("issue-deep-dive", None);
+		let (_, added) = q.enqueue_wave(None, vec![spec("a"), spec("b")]).unwrap();
+		let (_, sourced) = q.enqueue_wave(None, vec![spec("c")]).unwrap();
+		let hub = uuid::Uuid::new_v4();
+		// Act
+		q.set_source_task(&sourced, hub);
+		// Assert
+		assert_eq!(q.items["c"].source_task_id, Some(hub));
+		assert!(added.iter().all(|id| q.items[id].source_task_id.is_none()));
+		let saved = serde_json::to_value(&q).unwrap();
+		let restored: WorkQueueState = serde_json::from_value(saved).unwrap();
+		assert_eq!(restored.items["c"].source_task_id, Some(hub));
 	}
 
 	#[test]
