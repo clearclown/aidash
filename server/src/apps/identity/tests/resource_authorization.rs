@@ -253,7 +253,20 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 	)
 	.await;
 	assert_eq!(snapshot["tasks"], json!([]));
-	assert_eq!(snapshot["messages"], json!([]));
+	// The conducted Thread records its request as a message the reader may see;
+	// only the denied Task, message and source leave the snapshot.
+	assert!(
+		!snapshot["messages"]
+			.to_string()
+			.contains("private-message-content"),
+		"the denied message stayed in the Thread snapshot"
+	);
+	assert!(
+		!snapshot["messages"]
+			.to_string()
+			.contains("private-source-content"),
+		"the denied source stayed in the Thread snapshot"
+	);
 	cleanup(f, &url, &schema).await;
 }
 
@@ -268,7 +281,19 @@ async fn hidden_task_cannot_be_claimed_or_used_as_a_dependency(
 	let app = fixture.application;
 	let (mut bundle, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
-	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"deny-task","effect":"deny","subjects":{"ids":["alice"]},"actions":["task.read"],"resources":{"kinds":["task"],"ids":[task]}}));
+	// A top-level Thread starts from its request and refuses a new Root Task, so
+	// the Task this reader may not see is a child of the Root Task, and both
+	// probes below are children the reader may reach.
+	let (status, hidden) = common::post(
+		&app,
+		&token,
+		&format!("/api/threads/{thread}/tasks"),
+		json!({"title":"Hidden","description":"Hidden relationship","parent_id":task}),
+	)
+	.await;
+	assert_eq!(status, 200, "{hidden}");
+	let hidden: uuid::Uuid = serde_json::from_value(hidden["id"].clone()).unwrap();
+	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"deny-task","effect":"deny","subjects":{"ids":["alice"]},"actions":["task.read"],"resources":{"kinds":["task"],"ids":[hidden]}}));
 	assert_eq!(
 		common::post(
 			&app,
@@ -284,43 +309,41 @@ async fn hidden_task_cannot_be_claimed_or_used_as_a_dependency(
 		common::post(
 			&app,
 			&token,
-			&format!("/api/tasks/{task}/claim"),
+			&format!("/api/tasks/{hidden}/claim"),
 			json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}})
 		)
 		.await
 		.0,
 		403
 	);
-	for field in ["parent_id", "dependencies"] {
-		let mut input = json!({"title":"Probe","description":"Hidden relationship"});
-		input[field] = if field == "dependencies" {
-			json!([task])
-		} else {
-			json!(task)
-		};
-		assert_eq!(
-			common::post(&app, &token, &format!("/api/threads/{thread}/tasks"), input)
-				.await
-				.0,
-			403
-		);
+	for (field, hidden_ref) in [
+		("parent_id", json!(hidden)),
+		("dependencies", json!([hidden])),
+	] {
+		let mut input =
+			json!({"title":"Probe","description":"Hidden relationship","parent_id":task});
+		input[field] = hidden_ref;
+		let (status, body) =
+			common::post(&app, &token, &format!("/api/threads/{thread}/tasks"), input).await;
+		assert_eq!(status, 403, "{field}: {body}");
 	}
 	assert_eq!(
 		f.store
-			.task(&TEST_FIXTURE, task)
+			.task(&TEST_FIXTURE, hidden)
 			.await
 			.unwrap()
 			.status
 			.as_str(),
 		"OPEN"
 	);
+	// The Root Task and the hidden child; both probes were refused.
 	assert_eq!(
 		f.store
 			.tasks(&TEST_FIXTURE, Some(thread))
 			.await
 			.unwrap()
 			.len(),
-		1
+		2
 	);
 	assert!(f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
 	cleanup(f, &url, &schema).await;
@@ -553,7 +576,8 @@ async fn stored_message_author_controls_visibility_and_forged_authorship_is_reje
 	let (_, snapshot) = common::get(&app, &alice, &format!("/api/threads/{thread}")).await;
 	assert!(snapshot.to_string().contains("alice-visible"));
 	assert!(!snapshot.to_string().contains("bob-private"));
-	assert_eq!(snapshot["messages"].as_array().unwrap().len(), 1);
+	// The Thread request and the message Alice wrote; Bob's private one is hidden.
+	assert_eq!(snapshot["messages"].as_array().unwrap().len(), 2);
 	let (_, snapshot) = common::get(&app, bob, &format!("/api/threads/{thread}")).await;
 	assert!(snapshot.to_string().contains("bob-private"));
 	cleanup(f, &url, &schema).await;
