@@ -754,6 +754,23 @@ fn schema_mismatch_names_the_field_without_its_value(#[case] input: Value, #[cas
 	assert!(!message.contains("secret-value"));
 }
 
+/// NUL cannot enter `jsonb` or a process argument: the sanitized marker is a
+/// Rejected Call that names the fields, so the model corrects it and the Task
+/// survives (#1373).
+#[test]
+fn a_nul_argument_is_a_correctable_rejected_call() {
+	let input = json!({
+		aidash_domain::provider::NUL_ARGUMENTS_MARKER: ["command", "path", "body"],
+	});
+	let result = super::check_call_arguments(&json!({"type":"object"}), &input);
+	let Err(Error::Invalid(message)) = result else {
+		panic!("expected a Rejected Call, got {result:?}");
+	};
+	assert!(message.contains("command, path, body"), "{message}");
+	assert!(message.contains("NUL character (U+0000)"), "{message}");
+	assert!(message.contains("\\0"), "{message}");
+}
+
 /// A schema that does not compile is left to the tool's own check.
 #[rstest]
 fn an_uncompilable_schema_does_not_reject_a_call() {

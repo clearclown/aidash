@@ -21,6 +21,8 @@ use uuid::Uuid;
 fn relax_the_request_budget() {
 	// Sound because this runs before `main`, so no other thread reads it yet.
 	unsafe { std::env::set_var("AIDASH_HTTP_TIMEOUT_SECONDS", "300") };
+	// A covered build runs slower, so give a Home command the same room.
+	unsafe { std::env::set_var("AIDASH_FEDERATION_HOME_TIMEOUT_SECONDS", "120") };
 }
 
 /// Advance the Run and its elected Provider retry without sleeping.

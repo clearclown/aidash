@@ -18,6 +18,22 @@ use serde_json::Value;
 /// arguments. A schema that does not compile is left to the tool's own check, so this never
 /// refuses a call that the tool itself would accept.
 pub fn check_call_arguments(schema: &Value, input: &Value) -> Result<()> {
+	if let Some(paths) = input.get(aidash_domain::provider::NUL_ARGUMENTS_MARKER) {
+		let fields = paths
+			.as_array()
+			.map(|paths| {
+				paths
+					.iter()
+					.filter_map(Value::as_str)
+					.collect::<Vec<_>>()
+					.join(", ")
+			})
+			.filter(|fields| !fields.is_empty())
+			.unwrap_or_else(|| "the arguments".into());
+		return Err(Error::Invalid(format!(
+			"invalid arguments: {fields} contains a NUL character (U+0000), which cannot be stored or passed to a process. Remove the NUL and call the tool again; for a shell argument write the two characters \\0 instead."
+		)));
+	}
 	let Ok(validator) = jsonschema::validator_for(schema) else {
 		return Ok(());
 	};

@@ -7753,6 +7753,63 @@ async fn arguments_outside_the_schema_are_a_rejected_call(
 	assert_ne!(fixture.run.phase(), RunPhase::Failed);
 }
 
+/// A NUL anywhere in a Tool Call's arguments is a Rejected Call. The response
+/// is sanitized before persistence, the model receives a correctable error and
+/// the Task keeps running (#1373).
+#[rstest]
+#[case::command("command", json!({"command":"for p in /proc/[0-9]*; do tr '\u{0}' ' ' < \"$p/cmdline\"; done"}))]
+#[case::path("path", json!({"path":"/scratch/\u{0}report"}))]
+#[case::body("body", json!({"body":"build done\u{0}"}))]
+#[tokio::test]
+async fn a_nul_argument_is_a_rejected_call_and_the_task_continues(
+	mut fixture: Fixture,
+	#[case] field: &str,
+	#[case] arguments: Value,
+) {
+	// Arrange: `Advertised` fails the test if the call is ever invoked.
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.tools_by_alias
+		.insert(
+			"nul_tool".into(),
+			Arc::new(Advertised {
+				specification: ToolSpec {
+					name: "nul_tool".into(),
+					description: "Fixture tool that accepts any object.".into(),
+					parameters: json!({"type":"object"}),
+				},
+				contract: aidash_domain::tool::builtin_contract("task_delegate")
+					.expect("declared builtin"),
+			}),
+		);
+	let mut response = ModelResponse {
+		tool_calls: vec![call("call-1", "nul_tool", arguments)],
+		usage_complete: true,
+		..Default::default()
+	};
+	assert_eq!(response.sanitize_for_storage(), 1);
+	fixture.run.state = RunState::ToolCall(Box::new(ToolCallState {
+		response,
+		..Default::default()
+	}));
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert
+	let error = fixture
+		.run
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { result, .. } => result["error"].as_str().map(str::to_owned),
+			_ => None,
+		})
+		.expect("the model receives a tool-argument error");
+	assert!(error.contains(field), "{error}");
+	assert!(error.contains("NUL character (U+0000)"), "{error}");
+	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+	assert_ne!(fixture.run.phase(), RunPhase::Failed);
+}
+
 #[rstest]
 #[case::explicit_handoff("work_handoff", json!({"instruction":"prepare the report"}))]
 #[case::approved_goal("goal_propose", json!({"goal":"prepare the report"}))]
