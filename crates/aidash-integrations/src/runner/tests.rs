@@ -434,11 +434,11 @@ async fn prune_reports_a_missing_layer_volume_as_already_gone() {
 
 	let app = Router::new()
 		.route(
-			"/v2/layer/prune-chunk",
+			"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/prune-chunk",
 			post(|| async { Json(json!(true)) }),
 		)
 		.route(
-			"/v2/layer/prune",
+			"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/prune",
 			post(|| async {
 				(
 					StatusCode::CONFLICT,

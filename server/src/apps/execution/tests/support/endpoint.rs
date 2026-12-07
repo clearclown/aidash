@@ -26,6 +26,8 @@ pub use settings::settings_for;
 fn relax_the_endpoint_request_budget() {
 	// Sound because this runs before `main`, so no other thread reads it yet.
 	unsafe { std::env::set_var("AIDASH_HTTP_TIMEOUT_SECONDS", "300") };
+	// A covered build runs slower, so give a Home command the same room.
+	unsafe { std::env::set_var("AIDASH_FEDERATION_HOME_TIMEOUT_SECONDS", "120") };
 }
 use std::sync::Arc;
 #[allow(unused_imports)] // Only suites that create Tenants under fixed names use these.
