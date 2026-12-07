@@ -1263,6 +1263,8 @@ mod tests {
 				"thread_search",
 				"memory_recall",
 				"memory_reflect",
+				"memory_repl",
+				"memory_semantic_search",
 				"memory_mutate",
 				"file_share",
 				"attachment_copy",

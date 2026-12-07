@@ -52,7 +52,7 @@ impl MemoryReplInput {
 	fn query(self) -> Result<aidash_domain::memory::SourceQuery> {
 		let invalid = || {
 			Error::Invalid(
-				"memory_repl accepts list(), keyword(\"text\"), or inspect(\"unit UUID\")".into(),
+				"invalid arguments: memory_repl accepts list(), keyword(\"text\"), or inspect(\"unit UUID\")".into(),
 			)
 		};
 		if self.code.len() > aidash_domain::capabilities::operations::COMMAND_BYTES {

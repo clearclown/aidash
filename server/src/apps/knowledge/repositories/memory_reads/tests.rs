@@ -189,7 +189,8 @@ async fn exact_run_filter_checks_only_the_selected_source_association(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,
 ) {
-	let (store, _, thread) = setup(&database.await, bounds).await;
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,

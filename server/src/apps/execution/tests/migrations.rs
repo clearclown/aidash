@@ -5846,6 +5846,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0105_task_outcome_tool"),
 	("registry", "0106_reply_room"),
 	("registry", "0107_reply_room_state"),
+	("registry", "0108_memory_query_descriptors"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
