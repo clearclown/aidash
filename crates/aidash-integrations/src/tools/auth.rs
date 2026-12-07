@@ -6,14 +6,25 @@ use aidash_domain::oauth_connections::{
 };
 use serde_json::{Value, json};
 
-pub(crate) fn challenge(response: &reqwest::Response, endpoint: &str) -> Option<Error> {
-	let challenge = parse_challenge(
-		response.status().as_u16(),
+pub(crate) fn challenge(
+	response: &reqwest::Response,
+	endpoint: &str,
+	anonymous_preinstalled: bool,
+) -> Option<Error> {
+	let status = response.status().as_u16();
+	let challenge = match parse_challenge(
+		status,
 		response
 			.headers()
 			.get(reqwest::header::WWW_AUTHENTICATE)
 			.and_then(|v| v.to_str().ok()),
-	);
+	) {
+		Challenge::None if anonymous_preinstalled && status == 429 => Challenge::Unauthorized {
+			resource_metadata: None,
+			scope: None,
+		},
+		other => other,
+	};
 	let resource = aidash_domain::oauth_connections::canonical_resource(endpoint).ok()?;
 	let cause = match challenge {
 		Challenge::Unauthorized { .. } => {
@@ -174,10 +185,17 @@ pub(crate) fn validate(
 /// auth failures are ordinary MCP failures: redispatch could repeat an effect.
 #[derive(Default)]
 pub(crate) struct CallProgress {
+	anonymous_preinstalled: bool,
 	in_flight: std::sync::atomic::AtomicBool,
 	accepted: std::sync::atomic::AtomicBool,
 }
 impl CallProgress {
+	pub(crate) fn with_anonymous_preinstalled(anonymous_preinstalled: bool) -> Self {
+		Self {
+			anonymous_preinstalled,
+			..Default::default()
+		}
+	}
 	pub(crate) fn begin(&self, previously_accepted: bool) {
 		use std::sync::atomic::Ordering::SeqCst;
 		self.in_flight.store(previously_accepted, SeqCst);
@@ -199,7 +217,7 @@ impl CallProgress {
 		// request's auth refusal while the tool is in flight has an uncertain outcome.
 		let safe = !accepted && (tool_response || !self.in_flight.load(SeqCst));
 		let error = if safe {
-			challenge(response, endpoint)
+			challenge(response, endpoint, self.anonymous_preinstalled)
 		} else {
 			None
 		};

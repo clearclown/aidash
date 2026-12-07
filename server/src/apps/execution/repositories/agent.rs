@@ -1528,7 +1528,9 @@ impl ExecutionEnvironment for Environment<'_> {
 		}))
 	}
 	async fn poll_operation(&self, run: &Run, operation: &str, input: Value) -> Result<Value> {
-		if run.id != self.step_run.id || !matches!(operation, "shell_poll" | "python_poll") {
+		if run.id != self.step_run.id
+			|| !matches!(operation, "shell_poll" | "python_poll" | "document_poll")
+		{
 			return Err(aidash_application::Error::Forbidden);
 		}
 		let home = self.native_home();
@@ -1995,7 +1997,17 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 			}
 		}
 		if run.agent_id == aidash_domain::tool::conductor::ID {
-			tools.retain(|name, _| aidash_domain::tool::conductor::allows(name));
+			// The snapshot has already checked each operation against the
+			// Conductor's role. Drop intrinsic tools added after that check.
+			let snapshot = run.context.binding_snapshot.as_deref().ok_or_else(|| {
+				aidash_application::Error::Invalid("Conductor has no Binding snapshot".into())
+			})?;
+			tools.retain(|name, _| {
+				snapshot.bindings.iter().any(|binding| {
+					binding.excluded_reason.is_none()
+						&& binding.alias.as_deref() == Some(name.as_str())
+				})
+			});
 		}
 		// Last, so the coordination and journal tools added above are filtered too.
 		self.authority

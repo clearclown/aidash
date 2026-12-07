@@ -13,7 +13,9 @@ pub fn is_builtin_agent_subject(subject: &str) -> bool {
 		.rsplit_once("/agents/")
 		.and_then(|(_, agent)| agent.split_once('@'))
 		.is_some_and(|(id, version)| {
-			matches!(id, CONFIGURATOR_ID | crate::tool::conductor::ID) && !version.is_empty()
+			!version.is_empty()
+				&& (matches!(id, CONFIGURATOR_ID | crate::tool::conductor::ID)
+					|| crate::registry::bindings::builtin_agents::IDS.contains(&id))
 		})
 }
 

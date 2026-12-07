@@ -202,6 +202,7 @@ async fn initialize_as(
 			config.preview.as_ref().map(|preview| preview.pod_port),
 		);
 	store.http_services = Arc::downgrade(context.singleton_scope());
+	store.egress_prices = config.egress_prices;
 	configure_provider_credentials(&mut store, &settings.provider_credentials).await?;
 	configure_plan_connections(&mut store, &settings.provider_credentials)?;
 	build::current().extension.install(&mut store)?;
@@ -1140,6 +1141,54 @@ pub fn registry_validation_for(
 /// Expected system declarations come from the built-in Tool specifications
 /// and the Deployment ID. Compare persisted definitions against these bytes
 /// on each read, reusing the generated declarations across transactions.
+pub(crate) fn validate_disabled_preinstalled_tools(
+	node: &str,
+	mut ids: Vec<String>,
+) -> Result<Vec<String>> {
+	let entries =
+		aidash_application::registry::system::pinned_declarations(&registry_validation(), node)?
+			.filter(aidash_application::registry::system::is_preinstalled)
+			.collect::<Vec<_>>();
+	for id in &ids {
+		if !entries.iter().any(|entry| {
+			entry.id == *id && aidash_application::registry::system::is_preinstalled(entry)
+		}) {
+			return Err(Error::Invalid(format!("unknown Preinstalled tool {id}")));
+		}
+	}
+	ids.sort();
+	ids.dedup();
+	Ok(ids)
+}
+
+pub(crate) fn preinstalled_tool_options(
+	node: &str,
+) -> Result<Vec<crate::apps::identity::serializers::execution_settings::PreinstalledTool>> {
+	use crate::apps::identity::serializers::execution_settings::PreinstalledTool;
+	let mut options = std::collections::BTreeMap::new();
+	for entry in
+		aidash_application::registry::system::pinned_declarations(&registry_validation(), node)?
+			.filter(aidash_application::registry::system::is_preinstalled)
+	{
+		if entry.id == "provider.openrouter.experimental__search_models" {
+			continue;
+		}
+		options.insert(
+			entry.id.clone(),
+			PreinstalledTool {
+				id: entry.id.clone(),
+				name: entry
+					.name
+					.get("en")
+					.cloned()
+					.unwrap_or_else(|| entry.id.clone()),
+				description: entry.description.get("en").cloned().unwrap_or_default(),
+			},
+		);
+	}
+	Ok(options.into_values().collect())
+}
+
 pub(crate) fn pinned_system_declaration(
 	node: &str,
 	reference: &aidash_domain::registry::EntityRef,
