@@ -136,7 +136,7 @@ fn pod(
 	#[with(endpoint.clone(), pod_storage.clone())]
 	_runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|router|router),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|router|router),_runtime.clone())]
 	application: common::ApplicationFuture,
 ) -> PodFuture {
 	async move {
