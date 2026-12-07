@@ -168,10 +168,11 @@ async fn link(
 	let id = Uuid::new_v4();
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
-	let scratch = crate::apps::workspaces::repositories::scratch::default_space_id(
+	// Every link of a Card works in the Card's Scratch Space (#1271 decision 45).
+	let scratch = crate::apps::workspaces::repositories::scratch::thread_space_id(
 		&mut **access.tx,
 		&tenant,
-		run.node.as_str(),
+		run.thread_id,
 	)
 	.await?;
 	f.store
@@ -564,11 +565,16 @@ pub(super) async fn conduct(
 		links.insert(written.id.clone(), thread);
 	}
 	for id in runtime.links.values() {
+		// A link the new document drops becomes read-only from now on:
+		// `conducted::read_only` refuses every write to a closed nested Thread,
+		// and its Card's archive and deletion carry it. Keep the first drop time.
 		native::query(
 			&Query::update()
 				.table(Alias::new("threads"))
 				.value(Alias::new("closed_at"), chrono::Utc::now())
 				.and_where(Expr::col("id").eq(Expr::value(*id)))
+				.and_where(Expr::col("closed_at").is_null())
+				.and_where(Expr::col("deleted_at").is_null())
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut **management.access.tx)

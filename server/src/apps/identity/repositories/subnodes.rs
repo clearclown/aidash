@@ -271,7 +271,9 @@ impl CreateScope for Creation<'_> {
 		let tenant = self.access.identity.tenant.clone();
 		let thread_id = Uuid::new_v4();
 		let title = input.title.as_deref().unwrap_or("Subnode");
-		let created_by = if run.agent_id == aidash_domain::tool::conductor::ID
+		// A Subnode works in its creating Run's Scratch Space. A received
+		// Conductor's Card already uses the receiving Node's space.
+		let (scratch_space_id, created_by) = if run.agent_id == aidash_domain::tool::conductor::ID
 			&& !run.is_local(self.federation.config.deployment.as_str())
 		{
 			let root = crate::apps::workspaces::repositories::conducted::received_root(
@@ -283,18 +285,17 @@ impl CreateScope for Creation<'_> {
 			if root.thread_id != run.thread_id || root.id != run.task_id {
 				return Err(aidash_application::Error::Forbidden);
 			}
-			self.access.identity.subject.clone()
+			let space = crate::apps::workspaces::repositories::scratch::default_space_id(
+				&mut **self.access.tx,
+				&tenant,
+				run.node.as_str(),
+			)
+			.await?;
+			(space, self.access.identity.subject.clone())
 		} else {
 			subnode_scratch_binding(self.access, run, &self.federation.config.scratch_policy)
 				.await?
-				.1
 		};
-		let scratch_space_id = crate::apps::workspaces::repositories::scratch::default_space_id(
-			&mut **self.access.tx,
-			&tenant,
-			run.node.as_str(),
-		)
-		.await?;
 		let thread = self
 			.federation
 			.store

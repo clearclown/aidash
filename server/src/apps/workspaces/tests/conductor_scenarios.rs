@@ -2,8 +2,13 @@
 use crate::common::{self, upstream_fixtures};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{Run, RunPhase, nodes::NodeAddress};
+use aidash_server::apps::workspaces::services::duties::pass;
 use aidash_server::{federation::Federation, harness::Harness};
-use reinhardt::test::{fixtures::server::TestServerGuard, stub::StubRouter};
+use chrono::{Duration as Span, Utc};
+use reinhardt::{
+	Injectable,
+	test::{fixtures::server::TestServerGuard, stub::StubRouter},
+};
 use serde_json::{Value, json};
 use std::{
 	collections::VecDeque,
@@ -24,6 +29,8 @@ struct Scenario {
 	token: String,
 	thread: Uuid,
 	run: Uuid,
+	/// The named Scratch Space the request was started in, if any.
+	space: Option<Uuid>,
 	responses: Arc<Mutex<VecDeque<Value>>>,
 	requests: Arc<Mutex<Vec<Value>>>,
 	_provider: TestServerGuard,
@@ -66,8 +73,21 @@ impl Scenario {
 		script: Vec<Value>,
 		topology: Start,
 	) -> Self {
-		use reinhardt::Injectable;
+		Self::start_with(fixture, tenant_default, false, script, topology).await
+	}
 
+	/// Start the request in a named Scratch Space the requester creates.
+	async fn open_in_named_space(fixture: &common::ApplicationFixture, script: Vec<Value>) -> Self {
+		Self::start_with(fixture, false, true, script, Start::Design).await
+	}
+
+	async fn start_with(
+		fixture: &common::ApplicationFixture,
+		tenant_default: bool,
+		named_space: bool,
+		script: Vec<Value>,
+		topology: Start,
+	) -> Self {
 		let runtime = Federation::inject(&fixture.application.context)
 			.await
 			.unwrap();
@@ -76,6 +96,7 @@ impl Scenario {
 			fixture.application.clone(),
 			tenant_default,
 			false,
+			named_space,
 			script,
 			topology,
 		)
@@ -87,6 +108,7 @@ impl Scenario {
 		app: common::TestApplication,
 		tenant_default: bool,
 		node_readable: bool,
+		named_space: bool,
 		script: Vec<Value>,
 		topology: Start,
 	) -> Self {
@@ -123,6 +145,20 @@ impl Scenario {
 			assert_eq!(status, 200, "{setting}");
 		}
 		let mut start = json!({"request":"Check the report.", "node":node.node});
+		let space = if named_space {
+			let (status, space) = common::post(
+				&app,
+				&token,
+				"/api/scratch-spaces",
+				json!({"node":node.node,"name":"Isolated work"}),
+			)
+			.await;
+			assert_eq!(status, 200, "{space}");
+			start["scratch_space_id"] = space["id"].clone();
+			Some(serde_json::from_value(space["id"].clone()).unwrap())
+		} else {
+			None
+		};
 		let model = json!({"model":{"id":"model","version":"1.0.0"}});
 		if tenant_default {
 			let admin = common::BrowserMapping::new(&runtime, "acme", "alice").await;
@@ -203,6 +239,7 @@ impl Scenario {
 			token,
 			thread,
 			run,
+			space,
 			responses,
 			requests,
 			_provider: provider,
@@ -278,6 +315,29 @@ impl Scenario {
 			.await
 			.unwrap();
 		let count = sqlx::query_scalar("SELECT count(*) FROM inference_usage WHERE run_id = $1")
+			.bind(self.run)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		count
+	}
+	/// Provider calls the Conductor started, accepted or discarded. Unlike
+	/// [`Self::attempts`] this records an attempt before usage exists.
+	async fn inference_attempts(&self) -> i64 {
+		let mut tx = self
+			.runtime
+			.store
+			.pool
+			.fixture_driver()
+			.begin()
+			.await
+			.unwrap();
+		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		let count = sqlx::query_scalar("SELECT count(*) FROM inference_attempts WHERE run_id = $1")
 			.bind(self.run)
 			.fetch_one(&mut *tx)
 			.await
@@ -1407,8 +1467,16 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			json!({"thread":"audit","to":"auditor","content":"Audit the twelve receipts."}),
 		));
 	}
-	let scenario =
-		Scenario::open_on(a.clone(), aa.clone(), false, false, script, Start::Design).await;
+	let scenario = Scenario::open_on(
+		a.clone(),
+		aa.clone(),
+		false,
+		false,
+		false,
+		script,
+		Start::Design,
+	)
+	.await;
 	// The receiving Conductor needs its own scripted queue: the two Nodes'
 	// model requests must not consume each other's responses.
 	let receiver_responses = Arc::new(Mutex::new(VecDeque::<Value>::new()));
@@ -1972,6 +2040,7 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 		fixture.application.clone(),
 		false,
 		true,
+		false,
 		vec![
 			call("goal_propose", json!({"goal":"Check the total."})),
 			call("topology_apply", json!({"document":team.to_string()})),
@@ -2313,6 +2382,11 @@ async fn three_participants_return_a_single_handoff(
 	let scenario = Scenario::open(&fixture, false, script).await;
 	scenario.advance_until(|r| r.recovery.team_wait).await;
 	let count = scenario.attempts().await;
+	let inference = scenario.inference_attempts().await;
+	assert!(
+		inference > 0,
+		"the Conductor inferred before handing work over"
+	);
 	assert_eq!(
 		scenario.card().await["participants"]
 			.as_array()
@@ -2345,10 +2419,62 @@ async fn three_participants_return_a_single_handoff(
 			scenario.attempts().await,
 			"Early Conductor inference"
 		);
+		assert_eq!(
+			inference,
+			scenario.inference_attempts().await,
+			"The Conductor made no inference attempt between hand-over and return"
+		);
 		tick(&worker).await;
 	}
+	assert_eq!(
+		inference,
+		scenario.inference_attempts().await,
+		"The Conductor made no inference attempt between hand-over and return"
+	);
 	scenario.until(RunPhase::Completed).await;
 	assert!(scenario.responses.lock().unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_request_in_a_named_space_keeps_its_team_threads_in_that_space(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut doc = document(&[]);
+	let member = doc["participants"][0].clone();
+	doc["participants"] = json!(["lead", "writer"].map(|id| {
+		let mut p = member.clone();
+		p["id"] = json!(id);
+		p
+	}));
+	doc["shape"] = json!({"star":{"hub":"lead","spokes":["writer"]},"why":"one check"});
+	doc["entry_points"] = json!(["lead"]);
+	doc["exit_points"] = json!(["lead"]);
+	doc["threads"] = json!([{"id":"to-writer","participants":["lead","writer"],
+		"writers":["lead","writer"],"ask":[["lead","writer"]],"pass":[],"why":"standard"}]);
+	let script = vec![
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call("topology_apply", json!({"document":doc.to_string()})),
+		call("work_handoff", json!({"instruction":"Check the report."})),
+	];
+	let scenario = Scenario::open_in_named_space(&fixture, script).await;
+	let space = json!(scenario.space.unwrap());
+	scenario.advance_until(|r| r.recovery.team_wait).await;
+	let links = scenario.card().await["thread_ids"].clone();
+	let links = links.as_object().unwrap();
+	assert_eq!(links.len(), 1, "{links:?}");
+	for thread in std::iter::once(json!(scenario.thread)).chain(links.values().cloned()) {
+		let (status, detail) = common::get(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/threads/{}", thread.as_str().unwrap()),
+		)
+		.await;
+		assert_eq!(status, 200, "{detail}");
+		assert_eq!(detail["thread"]["scratch_space_id"], space, "{thread}");
+	}
 }
 
 #[rstest::rstest]
@@ -3011,4 +3137,351 @@ async fn a_planned_local_participant_receives_only_the_confirmed_result(
 	.await
 	.unwrap();
 	assert_eq!(bound, [selected]);
+}
+
+/// A star with the one link the Graph View shows between its hub and spoke.
+fn star_with_link() -> Value {
+	let mut doc = document(&[]);
+	let mut helper = doc["participants"][0].clone();
+	helper["id"] = json!("helper");
+	doc["participants"].as_array_mut().unwrap().push(helper);
+	doc["shape"] = json!({"star":{"hub":"worker","spokes":["helper"]},"why":"standard"});
+	doc["threads"] = json!([{"id":"exchange","participants":["worker","helper"],
+		"writers":["worker","helper"],"ask":[["worker","helper"]],"pass":[],"why":"standard"}]);
+	doc
+}
+
+/// The same two Participants as two independent parts, with no link between them.
+fn parallel_without_link() -> Value {
+	let mut doc = document(&[]);
+	let mut helper = doc["participants"][0].clone();
+	helper["id"] = json!("helper");
+	doc["participants"].as_array_mut().unwrap().push(helper);
+	doc["shape"] = json!({"parallel":[
+		{"one":"worker","why":"Independent check"},
+		{"one":"helper","why":"Independent check"}
+	],"why":"Two independent checks"});
+	doc["entry_points"] = json!(["worker", "helper"]);
+	doc["exit_points"] = json!(["worker", "helper"]);
+	doc["why_entry_exit"] = json!("Both independent checks return");
+	doc
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_nested_thread_dropped_by_an_update_becomes_read_only(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let linked = star_with_link();
+	let unlinked = parallel_without_link();
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":linked.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+		],
+	)
+	.await;
+	scenario.advance_until(|r| r.recovery.team_wait).await;
+	let (status, posted) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/topology/requests", scenario.thread),
+		json!({"expected_revision":1,"document":unlinked,"changes":[],
+			"reason":"The two checks are independent.","summary":"Drop the link between them."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	scenario.responses.lock().unwrap().extend([
+		call(
+			"topology_apply",
+			json!({"document":unlinked.to_string(),"revision":1,"request":posted["message_id"]}),
+		),
+		call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"The link is gone; continue?"}),
+		),
+	]);
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..200 {
+		if scenario.card().await["topology"]["revision"] == 2 {
+			break;
+		}
+		tick(&worker).await;
+	}
+	assert_eq!(
+		scenario.card().await["thread_ids"],
+		json!({}),
+		"a dropped link is no longer part of the Card"
+	);
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let (dropped, closed): (Uuid, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
+		"SELECT id, closed_at FROM threads WHERE card_thread_id = $1 AND title = 'exchange'",
+	)
+	.bind(scenario.thread)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert!(closed.is_some(), "the dropped Thread is stored as closed");
+	let (status, view) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{dropped}/topology"),
+	)
+	.await;
+	assert_eq!(status, 200, "{view}");
+	assert_eq!(
+		view["can_write"], false,
+		"the stored Thread must be read-only"
+	);
+	let (status, refused) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{dropped}/channel-messages"),
+		json!({"content":"One more check.","idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 409, "{refused}");
+	assert!(
+		refused.to_string().contains("read-only"),
+		"a write to a dropped nested Thread is refused: {refused}"
+	);
+	// The dropped Thread shares its Card's archive and deletion (decision 6).
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query("UPDATE threads SET closed_at = now() - interval '32 days' WHERE id = $1")
+		.bind(scenario.thread)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	aidash_server::apps::workspaces::services::thread_retention::sweep(&scenario.runtime.store)
+		.await
+		.unwrap();
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let archived: Vec<(Uuid, Option<chrono::DateTime<Utc>>)> =
+		sqlx::query_as("SELECT id, archived_at FROM threads WHERE id IN ($1, $2)")
+			.bind(scenario.thread)
+			.bind(dropped)
+			.fetch_all(&mut *tx)
+			.await
+			.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(archived.len(), 2, "{archived:?}");
+	let parent = archived
+		.iter()
+		.find(|(id, _)| *id == scenario.thread)
+		.unwrap()
+		.1;
+	assert!(parent.is_some(), "the closed Card is archived");
+	assert!(
+		archived.iter().all(|(_, at)| *at == parent),
+		"the nested Thread archives with its Card: {archived:?}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_update_from_a_stale_revision_is_refused(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let document = document(&[]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":document.to_string()})),
+			call(
+				"topology_apply",
+				json!({"document":document.to_string(),"revision":0}),
+			),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"The stale edit was refused; continue?"}),
+			),
+		],
+	)
+	.await;
+	scenario.until(RunPhase::Waiting).await;
+	assert_eq!(scenario.card().await["topology"]["revision"], 1);
+	assert!(
+		scenario
+			.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|request| request
+				.to_string()
+				.contains("The Topology revision changed.")),
+		"the Conductor must see the stale-revision refusal"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_duty_trigger_opens_its_saved_topology_without_a_start_conductor_call(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+	let capture = requests.clone();
+	let router = StubRouter::new()
+		.route(
+			"/v1/chat/completions",
+			http::Method::POST,
+			upstream_fixtures::reply(move |request: reinhardt::Request| {
+				capture.lock().unwrap().push(request.json().unwrap());
+				async move { reinhardt::Response::internal_server_error() }
+			}),
+		)
+		.into_server_router();
+	let provider = upstream_fixtures::upstream(Arc::new(router)).await;
+	let runtime = Federation::inject(&fixture.application.context)
+		.await
+		.unwrap();
+	let app = fixture.application.clone();
+	let (_, token, origin_task) = common::bootstrap(&runtime, &app, &provider.url).await;
+	let origin = runtime
+		.store
+		.task(&TEST_FIXTURE, origin_task)
+		.await
+		.unwrap()
+		.thread_id;
+	let mut duty_document = document(&[]);
+	let mut second = duty_document["participants"][0].clone();
+	second["id"] = json!("reviewer");
+	duty_document["participants"]
+		.as_array_mut()
+		.unwrap()
+		.push(second);
+	duty_document["shape"] = json!({"parallel":[
+		{"one":"worker","why":"independent check"},
+		{"one":"reviewer","why":"independent check"}
+	],"why":"Two independent checks"});
+	duty_document["entry_points"] = json!(["worker", "reviewer"]);
+	duty_document["exit_points"] = duty_document["entry_points"].clone();
+	let reference = json!({"id":"duty-team","version":"1.0.0"});
+	let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
+	let entry = json!({"id":"duty-team","version":"1.0.0","kind":"topology",
+		"name":{"en":"Duty team"},"description":{"en":"Two checks"},"config":duty_document});
+	let (status, registered) = common::post(&app, &token, "/api/registry", entry).await;
+	assert_eq!(status, 200, "{registered}");
+	let (status, approved) = common::post(
+		&app,
+		&token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":node.node,"approvals":[{"entry":reference,"expected_revision":0,"enabled":true}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	let (status, duty) = common::post(
+		&app,
+		&token,
+		&format!("/api/threads/{origin}/duties"),
+		json!({"title":"Duty team","mission":"Check the report.","procedure":"Read the report.",
+			"goal":"Check the report.","agent":{"id":"research","version":"1.0.0"},
+			"trigger":{"kind":"interval","every_seconds":3600}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{duty}");
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let (status, updated) = common::request(
+		&app,
+		&token,
+		"PATCH",
+		&format!("/api/duties/{id}"),
+		json!({"saved_topology":reference,
+			"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{updated}");
+	assert!(updated["agent"].is_null());
+	let due = Utc::now() - Span::seconds(90);
+	sqlx::query(
+		"UPDATE duties SET anchor = $1 - interval '1 day', next_scheduled_at = $1, next_fire_at = $1 WHERE id = $2",
+	)
+	.bind(due)
+	.bind(id)
+	.execute(runtime.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let started = pass(&runtime, Utc::now()).await.unwrap();
+	assert_eq!(started.started.len(), 1, "{started:?}");
+	let task = runtime
+		.store
+		.task(&TEST_FIXTURE, started.started[0])
+		.await
+		.unwrap();
+	// A Duty's invocation Goal prefers its procedure when one is set.
+	assert_eq!(task.goal.as_deref(), Some("Read the report."));
+	let run_id: Uuid = sqlx::query_scalar("SELECT id FROM task_executions WHERE task_id = $1")
+		.bind(started.started[0])
+		.fetch_one(runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let run = runtime.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+	assert_ne!(run.thread_id, origin, "the Duty opens its own Card");
+	assert_eq!(run.agent_id, aidash_domain::tool::conductor::ID);
+	assert_eq!(run.step, 0, "the saved Topology skips the design turn");
+	assert_eq!(run.phase(), RunPhase::Waiting);
+	assert!(run.recovery.team_wait);
+	assert_eq!(run.recovery.team_tasks.len(), 2);
+	assert!(
+		requests.lock().unwrap().is_empty(),
+		"starting a Duty's saved Topology makes no Conductor model call"
+	);
+	let (status, card) = common::get(
+		&app,
+		&token,
+		&format!("/api/threads/{}/topology", run.thread_id),
+	)
+	.await;
+	assert_eq!(status, 200, "{card}");
+	assert_eq!(
+		card["topology"]["document"]["entry_points"],
+		duty_document["entry_points"]
+	);
 }

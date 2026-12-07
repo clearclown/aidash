@@ -51,7 +51,7 @@ async fn a_revoked_run_is_stopped_in_the_pod_and_starts_nothing_new(
 	assert_eq!(status, 200, "{admitted}");
 	let operation = admitted["operation_id"].clone();
 	p.poll_until(run.id, &operation, &["running"]).await;
-	drop(worker);
+	worker.stop().await;
 
 	// Act: the Tenant withdraws reading the Run's Task.
 	let mut policy = p.policy.clone();

@@ -772,7 +772,7 @@ Generated semantic queries and background indexing use resource kind `embedding`
 
 ## Inbound Federation authority
 
-A reader opens a Card with `GET /api/threads/{id}/topology`. The server checks Thread visibility before returning the Root Task's Goal, the Conductor and the applied team. A private Thread answers 404 to an unrelated reader.
+A reader opens a Card with `GET /api/threads/{id}/topology`. The server checks Thread visibility before returning the Root Task's Goal, the Conductor and the applied team. A private Thread answers 404 to an unrelated reader. A nested Thread that a Topology update drops is stored read-only (`can_write: false`) and refuses every write with 409; it shares its Card's archive and deletion. Every closed top-level Thread, direct or conducted, is archived 30 days after it closed and deleted once its Tenant's retention period after archiving has passed.
 
 ### Peer mappings
 

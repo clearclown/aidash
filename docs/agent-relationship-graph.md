@@ -70,6 +70,10 @@ state in text. Another Node exposes its state and result.
 between events, or play at 10×, 60× or 600×. Selecting a Topology update shows
 its request and reasons. **Return to live** resumes the current view.
 
+A nested Thread that a Topology update drops is read-only: the Card stops
+showing it, the Thread view answers `can_write: false`, and a write is refused
+until the Card's archive and deletion carry it.
+
 Writers can propose a change under **Edit topology**, including before a team
 exists. Give the reason and send the request to the Conductor. If the team
 changed during the edit, review the reapplied document before sending. To reuse

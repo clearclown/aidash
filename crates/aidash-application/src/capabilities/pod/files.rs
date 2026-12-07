@@ -31,18 +31,52 @@ pub(crate) fn unavailable(error: &ExecutionPodError) -> bool {
 	)
 }
 
-/// Make a Runner call; a stopped Pod is started once and the call repeated.
-/// A file call changes nothing when the Pod is unavailable, so repeating it is safe.
-/// A helper that failed on a running Pod (`file_helper_failed`) may have changed
-/// files, so that call is never repeated.
+/// The Runner refused the call before running it because it holds a different
+/// Task Pod placement: the Pod was stopped and the server placed a new
+/// generation (#1376). Only `/v2/pods/ensure` adopts a new placement, so the
+/// call is safe to repeat after one.
+pub(crate) fn stale(error: &ExecutionPodError) -> bool {
+	matches!(
+		error,
+		ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::StaleGeneration,
+			..
+		}
+	)
+}
+
+/// The error of a call already repeated after an ensure. A placement that is
+/// still stale ends the call with a result the Agent reads, instead of an
+/// outage the Run would retry without end: nothing ran, and the next call
+/// resolves the placement again.
+pub(crate) fn retried_error(error: ExecutionPodError) -> Error {
+	if stale(&error) {
+		return Error::Invalid(
+			"TASK_POD_PLACEMENT_CHANGED: the Task Pod was replaced while this call was sent, and the call did not run. Send the same call again."
+				.into(),
+		);
+	}
+	tool_error(error)
+}
+
+/// Make a Runner call; a stopped or replaced Pod is started once and the call
+/// repeated. A file call changes nothing when the Pod is unavailable or the
+/// placement is stale, so repeating it is safe. A helper that failed on a
+/// running Pod (`file_helper_failed`) may have changed files, so that call is
+/// never repeated.
 macro_rules! in_pod {
 	($context:expr, $call:expr) => {
 		match $call.await {
-			Err(error) if crate::capabilities::pod::files::unavailable(&error) => {
+			Err(error)
+				if crate::capabilities::pod::files::unavailable(&error)
+					|| crate::capabilities::pod::files::stale(&error) =>
+			{
 				crate::capabilities::pod::ensure($context)
 					.await
-					.map_err(crate::capabilities::pod::tool_error)?;
-				$call.await.map_err(crate::capabilities::pod::tool_error)
+					.map_err(crate::capabilities::pod::files::retried_error)?;
+				$call
+					.await
+					.map_err(crate::capabilities::pod::files::retried_error)
 			}
 			other => other.map_err(crate::capabilities::pod::tool_error),
 		}

@@ -349,6 +349,7 @@ impl<'a> Executor<'a> {
 		fixable: bool,
 	) -> Result<()> {
 		let mut output = json!({"error": message});
+		aidash_domain::provider::strip_nul(&mut output);
 		observe_tool_result(run, call, &mut output, fixable);
 		let window = run.state.tool()?.request_window;
 		let first = run.context.journal.head.saturating_add(1);
@@ -593,6 +594,10 @@ impl<'a> Executor<'a> {
 							.await?
 						}
 					};
+					let mut output = output;
+					// A tool result is display text; a NUL in provider or shell
+					// output must never reach `jsonb` (#1373).
+					aidash_domain::provider::strip_nul(&mut output);
 					let output = store
 						.finish_tool_result(admitted, token, key, &output, rejected)
 						.await?;
@@ -2568,6 +2573,9 @@ impl<'a> Executor<'a> {
 				let result = match inference {
 					Inference::Response(response) => {
 						let mut response = *response;
+						// PostgreSQL `jsonb` cannot store NUL. Sanitize before this
+						// response enters ToolCall state, so no later save can fail (#1373).
+						response.sanitize_for_storage();
 						// Reasoning is passed back on routes
 						// that keep it on (#942). The model version is immutable,
 						// so a Run records it on every turn or on none.
@@ -3665,6 +3673,9 @@ connection: None,
 					}
 				};
 				observe_tool_result(run, call, &mut output, fixable);
+				// PostgreSQL `jsonb` cannot store NUL; strip it before the
+				// invocation result, event and context are written (#1373).
+				aidash_domain::provider::strip_nul(&mut output);
 				let mut selection = contract.behavior.model_media_selection(&call.arguments, &output);
 				if matches!(selection, Some(aidash_domain::media::ModelMedia::ScratchImage(_))) {
 					let entry = self.environment.catalog()

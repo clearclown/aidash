@@ -25,6 +25,9 @@ pub(crate) struct Runtime {
 	pub(crate) unavailable: Mutex<u32>,
 	/// Answers the next file call with `file_helper_failed`: the exec failed on a running Pod.
 	pub(crate) helper_failed: Mutex<bool>,
+	/// Answers the next file call with `stale_generation` this many times: the Runner
+	/// holds an older placement than the one the call names (#1376).
+	pub(crate) stale: Mutex<u32>,
 	pub(crate) writes: Mutex<Vec<FileWriteRequest>>,
 	pub(crate) manifests: Mutex<Vec<FileManifestRequest>>,
 	pub(crate) search: Mutex<Option<FileSearchResult>>,
@@ -61,6 +64,15 @@ impl Runtime {
 				message: "File helper failed; the call may have taken effect".into(),
 			});
 		}
+		let mut stale = self.stale.lock().unwrap();
+		if *stale > 0 {
+			*stale -= 1;
+			return Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::StaleGeneration,
+				message: "Task Pod placement has changed".into(),
+			});
+		}
+		drop(stale);
 		let mut left = self.unavailable.lock().unwrap();
 		if *left > 0 {
 			*left -= 1;
@@ -595,6 +607,48 @@ async fn node_cache_full_keeps_the_command_prepared_until_capacity_returns() {
 	let active = repository.operation.lock().unwrap();
 	assert_eq!(active.state, "running");
 	assert!(active.result.get("waiting_reason").is_none());
+	assert_eq!(runtime.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_stale_placement_waits_for_a_new_pod_and_then_ends_the_command_unsent() {
+	// #1376: a placement that stays stale must not keep the command waiting forever.
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	let stale = || ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::StaleGeneration,
+		message: "Stopped Task Pod requires a new generation".into(),
+	};
+	*runtime.ensure_error.lock().unwrap() = Some(stale());
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let since = {
+		let waiting = repository.operation.lock().unwrap();
+		assert_eq!(waiting.state, "prepared");
+		waiting.result["placement_stale_since"].as_f64().unwrap()
+	};
+	repository.operation.lock().unwrap().result["placement_stale_since"] =
+		json!(since - STALE_PLACEMENT_SECONDS);
+	*runtime.ensure_error.lock().unwrap() = Some(stale());
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let ended = repository.operation.lock().unwrap();
+	assert_eq!(ended.state, "failed");
+	assert_eq!(ended.result["error"]["code"], "TASK_POD_PLACEMENT_CHANGED");
+	assert_eq!(ended.result["effects_may_have_occurred"], false);
+	assert!(runtime.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_placement_within_the_wait_sends_the_command() {
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::StaleGeneration,
+		message: "Stopped Task Pod requires a new generation".into(),
+	});
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state, "running");
+	assert!(active.result.get("placement_stale_since").is_none());
 	assert_eq!(runtime.requests.lock().unwrap().len(), 1);
 }
 

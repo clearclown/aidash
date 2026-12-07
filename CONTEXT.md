@@ -196,7 +196,7 @@ The provider-hosted consent through which a Tenant obtains a Provider Credential
 _Avoid_: Key upload, key entry, connect flow
 
 **Plan Connection**:
-One subject's grant, obtained through Sign in with ChatGPT, that lets Runs whose delegation chain starts at that subject draw on that person's ChatGPT plan allowance, in any Node of the subject's Tenant. It belongs to one subject in one Tenant, is never shared with other subjects, never serves a Run that arrived through Federation or Tenant maintenance, and is not a Provider Credential. A subject that more than one External Identity is mapped to cannot hold one, and only the External Identity that connected it may use it. No Data Protection Level governs it; a Tenant may forbid Plan Connections, and then no Run whose delegation chain carries that Tenant's content uses one, nor does a chain that includes a Tenant on another Deployment.
+One subject's grant, obtained through Sign in with ChatGPT, that lets Runs whose delegation chain starts at that subject draw on that person's ChatGPT plan allowance, in any Node of the subject's Tenant. It belongs to one subject in one Tenant, is never shared with other subjects, never serves a Run that arrived through Federation or Tenant maintenance, and is not a Provider Credential. A subject that more than one External Identity is mapped to cannot hold one, and only the External Identity that connected it may use it. No Data Protection Level governs it; a Tenant may forbid Plan Connections, and then no Run whose delegation chain carries that Tenant's content uses one, nor does a chain that includes a Tenant on another Deployment. A Deployment may forbid Plan Connections for every Tenant on it.
 _Avoid_: ChatGPT credential, subscription key, ChatGPT login
 
 **Plan Token**:
@@ -978,7 +978,7 @@ _Avoid_: standing approval, allowlist, allow for this Run (the button, not the r
 The former file store and Run queue. Nodes now provide Scratch Space for work in progress and Drive for versioned files.
 
 **Scratch Space**:
-A disposable place where Agents actually work: they install tools, download data and keep build output there across commands and Tasks. Every Node has one that its Threads, Duties and Subnodes share, and anyone who may give work to the Node can see it; a separate named one can be made in the Node for work that must be kept apart. Nothing in it is kept as a File version and nothing wipes it on a timer: its content goes only when someone clears it or its Node goes. What should outlive it is published to a Drive.
+A disposable place where Agents actually work: they install tools, download data and keep build output there across commands and Tasks. Every Node has one that its Threads, Duties and Subnodes share, and anyone who may give work to the Node can see it; a separate named one can be made in the Node for work that must be kept apart, and a person picks it when starting a Thread. A Card's nested Threads and Subnodes work in the space its top-level Thread picked, and the Conductor cannot change it. Nothing in it is kept as a File version and nothing wipes it on a timer: its content goes only when someone clears it or its Node goes. What should outlive it is published to a Drive.
 _Avoid_: shared workspace, scratch (unqualified), temp folder, sandbox, desk (an analogy only)
 
 **Default Scratch Space**:

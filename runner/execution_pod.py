@@ -4058,6 +4058,12 @@ print(json.dumps(r))'''
             uid = pod.get('metadata', {}).get('uid')
             if not self.admitted or not uid or self._admitted_uid(scratch) != uid:
                 raise ExecutionPodError('admission_unverified', 'Execution Pod has not passed admission')
+            # An Agent reading, searching, writing or patching files is working in the Pod
+            # just as a command is, so the call keeps the Pod from being stopped as idle
+            # (#1375). Usage, manifest and Thread cleanup calls come from the server and
+            # must not keep an unused Pod alive.
+            if operation in ('read', 'search', 'write', 'patch'):
+                self.touch_space(scratch)
             result = self.backend.kube(['exec', '-i', name, '-c', 'execution', '--'] +
                                        helper_command('files', operation, uid),
                                        data=json.dumps(request, separators=(',', ':')).encode(), check=False, timeout=45)

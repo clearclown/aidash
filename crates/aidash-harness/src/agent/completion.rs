@@ -170,7 +170,7 @@ impl Executor<'_> {
 				.map(|error| error.to_string())
 				.unwrap_or_default();
 			format!(
-				"The Goal judge could not give a verdict. {detail}\nPlease advise how to proceed."
+				"The Goal judge could not give a verdict after retrying. {detail}\nPlease advise how to proceed."
 			)
 		};
 		if let Some(guard) = guard {

@@ -8,6 +8,8 @@ pub enum ExecutionPodErrorCode {
 	TerminationUnconfirmed,
 	PodUnavailable,
 	StaleGeneration,
+	/// The Task Layer volume no longer exists, so its bytes cannot be read or pruned.
+	LayerGone,
 	NodeCacheFull,
 	CommandConflict,
 	InvalidRequest,
@@ -185,6 +187,7 @@ impl ExecutionPodErrorCode {
 			| PurgeInProgress
 			| SessionInterrupted
 			| RunnerInternalError
+			| LayerGone
 			| Unknown(_) => RecoveryOwner::Environment,
 		}
 	}
@@ -206,6 +209,7 @@ impl From<&str> for ExecutionPodErrorCode {
 			"termination_unconfirmed" => Self::TerminationUnconfirmed,
 			"pod_unavailable" => Self::PodUnavailable,
 			"stale_generation" => Self::StaleGeneration,
+			"layer_gone" => Self::LayerGone,
 			"node_cache_full" => Self::NodeCacheFull,
 			"command_conflict" => Self::CommandConflict,
 			"invalid_request" => Self::InvalidRequest,
@@ -284,6 +288,7 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::TerminationUnconfirmed => "termination_unconfirmed",
 			Self::PodUnavailable => "pod_unavailable",
 			Self::StaleGeneration => "stale_generation",
+			Self::LayerGone => "layer_gone",
 			Self::NodeCacheFull => "node_cache_full",
 			Self::CommandConflict => "command_conflict",
 			Self::InvalidRequest => "invalid_request",
@@ -938,6 +943,7 @@ mod tests {
 				ExecutionPodErrorCode::WatcherStartFailed,
 			),
 			("command_refused", ExecutionPodErrorCode::CommandRefused),
+			("layer_gone", ExecutionPodErrorCode::LayerGone),
 		] {
 			let code = ExecutionPodErrorCode::from(wire);
 			assert_eq!(code, expected);

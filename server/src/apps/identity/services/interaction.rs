@@ -153,17 +153,31 @@ pub(crate) enum StartTopology<'a> {
 	Configurator,
 }
 
+/// What a person asks for when a conducted Thread starts.
+pub(crate) struct ConductedStart<'a> {
+	pub title: &'a str,
+	pub request: &'a str,
+	pub node: Option<&'a aidash_domain::nodes::NodeName>,
+	pub task_model: Option<aidash_domain::TaskModel>,
+	pub topology: StartTopology<'a>,
+	pub scratch_space_id: Option<Uuid>,
+}
+
 /// Start the Conductor and persist the requester, snapshots and Task Model in
 /// the same transaction. A refused model cannot leave an empty Card.
 pub(crate) async fn conducted(
 	f: &Federation,
 	identity: &SubjectIdentity,
-	title: &str,
-	request: &str,
-	node: Option<&aidash_domain::nodes::NodeName>,
-	explicit: Option<aidash_domain::TaskModel>,
-	topology: StartTopology<'_>,
+	start: ConductedStart<'_>,
 ) -> Result<aidash_domain::threads::ThreadOpened> {
+	let ConductedStart {
+		title,
+		request,
+		node,
+		task_model: explicit,
+		topology,
+		scratch_space_id,
+	} = start;
 	use aidash_application::registry::system::conductor;
 	let mut access = Access::begin(&f.store, identity).await?;
 	let result = async {
@@ -193,6 +207,9 @@ pub(crate) async fn conducted(
 		})?;
 		let mut mutations = crate::bootstrap::thread_mutations(&mut access, &f.store);
 		mutations.scratch_policy = Some(&f.config.scratch_policy);
+		// A named space passes the same use and same-Node checks as for a
+		// direct Thread; without one the Card works in the Node's space.
+		mutations.requested_scratch = scratch_space_id;
 		let (thread, task) = aidash_application::threads::mutations::open_conducted(
 			&mut mutations,
 			title,
