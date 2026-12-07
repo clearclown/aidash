@@ -421,6 +421,51 @@ async fn waiting_for_capacity(
 	Ok(())
 }
 
+/// How long a command that was never sent waits for a stale Task Pod placement.
+/// A stopped Pod is replaced once the Runner reports its end and the server
+/// places a new generation, which takes a few lease intervals. A placement still
+/// stale after this will not heal by waiting (#1376).
+const STALE_PLACEMENT_SECONDS: f64 = 600.0;
+
+/// Wait for the server to place a new Task Pod generation, or end the command
+/// unsent once the wait has lasted [`STALE_PLACEMENT_SECONDS`]. Only for a
+/// command the Runner has not admitted, so ending it has no effects.
+async fn stale_placement(
+	repository: &dyn PodOperationRepository,
+	operation: &PodOperation,
+) -> Result<()> {
+	let current = now();
+	match operation.result["placement_stale_since"].as_f64() {
+		Some(since) if current - since >= STALE_PLACEMENT_SECONDS => repository
+			.save(
+				operation.id,
+				&operation.state,
+				"failed",
+				&refused(
+					operation,
+					"TASK_POD_PLACEMENT_CHANGED",
+					"The Task Pod was replaced and no new Pod became available, so the command did not run. Submit it again.",
+				),
+			)
+			.await
+			.map(|_| ()),
+		Some(_) => Ok(()),
+		None => {
+			let mut result = operation.result.as_object().cloned().unwrap_or_default();
+			result.insert("placement_stale_since".into(), json!(current));
+			repository
+				.save(
+					operation.id,
+					&operation.state,
+					&operation.state,
+					&Value::Object(result),
+				)
+				.await
+				.map(|_| ())
+		}
+	}
+}
+
 async fn submit(
 	repository: &dyn PodOperationRepository,
 	operation: &PodOperation,
@@ -671,7 +716,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 					ExecutionPodError::Remote {
 						code: ExecutionPodErrorCode::StaleGeneration,
 						..
-					} => Ok(()),
+					} => stale_placement(repository, &operation).await,
 					ExecutionPodError::Remote {
 						code: ExecutionPodErrorCode::NodeCacheFull,
 						..
@@ -728,6 +773,10 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 				.as_object_mut()
 				.expect("object")
 				.remove("waiting_reason");
+			pending
+				.as_object_mut()
+				.expect("object")
+				.remove("placement_stale_since");
 			pending["dispatch_pending"] = json!(true);
 			pending["runner_acknowledged"] = json!(true);
 			if !repository
@@ -750,10 +799,11 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 				&& let Err(error) = context.runtime.try_ensure(&context.settings).await
 			{
 				return match error {
+					// The Runner refused admission before this command reached it.
 					ExecutionPodError::Remote {
 						code: ExecutionPodErrorCode::StaleGeneration,
 						..
-					} => Ok(()),
+					} => stale_placement(repository, &operation).await,
 					ExecutionPodError::Remote { code, message }
 						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
 					{
