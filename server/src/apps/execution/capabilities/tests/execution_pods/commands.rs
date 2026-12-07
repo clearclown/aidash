@@ -626,7 +626,7 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 	let topology = common::fixture_topology_with_tools(
 		&p.f,
 		&agent,
-		&["document_create", "document_read", "file_save", "file_read"],
+		&["document_create", "document_read", "file_read"],
 	)
 	.await;
 	let Actor::Subject(identity) = (Authorization {
