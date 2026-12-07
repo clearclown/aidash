@@ -20,6 +20,7 @@ fn definition() -> Definition {
 	Definition {
 		saved_topology: None,
 		task_model: None,
+		scratch_space_id: None,
 		title: "  GitHub CI duty ".into(),
 		mission: "Fix failing CI runs on main.\nKeep the build green.".into(),
 		procedure: "1. Read the failed job.\n2. Open a pull request.".into(),

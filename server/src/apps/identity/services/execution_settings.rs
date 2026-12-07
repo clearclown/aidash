@@ -28,7 +28,14 @@ impl TenantAdministrations {
 			return store
 				.pool
 				.atomic(&scope, async |tx| {
-					read_execution_settings(tx, &tenant, &store.capacity, policy).await
+					read_execution_settings(
+						tx,
+						&tenant,
+						&store.capacity,
+						policy,
+						store.deployment.as_str(),
+					)
+					.await
 				})
 				.await;
 		}
@@ -38,8 +45,17 @@ impl TenantAdministrations {
 			.store
 			.pool
 			.atomic(&administrator.scope()?, async |tx| {
-				if let Some(update) = update {
+				if let Some(mut update) = update {
 					administrator.locked_for(tx, TENANT_UPDATE, true).await?;
+					update.disabled_preinstalled_tools = update
+						.disabled_preinstalled_tools
+						.map(|ids| {
+							crate::bootstrap::validate_disabled_preinstalled_tools(
+								self.runtime.store.deployment.as_str(),
+								ids,
+							)
+						})
+						.transpose()?;
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
 					repository::set(tx, &tenant, update, policy, &by.decision_actor()).await?;
 					by.record(
@@ -56,7 +72,14 @@ impl TenantAdministrations {
 					)
 					.await?;
 				}
-				read_execution_settings(tx, &tenant, &store.capacity, policy).await
+				read_execution_settings(
+					tx,
+					&tenant,
+					&self.runtime.store.capacity,
+					policy,
+					self.runtime.store.deployment.as_str(),
+				)
+				.await
 			})
 			.await;
 		self.finish(&administrator, result).await
@@ -68,12 +91,18 @@ async fn read_execution_settings(
 	tenant: &str,
 	file: &aidash_domain::capacity::DeploymentCapacity,
 	policy: &aidash_domain::scratch::execution_pod::PodCapacityPolicy,
+	deployment: &str,
 ) -> Result<TenantExecutionSettings> {
 	let settings = repository::get(tx, tenant).await?;
 	let limits =
 		crate::apps::execution::repositories::capacity_limits::effective(tx, tenant, file).await?;
+	let preinstalled_tools = crate::bootstrap::preinstalled_tool_options(deployment)?;
 	Ok(TenantExecutionSettings::from_stored(
-		settings, limits, file, policy,
+		settings,
+		limits,
+		file,
+		policy,
+		preinstalled_tools,
 	))
 }
 

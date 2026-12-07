@@ -191,6 +191,14 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
+	("workspaces", "0083_thread_root_failed_at"),
+	("workspaces", "0084_duty_scratch_space"),
+	("workspaces", "0085_conducted_task_plan"),
+	("workspaces", "0086_duty_plan_waits"),
+	("workspaces", "0087_task_plan_revisions"),
+	("workspaces", "0088_node_handoff_cards"),
+	("workspaces", "0089_task_plan_node_stops"),
+	("workspaces", "0090_nested_task_plan_threads"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -298,6 +306,10 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_preinstalled_integrations"),
+	("registry", "0110_web_request_descriptor"),
+	("registry", "0111_document_descriptors"),
+	("registry", "0112_builtin_skill_removals"),
 	("registry", "0113_task_plan_tools"),
 ];
 
@@ -361,6 +373,14 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
+	("workspaces", "0083_thread_root_failed_at"),
+	("workspaces", "0084_duty_scratch_space"),
+	("workspaces", "0085_conducted_task_plan"),
+	("workspaces", "0086_duty_plan_waits"),
+	("workspaces", "0087_task_plan_revisions"),
+	("workspaces", "0088_node_handoff_cards"),
+	("workspaces", "0089_task_plan_node_stops"),
+	("workspaces", "0090_nested_task_plan_threads"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -457,6 +477,11 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_preinstalled_integrations"),
+	("registry", "0110_web_request_descriptor"),
+	("registry", "0111_document_descriptors"),
+	("registry", "0112_builtin_skill_removals"),
+	("registry", "0113_task_plan_tools"),
 ];
 
 /// Goal and Completion Message migrations depend on the Thread and Model Call
@@ -471,6 +496,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0130_goal_judge_model"),
 	("identity", "0131_thread_card_defaults"),
 	("identity", "0132_conductor_model"),
+	("identity", "0133_disabled_preinstalled_tools"),
 	("identity", "0134_task_pod_capacity"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
@@ -481,6 +507,14 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
+	("workspaces", "0083_thread_root_failed_at"),
+	("workspaces", "0084_duty_scratch_space"),
+	("workspaces", "0085_conducted_task_plan"),
+	("workspaces", "0086_duty_plan_waits"),
+	("workspaces", "0087_task_plan_revisions"),
+	("workspaces", "0088_node_handoff_cards"),
+	("workspaces", "0089_task_plan_node_stops"),
+	("workspaces", "0090_nested_task_plan_threads"),
 	("workspaces", "0074_task_outcome"),
 	("workspaces", "0085_conducted_task_plan"),
 	("workspaces", "0086_duty_plan_waits"),
@@ -507,6 +541,11 @@ const REGISTRY_PRUNING_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_preinstalled_integrations"),
+	("registry", "0110_web_request_descriptor"),
+	("registry", "0111_document_descriptors"),
+	("registry", "0112_builtin_skill_removals"),
+	("registry", "0113_task_plan_tools"),
 ];
 
 const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
@@ -527,6 +566,14 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
+	("workspaces", "0083_thread_root_failed_at"),
+	("workspaces", "0084_duty_scratch_space"),
+	("workspaces", "0085_conducted_task_plan"),
+	("workspaces", "0086_duty_plan_waits"),
+	("workspaces", "0087_task_plan_revisions"),
+	("workspaces", "0088_node_handoff_cards"),
+	("workspaces", "0089_task_plan_node_stops"),
+	("workspaces", "0090_nested_task_plan_threads"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
@@ -1121,6 +1168,14 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_thread_root_failed_at"),
+			("workspaces", "0084_duty_scratch_space"),
+			("workspaces", "0085_conducted_task_plan"),
+			("workspaces", "0086_duty_plan_waits"),
+			("workspaces", "0087_task_plan_revisions"),
+			("workspaces", "0088_node_handoff_cards"),
+			("workspaces", "0089_task_plan_node_stops"),
+			("workspaces", "0090_nested_task_plan_threads"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -1402,7 +1457,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		generated.dependencies,
 		vec![(
 			"workspaces".to_owned(),
-			"0082_nested_threads_state".to_owned()
+			"0090_nested_task_plan_threads".to_owned()
 		)]
 	);
 	assert_eq!(generated.operations.len(), 1);
@@ -1932,6 +1987,7 @@ fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
 		.card_number(Some(0))
 		.card_thread_id(None)
 		.closed_at(None)
+		.root_failed_at(None)
 		.archived_at(None)
 		.incoming_admission(None)
 		.topology(None)
@@ -3114,6 +3170,14 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_thread_root_failed_at"),
+			("workspaces", "0084_duty_scratch_space"),
+			("workspaces", "0085_conducted_task_plan"),
+			("workspaces", "0086_duty_plan_waits"),
+			("workspaces", "0087_task_plan_revisions"),
+			("workspaces", "0088_node_handoff_cards"),
+			("workspaces", "0089_task_plan_node_stops"),
+			("workspaces", "0090_nested_task_plan_threads"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -3221,6 +3285,11 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0106_saved_topologies"),
 			("registry", "0107_saved_topology_state"),
 			("registry", "0108_agent_resource_kind_state"),
+			("registry", "0109_preinstalled_integrations"),
+			("registry", "0110_web_request_descriptor"),
+			("registry", "0111_document_descriptors"),
+			("registry", "0112_builtin_skill_removals"),
+			("registry", "0113_task_plan_tools"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -5904,6 +5973,14 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0080_duty_team_choice"),
 	("workspaces", "0081_node_handoffs"),
 	("workspaces", "0082_nested_threads_state"),
+	("workspaces", "0083_thread_root_failed_at"),
+	("workspaces", "0084_duty_scratch_space"),
+	("workspaces", "0085_conducted_task_plan"),
+	("workspaces", "0086_duty_plan_waits"),
+	("workspaces", "0087_task_plan_revisions"),
+	("workspaces", "0088_node_handoff_cards"),
+	("workspaces", "0089_task_plan_node_stops"),
+	("workspaces", "0090_nested_task_plan_threads"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -5975,6 +6052,11 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_preinstalled_integrations"),
+	("registry", "0110_web_request_descriptor"),
+	("registry", "0111_document_descriptors"),
+	("registry", "0112_builtin_skill_removals"),
+	("registry", "0113_task_plan_tools"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -6665,6 +6747,14 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_thread_root_failed_at"),
+			("workspaces", "0084_duty_scratch_space"),
+			("workspaces", "0085_conducted_task_plan"),
+			("workspaces", "0086_duty_plan_waits"),
+			("workspaces", "0087_task_plan_revisions"),
+			("workspaces", "0088_node_handoff_cards"),
+			("workspaces", "0089_task_plan_node_stops"),
+			("workspaces", "0090_nested_task_plan_threads"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -6841,6 +6931,14 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_thread_root_failed_at"),
+			("workspaces", "0084_duty_scratch_space"),
+			("workspaces", "0085_conducted_task_plan"),
+			("workspaces", "0086_duty_plan_waits"),
+			("workspaces", "0087_task_plan_revisions"),
+			("workspaces", "0088_node_handoff_cards"),
+			("workspaces", "0089_task_plan_node_stops"),
+			("workspaces", "0090_nested_task_plan_threads"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7025,6 +7123,14 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_thread_root_failed_at"),
+			("workspaces", "0084_duty_scratch_space"),
+			("workspaces", "0085_conducted_task_plan"),
+			("workspaces", "0086_duty_plan_waits"),
+			("workspaces", "0087_task_plan_revisions"),
+			("workspaces", "0088_node_handoff_cards"),
+			("workspaces", "0089_task_plan_node_stops"),
+			("workspaces", "0090_nested_task_plan_threads"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7181,6 +7287,14 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0080_duty_team_choice"),
 			("workspaces", "0081_node_handoffs"),
 			("workspaces", "0082_nested_threads_state"),
+			("workspaces", "0083_thread_root_failed_at"),
+			("workspaces", "0084_duty_scratch_space"),
+			("workspaces", "0085_conducted_task_plan"),
+			("workspaces", "0086_duty_plan_waits"),
+			("workspaces", "0087_task_plan_revisions"),
+			("workspaces", "0088_node_handoff_cards"),
+			("workspaces", "0089_task_plan_node_stops"),
+			("workspaces", "0090_nested_task_plan_threads"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;

@@ -318,7 +318,17 @@ pub async fn authorize(
 			)?;
 			let descriptor: aidash_domain::tool::providers::ToolDescriptor =
 				serde_json::from_value(entry.config)?;
-			current = descriptor.declared_contract(reference.clone())?;
+			current = descriptor
+				.declared_contract(reference.clone())?
+				.for_call(&call.arguments);
+			if current.is_web_request() && current.behavior.tool_call_approval {
+				named(
+					scope.require_effect_approval(&reference.local()).await,
+					call,
+					RefusalCheck::Catalog,
+					Some("tool.invoke"),
+				)?;
+			}
 			// Registry narrowing (or a Run pinned before the provider declared
 			// it) may only lower Concurrency; every other attribute must match.
 			current.behavior.concurrency = current

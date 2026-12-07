@@ -1956,13 +1956,14 @@ async fn execution_settings_set_the_lease_recovery_limit(
 	assert_eq!(defaults["revision"], 0);
 	assert_eq!(defaults["task_pod"]["capacity"]["cpu_millis"], 1000);
 	assert_eq!(defaults["task_pod"]["cpu_source"], "built_in");
+	assert_eq!(defaults["disabled_preinstalled_tools"], json!([]));
 	let (status, denied) =
 		t.d.as_person(
 			&t.bob,
 			"PUT",
 			&path,
 			Some(&t.bob_context),
-			json!({"lease_recovery_limit":2,"expected_revision":0,"task_pod":{"storage_bytes":8_u64 << 30}}),
+			json!({"lease_recovery_limit":2,"expected_revision":0,"task_pod":{"storage_bytes":8_u64 << 30},"disabled_preinstalled_tools":["aidash.web_request"]}),
 		)
 		.await;
 	assert_eq!(status, 403, "{denied}");
@@ -1984,7 +1985,7 @@ async fn execution_settings_set_the_lease_recovery_limit(
 			"PUT",
 			&path,
 			Some(&t.alice_context),
-			json!({"lease_recovery_limit":2,"expected_revision":0,"task_pod":{"storage_bytes":8_u64 << 30}}),
+			json!({"lease_recovery_limit":2,"expected_revision":0,"task_pod":{"storage_bytes":8_u64 << 30},"disabled_preinstalled_tools":["aidash.web_request"]}),
 		)
 		.await;
 	assert_eq!(status, 200, "{saved}");
@@ -1993,6 +1994,10 @@ async fn execution_settings_set_the_lease_recovery_limit(
 	assert_eq!(saved["task_pod"]["capacity"]["storage_bytes"], 8_u64 << 30);
 	assert_eq!(saved["task_pod"]["storage_source"], "tenant");
 	assert_eq!(saved["task_pod"]["memory_source"], "built_in");
+	assert_eq!(
+		saved["disabled_preinstalled_tools"],
+		json!(["aidash.web_request"])
+	);
 	let (status, stale) =
 		t.d.as_person(
 			&t.alice,
@@ -2003,11 +2008,20 @@ async fn execution_settings_set_the_lease_recovery_limit(
 		)
 		.await;
 	assert_eq!(status, 409, "{stale}");
+	t.d.federation
+		.registry
+		.seed(&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap())
+		.await
+		.unwrap();
 	let (status, read) =
 		t.d.as_person(&t.bob, "GET", &path, Some(&t.bob_context), Value::Null)
 			.await;
 	assert_eq!(status, 200, "{read}");
 	assert_eq!(read["lease_recovery_limit"], 2);
+	assert_eq!(
+		read["disabled_preinstalled_tools"],
+		json!(["aidash.web_request"])
+	);
 }
 
 /// Budgets (#1012): a person sets their own, `budget.manage` sets any, only
@@ -3067,6 +3081,97 @@ async fn configurator_reports_data_protection_floor(
 	assert_eq!(status, 200);
 	assert_eq!(saved["policy"]["level"], "no_training");
 	assert_eq!(saved["revision"], 0);
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn tenant_admin_cannot_issue_credentials_for_builtin_agent_subjects(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	for id in aidash_domain::registry::bindings::builtin_agents::IDS {
+		let subject = format!("aidash://{}/agents/{id}@1.0.0", t.node);
+		let (status, body) = t
+			.alice("POST", "/credentials", json!({"subject": subject}))
+			.await;
+		assert!(
+			status == 400 || status == 403,
+			"built-in agent subject {subject} must not be issuable: {status} {body}"
+		);
+	}
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_domain::role_prompts::{Pinned, Position, Requester};
+
+	use aidash_server::federation::Federation;
+	use reinhardt::Injectable;
+
+	let t = Team::new(runtime).await;
+	t.d.federation.store.set_role_prompts(true);
+	let f = Federation::inject(&t.d.app.context).await.unwrap();
+	let tenant = aidash_domain::tenancy::TenantName::new(&t.tenant).unwrap();
+	let entry: aidash_server::registry::Entry = serde_json::from_value(json!({
+		"id":"role-prompt-test-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Role prompt model"},"description":{"en":"Role prompt fixture"},
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"https://model.example/v1",
+			"context_window":131072,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
+	}))
+	.unwrap();
+	let model = json!({"id":entry.id,"version":entry.version});
+	f.registry.register(&tenant, entry).await.unwrap();
+	let (status, approval) = t
+		.alice(
+			"POST",
+			"/catalog",
+			json!({
+				"node":t.node,"entry":model,"scope":"deployment","enabled":true,"expected_revision":0
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{approval}");
+	let path = format!("/api/tenants/{}/configurator/threads", t.tenant);
+	let (status, opened) =
+		t.d.as_person(
+			&t.alice,
+			"POST",
+			&path,
+			Some(&t.alice_context),
+			json!({"request": "Check tenant settings", "task_model": {"model": model}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{opened}");
+	// `ThreadOpened` flattens the Thread, so its id is at the top level.
+	let thread_id: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+	let scope = aidash_application::tenancy::TenancyScope::tenant(&t.tenant).unwrap();
+	// The configurator Thread is conducted: its first Run is the Conductor's,
+	// which pins the conducted requester. The Configurator's own Run is created
+	// on handoff and pins `Position::TenantConfigurator`; `role_prompts` covers
+	// that position directly.
+	let run =
+		t.d.federation
+			.store
+			.runs(&scope)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| {
+				run.thread_id == thread_id && run.agent_id == aidash_domain::tool::conductor::ID
+			})
+			.expect("configurator conductor run");
+	assert_eq!(
+		run.context.role_prompt,
+		Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Conductor
+		))
+	);
 	t.finish().await;
 }
 

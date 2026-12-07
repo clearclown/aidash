@@ -1,10 +1,13 @@
 //! Release-pinned Conductor and the Skill it reads on its first turn.
 use aidash_domain::registry::{
 	Entry,
-	bindings::{DEFAULT_TOOLS, QualifiedRef},
+	bindings::{QualifiedRef, builtin_agents},
 };
-use aidash_domain::tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, TOOLS};
 pub use aidash_domain::tool::conductor::{ID, TOPOLOGY_VERSION, VERSION};
+use aidash_domain::{
+	exposure::ExposurePolicy,
+	tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, TOOLS},
+};
 use serde_json::json;
 pub const GUIDE: &str = "aidash.conducting-guide";
 
@@ -14,7 +17,7 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 	let guide_text = include_str!("conducting-guide.md");
-	let instructions = if version == VERSION {
+	let mut instructions = if version == VERSION {
 		include_str!("conducting-guide-0.1.4.txt").to_owned()
 	} else if matches!(
 		version,
@@ -51,6 +54,9 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	} else {
 		guide_text.to_owned()
 	};
+	if version == VERSION {
+		instructions.push_str(include_str!("conducting-request-research.md"));
+	}
 	let guide = json!({"id":GUIDE,"kind":"skill","version":version,
 		"name":{"en":"Conducting guide"},"description":{"en":"Settle a request, choose its team and judge the result."},
 		"tags":["system"],"languages":[],"capabilities":[],"schema":{},
@@ -58,25 +64,46 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	let mut bindings = vec![
 		json!({"kind":"skill","target":{"registry_deployment":node,"id":GUIDE,"version":version}}),
 	];
-	let plan_tools = if version == VERSION {
-		TASK_PLAN_TOOLS
-	} else {
-		&[]
-	};
-	for &name in TOOLS.iter().chain(plan_tools) {
-		bindings
-			.push(json!({"kind":"tool","target":QualifiedRef::builtin(node,name),"alias":name}));
+	let mut exposure = ExposurePolicy::Legacy;
+	let mut plan_tools: &[&str] = &[];
+	if version == VERSION {
+		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
+			skill_bytes: 50_000,
+			..Default::default()
+		});
+		plan_tools = TASK_PLAN_TOOLS;
+		bindings[0]["exposure"] = json!("eager");
+		bindings.push(json!({"kind":"tool","target":builtin_agents::page_target(node)}));
+		bindings.extend(
+			builtin_agents::connector_targets(&QualifiedRef {
+				registry_deployment: node.into(),
+				id: ID.into(),
+				version: version.into(),
+			})
+			.map(|target| json!({"kind":"tool","target":target})),
+		);
 	}
-	let removed: Vec<_> = DEFAULT_TOOLS
-		.iter()
-		.copied()
-		.filter(|op| !aidash_domain::tool::conductor::allows(op))
+	for &name in TOOLS.iter().chain(plan_tools) {
+		let mut binding =
+			json!({"kind":"tool","target":QualifiedRef::builtin(node,name),"alias":name});
+		if exposure.is_deferred() {
+			binding["exposure"] = json!("eager");
+		}
+		bindings.push(binding);
+	}
+	let removed: Vec<_> = exposure
+		.default_tools()
+		.into_iter()
+		.filter(|op| !aidash_domain::tool::conductor::permits(ID, version, op))
 		.collect();
-	let agent = json!({"id":ID,"kind":"agent","version":version,
+	let mut agent = json!({"id":ID,"kind":"agent","version":version,
 		"name":{"en":"Conductor","ja":"コンダクター"},"description":{"en":"Settle a request and judge the work done for its requester."},
 		"tags":["system"],"languages":[],"capabilities":[],"schema":{},
 		"config":{"instructions":"Respond in the person's language from your first message. Follow the conducting guide. Never do the work yourself: settle the request, choose who does it, hand the work over, and judge what comes back.",
 			"bindings":bindings,"remove_default":removed}});
+	if exposure.is_deferred() {
+		agent["config"]["exposure"] = serde_json::to_value(exposure)?;
+	}
 	Ok([
 		serde_json::from_value(guide)?,
 		serde_json::from_value(agent)?,
@@ -87,6 +114,90 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 mod tests {
 	use super::*;
 	use aidash_domain::tool::conductor::PREVIOUS_VERSION;
+
+	#[test]
+	fn page_reading_is_deferred_and_the_existing_guide_stays_resident() {
+		let [guide, agent] = definitions("aidash://test").unwrap();
+		assert_eq!(
+			guide.config["instructions"]
+				.as_str()
+				.unwrap()
+				.strip_suffix(include_str!("conducting-request-research.md")),
+			Some(include_str!("conducting-guide-0.1.4.txt"))
+		);
+		assert_eq!(agent.config["exposure"]["version"], "deferred@1");
+		assert_eq!(agent.config["bindings"][0]["exposure"], "eager");
+		assert_eq!(
+			agent.config["bindings"][1]["target"]["id"],
+			"aidash.research.page.fetch"
+		);
+		assert!(agent.config["bindings"][1].get("exposure").is_none());
+	}
+
+	#[test]
+	fn seeded_connector_bindings_are_deferred_and_allow_only_confirmed_reads() {
+		use aidash_domain::tool::providers::ToolDescriptor;
+
+		let node = "aidash://test";
+		let [_, conductor] = definitions(node).unwrap();
+		let seeded = super::super::preinstalled::entries(node).unwrap();
+		let normalized = conductor.normalized_bindings(node).unwrap();
+		let mut aliases = Vec::new();
+		for normalized in normalized {
+			let binding = normalized.binding;
+			if !binding.target.id.starts_with("aidash.preinstalled.") {
+				continue;
+			}
+			let entry = seeded
+				.iter()
+				.find(|entry| {
+					entry.id == binding.target.id && entry.version == binding.target.version
+				})
+				.expect("an exact seeded connector operation");
+			let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone()).unwrap();
+			let contract = descriptor.declared_contract(binding.target).unwrap();
+			assert!(
+				aidash_domain::tool::conductor::permits_tool(ID, VERSION, &descriptor, &contract,),
+				"{}",
+				entry.id
+			);
+			assert_ne!(
+				binding.exposure,
+				Some(aidash_domain::exposure::BindingExposure::Eager)
+			);
+			aliases.push(descriptor.default_alias);
+		}
+		assert!(aliases.iter().any(|alias| alias == "parallel_search"));
+		assert!(
+			aliases
+				.iter()
+				.any(|alias| alias == "google_drive_read_file")
+		);
+	}
+
+	#[test]
+	fn a_get_does_not_make_the_mixed_effect_web_request_bindable() {
+		use aidash_domain::tool::{ToolEffect, providers::ToolDescriptor};
+
+		let node = "aidash://test";
+		let entry = crate::web_request::definition(node).unwrap();
+		let descriptor: ToolDescriptor = serde_json::from_value(entry.config).unwrap();
+		let contract = descriptor
+			.declared_contract(QualifiedRef {
+				registry_deployment: node.into(),
+				id: entry.id,
+				version: entry.version,
+			})
+			.unwrap();
+		let get = contract.for_call(&json!({"method":"GET"}));
+		assert_eq!(get.behavior.effect, ToolEffect::ReadOnly);
+		assert!(!aidash_domain::tool::conductor::permits_tool(
+			ID,
+			VERSION,
+			&descriptor,
+			&get
+		));
+	}
 
 	#[test]
 	fn the_conducting_guide_thread_example_validates() {
@@ -131,8 +242,12 @@ mod tests {
 		assert!(!text.contains("Start from one Agent"));
 		assert!(text.contains("## Write the Topology document"));
 		assert_eq!(
-			current.config["instructions"],
-			include_str!("conducting-guide-0.1.4.txt")
+			current.config["instructions"].as_str().unwrap(),
+			format!(
+				"{}{}",
+				include_str!("conducting-guide-0.1.4.txt"),
+				include_str!("conducting-request-research.md")
+			)
 		);
 		for (guide, agent) in [
 			(previous, previous_agent),
