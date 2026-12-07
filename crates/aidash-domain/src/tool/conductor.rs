@@ -250,12 +250,7 @@ mod tests {
 		let descriptor = research_descriptor("aidash://test", "research.page@1", "fetch").unwrap();
 		let mut contract = research_contract(crate::research::Operation::Fetch);
 		assert!(permits_tool(ID, VERSION, &descriptor, &contract));
-		assert!(!permits_tool(
-			ID,
-			TOPOLOGY_VERSION,
-			&descriptor,
-			&contract
-		));
+		assert!(!permits_tool(ID, TOPOLOGY_VERSION, &descriptor, &contract));
 		contract.behavior.effect = ToolEffect::Unsafe;
 		assert!(!permits_tool(ID, VERSION, &descriptor, &contract));
 	}

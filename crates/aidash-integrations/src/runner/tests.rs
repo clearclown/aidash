@@ -461,6 +461,7 @@ async fn prune_reports_a_missing_layer_volume_as_already_gone() {
 		credentials: Arc::new(Keys(RwLock::new(Some("before-rotation".into())))),
 	};
 	let placement = TaskPlacement {
+		capacity: Default::default(),
 		fence: ExecutionFence {
 			pod_id: uuid::Uuid::nil(),
 			pod_generation: NonZeroU64::new(1).unwrap(),
