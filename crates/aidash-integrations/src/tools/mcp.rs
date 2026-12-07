@@ -82,6 +82,16 @@ impl BoundedClient {
 			progress: Arc::default(),
 		}
 	}
+	pub(super) fn direct_preinstalled(client: reqwest::Client, preinstalled: bool) -> Self {
+		Self {
+			client,
+			broker: None,
+			oauth: None,
+			progress: Arc::new(super::auth::CallProgress::with_anonymous_preinstalled(
+				preinstalled,
+			)),
+		}
+	}
 	pub(super) fn connection(client: reqwest::Client, source: Arc<dyn BearerSource>) -> Self {
 		Self {
 			client,

@@ -287,6 +287,10 @@ async fn system_seed_is_discoverable_idempotent_and_rejects_owner_mutation(
 			expected.insert((entry.id, entry.version));
 		}
 	}
+	expected.remove(&(
+		"provider.openrouter.experimental__search_models".into(),
+		"1.0.0".into(),
+	));
 	assert_eq!(listed.len(), expected.len());
 	for operation in operations {
 		let identity = QualifiedRef::builtin("aidash://node", operation);
@@ -454,7 +458,9 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 				native
 					.iter()
 					.find(|current| current.id == entry.id && current.version == entry.version)
-					.unwrap()
+					.unwrap_or_else(|| {
+						panic!("missing deployed tool {}@{}", entry.id, entry.version)
+					})
 					.clone()
 			} else {
 				entry
@@ -522,6 +528,89 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 			version
 		);
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn tenant_seed_lists_mail_reads_and_drafts_without_any_send_operation(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_domain::tool::{ToolConfig, ToolEffect};
+	use std::collections::{BTreeMap, BTreeSet};
+
+	let database = database.await;
+	let registry = registry(&database).await;
+	registry.seed_system().await.unwrap();
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let entries = registry
+		.list(
+			&tenant,
+			&Search {
+				kind: Some("tool".into()),
+				tag: Some("preinstalled".into()),
+				..Search::default()
+			},
+		)
+		.await
+		.unwrap();
+
+	let mut endpoints = BTreeSet::new();
+	let mut mail = BTreeMap::new();
+	for entry in entries {
+		let descriptor: ToolDescriptor = serde_json::from_value(entry.config).unwrap();
+		assert!(descriptor.is_preinstalled());
+		if descriptor.provider == aidash_domain::tool::preinstalled::WEB_REQUEST_PROVIDER {
+			assert!(descriptor.transport.is_none());
+			continue;
+		}
+		let contract = descriptor
+			.declared_contract(QualifiedRef {
+				registry_deployment: descriptor.registry_deployment.clone(),
+				id: entry.id,
+				version: entry.version,
+			})
+			.unwrap();
+		let Some(ToolConfig::Mcp {
+			endpoint,
+			tool_name,
+			..
+		}) = descriptor.transport
+		else {
+			panic!("expected a fixed remote MCP operation");
+		};
+		if endpoint == "https://gmailmcp.googleapis.com/mcp/v1" {
+			assert!(mail.insert(tool_name, contract.behavior.effect).is_none());
+		}
+		endpoints.insert(endpoint);
+	}
+	assert_eq!(
+		endpoints,
+		[
+			"https://api.githubcopilot.com/mcp/",
+			"https://api.perplexity.ai/mcp",
+			"https://calendarmcp.googleapis.com/mcp/v1",
+			"https://drivemcp.googleapis.com/mcp/v1",
+			"https://gmailmcp.googleapis.com/mcp/v1",
+			"https://mcp.exa.ai/mcp",
+			"https://mcp.notion.com/mcp",
+			"https://mcp.parallel.ai/mcp",
+			"https://mcp.slack.com/mcp",
+		]
+		.map(str::to_owned)
+		.into_iter()
+		.collect()
+	);
+	assert_eq!(
+		mail,
+		BTreeMap::from([
+			("create_draft".into(), ToolEffect::Unsafe),
+			("get_draft".into(), ToolEffect::ReadOnly),
+			("get_message".into(), ToolEffect::ReadOnly),
+			("get_thread".into(), ToolEffect::ReadOnly),
+			("list_drafts".into(), ToolEffect::ReadOnly),
+			("search_threads".into(), ToolEffect::ReadOnly),
+		])
+	);
 }
 
 #[rstest]
@@ -715,4 +804,42 @@ async fn restart_seed_retains_definitions_during_pending_transaction_recovery(
 		.await
 		.unwrap();
 	assert_eq!(retained.transaction_id, gate.transaction_id);
+}
+
+#[rstest]
+#[tokio::test]
+async fn seed_system_reinstalls_missing_builtin_agent_subjects_when_configurator_unchanged(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let registry = registry(&database).await;
+	registry.seed_system().await.unwrap();
+
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let authorization = aidash_server::authorization::Authorization {
+		pool: database.connection.clone().into_postgres().unwrap().into(),
+	};
+	let snapshot = authorization.snapshot(tenant.as_str()).await.unwrap();
+	let missing_subject = snapshot
+		.bundle
+		.subjects
+		.keys()
+		.find(|subject| subject.contains("/agents/aidash.secretary@"))
+		.cloned()
+		.expect("secretary built-in subject installed");
+	let mut edited = snapshot.bundle.clone();
+	edited.subjects.remove(&missing_subject);
+	authorization
+		.replace(tenant.as_str(), snapshot.revision, edited, "upgrade-test")
+		.await
+		.unwrap();
+
+	// Configurator and Conductor subjects are still present, yet seed_system must detect
+	// and reinstall the missing built-in worker subject.
+	registry.seed_system().await.unwrap();
+	let after = authorization.snapshot(tenant.as_str()).await.unwrap();
+	assert!(
+		after.bundle.subjects.contains_key(&missing_subject),
+		"missing built-in agent subject {missing_subject} should be reinstalled"
+	);
 }

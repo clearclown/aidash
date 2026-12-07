@@ -11,7 +11,7 @@ use aidash_domain::{
 	},
 	tool::{
 		ToolContract,
-		providers::{ToolDescriptor, core_descriptor},
+		providers::{ToolDescriptor, core_descriptor, core_provider},
 	},
 };
 use async_trait::async_trait;
@@ -120,7 +120,9 @@ impl BindingCatalog for Catalog {
 		{
 			return Ok(entry);
 		}
-		if let Some(operation) = reference.id.strip_prefix("aidash.") {
+		if let Some(operation) = reference.id.strip_prefix("aidash.")
+			&& core_provider(operation).is_some()
+		{
 			let mut definition = entry(
 				&reference.id,
 				"tool",
@@ -254,6 +256,9 @@ pub(crate) fn builtin_entries(node: &str) -> Vec<Entry> {
 	entries
 		.push(aidash_domain::registry::bindings::source_defaults::workspace_observation().unwrap());
 	entries.extend(aidash_domain::registry::bindings::memory_defaults::definitions().unwrap());
+	// Built-in Skills are default Bindings of every Agent (#1355), so a
+	// fixture that resolves an Agent's defaults must be able to load them.
+	entries.extend(crate::registry::system::skills::definitions().unwrap());
 	entries
 }
 pub(crate) fn binding(kind: &str, node: &str, id: &str) -> serde_json::Value {

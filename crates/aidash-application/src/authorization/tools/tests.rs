@@ -2745,3 +2745,88 @@ async fn without_lists_only_reach_never_is_refused(
 		"{result:?}"
 	);
 }
+
+#[rstest]
+#[tokio::test]
+async fn conducted_participant_skill_support_requires_bound_skills(
+	mut repository: Repository,
+	run: RunMetadata,
+	mut agent: AgentConfig,
+) {
+	use aidash_domain::registry::Entry;
+	use aidash_domain::registry::bindings::{
+		EXPOSURE_TOOLS, ResolvedBinding, SKILL_ASSET_READ, SKILL_TOOLS,
+	};
+
+	repository.conducted = true;
+	repository.subnode_allowance = Some(aidash_domain::subnodes::Allowance::default());
+	agent.core_capabilities.skills = true;
+	let empty_snapshot = crate::test_support::snapshot("aidash://home", "producer");
+	repository.snapshot = Some(empty_snapshot.clone());
+
+	// Without any bound Skill, plugin Skill, or skill root, skill support tools are refused.
+	for name in SKILL_TOOLS
+		.iter()
+		.chain(EXPOSURE_TOOLS)
+		.copied()
+		.chain([SKILL_ASSET_READ])
+	{
+		assert!(
+			matches!(
+				authorize(&repository, &run, &agent, &call(name, json!({}))).await,
+				Err(Error::AuthorityRefused(_))
+			),
+			"{name} must be refused without bound skills"
+		);
+	}
+
+	// Binding a Skill grants skill_support tools for the conducted Participant.
+	let mut with_skill = empty_snapshot;
+	with_skill.bindings.push(ResolvedBinding {
+		identity: QualifiedRef {
+			registry_deployment: run.home_node.clone(),
+			id: "aidash.skill-creator".into(),
+			version: "1.0.0".into(),
+		},
+		definition: Entry {
+			binding_normalization: None,
+			installation: None,
+			id: "aidash.skill-creator".into(),
+			version: "1.0.0".into(),
+			kind: "skill".into(),
+			name: [("en".into(), "Skill creator".into())].into(),
+			description: [("en".into(), "Skill".into())].into(),
+			capabilities: vec![],
+			tags: vec![],
+			languages: vec![],
+			schema: json!({}),
+			config: json!({"instructions":"Follow steps"}),
+		},
+		digest: "digest".into(),
+		origin: BindingOrigin::Explicit,
+		alias: None,
+		narrow: Narrowing::default(),
+		installation: None,
+		provider_contract_digest: None,
+		provider_implementation: None,
+		excluded_reason: None,
+	});
+	repository.snapshot = Some(with_skill);
+	for name in SKILL_TOOLS
+		.iter()
+		.chain(EXPOSURE_TOOLS)
+		.copied()
+		.chain([SKILL_ASSET_READ])
+	{
+		// A legacy skill read names no skill_id, and an asset read needs the
+		// alias a Discoverable capability would supply.
+		let arguments = match name {
+			"skill_read" => json!({"skill_id": null}),
+			SKILL_ASSET_READ => json!({"alias": "skill-creator"}),
+			_ => json!({}),
+		};
+		authorize(&repository, &run, &agent, &call(name, arguments))
+			.await
+			.unwrap_or_else(|err| panic!("{name} should be permitted via skill_support: {err:?}"));
+	}
+}
