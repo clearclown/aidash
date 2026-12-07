@@ -1820,11 +1820,16 @@ impl<'a> Executor<'a> {
 					&fragments,
 					&index,
 				);
-				let floor = aidash_domain::harness_contract::fragments_start(
+				let mut floor = aidash_domain::harness_contract::fragments_start(
 					contract,
 					&standing,
 					&agent.instructions,
 				);
+				if let Some(role) = &run.context.role_prompt {
+					let prefix = format!("{}\n\n", role.text());
+					floor += prefix.len();
+					instructions.insert_str(0, &prefix);
+				}
 				for (slot, text) in &instruction_fragments {
 					if text.is_empty() {
 						continue;
@@ -3419,7 +3424,7 @@ connection: None,
 				if let Err(Error::Invalid(message)) = check_call_arguments(&tool.specification().parameters, &call.arguments) {
 					return self.record_refusal(run, token, &call, cursor, message, true).await;
 				}
-				let contract = tool.contract();
+				let contract = tool.contract().for_call(&call.arguments);
 				if !pending_selected_media(run.state.tool()?).is_empty() && !contract.behavior.permits(ToolUseMode::MediaPending) {
 					return self.tool_error(run, token, &call, cursor, "selected model media must be inferred before this tool call; retry it after the next model response".into()).await;
 				}
@@ -3544,8 +3549,12 @@ connection: None,
 							read_only: contract.behavior.read_only_operation,
 							// Page reading's host comes from the conversation, so its
 							// Run grant covers one host until the next user input.
-							host: page_reading.then(|| aidash_application::research::page_host(&call.arguments)).flatten(),
-							context_revision: page_reading.then_some(run.observed_input_seq),
+									host: if contract.is_web_request() {
+										aidash_application::web_request::grant_scope(&call.arguments)
+									} else {
+										page_reading.then(|| aidash_application::research::page_host(&call.arguments)).flatten()
+									},
+									context_revision: (page_reading || contract.is_web_request()).then_some(run.observed_input_seq),
 						};
 						let mut outcome = tool_step!(*call, guard.tool_call_approval(run, request.clone()));
 						if let ToolCallApproval::Pending { approval_id, .. } = outcome {
@@ -4156,6 +4165,7 @@ connection: None,
 						let poll_name = match operation.as_str() {
 							"shell" | "shell_poll" => "shell_poll",
 							"code_interpreter" | "python_poll" => "python_poll",
+							"document_read" | "document_create" | "document_poll" => "document_poll",
 							_ => return Err(Error::Invalid("unsupported operation wait".into())),
 						};
 						let poll = tools.iter().find(|(_, tool)| match &tool.contract().identity {
@@ -4690,7 +4700,7 @@ async fn invoke_sequential(
 		guard.suspend().await?;
 		visibility.suspend().await?;
 		refusal_note::scoped(tool.dispatch(run, admitted, key)).await
-	} else if pod_file_call(run, &contract.identity, &call.arguments) {
+	} else if contract.is_web_request() || pod_file_call(run, &contract.identity, &call.arguments) {
 		// The file tool releases authority at its Runner boundary and
 		// reacquires it to settle. Drop it before retaking visibility.
 		visibility.suspend().await?;

@@ -27,12 +27,22 @@ impl TenantAdministrations {
 			.atomic(&administrator.scope()?, async |tx| {
 				if let Some(update) = update {
 					administrator.locked_for(tx, TENANT_UPDATE, true).await?;
+					let disabled = update
+						.disabled_preinstalled_tools
+						.map(|ids| {
+							crate::bootstrap::validate_disabled_preinstalled_tools(
+								self.runtime.store.deployment.as_str(),
+								ids,
+							)
+						})
+						.transpose()?;
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
 					repository::set(
 						tx,
 						&tenant,
 						update.lease_recovery_limit,
 						update.archived_thread_retention_days,
+						disabled,
 						update.expected_revision,
 						&by.decision_actor(),
 					)
@@ -57,7 +67,15 @@ impl TenantAdministrations {
 					tx, &tenant, file,
 				)
 				.await?;
-				Ok(TenantExecutionSettings::from_stored(settings, limits, file))
+				let preinstalled_tools = crate::bootstrap::preinstalled_tool_options(
+					self.runtime.store.deployment.as_str(),
+				)?;
+				Ok(TenantExecutionSettings::from_stored(
+					settings,
+					limits,
+					file,
+					preinstalled_tools,
+				))
 			})
 			.await;
 		self.finish(&administrator, result).await

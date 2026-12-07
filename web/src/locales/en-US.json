@@ -1308,6 +1308,8 @@
   "executionSettings": "Execution settings",
   "leaseRecoveryLimit": "Takeovers before a step fails",
   "leaseRecoveryLimitHelp": "When the worker running a step stops or is cut off, another worker takes the step over. After this many takeovers in a row, the step fails instead of being retried. From 1 to 20; 5 by default.",
+  "preinstalledTools": "Preinstalled tools",
+  "preinstalledToolsHelp": "Built-in search, web, and connector tools offered across this Tenant. Uncheck a tool to disable it for all Agents in this Tenant.",
   "budgets": "Budgets",
   "budgetsHelp": "Money limits on model calls. A Soft Limit mails the listed people once per window; a Hard Limit stops new model calls. Spend is the cost providers report; calls without a reported cost are counted but cannot reach a limit.",
   "budgetCredits": "credits",

@@ -28,6 +28,8 @@ pub struct State {
 	pub files: BTreeMap<String, Vec<u8>>,
 	/// Commands the Runner accepted, by operation id.
 	pub commands: BTreeMap<String, Command>,
+	/// When true, `documents.py` submissions start in `running` until completed via `complete_command`.
+	pub async_documents: bool,
 	/// Task Pods accepted by ensure, keyed by Pod id.
 	pub pods: BTreeMap<String, Value>,
 	/// An error `/v2/pods/ensure` answers instead of a receipt.
@@ -77,7 +79,10 @@ impl State {
 		});
 		let mut result = base;
 		let object = result.as_object_mut().unwrap();
-		if request["background"] == true || code.starts_with("sleep") {
+		if request["background"] == true
+			|| code.starts_with("sleep")
+			|| (self.async_documents && code.starts_with("python -I /opt/aidash/documents.py "))
+		{
 			object.insert("status".into(), json!("running"));
 			object.insert("stdout".into(), json!(STANDARD.encode("started\n")));
 		} else if let Some(text) = code.strip_prefix("echo ") {
@@ -85,6 +90,12 @@ impl State {
 			object.insert("outcome".into(), json!("exited"));
 			object.insert("exit_code".into(), json!(0));
 			object.insert("stdout".into(), json!(STANDARD.encode(format!("{text}\n"))));
+			object.insert("stderr".into(), json!(STANDARD.encode("")));
+		} else if code.contains("quick_validate.py") {
+			object.insert("status".into(), json!("completed"));
+			object.insert("outcome".into(), json!("exited"));
+			object.insert("exit_code".into(), json!(0));
+			object.insert("stdout".into(), json!(STANDARD.encode("Skill is valid!\n")));
 			object.insert("stderr".into(), json!(STANDARD.encode("")));
 		} else if code.starts_with("rm -rf -- '.aidash/") {
 			object.insert("status".into(), json!("completed"));
@@ -158,6 +169,20 @@ impl FakeRunner {
 	/// Queue model replies: each element is an assistant message.
 	pub fn script(&self, replies: impl IntoIterator<Item = Value>) {
 		self.lock().script.extend(replies);
+	}
+
+	/// Transition a running command to completed so operation-wait polls finish it.
+	pub fn complete_command(&self, operation_id: &str, stdout: &str) {
+		let mut state = self.lock();
+		let command = state
+			.commands
+			.get_mut(operation_id)
+			.expect("command submitted to runner");
+		command.result["status"] = json!("completed");
+		command.result["outcome"] = json!("exited");
+		command.result["exit_code"] = json!(0);
+		command.result["stdout"] = json!(STANDARD.encode(stdout));
+		command.result["stderr"] = json!(STANDARD.encode(""));
 	}
 
 	/// Recorded bodies sent to `path`, oldest first.

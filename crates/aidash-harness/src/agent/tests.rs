@@ -1400,7 +1400,7 @@ impl ExecutionEnvironment for Backend {
 	}
 
 	async fn poll_operation(&self, _run: &Run, operation: &str, input: Value) -> Result<Value> {
-		if operation != "shell_poll" {
+		if !matches!(operation, "shell_poll" | "document_poll") {
 			return Err(Error::Forbidden);
 		}
 		Ok(json!({"status":"completed", "operation_id": input["operation_id"], "output":"done"}))
@@ -5264,7 +5264,8 @@ fn deferred_agent(fixture: &mut Fixture) {
 			reference(&alias),
 			"tool",
 			&description,
-			json!(core_descriptor(NODE, "outbound_get").unwrap()),
+			// A builtin operation: preinstalled Tools stay deferred (#1359).
+			json!(core_descriptor(NODE, "workspace_read").unwrap()),
 			Some(&alias),
 			BindingOrigin::Explicit,
 		);
@@ -5273,7 +5274,7 @@ fn deferred_agent(fixture: &mut Fixture) {
 			description,
 			parameters: json!({"type":"object","description":format!("schema-{alias}-{}", "x".repeat(pad))}),
 		};
-		custom.insert(alias, Scripted::new(specification, "outbound_get"));
+		custom.insert(alias, Scripted::new(specification, "workspace_read"));
 	};
 	for index in 0..LARGE_TOOLS {
 		tool(&mut snapshot, format!("tool_{index:02}"), 2_000);
@@ -5570,6 +5571,65 @@ async fn a_woken_shell_returns_its_completed_result_without_an_intervening_model
 		vec![call("call-1", "shell", json!({"command":"sleep 1"}))],
 	);
 	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(fixture.run.context.events().any(
+		|event| matches!(event, ContextEvent::Tool { result, .. } if result["output"] == "done")
+	));
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[case::create_with_visible_poll("document_create", true)]
+#[case::read_with_visible_poll("document_read", true)]
+#[case::create_without_visible_poll("document_create", false)]
+#[case::read_without_visible_poll("document_read", false)]
+#[tokio::test]
+async fn a_woken_document_operation_completes_through_document_poll(
+	mut fixture: Fixture,
+	#[case] op_name: &str,
+	#[case] visible_poll: bool,
+) {
+	let operation = Uuid::new_v4();
+	let doc_tool = Scripted::new(
+		ToolSpec {
+			name: op_name.into(),
+			description: "Document".into(),
+			parameters: json!({"type":"object"}),
+		},
+		op_name,
+	);
+	*doc_tool.outputs.lock().unwrap() =
+		[json!({"status":"running", "operation_id":operation})].into();
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.custom.insert(op_name.into(), doc_tool);
+	if visible_poll {
+		let poll = Scripted::new(
+			ToolSpec {
+				name: "document_poll".into(),
+				description: "Poll".into(),
+				parameters: json!({"type":"object"}),
+			},
+			"document_poll",
+		);
+		*poll.outputs.lock().unwrap() =
+			[json!({"status":"completed", "operation_id":operation, "output":"done"})].into();
+		state.custom.insert("document_poll".into(), poll);
+	}
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-1",
+			op_name,
+			json!({"source":"in.txt","output":"out.docx"}),
+		)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(matches!(
+		&fixture.run.state,
+		RunState::Waiting(wait)
+			if matches!(wait.as_ref(), WaitingState::Operation { operation_id, .. } if *operation_id == operation)
+	));
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(fixture.run.context.events().any(
@@ -6258,7 +6318,9 @@ async fn replayed_load_and_resumed_run_keep_the_same_exposure(mut fixture: Fixtu
 
 #[rstest]
 #[tokio::test]
-async fn deferred_run_message_catch_up_advertises_only_thread_read(mut fixture: Fixture) {
+async fn deferred_run_message_catch_up_advertises_only_mandatory_and_eager_tools(
+	mut fixture: Fixture,
+) {
 	// Arrange
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	run_message_catch_up(&mut fixture);
@@ -6270,18 +6332,21 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(mut fixture: 
 	let [request] = requests.as_slice() else {
 		panic!("expected one provider request, got {}", requests.len());
 	};
-	assert_eq!(tool_names(request), ["thread_read"]);
+	assert_eq!(tool_names(request), ["eager_tool", "thread_read"]);
 	// Usage measures only the tool definitions the catch-up request sent.
 	let usage = fixture.run.context.usage.clone().unwrap().exposure.unwrap();
 	assert_eq!(
 		usage.schema_bytes,
-		exposure::tool_bytes(&request.tools[0]).unwrap()
+		request
+			.tools
+			.iter()
+			.map(|tool| exposure::tool_bytes(tool).unwrap())
+			.sum::<usize>()
 	);
 	assert!(
-		usage
-			.exposed
-			.iter()
-			.all(|(alias, _)| alias == "thread_read" || alias.starts_with("skill_")),
+		usage.exposed.iter().all(|(alias, _)| alias == "thread_read"
+			|| alias == "eager_tool"
+			|| alias.starts_with("skill_")),
 		"{:?}",
 		usage.exposed
 	);
