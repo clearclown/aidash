@@ -258,6 +258,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0240_generation_actual_usage"),
 	("execution", "0241_generation_actual_usage_state"),
 	("execution", "0242_merge_topology_and_actual_usage"),
+	("execution", "0243_invocation_unrecorded"),
+	("execution", "0244_invocation_unrecorded_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -444,6 +446,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0240_generation_actual_usage"),
 	("execution", "0241_generation_actual_usage_state"),
 	("execution", "0242_merge_topology_and_actual_usage"),
+	("execution", "0243_invocation_unrecorded"),
+	("execution", "0244_invocation_unrecorded_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -609,6 +613,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0240_generation_actual_usage"),
 	("execution", "0241_generation_actual_usage_state"),
 	("execution", "0242_merge_topology_and_actual_usage"),
+	("execution", "0243_invocation_unrecorded"),
+	("execution", "0244_invocation_unrecorded_state"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -775,7 +781,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0115_external_agent_kind_state"]);
 	assert_eq!(head("identity"), ["0135_topology_max_rounds"]);
-	assert_eq!(head("execution"), ["0242_merge_topology_and_actual_usage"]);
+	assert_eq!(head("execution"), ["0244_invocation_unrecorded_state"]);
 	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
 	assert_eq!(
 		head("workspaces"),
@@ -792,7 +798,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		164
+		165
 	);
 	let tables = migrations
 		.iter()
@@ -1073,14 +1079,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0243_policy_probe")
+		.get_migration("execution", "0245_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0242_merge_topology_and_actual_usage".to_owned()
+			"0244_invocation_unrecorded_state".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -1247,6 +1253,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
+			("execution", "0243_invocation_unrecorded"),
+			("execution", "0244_invocation_unrecorded_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -1821,7 +1829,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		164
+		165
 	);
 }
 
@@ -3252,6 +3260,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
+			("execution", "0243_invocation_unrecorded"),
+			("execution", "0244_invocation_unrecorded_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6105,6 +6115,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0240_generation_actual_usage"),
 	("execution", "0241_generation_actual_usage_state"),
 	("execution", "0242_merge_topology_and_actual_usage"),
+	("execution", "0243_invocation_unrecorded"),
+	("execution", "0244_invocation_unrecorded_state"),
 ];
 
 struct SourceLifetimeMigration {
@@ -6727,6 +6739,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
+			("execution", "0243_invocation_unrecorded"),
+			("execution", "0244_invocation_unrecorded_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6913,6 +6927,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
+			("execution", "0243_invocation_unrecorded"),
+			("execution", "0244_invocation_unrecorded_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7107,6 +7123,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
+			("execution", "0243_invocation_unrecorded"),
+			("execution", "0244_invocation_unrecorded_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7661,6 +7679,8 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
+			("execution", "0243_invocation_unrecorded"),
+			("execution", "0244_invocation_unrecorded_state"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -7779,6 +7799,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
+			("execution", "0243_invocation_unrecorded"),
+			("execution", "0244_invocation_unrecorded_state"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -7879,6 +7901,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
+			("execution", "0243_invocation_unrecorded"),
+			("execution", "0244_invocation_unrecorded_state"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -7979,6 +8003,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
+			("execution", "0243_invocation_unrecorded"),
+			("execution", "0244_invocation_unrecorded_state"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -8191,6 +8217,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
+			("execution", "0243_invocation_unrecorded"),
+			("execution", "0244_invocation_unrecorded_state"),
 		])
 		.await;
 
@@ -8318,6 +8346,8 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
+			("execution", "0243_invocation_unrecorded"),
+			("execution", "0244_invocation_unrecorded_state"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -8974,6 +9004,8 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
+			("execution", "0243_invocation_unrecorded"),
+			("execution", "0244_invocation_unrecorded_state"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -9369,4 +9401,101 @@ async fn removing_research_deletes_web_disclosure_approvals_and_their_rules_only
 		.unwrap();
 	assert_eq!(rules, ["tool_call"]);
 	tx.rollback().await.unwrap();
+}
+
+/// execution 0243 (#1195): a call left `STARTED` on a Run that has ended becomes
+/// `UNRECORDED`; a live Run's call stays `STARTED`, and rollback restores both.
+#[rstest]
+#[tokio::test]
+async fn unrecorded_calls_backfill_only_ended_runs_and_reverse(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange: the history before 0243, one ended and one live Run, each with a started call.
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("execution", "0243_invocation_unrecorded")])
+		.await;
+	let tenant = "unrecorded";
+	fixture.tenant_root(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+	let home = format!("aidash://migration/{node}");
+	let scratch = fixture.scratch_space(tenant).await;
+	let thread = Uuid::new_v4();
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	sqlx::query(
+		"INSERT INTO threads (id, tenant, node, title, revision, scratch_space_id, created_by) VALUES ($1, $2, $3, 'Unrecorded', 0, $4, 'alice')",
+	)
+	.bind(thread)
+	.bind(tenant)
+	.bind(&node)
+	.bind(scratch)
+	.execute(&pool)
+	.await
+	.unwrap();
+	let mut keys = Vec::new();
+	for phase in ["FAILED", "TOOL_CALL"] {
+		let run = Uuid::new_v4();
+		sqlx::query(
+			"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending)
+			 VALUES ($1, $2, $3, $4, $5, $6, 'agent', '1', $7, 'ACTIVE', $8)",
+		)
+		.bind(run).bind(tenant).bind(Uuid::new_v4()).bind(thread).bind(&node).bind(&home)
+		.bind(phase).bind(json!({"data": {}, "state_version": 1}))
+		.execute(&pool).await.unwrap();
+		let key = format!("{run}:0:0");
+		sqlx::query(
+			"INSERT INTO invocations (idempotency_key, run_id, tool, input, status, replay_safe, tenant) VALUES ($1, $2, 'thread_read', '{}', 'STARTED', true, $3)",
+		)
+		.bind(&key)
+		.bind(run)
+		.bind(tenant)
+		.execute(&pool)
+		.await
+		.unwrap();
+		keys.push(key);
+	}
+	let statuses = |pool: sqlx::PgPool, keys: Vec<String>| async move {
+		let mut found = Vec::new();
+		for key in keys {
+			found.push(
+				sqlx::query_scalar::<_, String>(
+					"SELECT status FROM invocations WHERE idempotency_key = $1",
+				)
+				.bind(key)
+				.fetch_one(&pool)
+				.await
+				.unwrap(),
+			);
+		}
+		found
+	};
+
+	// Act
+	fixture.migrate().await;
+
+	// Assert
+	assert_eq!(
+		statuses(pool.clone(), keys.clone()).await,
+		["UNRECORDED", "STARTED"]
+	);
+
+	// Act: roll 0243 back.
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor
+		.rollback_migrations(&[
+			source
+				.get_migration("execution", "0244_invocation_unrecorded_state")
+				.await
+				.unwrap(),
+			source
+				.get_migration("execution", "0243_invocation_unrecorded")
+				.await
+				.unwrap(),
+		])
+		.await
+		.unwrap();
+
+	// Assert
+	assert_eq!(statuses(pool, keys).await, ["STARTED", "STARTED"]);
 }
