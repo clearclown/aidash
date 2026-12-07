@@ -215,7 +215,9 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 		)
 		.await;
 		assert_eq!(status, 200, "{result}");
-		assert!(result["output"].as_str().unwrap().len() <= 16384);
+		// A poll that saw no new output reports `output_unchanged` and no text.
+		let output = result["output"].as_str().unwrap_or_default();
+		assert!(output.len() <= 16384, "{result}");
 		if result["truncated"] == true {
 			break;
 		}
@@ -293,7 +295,7 @@ async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 	));
 	let (status, denied) = common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"code":"raise RuntimeError('disabled work ran')"})).await;
 	assert_eq!(status, 409, "{denied}");
-	assert_eq!(denied["error"], "CAPABILITIES_DISABLED");
+	assert_eq!(denied["error"]["code"], "CAPABILITIES_DISABLED", "{denied}");
 	// The operational rollback drains existing work through the Runner.
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
 	c.task_pod_runner()
