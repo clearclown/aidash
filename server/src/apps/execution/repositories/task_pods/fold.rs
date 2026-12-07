@@ -596,6 +596,14 @@ pub(super) async fn child_base(
 	.await?
 	.flatten();
 	let Some(parent) = parent else {
+		// A Work Queue item is a Root Task that starts from the Layer of the
+		// Participant that enqueued it (#1386). It still Folds into the Space
+		// Base: only what the item itself wrote lies above that snapshot.
+		if let Some(source) = super::layer_source(tx, task).await?
+			&& !remote(store, tx, task).await?
+		{
+			return Ok(snapshot_of(store, tx, tenant, space, source, base, true).await?);
+		}
 		return Ok((base.id, base, None, None));
 	};
 	if remote(store, tx, task).await? {
@@ -663,26 +671,56 @@ pub(super) async fn child_base(
 			};
 		}
 	}
-	let Some(pod) = TaskPod::objects()
+	snapshot_of(store, tx, tenant, space, parent, base, false).await
+}
+
+/// A detached version holding `source`'s Layer at this moment, over the Space
+/// ancestor that Layer started from. Without a Layer for `source` the new Layer
+/// starts from `base`. A Work Queue item (`announce`) says where its tree came
+/// from, so an item that starts empty because its enqueuer had no Layer knows it.
+async fn snapshot_of(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	source: Uuid,
+	base: SpaceBaseVersion,
+	announce: bool,
+) -> Result<(
+	Uuid,
+	SpaceBaseVersion,
+	Option<SpaceBaseVersion>,
+	Option<String>,
+)> {
+	let pod = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.filter(TaskPod::field_task_id().eq(Some(parent)))
+		.filter(TaskPod::field_task_id().eq(Some(source)))
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
-		.pop()
-	else {
-		return Ok((base.id, base, None, None));
+		.pop();
+	let Some(pod) = pod.filter(|pod| pod.layer_id.is_some()) else {
+		return Ok((
+			base.id,
+			base,
+			None,
+			announce.then(|| {
+				format!(
+					"The Task {source} that enqueued this item has no Task Layer, so this item starts from the Space Base."
+				)
+			}),
+		));
 	};
-	let parent_layer = TaskLayer::objects()
+	let source_layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or(Error::Forbidden)?;
-	let space_ancestor = parent_layer
+	let space_ancestor = source_layer
 		.space_ancestor_id
-		.unwrap_or(parent_layer.base_version_id);
+		.unwrap_or(source_layer.base_version_id);
 	let (work, inherited) = capture_layer(store, tx, tenant, &pod).await?;
 	Ok((
 		space_ancestor,
@@ -696,7 +734,8 @@ pub(super) async fn child_base(
 		)
 		.await?,
 		Some(inherited),
-		None,
+		announce
+			.then(|| format!("This item starts from a snapshot of Task {source}'s Task Layer.")),
 	))
 }
 

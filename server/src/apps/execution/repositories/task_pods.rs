@@ -173,6 +173,58 @@ async fn lock_thread_space(
 	Ok((tenant, space))
 }
 
+/// Record that `task`'s Task Layer starts from a snapshot of `source`'s Layer
+/// although `source` is not its parent: a Work Queue item and the Participant
+/// that enqueued it (#1386). Read once, when the Layer is placed.
+pub(crate) async fn record_layer_source(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	task: Uuid,
+	source: Uuid,
+) -> Result<()> {
+	use reinhardt::query::{
+		Alias, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	if task == source {
+		return Ok(());
+	}
+	crate::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("execution_task_layer_sources"))
+			.columns(["task_id", "tenant", "source_task_id", "created_at"].map(Alias::new))
+			.values_panic([
+				Expr::value(task),
+				Expr::value(tenant.to_owned()),
+				Expr::value(source),
+				Expr::value(Utc::now()),
+			])
+			.on_conflict(OnConflict::columns(["task_id"]).do_nothing().to_owned())
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+
+/// The Task whose Layer `task` starts from without being its child (#1386).
+pub(super) async fn layer_source(
+	tx: &mut crate::database::native::Transaction,
+	task: Uuid,
+) -> Result<Option<Uuid>> {
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	Ok(crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("source_task_id")
+			.from("execution_task_layer_sources")
+			.and_where(Expr::col("task_id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?)
+}
+
 /// Returns None when capacity is occupied. A later worker turn can try again.
 pub(crate) async fn place(
 	store: &Store,

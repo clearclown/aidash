@@ -283,6 +283,35 @@ class FullDiskRegressionTest(unittest.TestCase):
             lines = (state / 'changes.jsonl').read_text().splitlines()
             self.assertEqual([json.loads(line)['gap'] for line in lines], ['repeated'])
 
+    def test_usage_sample_reports_the_guest_ceiling_not_the_samplers_own_limit(self):
+        # #1383: PID 1 ran under RLIMIT_NPROC 64 while commands had the guard-verified
+        # 320, so a Pod with ~52 threads refused every new command.
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import system_changes
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            proc = root / 'proc'
+            (proc / '1').mkdir(parents=True)
+            (proc / 'meminfo').write_text('MemTotal: 1000 kB\nMemAvailable: 750 kB\n')
+            (proc / '1' / 'status').write_text('Name:\tnode\nThreads:\t60\n')
+            state = root / 'state'
+            state.mkdir()
+
+            def fake_path(value, *rest):
+                text = str(value)
+                return Path(str(proc) + text[len('/proc'):], *rest) if text.startswith('/proc') else Path(value, *rest)
+
+            with patch.object(system_changes, 'Path', side_effect=fake_path), \
+                    patch.dict('os.environ', {'AIDASH_POD_UID': 'pod'}), \
+                    patch('resource.getrlimit', return_value=(64, 64)):
+                system_changes.publish_usage(state, 320)
+            sample = json.loads((state / 'pod-usage.json').read_text())
+        self.assertEqual((sample['threads'], sample['process_limit']), (60, 320))
+        self.assertLess(100 * sample['threads'] // sample['process_limit'], 80)
+
 
 class ImageEnvironmentRegressionTest(unittest.TestCase):
     def test_image_environment_is_applied_only_to_guest_commands(self):
@@ -1840,6 +1869,32 @@ class RestartResumeTest(unittest.TestCase):
             self.assertEqual(base64.b64decode(result['stdout']), b'hello')
             self.assertEqual(base64.b64decode(result['stderr']), b'err')
             self.assertFalse(any('forget' in args for args in calls))
+
+    def test_an_oom_killed_task_pod_fails_its_command_with_a_confirmed_stop(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController
+        op = self.operation
+        with tempfile.TemporaryDirectory() as directory:
+            backend = SimpleNamespace(root=Path(directory), kube=Mock())
+            controller = ExecutionPodController(backend, {}, admitted=False)
+            record = {'operation_id': op, 'scratch_space_id': 's', 'run_id': 'r', 'pod': 'pod', 'pod_uid': 'uid',
+                      'status': 'running'}
+            controller._command_path(op).write_text(json.dumps(record))
+            def ended(reason):
+                return {'metadata': {'uid': 'uid'}, 'status': {'containerStatuses': [
+                    {'name': 'execution', 'state': {'terminated': {'reason': reason, 'exitCode': 137}}}]}}
+            controller._get = Mock(return_value=ended('Error'))
+            self.assertFalse(controller._fail_for_pod_memory(record))
+            self.assertEqual(controller._read_command(op)['status'], 'running')
+            controller._get = Mock(return_value=ended('OOMKilled'))
+            self.assertTrue(controller._fail_for_pod_memory(record, {'stdout': 'partial'}))
+            saved = controller._read_command(op)
+            self.assertEqual((saved['status'], saved['exit_code'], saved['stop_pending']), ('failed', 137, False))
+            self.assertEqual((saved['error_code'], saved['stdout']), ('memory_limit_exceeded', 'partial'))
 
     def test_resume_keeps_available_output_if_other_stream_is_missing(self):
         import base64
