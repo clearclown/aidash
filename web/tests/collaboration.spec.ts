@@ -4387,3 +4387,123 @@ test("Setting Request connects a configured OAuth provider for the displayed Scr
     )
     .toEqual({ action: "done", language: "en" });
 });
+
+test("MCP_CONNECTION human requests support inline Connect and API key entry in Thread UI", async ({
+  page,
+}) => {
+  const { submissions } = await setup(page, {
+    subject: true,
+    tenantActions: ["tenant.update", "secret.manage"],
+  });
+  const state = fixture();
+  await page.route("**/api/state**", (route) =>
+    route.fulfill({
+      json: {
+        ...state,
+        access: { kind: "subject", tenant: "acme", subject: "alice" },
+        human_requests: [
+          {
+            ...state.human_requests[0],
+            id: "conn-req-1",
+            kind: "MCP_CONNECTION",
+            prompt: JSON.stringify({
+              resource: "https://mcp.exa.ai/mcp",
+              scopes: [],
+              reason: "missing",
+              tool: "exa_search",
+              key: "exa_mcp_key",
+              message:
+                "Connect to https://mcp.exa.ai/mcp or enter an API key to continue this task.",
+            }),
+            response: null,
+          },
+          {
+            ...state.human_requests[0],
+            id: "conn-req-2",
+            kind: "MCP_CONNECTION",
+            prompt: JSON.stringify({
+              resource: "https://api.githubcopilot.com/mcp/",
+              scopes: [],
+              reason: "missing",
+              tool: "github_search_repositories",
+              key: "github_mcp_token",
+              secret_owner: "personal",
+              message:
+                "Connect to https://api.githubcopilot.com/mcp/ or enter an API key to continue this task.",
+            }),
+            response: null,
+          },
+        ],
+      },
+    }),
+  );
+  const secretPuts: { path: string; body: unknown }[] = [];
+  await page.route("**/api/tenants/acme/secrets/**", async (route) => {
+    if (route.request().method() === "GET") {
+      return route.fulfill({ status: 404, json: { error: "not found" } });
+    }
+    if (route.request().method() === "PUT") {
+      secretPuts.push({
+        path: new URL(route.request().url()).pathname,
+        body: route.request().postDataJSON(),
+      });
+      return route.fulfill({ json: { revision: 1 } });
+    }
+    return route.fallback();
+  });
+
+  await page.goto("/collaboration?channel=thread-one");
+  const exaCard = page
+    .locator("article")
+    .filter({ hasText: "https://mcp.exa.ai/mcp" })
+    .first();
+  await expect(exaCard).toBeVisible();
+  await exaCard.getByRole("button", { name: "Enter API key" }).click();
+  await expect(exaCard.getByLabel("Key owner")).toBeVisible();
+  await exaCard.getByLabel("API key").fill("exa-secret-123");
+  await exaCard.getByRole("button", { name: "Save and resume" }).click();
+  await expect
+    .poll(() => secretPuts[0])
+    .toEqual({
+      path: "/api/tenants/acme/secrets/exa_mcp_key",
+      body: {
+        owner: "me",
+        expected_revision: 0,
+        hosts: ["mcp.exa.ai"],
+        value: "exa-secret-123",
+      },
+    });
+  await expect
+    .poll(
+      () =>
+        submissions.find(
+          (item) => item.path === "/api/human-requests/conn-req-1/answer",
+        )?.body,
+    )
+    .toEqual({ connected: true });
+
+  // Personal-only key (github_mcp_token) hides the Tenant key owner selector in the modal too.
+  const githubCard = page
+    .locator("article")
+    .filter({ hasText: "https://api.githubcopilot.com/mcp/" })
+    .first();
+  await githubCard
+    .getByRole("button", { name: "Respond or request changes" })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Enter API key" }).click();
+  await expect(dialog.getByLabel("Key owner")).toHaveCount(0);
+  await dialog.getByLabel("API key").fill("ghp_personal_123");
+  await dialog.getByRole("button", { name: "Save and resume" }).click();
+  await expect
+    .poll(() => secretPuts[1])
+    .toEqual({
+      path: "/api/tenants/acme/secrets/github_mcp_token",
+      body: {
+        owner: "me",
+        expected_revision: 0,
+        hosts: ["api.githubcopilot.com"],
+        value: "ghp_personal_123",
+      },
+    });
+});

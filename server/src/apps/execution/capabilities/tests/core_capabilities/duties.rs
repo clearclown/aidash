@@ -3727,3 +3727,290 @@ async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
 	);
 	c.close().await;
 }
+
+/// Delegates a Task to the fixture Agent and returns the Run it opened.
+async fn delegate(c: &CoreFixture, task: Uuid, version: &str) -> aidash_domain::Run {
+	let (status, result) = common::request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/tasks/{task}/delegate"),
+		json!({
+			"node_id": c.f.config.deployment,
+			"agent": {"id": "research", "version": version}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	c.f.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task)
+		.expect("the delegated Task has a Run")
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_enabled(
+	#[future] capability_fixture: CoreFixture,
+) {
+	use aidash_domain::role_prompts::{Participant, Pinned, Position, Requester};
+	use aidash_server::authorization::{
+		Authorization, identity::Actor, services::execution::testing::start_conducted_handoff,
+	};
+	let c = capability_fixture.await;
+	let origin = thread(&c).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+
+	// 1. Default off: direct Run pins no role_prompt.
+	let direct_off =
+		c.f.store
+			.create_task(
+				&TEST_FIXTURE,
+				origin,
+				&aidash_domain::NewTask {
+					task_model: None,
+					title: "Direct off".into(),
+					description: "Test role prompt off".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: None,
+				},
+				"alice",
+				None,
+			)
+			.await
+			.unwrap();
+	let off_run = delegate(&c, direct_off.id, "1.0.0").await;
+	assert!(off_run.context.role_prompt.is_none());
+
+	// 2. Enabled: Direct Run pins PersonDirect + Direct.
+	c.f.store.set_role_prompts(true);
+	let direct_on =
+		c.f.store
+			.create_task(
+				&TEST_FIXTURE,
+				origin,
+				&aidash_domain::NewTask {
+					task_model: None,
+					title: "Direct on".into(),
+					description: "Test role prompt on".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: None,
+				},
+				"alice",
+				None,
+			)
+			.await
+			.unwrap();
+	let on_run = delegate(&c, direct_on.id, "1.0.0").await;
+	assert_eq!(
+		on_run.context.role_prompt,
+		Some(Pinned::new(Requester::PersonDirect, Position::Direct))
+	);
+
+	// 3. Enabled: Duty Run pins Requester::Duty + Position::Conductor (and entry Participant).
+	let duty = register(&c, origin, definition("Role prompt duty", 604_800)).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let report = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
+	assert_eq!(report.started.len(), 1, "{report:?}");
+	let duty_conductor = c
+		.f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| {
+			run.task_id == report.started[0] && run.agent_id == aidash_domain::tool::conductor::ID
+		})
+		.expect("duty conductor run");
+	assert_eq!(
+		duty_conductor.context.role_prompt,
+		Some(Pinned::new(Requester::Duty, Position::Conductor))
+	);
+	let duty_entry = entry_run(&c, report.started[0]).await;
+	// The handoff work Task inherits the Duty origin. Its seat position is
+	// pinned on the Conductor's member Task by `participant_position`.
+	assert_eq!(
+		duty_entry
+			.context
+			.role_prompt
+			.as_ref()
+			.map(|prompt| prompt.requester()),
+		Some(Requester::Duty)
+	);
+
+	// 4. Enabled: Conducted Board team pins Conductor, board-moderator, and non-moderator board-participant.
+	let board_id = format!("board-team-{}", Uuid::new_v4().simple());
+	let board_doc = json!({
+		"participants":[
+			{"id":"lead","agent":"research@1.0.0","role":"Moderate","why":"Lead","tools":[],"secrets":[]},
+			{"id":"member","agent":"research@1.0.0","role":"Contribute","why":"Contributor","tools":[],"secrets":[]},
+			{"id":"final","agent":"research@1.0.0","role":"Synthesize","why":"Exit","tools":[],"secrets":[]}
+		],
+		// The moderator receives hand-overs; as an Exit Point it can return
+		// them, which the Carriers rule requires.
+		"shape":{
+			"board":{
+				"members":["lead","member","final"],
+				"wake":{"moderator":"lead"}
+			},
+			"why":"Three-member board"
+		},
+		"threads":[{
+			"id":"board",
+			"participants":["final","lead","member"],
+			"writers":["final","lead","member"],
+			"ask":[["final","lead"],["final","member"],["lead","final"],["lead","member"],["member","final"],["member","lead"]],
+			"pass":[],
+			"wake":{"moderator":"lead"},
+			"why":"Lead moderates the board"
+		}],
+		"entry_points":["lead"],
+		"exit_points":["lead","final"],
+		"why_entry_exit":"Lead opens and closes, Final also closes"
+	});
+	c.f.registry
+		.register(
+			&tenant,
+			serde_json::from_value(json!({
+				"id": board_id, "version": "1.0.0", "kind": "topology",
+				"name": {"en": "Board team"}, "description": {"en": "Board team"},
+				"config": board_doc
+			}))
+			.unwrap(),
+		)
+		.await
+		.unwrap();
+	let board_ref = aidash_domain::registry::EntityRef {
+		id: board_id.clone(),
+		version: "1.0.0".into(),
+	};
+	aidash_server::authorization::Authorization {
+		pool: c.f.store.pool.clone(),
+	}
+	.set_catalog(
+		"acme",
+		&aidash_domain::nodes::NodeName::derived("acme"),
+		&board_ref,
+		0,
+		true,
+		"deployment_administrator",
+	)
+	.await
+	.unwrap();
+	let Actor::Subject(identity) = (Authorization {
+		pool: c.f.store.pool.clone(),
+	})
+	.authenticate(&c.token)
+	.await
+	.unwrap() else {
+		panic!("fixture subject credential");
+	};
+	let handoff = start_conducted_handoff(
+		&c.f,
+		&identity,
+		"Board role prompt",
+		"Run board team",
+		"Verify board role prompts.",
+		&board_ref,
+		Some(aidash_domain::TaskModel {
+			model: aidash_domain::registry::EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			reasoning_effort: None,
+		}),
+		None,
+	)
+	.await
+	.unwrap();
+	let conductor =
+		c.f.store
+			.run(&TEST_FIXTURE, handoff.conductor_run.id)
+			.await
+			.unwrap();
+	assert_eq!(
+		conductor.context.role_prompt,
+		Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Conductor
+		))
+	);
+	let topology_json: Value = sqlx::query_scalar("SELECT topology FROM threads WHERE id = $1")
+		.bind(handoff.thread.id)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let members = topology_json["runtime"]["members"].as_object().unwrap();
+	let member_run_id =
+		|name: &str| -> Uuid { serde_json::from_value(members[name]["run"].clone()).unwrap() };
+	let lead_run =
+		c.f.store
+			.run(&TEST_FIXTURE, member_run_id("lead"))
+			.await
+			.unwrap();
+	assert_eq!(
+		lead_run.context.role_prompt,
+		Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Participant(Participant {
+				entry: true,
+				exit: true,
+				moderator: true,
+				board: false,
+			})
+		))
+	);
+	let member_run =
+		c.f.store
+			.run(&TEST_FIXTURE, member_run_id("member"))
+			.await
+			.unwrap();
+	assert_eq!(
+		member_run.context.role_prompt,
+		Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Participant(Participant {
+				entry: false,
+				exit: false,
+				moderator: false,
+				board: true,
+			})
+		))
+	);
+	assert!(
+		member_run
+			.context
+			.role_prompt
+			.as_ref()
+			.unwrap()
+			.text()
+			.contains("participating on a board")
+	);
+	let final_run =
+		c.f.store
+			.run(&TEST_FIXTURE, member_run_id("final"))
+			.await
+			.unwrap();
+	assert_eq!(
+		final_run.context.role_prompt,
+		Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Participant(Participant {
+				entry: false,
+				exit: true,
+				moderator: false,
+				board: true,
+			})
+		))
+	);
+
+	c.close().await;
+}

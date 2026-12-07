@@ -33623,6 +33623,16 @@
                 ],
                 "description": "The plugin tools the Run pinned, with everything left out."
               },
+              "role_prompt": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Pinned"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "run_message_summary": {
                 "type": "string"
               },
@@ -34319,6 +34329,29 @@
               }
             },
             "required": ["key", "index", "replay_safe", "tool", "kind"],
+            "type": "object"
+          },
+          "Pinned": {
+            "additionalProperties": false,
+            "description": "A Run keeps the exact selected text so later releases and setting changes\ncannot change its instructions or the evidence used to evaluate them.",
+            "properties": {
+              "origin": {
+                "$ref": "#/components/schemas/Template"
+              },
+              "position": {
+                "items": {
+                  "$ref": "#/components/schemas/Template"
+                },
+                "type": "array"
+              },
+              "requester": {
+                "$ref": "#/components/schemas/Requester"
+              },
+              "shared": {
+                "$ref": "#/components/schemas/Template"
+              }
+            },
+            "required": ["requester", "shared", "origin", "position"],
             "type": "object"
           },
           "PinnedAgentPlugin": {
@@ -35109,6 +35142,15 @@
               "created_at"
             ],
             "type": "object"
+          },
+          "Requester": {
+            "enum": [
+              "person_through_conductor",
+              "person_direct",
+              "duty",
+              "another_node"
+            ],
+            "type": "string"
           },
           "RequiredInput": {
             "additionalProperties": false,
@@ -36025,6 +36067,24 @@
               }
             },
             "required": ["model", "reasoning_effort"],
+            "type": "object"
+          },
+          "Template": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["id", "version", "text"],
             "type": "object"
           },
           "TerminalState": {
@@ -60127,6 +60187,23 @@
     "responses": {
       "200": {
         "definitions": {
+          "PreinstalledTool": {
+            "additionalProperties": false,
+            "description": "A preinstalled tool a Tenant Administrator may disable or re-enable.",
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "name", "description"],
+            "type": "object"
+          },
           "TenantExecutionSettings": {
             "additionalProperties": false,
             "description": "A Tenant that never stored settings reads the defaults at revision 0.",
@@ -60148,11 +60225,27 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "disabled_preinstalled_tools": {
+                "default": [],
+                "description": "Preinstalled tool IDs disabled across this Tenant, including pinned versions.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "lease_recovery_limit": {
                 "description": "Consecutive Lease Recoveries before a Crash Loop Failure: 1 to 20, 5 by\ndefault.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "preinstalled_tools": {
+                "default": [],
+                "description": "Preinstalled tools available to toggle in this Deployment.",
+                "items": {
+                  "$ref": "#/components/schemas/PreinstalledTool"
+                },
+                "type": "array"
               },
               "revision": {
                 "format": "int64",
@@ -60169,6 +60262,8 @@
             "required": [
               "lease_recovery_limit",
               "archived_thread_retention_days",
+              "disabled_preinstalled_tools",
+              "preinstalled_tools",
               "completion_attachment_files",
               "completion_attachment_bytes",
               "revision",
@@ -60195,6 +60290,23 @@
     "responses": {
       "200": {
         "definitions": {
+          "PreinstalledTool": {
+            "additionalProperties": false,
+            "description": "A preinstalled tool a Tenant Administrator may disable or re-enable.",
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "name", "description"],
+            "type": "object"
+          },
           "TenantExecutionSettings": {
             "additionalProperties": false,
             "description": "A Tenant that never stored settings reads the defaults at revision 0.",
@@ -60216,11 +60328,27 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "disabled_preinstalled_tools": {
+                "default": [],
+                "description": "Preinstalled tool IDs disabled across this Tenant, including pinned versions.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "lease_recovery_limit": {
                 "description": "Consecutive Lease Recoveries before a Crash Loop Failure: 1 to 20, 5 by\ndefault.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "preinstalled_tools": {
+                "default": [],
+                "description": "Preinstalled tools available to toggle in this Deployment.",
+                "items": {
+                  "$ref": "#/components/schemas/PreinstalledTool"
+                },
+                "type": "array"
               },
               "revision": {
                 "format": "int64",
@@ -60237,6 +60365,8 @@
             "required": [
               "lease_recovery_limit",
               "archived_thread_retention_days",
+              "disabled_preinstalled_tools",
+              "preinstalled_tools",
               "completion_attachment_files",
               "completion_attachment_bytes",
               "revision",
@@ -66450,6 +66580,11 @@
           "KanbanCard": {
             "properties": {
               "closed_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "closes_at": {
+                "description": "When a failed conducted Thread nobody writes in will close as\nabandoned. Set only within the notice period (#1271 decision 4).",
                 "format": "date-time",
                 "type": ["string", "null"]
               },

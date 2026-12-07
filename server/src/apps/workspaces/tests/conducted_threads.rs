@@ -1163,6 +1163,518 @@ async fn reading_a_space_uses_thread_read_and_skips_unreadable_running_tasks(
 	assert_eq!(seen["running_tasks"], json!([visible_root.id]), "{seen}");
 }
 
+/// Mark a conducted Root Task failed through the same database path a worker
+/// uses, so `record_root_failed_at` records when the Root entered failed.
+async fn fail_root(app: &EndpointFixture, thread: uuid::Uuid) {
+	let pool = app.runtime.store.pool.fixture_driver();
+	let mut tx = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query("UPDATE tasks SET status = 'FAILED' WHERE thread_id = $1 AND parent_id IS NULL")
+		.bind(thread)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+}
+
+/// Date every write in the Card of `thread` and its recorded Root failure
+/// `days` ago, as if nobody had written since.
+async fn idle_for(app: &EndpointFixture, thread: uuid::Uuid, days: i32) {
+	let pool = app.runtime.store.pool.fixture_driver();
+	let mut tx = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"UPDATE events SET created_at = now() - make_interval(days => $2)
+         WHERE thread_id IN (SELECT id FROM threads WHERE id = $1 OR card_thread_id = $1)",
+	)
+	.bind(thread)
+	.bind(days)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	sqlx::query(
+		"UPDATE threads
+         SET created_at = now() - make_interval(days => $2),
+             root_failed_at = CASE WHEN root_failed_at IS NULL THEN NULL
+                                   ELSE now() - make_interval(days => $2) END
+         WHERE id = $1",
+	)
+	.bind(thread)
+	.bind(days)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+}
+
+async fn fail_and_idle(app: &EndpointFixture, thread: uuid::Uuid, days: i32) {
+	fail_root(app, thread).await;
+	idle_for(app, thread, days).await;
+}
+
+/// An unanswered question bound to a Run that is no longer waiting for it and
+/// that names no participant: nobody can resume the Run to answer it.
+async fn orphaned_question(app: &EndpointFixture, thread: uuid::Uuid, run: uuid::Uuid) {
+	let pool = app.runtime.store.pool.fixture_driver();
+	let mut tx = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key)
+         SELECT $1, tenant, id, $2, 'QUESTION', 'Which edition?', $3 FROM threads WHERE id = $4",
+	)
+	.bind(uuid::Uuid::new_v4())
+	.bind(run)
+	.bind(uuid::Uuid::new_v4().to_string())
+	.bind(thread)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+}
+
+/// Claim a Task through the fixture Agent, returning the owner it was claimed
+/// for. A Run now exists for it.
+async fn claim_task(app: &EndpointFixture, task: &aidash_server::domain::Task) -> String {
+	let store = &app.runtime.store;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	crate::endpoint::register_fixture_agent(app, "card-worker").await;
+	let agent = app
+		.runtime
+		.registry
+		.get(&tenant, "card-worker", "1.0.0")
+		.await
+		.unwrap();
+	crate::endpoint::approve_agent(&app.runtime, "acme", &agent).await;
+	let node = aidash_domain::nodes::NodeAddress {
+		deployment: store.deployment.clone(),
+		node: task_node(store, task.thread_id).await,
+	};
+	let owner = aidash_server::domain::qualified_agent(&node, &agent.id, &agent.version);
+	store
+		.claim(&scope, task.id, task.revision, &owner, &agent)
+		.await
+		.unwrap();
+	owner
+}
+
+/// Claim and start a Task through the fixture Agent.
+async fn start_task(app: &EndpointFixture, task: &aidash_server::domain::Task) {
+	let store = &app.runtime.store;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let owner = claim_task(app, task).await;
+	let claimed = store.task(&scope, task.id).await.unwrap();
+	store
+		.transition(
+			&scope,
+			task.id,
+			claimed.revision,
+			&owner,
+			aidash_domain::TaskStatus::Running,
+		)
+		.await
+		.unwrap();
+}
+
+async fn task_node(
+	store: &aidash_server::store::Store,
+	thread: uuid::Uuid,
+) -> aidash_domain::nodes::NodeName {
+	let name: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
+		.bind(thread)
+		.fetch_one(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	name.parse().unwrap()
+}
+
+/// #1271 decision 4: a failed conducted Thread nobody writes in for 30 days
+/// closes as abandoned, gives notice on its Card in the last 7 days, and a
+/// write restarts the 30 days.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_failed_thread_left_idle_for_thirty_days_closes_as_abandoned(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let store = &app.runtime.store;
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (idle, _) = threads
+		.open_conducted("Idle", "Check the report", None, policy)
+		.await
+		.unwrap();
+	let (written, _) = threads
+		.open_conducted("Written", "Check the plan", None, policy)
+		.await
+		.unwrap();
+	let (soon, _) = threads
+		.open_conducted("Soon", "Check the dates", None, policy)
+		.await
+		.unwrap();
+	// A Thread with an old write that failed only now must not borrow the age
+	// of that write: "stayed failed" counts from the Root's failure.
+	let (recent, _) = threads
+		.open_conducted("Recent", "Check the wording", None, policy)
+		.await
+		.unwrap();
+	fail_and_idle(&app, idle.id, 31).await;
+	fail_and_idle(&app, written.id, 31).await;
+	fail_and_idle(&app, soon.id, 25).await;
+	idle_for(&app, recent.id, 60).await;
+	fail_root(&app, recent.id).await;
+	threads
+		.message(written.id, "Still looking at this.")
+		.await
+		.unwrap();
+
+	let path = format!("/api/nodes/{}/kanban", idle.node);
+	let (status, board) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{board}");
+	let stuck = board["stuck"]["cards"].as_array().unwrap();
+	let card = |id: uuid::Uuid| stuck.iter().find(|c| c["thread_id"] == json!(id)).cloned();
+	let notice: chrono::DateTime<chrono::Utc> =
+		serde_json::from_value(card(soon.id).expect("failed Card is stuck")["closes_at"].clone())
+			.expect("the Card announces its closing");
+	let expected = chrono::Utc::now() + chrono::Duration::days(5);
+	assert!((notice - expected).num_minutes().abs() < 10, "{notice}");
+	assert!(card(written.id).unwrap().get("closes_at").is_none());
+	// Past the notice period the Card announces no future closing time.
+	assert!(card(idle.id).unwrap().get("closes_at").is_none());
+	assert!(card(recent.id).unwrap().get("closes_at").is_none());
+
+	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
+		.await
+		.unwrap();
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let root = |id| {
+		let scope = scope.clone();
+		async move {
+			store
+				.tasks(&scope, Some(id))
+				.await
+				.unwrap()
+				.into_iter()
+				.find(|t| t.parent_id.is_none())
+				.unwrap()
+		}
+	};
+	assert_eq!(
+		root(idle.id).await.status,
+		aidash_domain::TaskStatus::Abandoned
+	);
+	assert_eq!(
+		root(written.id).await.status,
+		aidash_domain::TaskStatus::Failed
+	);
+	assert_eq!(
+		root(soon.id).await.status,
+		aidash_domain::TaskStatus::Failed
+	);
+	assert_eq!(
+		root(recent.id).await.status,
+		aidash_domain::TaskStatus::Failed
+	);
+	let (_, board) = request(&app, &token, "GET", &path, Value::Null).await;
+	let ended = board["ended"]["cards"].as_array().unwrap();
+	let closed = ended
+		.iter()
+		.find(|c| c["thread_id"] == json!(idle.id))
+		.expect("the idle Thread closed");
+	assert_eq!(closed["ending"], "abandoned");
+	assert!(
+		board["stuck"]["cards"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|c| c["thread_id"] == json!(written.id))
+	);
+}
+
+/// #1271 decision 4: reopening clears the recorded Root failure, so a Root
+/// that fails again starts a fresh 30 days instead of closing at once because
+/// the last write in the Thread is old.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_reopened_thread_that_fails_again_gets_a_fresh_thirty_days(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let store = &app.runtime.store;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (thread, root) = threads
+		.open_conducted("Reopened", "Check the plan", None, policy)
+		.await
+		.unwrap();
+	fail_and_idle(&app, thread.id, 31).await;
+	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
+		.await
+		.unwrap();
+	assert_eq!(
+		store.task(&scope, root.id).await.unwrap().status,
+		aidash_domain::TaskStatus::Abandoned
+	);
+
+	let (status, posted) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/threads/{}/channel-messages", thread.id),
+		json!({"content":"Resume planning","idempotency_key":uuid::Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	let request_id = serde_json::from_value(posted["message"]["id"].clone()).unwrap();
+	threads
+		.decide_reopen(thread.id, request_id, None)
+		.await
+		.unwrap();
+	assert_eq!(
+		store.task(&scope, root.id).await.unwrap().status,
+		aidash_domain::TaskStatus::Open
+	);
+	// As if nobody wrote for 31 days after the reopen, then the Root fails.
+	idle_for(&app, thread.id, 31).await;
+	fail_root(&app, thread.id).await;
+
+	let path = format!("/api/nodes/{}/kanban", thread.node);
+	let (status, board) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{board}");
+	let card = board["stuck"]["cards"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|card| card["thread_id"] == json!(thread.id))
+		.expect("the reopened failed Thread is stuck")
+		.clone();
+	assert!(
+		card.get("closes_at").is_none(),
+		"the fresh failure must not close at once: {card}"
+	);
+
+	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
+		.await
+		.unwrap();
+	assert_eq!(
+		store.task(&scope, root.id).await.unwrap().status,
+		aidash_domain::TaskStatus::Failed
+	);
+}
+
+/// #1271 decision 4: an unanswered question whose Run no longer waits for it
+/// and that names no participant is owed by nobody. It neither puts the Card
+/// in "your turn" nor keeps a failed Thread open forever.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_question_no_run_waits_for_neither_shows_your_turn_nor_keeps_the_card_open(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let store = &app.runtime.store;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (thread, root) = threads
+		.open_conducted("Orphan", "Check the report", None, policy)
+		.await
+		.unwrap();
+	// The claim creates a Run, but it is not waiting for the question below.
+	claim_task(&app, &root).await;
+	fail_root(&app, thread.id).await;
+	let run = store
+		.runs(&scope)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == root.id)
+		.expect("the claim queued a Run");
+	orphaned_question(&app, thread.id, run.id).await;
+	idle_for(&app, thread.id, 31).await;
+
+	let path = format!("/api/nodes/{}/kanban", thread.node);
+	let (status, board) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{board}");
+	assert!(
+		!board["your_turn"]["cards"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|card| card["thread_id"] == json!(thread.id)),
+		"nobody can answer the question, so it is not the viewer's turn"
+	);
+	let card = board["stuck"]["cards"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|card| card["thread_id"] == json!(thread.id))
+		.expect("the failed Thread is stuck")
+		.clone();
+	assert!(card.get("closes_at").is_none(), "{card}");
+
+	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
+		.await
+		.unwrap();
+	assert_eq!(
+		store.task(&scope, root.id).await.unwrap().status,
+		aidash_domain::TaskStatus::Abandoned
+	);
+}
+
+/// #1271 decision 4: a descendant someone is still working on refuses to be
+/// abandoned, so the whole Thread stays open for a later sweep.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_descendant_still_being_worked_on_keeps_the_failed_thread_open(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let store = &app.runtime.store;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (thread, root) = threads
+		.open_conducted("Busy", "Check the report", None, policy)
+		.await
+		.unwrap();
+	let child = threads
+		.create_task(
+			thread.id,
+			&serde_json::from_value(json!({
+				"title":"Check the numbers",
+				"description":"Keep checking the numbers",
+				"requirements":{},
+				"parent_id":root.id
+			}))
+			.unwrap(),
+			None,
+		)
+		.await
+		.unwrap();
+	start_task(&app, &child).await;
+	fail_and_idle(&app, thread.id, 31).await;
+
+	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
+		.await
+		.unwrap();
+	assert_eq!(
+		store.task(&scope, root.id).await.unwrap().status,
+		aidash_domain::TaskStatus::Failed,
+		"the Root Task is not abandoned while a descendant still runs"
+	);
+	assert_eq!(
+		store.task(&scope, child.id).await.unwrap().status,
+		aidash_domain::TaskStatus::Running
+	);
+	let (status, board) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/nodes/{}/kanban", thread.node),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	assert!(
+		!board["ended"]["cards"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|card| card["thread_id"] == json!(thread.id)),
+		"the Thread stays open, not ended"
+	);
+}
+
+/// Descendants nobody works on are abandoned deepest first, then the Root
+/// Task, which closes the Thread (#1271 decision 4).
+#[rstest::rstest]
+#[tokio::test]
+async fn an_idle_failed_thread_abandons_its_unstarted_descendants_and_closes(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let store = &app.runtime.store;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (thread, root) = threads
+		.open_conducted("Stalled", "Check the report", None, policy)
+		.await
+		.unwrap();
+	let child = threads
+		.create_task(
+			thread.id,
+			&serde_json::from_value(json!({
+				"title":"Check the numbers",
+				"description":"Check the numbers once",
+				"requirements":{},
+				"parent_id":root.id
+			}))
+			.unwrap(),
+			None,
+		)
+		.await
+		.unwrap();
+	let grandchild = threads
+		.create_task(
+			thread.id,
+			&serde_json::from_value(json!({
+				"title":"Check one column",
+				"description":"Check the totals column",
+				"requirements":{},
+				"parent_id":child.id
+			}))
+			.unwrap(),
+			None,
+		)
+		.await
+		.unwrap();
+	fail_and_idle(&app, thread.id, 31).await;
+
+	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
+		.await
+		.unwrap();
+	for task in [grandchild.id, child.id, root.id] {
+		assert_eq!(
+			store.task(&scope, task).await.unwrap().status,
+			aidash_domain::TaskStatus::Abandoned,
+			"Task {task} is abandoned"
+		);
+	}
+	let (status, board) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/nodes/{}/kanban", thread.node),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	assert!(
+		board["ended"]["cards"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|card| card["thread_id"] == json!(thread.id)),
+		"the Thread is closed: {board}"
+	);
+}
+
 /// A direct Thread is closed by the old path, which never wrote `closed_at`
 /// itself. Retention must still archive and delete it on the same rule as a
 /// conducted Thread (decision 6 of #1271).
