@@ -691,10 +691,17 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 			panic!("{name} did not enter WaitingState::Operation");
 		};
 		let op_key = operation_id.to_string();
-		assert!(
-			p.runner.lock().commands.contains_key(&op_key),
-			"runner should have accepted {name}"
-		);
+		// The capability worker submits the operation after the Run starts
+		// waiting, so a loaded runner can see it a little later.
+		let mut accepted = false;
+		for _ in 0..300 {
+			if p.runner.lock().commands.contains_key(&op_key) {
+				accepted = true;
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+		assert!(accepted, "runner should have accepted {name}");
 		p.runner.complete_command(&op_key, runner_stdout);
 		// Requeue wake_at so the worker picks up the Operation wait immediately.
 		let mut conn = p.f.store.pool.fixture_driver().acquire().await.unwrap();

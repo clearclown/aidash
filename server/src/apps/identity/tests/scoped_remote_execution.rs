@@ -9119,7 +9119,7 @@ fn scoped_application(
 	#[with(_native,_node,listener.clone(),directory.clone())]
 	runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),runtime.clone())]
 	application: common::ApplicationFuture,
 ) -> ScopedApplicationFuture {
 	async move {

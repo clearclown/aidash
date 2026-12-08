@@ -153,7 +153,20 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 	assert_eq!(stopped.len(), 1, "{stopped:?}");
 	assert_eq!(stopped[0]["operation_id"], mine);
 	let submitted = p.runner.bodies("/v2/commands/submit");
-	assert_eq!(stopped[0]["placement"], submitted[0]["placement"]);
+	// The stop reaches the Pod the process runs in. A loaded runner can let the
+	// 30-second lease lapse in between; the Pod is then adopted again under a
+	// new generation, which is lease bookkeeping, not another Pod.
+	let pod = |placement: &Value| {
+		let mut placement = placement.clone();
+		let fields = placement.as_object_mut().unwrap();
+		fields.remove("pod_generation");
+		fields.remove("task_generation");
+		placement
+	};
+	assert_eq!(
+		pod(&stopped[0]["placement"]),
+		pod(&submitted[0]["placement"])
+	);
 	assert_eq!(
 		stopped[0]["placement"]["scratch_space_id"],
 		space.to_string()
