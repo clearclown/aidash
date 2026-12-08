@@ -260,6 +260,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0241_generation_actual_usage_state"),
 	("execution", "0242_merge_topology_and_actual_usage"),
 	("execution", "0243_task_layer_sources"),
+	("execution", "0244_task_layer_release"),
+	("execution", "0245_task_capacity_waits"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -448,6 +450,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0241_generation_actual_usage_state"),
 	("execution", "0242_merge_topology_and_actual_usage"),
 	("execution", "0243_task_layer_sources"),
+	("execution", "0244_task_layer_release"),
+	("execution", "0245_task_capacity_waits"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -616,6 +620,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0241_generation_actual_usage_state"),
 	("execution", "0242_merge_topology_and_actual_usage"),
 	("execution", "0243_task_layer_sources"),
+	("execution", "0244_task_layer_release"),
+	("execution", "0245_task_capacity_waits"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -782,7 +788,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0115_external_agent_kind_state"]);
 	assert_eq!(head("identity"), ["0135_topology_max_rounds"]);
-	assert_eq!(head("execution"), ["0243_task_layer_sources"]);
+	assert_eq!(head("execution"), ["0245_task_capacity_waits"]);
 	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
 	assert_eq!(head("workspaces"), ["0093_duty_scratch_space_halt"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
@@ -1077,12 +1083,15 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0244_policy_probe")
+		.get_migration("execution", "0246_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("execution".to_owned(), "0243_task_layer_sources".to_owned())]
+		vec![(
+			"execution".to_owned(),
+			"0245_task_capacity_waits".to_owned()
+		)]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -1250,6 +1259,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
 			("execution", "0243_task_layer_sources"),
+			("execution", "0244_task_layer_release"),
+			("execution", "0245_task_capacity_waits"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -3257,6 +3268,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
 			("execution", "0243_task_layer_sources"),
+			("execution", "0244_task_layer_release"),
+			("execution", "0245_task_capacity_waits"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6112,6 +6125,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0241_generation_actual_usage_state"),
 	("execution", "0242_merge_topology_and_actual_usage"),
 	("execution", "0243_task_layer_sources"),
+	("execution", "0244_task_layer_release"),
+	("execution", "0245_task_capacity_waits"),
 ];
 
 struct SourceLifetimeMigration {
@@ -6735,6 +6750,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
 			("execution", "0243_task_layer_sources"),
+			("execution", "0244_task_layer_release"),
+			("execution", "0245_task_capacity_waits"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6923,6 +6940,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
 			("execution", "0243_task_layer_sources"),
+			("execution", "0244_task_layer_release"),
+			("execution", "0245_task_capacity_waits"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7119,6 +7138,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
 			("execution", "0243_task_layer_sources"),
+			("execution", "0244_task_layer_release"),
+			("execution", "0245_task_capacity_waits"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7676,6 +7697,8 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
 			("execution", "0243_task_layer_sources"),
+			("execution", "0244_task_layer_release"),
+			("execution", "0245_task_capacity_waits"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -7795,6 +7818,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
 			("execution", "0243_task_layer_sources"),
+			("execution", "0244_task_layer_release"),
+			("execution", "0245_task_capacity_waits"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -7896,6 +7921,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
 			("execution", "0243_task_layer_sources"),
+			("execution", "0244_task_layer_release"),
+			("execution", "0245_task_capacity_waits"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -7997,6 +8024,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
 			("execution", "0243_task_layer_sources"),
+			("execution", "0244_task_layer_release"),
+			("execution", "0245_task_capacity_waits"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -8210,6 +8239,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
 			("execution", "0243_task_layer_sources"),
+			("execution", "0244_task_layer_release"),
+			("execution", "0245_task_capacity_waits"),
 		])
 		.await;
 
@@ -8338,6 +8369,8 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
 			("execution", "0243_task_layer_sources"),
+			("execution", "0244_task_layer_release"),
+			("execution", "0245_task_capacity_waits"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -8995,6 +9028,8 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0241_generation_actual_usage_state"),
 			("execution", "0242_merge_topology_and_actual_usage"),
 			("execution", "0243_task_layer_sources"),
+			("execution", "0244_task_layer_release"),
+			("execution", "0245_task_capacity_waits"),
 		])
 		.await;
 	let tenant = "call-owner";
