@@ -43,6 +43,7 @@ BACKGROUND_RETENTION_SECONDS = 7 * 86400
 BACKGROUND_STOP_GRACE_SECONDS = 60
 # One batched exec per Pod every 5 s bounds polling traffic and exit notification lag.
 BACKGROUND_POLL_SECONDS = 5
+POD_OOM_MESSAGE = 'The Task Pod ran out of memory and was stopped; Scratch Space files are kept.'
 # Restore observation of individual operations after three failed batched polls.
 BACKGROUND_POLL_FAILURES = 3
 # Leave time to return the startup result within the Runner's 30 s command transport.
@@ -472,6 +473,26 @@ def execution_manifests(settings, config):
     return claim, pod
 
 
+def largest_free_bytes(listing, storage_class):
+    """The largest per-node free storage of `storage_class` in a CSIStorageCapacity list."""
+    largest = None
+    for item in listing.get('items', ()):
+        if item.get('storageClassName') != storage_class:
+            continue
+        # A volume must fit both the node's free capacity and its largest
+        # volume, so the smaller of the two bounds what can be created.
+        values = [item.get(field) for field in ('capacity', 'maximumVolumeSize')]
+        try:
+            bounds = [int(quantity_bytes(value)) for value in values if value is not None]
+        except ValueError:
+            continue
+        if not bounds:
+            continue
+        free = min(bounds)
+        largest = free if largest is None else max(largest, free)
+    return largest
+
+
 def quantity_bytes(value):
     """Parse a Kubernetes storage quantity without losing precision."""
     import re
@@ -883,6 +904,23 @@ class ExecutionPodController:
         return dict(unavailable=unavailable, oldest_seconds=oldest, crashes_last_hour=crashes,
                     max_crashes_last_hour=worst, sampled=len(samples),
                     over_memory=sum(s['memory_bytes'] * 100 >= 80 * s['memory_limit'] for s in samples))
+
+    def storage_capacity(self):
+        """The largest Task Layer volume the cluster can still provision (#1384 decision 12).
+
+        Drivers such as TopoLVM publish CSIStorageCapacity per node; a volume
+        lands on one node, so the largest free amount bounds the next volume.
+        None when the class is not set, the driver publishes nothing or the
+        objects cannot be read: the server then admits as before.
+        """
+        import json
+        storage_class = self.config.get('storage_class')
+        if not storage_class:
+            return {'largest_free_bytes': None}
+        result = self.backend.kube(['get', 'csistoragecapacities.storage.k8s.io', '-A', '-o', 'json'], check=False)
+        if result.returncode:
+            return {'largest_free_bytes': None}
+        return {'largest_free_bytes': largest_free_bytes(json.loads(result.stdout), storage_class)}
 
     def _retire_lost_node(self, scratch, name, pod, state):
         """Only move a CSI disk after the guard proves the original writer stopped."""
@@ -1464,7 +1502,9 @@ print(json.dumps(r))'''
                               if item.get('name') == 'execution'), {})
             if status.get('phase') in ('Failed', 'Succeeded') or 'terminated' in execution.get('state', {}):
                 # Retire the exact guarded writer and interrupt its command journal before replacement.
-                self.stop(settings['scratch_space_id'], reason='pod_lost')
+                # An OOM kill ended every process in the sandbox, so its commands failed for certain.
+                oom = execution.get('state', {}).get('terminated', {}).get('reason') == 'OOMKilled'
+                self.stop(settings['scratch_space_id'], reason='pod_oom' if oom else 'pod_lost')
                 raise ExecutionPodError('stale_generation', 'Pod ended; waiting for a new server generation')
         if existing_pod is None:
             if existing_claim is not None and 'placement' in settings:
@@ -1790,6 +1830,12 @@ print(json.dumps(r))'''
                     future = self.futures.get(operation)
                     if future:
                         future.cancel()
+                elif status == 'running' and effective == 'pod_oom':
+                    output = self.live_output.get(operation, {})
+                    self._update_command(operation, status='failed', outcome='unknown', stop_pending=False,
+                                         exit_code=137, stop_reason='pod_oom', error_code='memory_limit_exceeded',
+                                         message=POD_OOM_MESSAGE, pod_stop_reason=effective, pod_stop_confirmed=True,
+                                         **({'output_tail': output['output_tail']} if 'output_tail' in output else {}))
                 elif status == 'running' or (status in ('interrupted', 'failed') and background_end_pending(record)):
                     output = self.live_output.get(operation, {})
                     self._update_command(operation, status='failed' if status == 'failed' else 'interrupted',
@@ -2291,8 +2337,26 @@ print(json.dumps(r))'''
         memory = 100 * sample['memory_bytes'] // sample['memory_limit']
         threads = 100 * sample['threads'] // sample['process_limit']
         if (foreground and running >= limit) or memory >= 80 or threads >= 80:
-            raise ExecutionPodError('queue_full', f'Scratch Space busy: {running}/{limit} commands, '
-                                   f'memory {memory}%, threads {threads}%')
+            message = (f'Scratch Space busy: {running}/{limit} commands, memory {memory}%, '
+                       f"threads {sample['threads']}/{sample['process_limit']}")
+            background = self._running_background_command(scratch_id)
+            if background:
+                message += f', running background command {background}'
+            raise ExecutionPodError('queue_full', message)
+
+    def _running_background_command(self, scratch_id):
+        """A short name for one running background command of this allocation, or None."""
+        import json
+        for path in self._space_journal_paths(scratch_id):
+            try:
+                record = json.loads(path.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if (record.get('background') and record.get('status') == 'running'
+                    and record.get('kind') != 'python_session' and isinstance(record.get('code'), str)):
+                command = ' '.join(record['code'].split())
+                return command if len(command) <= 60 else command[:57] + '...'
+        return None
 
     def _submit_command(self, request, *, kind='shell', session_operation_id=None, client_digest=None, session_replaced=False):
         import hashlib
@@ -2916,6 +2980,8 @@ print(json.dumps(r))'''
                     or outcome.get('status') not in ('completed', 'timed_out', 'stopped')
                     or not self._background_proof_valid(record, outcome)):
                 transport['output']['truncated'] = True
+                if self._fail_for_pod_memory(record, transport['output']):
+                    return
                 self._update_command(operation_id, status='interrupted', outcome='unknown', stop_pending=True,
                                      **transport['output'])
                 if not record.get('time_limited'):
@@ -2927,6 +2993,8 @@ print(json.dumps(r))'''
                                      left_auth=left_auth.encode('ascii') if left_auth else None)
         except Exception as error:
             if self._read_command(operation_id)['status'] == 'interrupted':
+                return
+            if self._fail_for_pod_memory(record):
                 return
             self._update_command(operation_id, status='interrupted', outcome='unknown', stop_pending=True,
                                  error_code='command_interrupted', message=str(error) or type(error).__name__)
@@ -3225,16 +3293,54 @@ print(json.dumps(r))'''
                 with self.lock:
                     output = dict(self.live_output.get(operation_id, {'stdout': '', 'stderr': ''}))
                 output['truncated'] = True
+                if self._fail_for_pod_memory(record, output):
+                    return
                 self._update_command(operation_id, status='interrupted', outcome='unknown', stop_pending=True, **output)
                 self._stop_untracked_command(record)
         except Exception as error:
-            if self._read_command(operation_id)['status'] == 'running':
+            if self._read_command(operation_id)['status'] == 'running' and not self._fail_for_pod_memory(record):
                 self._update_command(operation_id, status='interrupted', outcome='unknown', stop_pending=True,
                                      error_code='command_interrupted', message=str(error) or type(error).__name__)
                 self._stop_untracked_command(record)
         finally:
             with self.lock:
                 self.live_output.pop(operation_id, None)
+
+    def _pod_oom_killed(self, record, wait_seconds=15):
+        """Whether the command's Task Pod ended because its memory cgroup killed the sandbox.
+
+        Under gVisor one command over the Pod memory limit makes the host kill the whole
+        sandbox, so exec only sees a dropped stream. Kubelet reports that end as an
+        `OOMKilled` execution container; nothing in the Pod survived, so the stop is confirmed.
+        """
+        import time
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                pod = self._get('pod', record['pod'])
+            except Exception:
+                pod = None
+            if not pod or pod.get('metadata', {}).get('uid') != record.get('pod_uid'):
+                return False
+            execution = next((c for c in pod.get('status', {}).get('containerStatuses', [])
+                              if c.get('name') == 'execution'), {})
+            terminated = (execution.get('state', {}).get('terminated')
+                          or execution.get('lastState', {}).get('terminated') or {})
+            if terminated:
+                return terminated.get('reason') == 'OOMKilled'
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(1)
+
+    def _fail_for_pod_memory(self, record, output=None):
+        """Record a confirmed failure when the Task Pod was OOM-killed; returns whether it did."""
+        if not record.get('pod') or not self._pod_oom_killed(record):
+            return False
+        self._update_command(record['operation_id'], status='failed', outcome='unknown', stop_pending=False,
+                             exit_code=137, stop_reason='pod_oom', error_code='memory_limit_exceeded',
+                             message=POD_OOM_MESSAGE,
+                             **(output or {}))
+        return True
 
     def _stop_untracked_command(self, record):
         import uuid

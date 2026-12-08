@@ -47,6 +47,8 @@ import {
   DefaultSpaceThreads,
   SpaceThreads,
   affectedLines,
+  readScratchDuties,
+  readScratchThreads,
   useScratchThreads,
 } from "./scratch-threads";
 
@@ -310,16 +312,10 @@ function Edit({
   );
   const [member, setMember] = useState("");
   const threads = useScratchThreads(space.id, !space.is_default);
-  const usingCards = threads.data?.pages.flatMap((page) => page.cards) ?? [];
-  const affected = (running: string[]) =>
-    space.is_default
-      ? ""
-      : affectedLines(
-          t,
-          usingCards,
-          threads.data?.pages[0]?.total ?? usingCards.length,
-          running,
-        );
+  // A confirmation reads its lists when it opens, not from the list as last
+  // rendered; a failed read is said in the confirmation (#1377).
+  const firstThreads = () => readScratchThreads(space.id).catch(() => null);
+  const firstDuties = () => readScratchDuties(space.id).catch(() => null);
   const [error, setError] = useState<"save" | "conflict" | null>(null);
   const [saving, setSaving] = useState(false);
   const change = <K extends keyof Settings>(key: K, value: Settings[K]) =>
@@ -380,6 +376,20 @@ function Edit({
           }
         />
       </Field>
+      {limits.cluster_free_bytes != null && (
+        // The cluster's storage bounds what the capacity can hold, so the
+        // Space can use the smaller of the two (#1384 decision 9).
+        <p className="text-xs text-muted-foreground">
+          {t("scratchEffectiveCapacity")}{" "}
+          {Math.floor(
+            (Math.min(settings.capacity_bytes, limits.cluster_free_bytes) /
+              gib) *
+              10,
+          ) / 10}{" "}
+          GiB · {t("scratchClusterFree")}{" "}
+          {Math.floor((limits.cluster_free_bytes / gib) * 10) / 10} GiB
+        </p>
+      )}
       <Field label={t("scratchHosts")}>
         <Textarea
           value={hosts}
@@ -602,7 +612,7 @@ function Edit({
 ${t("scratchRunningTasks")}
 ${running_tasks.join("\n")}`
                 : ""
-              : affected(running_tasks);
+              : affectedLines(t, await firstThreads(), running_tasks);
             if (
               window.confirm(
                 `${space.name} · ${t(space.is_default ? "scratchClearConfirm" : "scratchClearNamedConfirm")}${tasks}`,
@@ -621,11 +631,14 @@ ${running_tasks.join("\n")}`
             void act(async () => {
               // The server refuses a delete that does not name the running
               // Tasks it sees, so read them now rather than from the list.
-              const fresh = await threads.refetch();
-              const running = fresh.data?.pages[0]?.running_tasks ?? [];
+              const [page, duties] = await Promise.all([
+                firstThreads(),
+                firstDuties(),
+              ]);
+              const running = page?.running_tasks ?? [];
               if (
                 window.confirm(
-                  `${space.name}: ${t("scratchDeleteConfirm")}${affected(running)}`,
+                  `${space.name}: ${t("scratchDeleteConfirm")}${affectedLines(t, page, running, duties)}`,
                 )
               )
                 return scratchDelete(space.id, {

@@ -29,6 +29,7 @@ use uuid::Uuid;
 pub mod files;
 pub mod previews;
 pub mod processes;
+pub mod version;
 
 pub const SHELL: &str = "shell";
 pub const PYTHON: &str = "code_interpreter";
@@ -181,6 +182,8 @@ pub fn observe(operation: &PodOperation, reply: &CommandResult, now: f64) -> (St
 	let object = result.as_object_mut().expect("object result");
 	object.remove("dispatch_pending");
 	object.remove("pod_admission_pending");
+	// The Runner admitted the command, so nothing is waited for any more.
+	object.remove("waiting_reason");
 	// The Runner's journal holds the output; there is no `/v1` receipt to ACK.
 	object.insert("runner_acknowledged".into(), json!(true));
 	object.insert("pod_status".into(), json!(status));
@@ -361,6 +364,7 @@ fn refused(operation: &PodOperation, code: &str, message: &str) -> Value {
 	let object = result.as_object_mut().expect("object result");
 	object.remove("dispatch_pending");
 	object.remove("pod_admission_pending");
+	object.remove("waiting_reason");
 	object.insert("runner_acknowledged".into(), json!(true));
 	object.insert("termination_confirmed".into(), json!(true));
 	object.insert("effects_may_have_occurred".into(), json!(false));
@@ -406,6 +410,8 @@ pub async fn ensure(context: &PodContext) -> std::result::Result<(), ExecutionPo
 	context.ensure().await.map(|_| ())
 }
 
+/// Record why the command waits. #1384 bounds the wait with the Deployment's
+/// capacity wait limit.
 async fn waiting_for_capacity(
 	repository: &dyn PodOperationRepository,
 	operation: &PodOperation,
@@ -531,9 +537,16 @@ async fn submit(
 				// Command Admission has its own deadline, starting at the first refusal.
 				let now = chrono::Utc::now();
 				let mut current = current;
-				if current.result["admission_wait_since"].is_null() {
+				// The Agent sees the reason while the command waits; re-save when it changes.
+				if current.result["admission_wait_since"].is_null()
+					|| current.result["waiting_reason"].as_str() != Some(message.as_str())
+				{
 					let mut result = current.result.clone();
-					result["admission_wait_since"] = json!(now.timestamp_millis() as f64 / 1000.0);
+					if current.result["admission_wait_since"].is_null() {
+						result["admission_wait_since"] =
+							json!(now.timestamp_millis() as f64 / 1000.0);
+					}
+					result["waiting_reason"] = json!(message);
 					repository
 						.save(operation.id, &current.state, &current.state, &result)
 						.await?;
@@ -624,12 +637,24 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 		}
 		return Ok(());
 	}
-	if operation.state == "prepared" && (operation.run_finished || operation.run_cancelled) {
-		let mut result = refused(
-			&operation,
-			"RUN_NOT_ACTIVE",
-			"The Run finished before the command started.",
-		);
+	if operation.state == "prepared"
+		&& (operation.run_finished || operation.run_cancelled || operation.admission_disabled)
+	{
+		let mut result = if operation.admission_disabled
+			&& !(operation.run_finished || operation.run_cancelled)
+		{
+			refused(
+				&operation,
+				"CAPABILITIES_DISABLED",
+				"Capability admission was turned off before the command started.",
+			)
+		} else {
+			refused(
+				&operation,
+				"RUN_NOT_ACTIVE",
+				"The Run finished before the command started.",
+			)
+		};
 		result["termination_confirmed"] = json!(true);
 		repository
 			.save(operation.id, "prepared", "cancelled", &result)
@@ -638,8 +663,27 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 	}
 	let context = match repository.context(&operation).await {
 		Ok(context) => context,
-		Err(Error::TaskPodCapacityPending) if operation.state == "prepared" => {
-			return waiting_for_capacity(repository, &operation, "Task Pod capacity").await;
+		Err(Error::TaskPodCapacityPending(pending)) if operation.state == "prepared" => {
+			return waiting_for_capacity(repository, &operation, &pending.reason).await;
+		}
+		// The Task waited longer than the Deployment allows (#1384 decision 11).
+		// The command was never sent, so it ends without effects.
+		Err(Error::Conflict(message))
+			if operation.state == "prepared" && message.starts_with("TASK_CAPACITY_EXHAUSTED") =>
+		{
+			let detail = message
+				.trim_start_matches("TASK_CAPACITY_EXHAUSTED")
+				.trim_start_matches(':')
+				.trim();
+			repository
+				.save(
+					operation.id,
+					"prepared",
+					"failed",
+					&refused(&operation, "TASK_CAPACITY_EXHAUSTED", detail),
+				)
+				.await?;
+			return Ok(());
 		}
 		Err(Error::Forbidden | Error::NotFound(_) | Error::Unauthorized)
 			if operation.state == "prepared" =>
@@ -792,7 +836,12 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			};
 			submit(repository, &submitted, &context).await
 		}
-		"submitted" if dispatch_pending && !operation.run_finished && !operation.run_cancelled => {
+		"submitted"
+			if dispatch_pending
+				&& !operation.run_finished
+				&& !operation.run_cancelled
+				&& !operation.admission_disabled =>
+		{
 			// A confirmed pre-dispatch refusal can restart admission on the same
 			// fenced placement. A lost dispatch reply still follows Runner idempotency.
 			if operation.result["pod_admission_pending"] == true
@@ -819,8 +868,10 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			submit(repository, &operation, &context).await
 		}
 		"cancelling" | "submitted" | "running" => {
+			// Admission turned off stops active work too (the rollback contract).
 			let stopping = operation.state == "cancelling"
 				|| operation.run_cancelled
+				|| operation.admission_disabled
 				|| (operation.run_finished && operation.input["background"] != true);
 			if operation.run_cancelled {
 				context

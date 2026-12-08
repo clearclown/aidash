@@ -441,6 +441,8 @@ pub(crate) async fn enqueue(
 			.state
 			.enqueue_wave(wave, specs)
 			.map_err(Error::Invalid)?;
+		// Items start from the enqueuing Participant's Task Layer (#1386).
+		queue_rt.state.set_source_task(&added, run.task_id);
 		metrics::counter!(
 			"aidash_work_queue_items_total",
 			"queue" => queue_name.to_owned(),
@@ -601,7 +603,7 @@ async fn dispatch_queue_batch(
 		message_limit: 0,
 	};
 	let subnode = management.lock(subnode_id).await?.ok_or(Error::Forbidden)?;
-	let items_to_spawn: Vec<(String, QueueItemSpec, String, u32)> = {
+	let items_to_spawn: Vec<(String, QueueItemSpec, String, u32, Option<Uuid>)> = {
 		let queue_rt = state
 			.runtime
 			.queues
@@ -612,11 +614,15 @@ async fn dispatch_queue_batch(
 			.next_dispatch_batch(DEFAULT_FAIR_SHARE_CAP, BudgetPressure::Normal);
 		ids.into_iter()
 			.filter_map(|id| {
-				queue_rt
-					.state
-					.items
-					.get(&id)
-					.map(|rec| (id, rec.spec.clone(), rec.output_dir.clone(), rec.attempts))
+				queue_rt.state.items.get(&id).map(|rec| {
+					(
+						id,
+						rec.spec.clone(),
+						rec.output_dir.clone(),
+						rec.attempts,
+						rec.source_task_id,
+					)
+				})
 			})
 			.collect()
 	};
@@ -626,7 +632,7 @@ async fn dispatch_queue_batch(
 
 	let doc_json = serde_json::to_string(&state.document)?;
 	let mut spawned = Vec::with_capacity(items_to_spawn.len());
-	for (item_id, spec, output_dir, attempts) in items_to_spawn {
+	for (item_id, spec, output_dir, attempts, source_task) in items_to_spawn {
 		let instruction = item_task_instruction(
 			queue_name,
 			entry_id,
@@ -649,6 +655,16 @@ async fn dispatch_queue_batch(
 				state.runtime.models.get(entry_id).cloned(),
 			)
 			.await?;
+		if let Some(source) = source_task {
+			let tenant = management.access.identity.tenant.clone();
+			crate::apps::execution::repositories::task_pods::record_layer_source(
+				management.access.tx.native_mut(),
+				&tenant,
+				child_task_id,
+				source,
+			)
+			.await?;
+		}
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			queue_rt.state.bind_child_task(&item_id, child_task_id);
 			emit_queue_gauges(&queue_rt.state);
