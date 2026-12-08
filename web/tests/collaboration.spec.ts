@@ -2932,6 +2932,8 @@ const noScratchThreads = {
   total: 0,
   running_tasks: [],
 };
+// Deleting a named space also reads the Duties the delete would stop (#1377).
+const noScratchDuties = { duties: [], next_cursor: null, total: 0 };
 const namedSpace = {
   id: boundSpaceId,
   node: defaultNode.name,
@@ -3304,6 +3306,8 @@ for (const locale of ["en-US", "ja-JP"] as const) {
       const url = new URL(route.request().url());
       if (url.pathname.endsWith("/threads"))
         return route.fulfill({ json: noScratchThreads });
+      if (url.pathname.endsWith("/duties"))
+        return route.fulfill({ json: noScratchDuties });
       if (url.pathname.endsWith("/limits"))
         return route.fulfill({
           json: {
