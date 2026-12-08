@@ -2113,6 +2113,15 @@ async fn a_requester_message_reaches_and_wakes_a_conductor_waiting_on_its_team(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	// Two entry points, so the Conductor waits on its team rather than on a
+	// single handoff.
+	let mut doc = document();
+	let mut second = doc["participants"][0].clone();
+	second["id"] = json!("reviewer");
+	doc["participants"].as_array_mut().unwrap().push(second);
+	doc["shape"] = json!({"parallel":[{"one":"worker","why":"independent review"},{"one":"reviewer","why":"independent review"}],"why":"Check in parallel"});
+	doc["entry_points"] = json!(["worker", "reviewer"]);
+	doc["exit_points"] = doc["entry_points"].clone();
 	let scenario = Scenario::start(
 		&fixture,
 		false,
@@ -2120,7 +2129,7 @@ async fn a_requester_message_reaches_and_wakes_a_conductor_waiting_on_its_team(
 			"goal_propose",
 			json!({"goal":"Identify every inconsistency."}),
 		)],
-		Start::Requester(document()),
+		Start::Requester(doc),
 	)
 	.await;
 	scenario.advance_until(|run| run.recovery.team_wait).await;
