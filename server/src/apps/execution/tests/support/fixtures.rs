@@ -14,6 +14,72 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{path::PathBuf, str::FromStr, sync::Arc};
 use uuid::Uuid;
 
+/// Advance the Run and its elected Provider retry without sleeping.
+#[allow(dead_code)] // Shared by the Provider and Plan Connection journeys.
+pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run, at_bound: bool) {
+	use aidash_domain::{RunState, WaitingState};
+
+	let RunState::Waiting(wait) = &mut run.state else {
+		panic!("expected a Provider wait: {run:?}");
+	};
+	let WaitingState::Outage {
+		started_at,
+		wake_at,
+		cause,
+		..
+	} = wait.as_mut()
+	else {
+		panic!("expected a Provider Outage Wait: {wait:?}");
+	};
+	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
+	// The scheduler uses PostgreSQL time and the gate uses the server clock.
+	let database_now: chrono::DateTime<chrono::Utc> =
+		sqlx::query_scalar("SELECT CLOCK_TIMESTAMP()")
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+	let now = database_now.min(chrono::Utc::now());
+	*wake_at = now;
+	if at_bound {
+		*started_at = now - aidash_domain::run_state::OUTAGE_BOUND;
+	}
+	let (outage_id, mut outage): (String, Value) = sqlx::query_as(
+		"SELECT id, state FROM dependency_outages WHERE kind = 'Provider' AND state #>> '{open,representative}' = $1 FOR UPDATE",
+	)
+	.bind(run.id.to_string())
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(outage["open"]["reason"].as_str(), cause.as_deref());
+	outage["open"]["due"] = json!(now);
+	if at_bound {
+		outage["open"]["started"] = json!(started_at);
+		outage["open"]["joined"][run.id.to_string()] = json!(started_at);
+	}
+	let updated = sqlx::query("UPDATE dependency_outages SET state = $1 WHERE id = $2")
+		.bind(outage)
+		.bind(outage_id)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(updated.rows_affected(), 1);
+
+	let pending = run
+		.worker_snapshot("execution.outage_waiting")
+		.unwrap()
+		.pending;
+	let updated = sqlx::query(
+		"UPDATE task_executions SET pending = $1 WHERE id = $2 AND set_config('aidash.input_ledger_worker','true',true)='true'",
+	)
+	.bind(pending)
+	.bind(run.id)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(updated.rows_affected(), 1);
+	tx.commit().await.unwrap();
+}
+
 /// Wait until database work is blocked by this fixture's lock, including a
 /// waiter queued behind another blocked transaction.
 #[allow(dead_code)] // Only concurrency regressions need a database lock barrier.
@@ -1481,69 +1547,4 @@ pub async fn update_fixture_pending(
 		.to_string(PostgresQueryBuilder);
 	let updated = native::query(&update).execute(&mut **tx).await.unwrap();
 	assert_eq!(updated.rows_affected(), 1);
-}
-
-/// Move both the Run and its elected dependency probe to the next retry.
-#[allow(dead_code)] // Only the Provider and Plan Connection tests advance this schedule.
-pub async fn advance_dependency_wait(
-	f: &aidash_server::federation::Federation,
-	run: &aidash_domain::Run,
-	expire: bool,
-) {
-	use aidash_domain::{RunState, WaitingState, run_state::OUTAGE_BOUND};
-	let mut run = run.clone();
-	let RunState::Waiting(wait) = &mut run.state else {
-		panic!("expected a waiting Run: {run:?}");
-	};
-	let WaitingState::Outage {
-		started_at,
-		wake_at,
-		cause: Some(cause),
-		..
-	} = wait.as_mut()
-	else {
-		panic!("expected an Outage Wait: {run:?}");
-	};
-	let now = chrono::Utc::now();
-	*wake_at = now;
-	if expire {
-		*started_at = now - OUTAGE_BOUND;
-	}
-	let started_at = *started_at;
-	let cause = cause.clone();
-	let pending = run
-		.worker_snapshot("execution.outage_waiting")
-		.unwrap()
-		.pending;
-	use aidash_application::tenancy::TEST_FIXTURE;
-	use aidash_server::database::native;
-	use reinhardt::query::{
-		Expr, ExprTrait as _, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-		SimpleExpr,
-	};
-	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	update_fixture_pending(&mut tx, run.id, Expr::value(pending).into()).await;
-	let run_id = run.id.to_string();
-	let state = fixture_json_set(Expr::col("state").into(), &["open", "due"], json!(now));
-	let state = fixture_json_set(state, &["open", "started"], json!(started_at));
-	let state = fixture_json_set(state, &["open", "joined", &run_id], json!(started_at));
-	let open_field = |key: &str| {
-		SimpleExpr::FunctionCall(
-			"jsonb_extract_path_text".into_iden(),
-			vec![
-				Expr::col("state").into(),
-				Expr::value("open").into(),
-				Expr::value(key.to_owned()).into(),
-			],
-		)
-	};
-	let update = Query::update()
-		.table("dependency_outages")
-		.value_expr("state", state)
-		.and_where(open_field("representative").eq(Expr::value(run_id)))
-		.and_where(open_field("reason").eq(Expr::value(cause)))
-		.to_string(PostgresQueryBuilder);
-	let updated = native::query(&update).execute(&mut *tx).await.unwrap();
-	assert_eq!(updated.rows_affected(), 1);
-	tx.commit().await.unwrap();
 }

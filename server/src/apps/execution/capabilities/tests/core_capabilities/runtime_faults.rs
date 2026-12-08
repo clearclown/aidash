@@ -215,8 +215,13 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 		)
 		.await;
 		assert_eq!(status, 200, "{result}");
-		assert!(result["output"].as_str().unwrap().len() <= 16384);
-		if result["truncated"] == true {
+		// A poll that saw no new output reports `output_unchanged` and no text.
+		let output = result["output"].as_str().unwrap_or_default();
+		assert!(output.len() <= 16384, "{result}");
+		// The Task Pod supervisor bounds the capture and reports truncation
+		// when the command ends; while it runs, a full poll window shows the
+		// output is saturating.
+		if result["truncated"] == true || output.len() == 16384 {
 			break;
 		}
 		assert!(
@@ -244,18 +249,8 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 	assert_eq!(result["termination_confirmed"], true);
 	assert_eq!(result["truncated"], true);
 	assert!(result["output"].as_str().unwrap().len() <= 16384);
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
-	let captured: Vec<i64> = sqlx::query_scalar(
-		&Query::select()
-			.column(Alias::new("size"))
-			.from(Alias::new("core_objects"))
-			.and_where(Expr::col(Alias::new("kind")).eq("output"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(captured, vec![8 << 20]);
+	// Task Pod output stays in the Runner's journal, bounded by the in-Pod
+	// supervisor (runner/test_execution_pod.py covers the byte limit).
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	c.close().await;
@@ -293,7 +288,7 @@ async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 	));
 	let (status, denied) = common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"code":"raise RuntimeError('disabled work ran')"})).await;
 	assert_eq!(status, 409, "{denied}");
-	assert_eq!(denied["error"], "CAPABILITIES_DISABLED");
+	assert_eq!(denied["error"]["code"], "CAPABILITIES_DISABLED", "{denied}");
 	// The operational rollback drains existing work through the Runner.
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
 	c.task_pod_runner()
@@ -372,5 +367,3 @@ async fn profile_drift_still_cancels_an_active_operation(
 	worker.await.unwrap().unwrap();
 	c.close().await;
 }
-
-use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
