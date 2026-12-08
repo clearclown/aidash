@@ -18,7 +18,16 @@ async fn sandbox_cpu_and_memory_limits_are_enforced_under_load(
 	let command = "python - <<'PY'\nfrom pathlib import Path\nPath('before-memory-limit.txt').write_text('saved')\nchunks=[]\ntry:\n for i in range(80):\n  block=bytearray(64*1024*1024)\n  block[::4096]=bytes([1])*(len(block)//4096)\n  chunks.append(block)\nexcept MemoryError:\n raise SystemExit(17)\nraise RuntimeError('memory ceiling failed')\nPY";
 	let (status,op)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":cpu["revision"],"timeout_seconds":30,"command":command})).await;
 	assert_eq!(status, 200, "{op}");
-	let memory = operation_until(&c, run.id, "shell", &op["operation_id"], &["failed"]).await;
+	// The kernel may kill only the Python process (the shell completes with exit
+	// 137) or the whole Pod (the command fails); both enforce the ceiling.
+	let memory = operation_until(
+		&c,
+		run.id,
+		"shell",
+		&op["operation_id"],
+		&["failed", "completed"],
+	)
+	.await;
 	assert_eq!(memory["termination_confirmed"], true, "{memory}");
 	assert_ne!(memory["exit_code"], 0);
 	assert!(
