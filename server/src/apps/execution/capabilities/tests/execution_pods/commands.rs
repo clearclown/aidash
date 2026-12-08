@@ -703,17 +703,10 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 		}
 		assert!(accepted, "runner should have accepted {name}");
 		p.runner.complete_command(&op_key, runner_stdout);
-		// Requeue wake_at so the worker picks up the Operation wait immediately.
-		let mut conn = p.f.store.pool.fixture_driver().acquire().await.unwrap();
-		sqlx::query(
-			"UPDATE task_executions SET wake_at = NOW() - INTERVAL '1 second' WHERE id = $1",
-		)
-		.bind(run)
-		.execute(&mut *conn)
-		.await
-		.unwrap();
-		drop(conn);
-		for _ in 0..80 {
+		// The capability worker records the finished operation, and that wakes
+		// the Run's Operation wait; a loaded runner can take a while to get there.
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+		while tokio::time::Instant::now() < deadline {
 			let current = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
 			if let Some(result) =
 				current
@@ -733,7 +726,7 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 				tokio::time::sleep(Duration::from_millis(50)).await;
 			}
 		}
-		panic!("{name} did not complete after document_poll wakeup");
+		panic!("{name} did not complete after its operation finished");
 	}
 
 	let created = run_async_document(
