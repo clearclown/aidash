@@ -1883,7 +1883,6 @@ pub(crate) fn thread_mutations<'a>(
 	store: &'a Store,
 ) -> crate::apps::workspaces::repositories::mutations::NativeMutations<'a> {
 	crate::apps::workspaces::repositories::mutations::NativeMutations {
-		federation: None,
 		access,
 		store,
 		scratch_policy: None,
