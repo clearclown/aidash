@@ -50,7 +50,7 @@ pub(crate) async fn scratch_source(
 			None => BTreeMap::new(),
 		};
 		return Ok(ScratchSource::Elsewhere {
-			context: stored(store, &tenant, space, files).await?,
+			context: Box::new(stored(store, &tenant, space, files).await?),
 			read,
 			unfolded,
 		});
@@ -80,7 +80,7 @@ pub(crate) async fn scratch_source(
 		)
 		.await?;
 		return Ok(ScratchSource::Elsewhere {
-			context,
+			context: Box::new(context),
 			read: json!({"source": "task_layer", "task": target, "live": true}),
 			unfolded: Vec::new(),
 		});
@@ -107,7 +107,7 @@ pub(crate) async fn scratch_source(
 	};
 	let files = stored_files(store, &mut **access.tx, &tenant, &version).await?;
 	Ok(ScratchSource::Elsewhere {
-		context: stored(store, &tenant, space, files).await?,
+		context: Box::new(stored(store, &tenant, space, files).await?),
 		read: json!({
 			"source": "task_layer",
 			"task": target,
@@ -149,7 +149,7 @@ async fn current_base(
 }
 
 async fn task_thread(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<Option<Uuid>> {
-	Ok(crate::database::native::query_scalar::<Uuid>(
+	crate::database::native::query_scalar::<Uuid>(
 		&Query::select()
 			.column("thread_id")
 			.from("tasks")
@@ -157,7 +157,7 @@ async fn task_thread(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<Opt
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(tx)
-	.await?)
+	.await
 }
 
 /// A Task id, or a Card number of the Run's Card tree: the Task of that Card

@@ -156,7 +156,7 @@ fn describe(pods: &[TaskPod], task: Uuid, settings: &ExecutionPodSettings) -> St
 	if short.is_empty() {
 		return "The Task's Pod cannot be placed until its Task Layer checkpoint is saved.".into();
 	}
-	holders.sort_by(|a, b| b.0.cmp(&a.0));
+	holders.sort_by_key(|holder| std::cmp::Reverse(holder.0));
 	let more = holders.len().saturating_sub(NAMED_HOLDERS);
 	let mut named: Vec<String> = holders
 		.into_iter()
