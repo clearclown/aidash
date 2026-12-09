@@ -300,8 +300,29 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 	assert_eq!(result["termination_confirmed"], true);
 	assert_eq!(result["truncated"], true);
 	assert!(result["output"].as_str().unwrap().len() <= 16384);
-	// Task Pod output stays in the Runner's journal, bounded by the in-Pod
-	// supervisor (runner/test_execution_pod.py covers the byte limit).
+	// The in-Pod supervisor bounds the capture to the profile's output_bytes
+	// (runner/test_execution_pod.py covers the byte limit), and the Runner's
+	// terminal output is persisted in the operation result as `preview_bytes`.
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
+	let operation_id: Uuid = serde_json::from_value(operation["operation_id"].clone()).unwrap();
+	let persisted: Value = sqlx::query_scalar(
+		&Query::select()
+			.column(Alias::new("result"))
+			.from(Alias::new("core_operations"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(operation_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let captured = base64::Engine::decode(
+		&base64::engine::general_purpose::STANDARD,
+		persisted["preview_bytes"]
+			.as_str()
+			.expect("retained Pod output"),
+	)
+	.unwrap();
+	assert_eq!(captured.len(), 8 << 20);
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	c.close().await;
@@ -418,3 +439,5 @@ async fn profile_drift_still_cancels_an_active_operation(
 	worker.await.unwrap().unwrap();
 	c.close().await;
 }
+
+use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
