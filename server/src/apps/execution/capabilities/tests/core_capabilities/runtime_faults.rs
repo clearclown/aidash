@@ -262,7 +262,12 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 		.await;
 		assert_eq!(status, 200, "{result}");
 		// A poll that saw no new output reports `output_unchanged` and no text.
-		let output = result["output"].as_str().unwrap_or_default();
+		let output = if result["output_unchanged"] == true {
+			assert!(result.get("output").is_none(), "{result}");
+			""
+		} else {
+			result["output"].as_str().expect("changed output")
+		};
 		assert!(output.len() <= 16384, "{result}");
 		// The Task Pod supervisor bounds the capture and reports truncation
 		// when the command ends; while it runs, a full poll window shows the
