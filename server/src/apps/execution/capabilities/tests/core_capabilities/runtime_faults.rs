@@ -240,8 +240,17 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 ) {
 	let (c, run, worker) = Box::pin(runtime_fixture).await;
 	let stop = worker.stop.clone();
-	let (status,operation)=common::post(&c.app, &c.token, &format!("/api/executions/{}/shell",run.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"python -c 'import sys,time; sys.stdout.write(\"x\"*(10*1024*1024)); sys.stdout.flush(); time.sleep(30)'"})).await;
+	let (status,operation)=common::post(&c.app, &c.token, &format!("/api/executions/{}/shell",run.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"timeout_seconds":180,"command":"python -c 'import sys,time; sys.stdout.write(\"x\"*(10*1024*1024)); sys.stdout.flush(); time.sleep(120)'"})).await;
 	assert_eq!(status, 200, "{operation}");
+	// The first command provisions the Task Pod; start the output deadline once it runs.
+	operation_until(
+		&c,
+		run.id,
+		"shell",
+		&operation["operation_id"],
+		&["running"],
+	)
+	.await;
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
 	loop {
 		let (status, result) = common::post(
@@ -366,7 +375,7 @@ async fn profile_drift_still_cancels_an_active_operation(
 ) {
 	let (mut c, run, worker) = Box::pin(runtime_fixture).await;
 	let stop = worker.stop.clone();
-	let (status, operation) = common::post(&c.app, &c.token, &format!("/api/executions/{}/shell", run.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf started; sleep 30"}))
+	let (status, operation) = common::post(&c.app, &c.token, &format!("/api/executions/{}/shell", run.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"timeout_seconds":180,"command":"printf started; sleep 120"}))
 	.await;
 	assert_eq!(status, 200, "{operation}");
 	operation_until(
